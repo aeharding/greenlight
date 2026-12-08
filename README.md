@@ -29,9 +29,9 @@ cargo test --locked --workspace --all-features
 cargo run -p greenlight-daemon -- --sim
 ```
 
-- **In-Car SD Install & Recovery:** [`docs/in-car-install.md`](docs/in-car-install.md)
+- **Live-USB Boot Spec (`greenlight-boot` v1):** [`docs/boot-spec.md`](docs/boot-spec.md)
 - **Building, ARMv7 Cross-Compile & CMU Images:** [`docs/building.md`](docs/building.md)
-- **v1.0 Ship-Gate & Acceptance Checklist:** [`docs/v1-acceptance-checklist.md`](docs/v1-acceptance-checklist.md)
+- **Live-USB & `mzd-boot` Persistence:** [`docs/persistence.md`](docs/persistence.md)
 
 ---
 
@@ -45,7 +45,7 @@ cargo run -p greenlight-daemon -- --sim
   - **Honest CarPlay Receiver Boundary:** Greenlight OS provides the open Car HAL, Kodo GLES2 compositor, CODA960 VPU pipeline, and CarPlay Continuity IPC bridge, and **does not bundle a proprietary or unlicensed CarPlay receiver binary**. Users supply a compatible receiver binary at runtime via `--carplay-rx-bin`.
 - **Crash-Safe `GL_DATA` (`p4`) Persistence & `0.41 s` ACC-OFF `0.002 A` Deep Sleep:** Double-buffered `GLP1` CRC32-framed settings, FM/AM presets, per-car Wi-Fi PSK, and `0600` owner-only BlueZ/CarPlay vaults (`greenlight-persist`) on removable SD `p4`. On ACC OFF, a dedicated worker thread completes `syncfs` + `MS_RDONLY` remount within a `250 ms` budget — well ahead of Mazda's `410 ms` (`0.41 s`) pin-1K USB/SD power cut — transitioning straight into verified **`0.001–0.002 A`** factory deep sleep.
 - **Native USB FLAC/MP3/WAV Audio & Dual-Bus FM/AM RDS:** Zero-brick `greenlight-media` scanner (`O_NOFOLLOW` + `/proc/mounts` policy gate, bounded WAV/FLAC/MP3 tag parser, streaming 48 kHz stereo PCM with Q15 software polite ducking and lock-free 60 Hz Silk RMS) wired into `greenlightd`, alongside Mazda Gen-1 dual-bus FM/AM RDS.
-- **Offline 4-Partition SD Boot & 7/7 Safety/Privacy CI Gate:** Unprivileged, loop-free [`scripts/pack-sd-card.sh`](scripts/pack-sd-card.sh) (`CMUBOOT` FAT32, A/B `GL_SYS_A`/`GL_SYS_B` ext4, `GL_DATA` ext4), decoupled ~5.1 KiB `oc_kexec_jump.ko` + DDR3 stager (`<= 64 MiB`, bypassing stock Linux 3.0.35's `11.86 MiB` `MODULES_VADDR` ceiling), automatic `greenlight-boot settle`, and 7/7 strict CI enforcement (`scripts/check-safety-invariants.sh --strict`).
+- **1-Partition FAT32 Live USB, `mzd-boot` & 11/11 Safety/Privacy CI Gate:** Single-stage RAM-resident initramfs staged onto a plain 1-partition FAT32 Live USB via `greenlight-boot pack` (decoupled ~5.1 KiB `oc_kexec_jump.ko` + DDR3 stager `<= 64 MiB`, automatic `greenlight-boot settle`) or direct `mzd-boot` Split-TOOB (`--fastboot-emmc-boot1`), guarded by 11/11 strict CI invariants (`scripts/check-safety-invariants.sh --strict`).
 
 ### `v1.1+` Roadmap
 - **Post-Drive Home Wi-Fi STA Sync & Ed25519-Signed OTA:** Bounded post-drive VIP power-hold, `WL1285Q` STA sync, and A/B OTA staging (`crates/greenlight-sync`, `#4`).
@@ -59,7 +59,7 @@ cargo run -p greenlight-daemon -- --sim
 
 ## Zero-Serial In-Car Install (Plug USB → Reboot → Plug SD & Drive)
 
-Plugging a Greenlight SD card into an untouched factory Mazda Connect Gen-1 CMU will **not** auto-boot on its own — stock Linux `3.0.35` does not execute binaries from the SD slot. Setup takes ~30 seconds with **one FAT32 USB stick, zero serial wires, and zero Open Connect dependency** (full steps in [`docs/in-car-install.md`](docs/in-car-install.md)):
+Plugging a Greenlight Live USB into an untouched factory Mazda Connect Gen-1 CMU will **not** auto-boot on its own — stock Linux `3.0.35` does not execute binaries from USB automatically. Setup takes ~30 seconds with **one FAT32 USB stick, zero serial wires, and zero Open Connect dependency** (see [`docs/boot-spec.md`](docs/boot-spec.md) & [`docs/building.md`](docs/building.md)):
 
 1. **One-Time Reversible USB Bootstrap (`greenlight-bootstrap`):**
    Extract the `greenlight-usb-bootstrapper.zip` release bundle onto a FAT32 USB flash drive (or build it via `./scripts/bootstrap/build-usb-bootstrapper.sh --out-dir /Volumes/USB` / `--zip ...`). The single USB stick includes Kenatia's MIT-licensed `jci-autoupdate` + strict `N=1` `.up` trigger (`74.00.324A+`, attributed in [`NOTICE`](NOTICE) & [`LICENSES/MIT-Kenatia.txt`](LICENSES/MIT-Kenatia.txt)) alongside `tweaks.sh` (pre-`59.00.502`) — **zero bootloader, NOR, NAND, eMMC, or OCOTP eFuse writes** and **100% side-by-side co-resident with Open Connect** (defers cleanly if Open Connect already dispatches `greenlight-boot`). Plug USB in with ignition **ACC ON**, wait ~15 seconds, unplug USB, and reboot. Completely reversible at any time via `UNINSTALL_GREENLIGHT_BOOTSTRAP` on USB. *(Bench/advanced fallback: `scripts/bootstrap/serial-install.sh`.)*
@@ -137,7 +137,7 @@ Plugging a Greenlight SD card into an untouched factory Mazda Connect Gen-1 CMU 
 | [`board/mazda-gen1/`](board/mazda-gen1) | Mainline Linux 7 device tree (`imx6q-mazda-cmu.dts`), Zero-Brick `kernel.fragment`, decoupled `oc_kexec_jump.ko` DDR3 trampoline (`GPL-2.0-only`), and offline `/init` scripts |
 | [`tools/greenlight-vpu/`](tools/greenlight-vpu) | Event-driven CODA960 hardware H.264 VPU decoder daemon (`greenlight_vpu.cpp`), zero-`SEQ_INIT` pre-warm frame, and in-band SPS policy unit tests |
 | [`tools/kodo-atlas-baker/`](tools/kodo-atlas-baker) | Offline host C++17 MSDF font & UI asset baker |
-| [`scripts/`](scripts) | `pack-sd-card.sh` (loop-free 4-partition SD builder/verifier), `build-cmu-image.sh`, `check-safety-invariants.sh` (`7/7` strict gate), `v1-offline-acceptance.sh`, `bootstrap/` (`greenlight-bootstrap`), `carrier-hook/`, `early-boot/`, and offline regression suites (`test-*.sh`) |
+| [`scripts/`](scripts) | `build-cmu-image.sh`, `check-safety-invariants.sh` (`11/11` strict gate), `bootstrap/` (`greenlight-bootstrap`), `early-boot/`, `usb-key/`, and offline regression suites (`test-*.sh`) |
 
 ---
 
@@ -145,15 +145,12 @@ Plugging a Greenlight SD card into an untouched factory Mazda Connect Gen-1 CMU 
 
 | Document | Topic |
 |---|---|
-| [`docs/in-car-install.md`](docs/in-car-install.md) | Two-phase install (`greenlight-bootstrap` & Open Connect co-residency), 4-partition SD flashing, and Pull-SD-to-Stock recovery |
-| [`docs/v1-acceptance-checklist.md`](docs/v1-acceptance-checklist.md) | v1.0 Daily-Driver ship-gate & unplugged no-`eth0` live CMU acceptance checklist (7 gates + offline artifact scorecard) |
-| [`docs/building.md`](docs/building.md) | Desktop builds, static `armv7-unknown-linux-musleabihf` Linux 3.0.35 ABI compatibility, and reproducible CMU image builds |
+| [`docs/building.md`](docs/building.md) | Desktop builds, static `armv7-unknown-linux-musleabihf` Linux 3.0.35 ABI compatibility, and reproducible Live-USB / `mzd-boot` CMU image builds |
 | [`docs/architecture.md`](docs/architecture.md) | 2-layer system architecture, FMVSS 111 camera pipeline, and DRM/VPU media path |
 | [`docs/car-hal-spec.md`](docs/car-hal-spec.md) | Standardized, versioned Open Car HAL protocol (`greenlight-hal` v1) |
-| [`docs/boot-spec.md`](docs/boot-spec.md) | Generic `CMUBOOT` SD-card chainload boot specification (`cmu-boot.toml` schema v1, exit codes `10..15`, Open Connect interoperability) |
-| [`docs/carrier-hook.md`](docs/carrier-hook.md) | Minimal reversible stock Mazda Connect carrier hook reference |
+| [`docs/boot-spec.md`](docs/boot-spec.md) | Generic 1-partition FAT32 Live-USB chainload boot specification (`cmu-boot.toml` schema v1, exit codes `10..15`, Open Connect interoperability) |
 | [`docs/early-boot-and-pnp-research.md`](docs/early-boot-and-pnp-research.md) | Early-boot (`< 4 s`) hook engineering spike, Open Connect co-residency contract, and honest `v70`/`v74` plug-and-play research |
-| [`docs/persistence.md`](docs/persistence.md) | Crash-safe `GL_DATA` (`p4`) persistence, `0600` key vaults, removable-only guard, and `0.41 s` ACC-OFF quiesce |
+| [`docs/persistence.md`](docs/persistence.md) | Crash-safe Live-USB (`greenlight-data/`) & `mzd-boot` `boot1` persistence, `0600` key vaults, removable-only guard, and `0.41 s` ACC-OFF quiesce |
 | [`docs/usb-media.md`](docs/usb-media.md) | Native USB audio library, bounded WAV/FLAC/MP3 tag parser, Q15 ducking, and 60 Hz Silk RMS engine |
 | [`docs/offline-maps.md`](docs/offline-maps.md) | Offline `.glmap` v1 binary vector tile store, 60 fps viewport culler, and turn-by-turn engine |
 | [`docs/carplay-continuity.md`](docs/carplay-continuity.md) | CarPlay Continuity, Modes arbitration, smart Commander routing, and iAP2 HUD/NMEA bridge |
@@ -174,10 +171,10 @@ Plugging a Greenlight SD card into an untouched factory Mazda Connect Gen-1 CMU 
 - **Zero-Brick Hardware Partitioning & `0.002 A` Deep Sleep:** Internal NOR (`ecspi1`), NAND (`gpmi`), eMMC (`usdhc3`), and eFuses (`ocotp`) disabled; pure-Rust `DO_WDI` (`gpio-84`) watchdog + Renesas VIP SPI keepalive (`0` NACKs, `0` bad checksums) transitioning cleanly on ACC OFF into **`0.001–0.002 A` (`0.02 W`)** factory deep sleep.
 - **FMVSS 111 Hardware Backup Camera & `GPIO43` Polarity:** Live `720×480 UYVY` `ADV7180 → IPU2_CSI1` (`/dev/video7`) scaled full-width `800×480` with unconditional Reverse preemption over live CarPlay, plus live Linux `7.3.7` confirmation of `GPIO43` (`gpiochip1 = 20a0000.gpio`, `GPIO2_IO11`, `active_low=0`, idle `value=0`).
 - **Wireless CarPlay Bridge & 2.6-Hour Endurance Soak:** Live Apple MFi 2.0C (`i2c-2 @ 0x10`) auth + TI `WL1285Q` AP (`00:A0:40` Vendor IE) + CODA960 hardware H.264 / ARMv7 NEON decode + 48 kHz `tlv320aic310x` ALSA audio + live Touch & Commander Knob. Verified across a **`9,409 s` (2 h 36 m)** continuous soak (`107,362` H.264 frames decoded, `10,426 / 10,426` VIP SPI ACKs, `0` kernel warnings, `0`-byte RSS leak).
-- **Automated Offline CI & Ship Gates (100% Green):** Full workspace tests, zero-warning Clippy (Linux + ARMv7), `7/7` strict safety/privacy gate, loop-free 4-partition SD packer + `fsck.fat`/`e2fsck`, offline init, `greenlight-bootstrap` (`75/75`), early-boot co-residency (`59/59`), CODA960 VPU SPS policy tests, and `v1-offline-acceptance.sh --mode sim`.
+- **Automated Offline CI & Ship Gates (100% Green):** Full workspace tests, zero-warning Clippy (Linux + ARMv7), `11/11` strict safety/privacy gate, offline init (`test-offline-init.sh`), `greenlight-bootstrap` + post-Reverse retry, `drive-diag.sh`, early-boot co-residency (`91/91`), and CODA960 VPU SPS policy tests.
 
 ### Remaining Live-Bench Sign-Off for v1.0.0 Tag
-- **Unplugged No-`eth0` 7-Gate Live Bench Acceptance ([`docs/v1-acceptance-checklist.md`](docs/v1-acceptance-checklist.md)):** Final end-to-end live CMU verification with bench Ethernet physically disconnected (3× SD cold-boot settle, native Bluetooth/CarPlay pairing, Night Auto Screen-Off, `GPIO43` Reverse preemption across all states, `<= 250 ms` ACC-OFF `GL_DATA` quiesce to `0.002 A`, warm auto-reconnect, and stock recovery).
+- **Unplugged No-`eth0` Live Vehicle Acceptance:** Final end-to-end live CMU verification with bench Ethernet physically disconnected (1-partition FAT32 Live-USB cold-boot settle, native Bluetooth/CarPlay pairing, Night Auto Screen-Off, `GPIO43` Reverse preemption across all states, `<= 250 ms` ACC-OFF quiesce to `0.002 A`, warm auto-reconnect, and stock recovery).
 - **Early-Boot `< 4 s` Bench Timing Probe ([`docs/early-boot-and-pnp-research.md`](docs/early-boot-and-pnp-research.md)):** Read-only `scripts/early-boot/bench-probe-early-boot.sh` capture on stock Linux `3.0.35` before enabling pre-`autostart` hooks by default.
 
 ---
@@ -185,12 +182,14 @@ Plugging a Greenlight SD card into an untouched factory Mazda Connect Gen-1 CMU 
 ## Verification & Cross-Compilation Commands
 
 ```bash
-# Run the 7/7 static safety, zero-brick, licensing & privacy gate
+# Run the 11/11 static safety, zero-brick, licensing & privacy gate
 ./scripts/check-safety-invariants.sh --strict
 
-# Run the automated v1.0 offline daily-driver ship gate & offline script suites
-./scripts/v1-offline-acceptance.sh --mode sim
+# Run the offline init, diag, bootstrap & early-boot test suites
+./scripts/test-offline-init.sh
+./scripts/test-drive-diag.sh
 ./scripts/test-greenlight-bootstrap.sh
+./scripts/test-bootstrap-reverse-retry.sh
 ./scripts/test-early-boot-spike.sh
 
 # Cross-compile the static Linux 3.0.35-compatible SD chainloader (~520 KiB)

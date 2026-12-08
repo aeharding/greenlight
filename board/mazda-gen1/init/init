@@ -2,24 +2,24 @@
 # Greenlight OS — Fast-Boot RAM-Resident Offline /init (Issues #26, #41)
 #
 # Production guarantees:
-# - 100% offline boot off removable SD card (CMUBOOT / GL_SYS_A|B / GL_DATA) — ZERO HTTP or eth0 dependency.
-# - RAM-resident radio/BT/VPU/Audio/CarPlay bring-up starts at T=0 with ZERO /dev/sda2 (GL_SYS_A) wait.
-# - Pre-staged Stage-1 RAM vault (0x37ff2000) unpacked & scrubbed at T=0 when present, with seamless
-#   fallback to /dev/sda4 (GL_DATA) greenlight-persist when absent.
+# - 100% RAM-resident offline boot in TWO clean modes: (1) 1-partition FAT32 Live USB and (2) mzd-boot
+#   (Phase 2B Split-TOOB + eMMC boot1 persistence) — ZERO HTTP or eth0 dependency.
+# - Radio/BT/VPU/Audio/CarPlay bring-up starts at T=0 strictly from RAM initramfs.
+# - Pre-staged Stage-1 RAM vault (0x37ff2000) or Phase 2B boot1 vault unpacked & scrubbed at T=0,
+#   with seamless on-demand FAT32 Live-USB persistence fallback (shared /run/greenlight/usb-fat32.lock).
 # - Bench eth0 + telnetd:2323 strictly opt-in via `greenlight.bench=1` / `greenlight.telnet=1` (NEVER on wlan0).
 # - Bench mock GNSS (Madison, WI) strictly opt-in via `greenlight.bench_gps=1` (always OFF in-car).
 # - Verbose diagnostics (`hostapd -t`, `RUST_LOG=info`) strictly opt-in via `greenlight.verbose=1`.
 # - Automatic `greenlight-boot settle` once greenlightd verifies live DRM/KMS + VIP heartbeat + DO_WDI.
 # - Mainline serdev WL1285Q BT (`ti,wl1285-st`) + single-owner hci0 (greenlight-carplay-rx).
-# - Clean separation of CMUBOOT (brief RW settle only) vs GL_SYS_A/B (RO) vs GL_DATA (/mnt/data) vs
-#   external USB music drives (/mnt/usb RO).
+# - Clean separation of Live USB boot stick (/mnt/cmuboot, /mnt/liveusb) vs external USB music drives (/mnt/usb RO).
 
 mount -t proc proc /proc
 mount -t sysfs sysfs /sys
 mount -t debugfs none /sys/kernel/debug 2>/dev/null || true
 mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
-mkdir -p /dev/pts /dev/shm /run/greenlight /run/dbus /var/run/hostapd /var/lib/bluetooth /var/lib/greenlight/carplay /var/lib/misc /var/cache/mesa-shader-cache /mnt/cmuboot /mnt/liveusb /mnt/sys /mnt/data /mnt/usb
-chmod 755 /run/greenlight /mnt/cmuboot /mnt/liveusb /mnt/sys /mnt/data /mnt/usb 2>/dev/null || true
+mkdir -p /dev/pts /dev/shm /run/greenlight /run/dbus /var/run/hostapd /var/lib/bluetooth /var/lib/greenlight/carplay /var/lib/misc /var/cache/mesa-shader-cache /mnt/cmuboot /mnt/liveusb /mnt/usb
+chmod 755 /run/greenlight /mnt/cmuboot /mnt/liveusb /mnt/usb 2>/dev/null || true
 chmod 700 /var/lib/bluetooth /var/lib/greenlight /var/lib/greenlight/carplay /var/cache/mesa-shader-cache 2>/dev/null || true
 touch /var/lib/misc/udhcpd.leases
 ln -sf /run/dbus /var/run/dbus 2>/dev/null || true
@@ -148,7 +148,7 @@ launch_alsa_and_camera() {
 
 # Resolve and persist shared CarPlay Wi-Fi WPA2-PSK atomically ONCE (zero hostapd <-> carplay-rx race!).
 ensure_shared_wifi_psk() {
-    ensure_atomic_wifi_psk /run/greenlight/wifi-psk /mnt/data /run/greenlight/wifi-psk.lock
+    ensure_atomic_wifi_psk /run/greenlight/wifi-psk "" /run/greenlight/wifi-psk.lock
 }
 
 # Idempotent CarPlay receiver launch (exact env contract, single-owner hci0, zero PID_CAM/VPU wait).
@@ -156,9 +156,9 @@ launch_carplay_rx() {
     [ -x /usr/bin/greenlight-carplay-rx ] || return 1
     mkdir /run/greenlight/carplay-rx.lock 2>/dev/null || return 0
 
-    # Seed BT fast-reconnect cache if absent (vault / GL_DATA / BlueZ bonded info)
+    # Seed BT fast-reconnect cache if absent (vault / BlueZ bonded info)
     if [ ! -s /var/lib/greenlight/carplay/bt-last.txt ]; then
-        last_bt=$(find_last_paired_bt_mac /mnt/data /var/lib/bluetooth 2>/dev/null || true)
+        last_bt=$(find_last_paired_bt_mac "" /var/lib/bluetooth 2>/dev/null || true)
         if [ -n "$last_bt" ] && validate_bt_mac "$last_bt"; then
             (
                 umask 077
@@ -258,7 +258,7 @@ if [ -c /dev/rtc0 ] && command -v hwclock >/dev/null 2>&1; then
     esac
 fi
 
-# Initial POSIX TZ (cmdline -> UTC0; updated from GL_DATA once mounted, NEVER hardcoded CST6CDT)
+# Initial POSIX TZ (cmdline -> UTC0; updated from boot1/vault/Live-USB if persisted, NEVER hardcoded CST6CDT)
 TZ=$(resolve_timezone "$GL_TZ_CMDLINE" "")
 export TZ
 printf '%s\n' "$TZ" > /run/greenlight/timezone 2>/dev/null || true
@@ -272,7 +272,7 @@ else
     export GL_GPS_MOCK=0
 fi
 
-echo "=== GREENLIGHT OS OFFLINE INIT (Linux $(uname -r), slot=${GL_SLOT}, bench=${GL_BENCH}, telnet=${GL_TELNET}, verbose=${GL_VERBOSE}, tz=${TZ}) ==="
+echo "=== GREENLIGHT OS OFFLINE INIT (Linux $(uname -r), bench=${GL_BENCH}, telnet=${GL_TELNET}, verbose=${GL_VERBOSE}, tz=${TZ}) ==="
 
 # 0b. Opt-in Phase 2B Fast-Boot eMMC boot1 persistence restore (#52 / #54):
 #     Strictly no-op on default SD-only builds (where usdhc3 is disabled and /dev/mmcblk0boot1
@@ -413,22 +413,12 @@ launch_alsa_and_camera &
         [ -x /usr/bin/iw ] && /usr/bin/iw dev wlan0 set type __ap 2>/dev/null || true
         ip addr replace 192.168.100.1/24 dev wlan0 2>/dev/null || ip addr add 192.168.100.1/24 dev wlan0 2>/dev/null || true
 
-        # Wait for persistent Wi-Fi PSK & BlueZ MAC (from vault or Live-USB/GL_DATA) before starting hostapd.
+        # Wait for persistent Wi-Fi PSK & BlueZ MAC (from boot1/vault/Live-USB) before starting hostapd.
         if [ "$GL_VAULT_PRESTAGED" -eq 0 ]; then
-            # Bounded 8.0 s wait (> 5.0 s SD discovery window) so Direct-IBC boots never race persist-ready.
+            # Bounded 8.0 s wait (> 5.0 s USB discovery window) so boots never race persist-ready.
             i=0
             while [ "$i" -lt 400 ]; do
                 [ -f /run/greenlight/persist-ready ] && break
-                usleep 20000
-                i=$((i + 1))
-            done
-        fi
-
-        # Backward-compat guard if an external slim initramfs lacks RAM-resident hostapd
-        if [ ! -x /usr/sbin/hostapd ]; then
-            i=0
-            while [ "$i" -lt 250 ]; do
-                [ -x /usr/sbin/hostapd ] || [ -f /run/greenlight/sysroot-ready ] && break
                 usleep 20000
                 i=$((i + 1))
             done
@@ -587,13 +577,13 @@ HEOF
     fi
 ) &
 
-# 5. Background Storage, Persistent Data, Secondary Sysroot, Camera, Settle & Opt-In Bench
+# 5. Background Live-USB Storage, Persistent Data, Settle, Auto-Diag & Opt-In Bench
 (
-    # 5a. Discover removable SD/USB partitions (50 ms poll, max 5 s)
+    # 5a. Discover removable 1-partition FAT32 Live USB + external USB media (50 ms poll, max 5 s)
     #     Incrementally check newly-enumerated FAT32 USB drives across all ports using a
     #     dedicated /tmp/usb-escape mountpoint and seen-device cache (never colliding with
-    #     /mnt/usb or cutting short SD discovery for normal USB music sticks).
-    sd_ready=0
+    #     /mnt/usb or cutting short Live-USB discovery for normal USB music sticks).
+    boot_usb_ready=0
     usb_escape_seen=/tmp/usb-escape.seen
     cmuboot_probe_seen=/tmp/cmuboot-probe.seen
     : > "$usb_escape_seen" 2>/dev/null || true
@@ -604,17 +594,17 @@ HEOF
         if [ -f /lib/stock/ffx00-stock.bin ] && [ ! -L /lib/stock/ffx00-stock.bin ]; then
             scan_usb_boot_stock_escape /dev /tmp/usb-escape /lib/stock/ffx00-stock.bin /bin/greenlight-boot "$usb_escape_seen" || true
         fi
-        if [ -n "$GL_DATA_DEV" ] || [ -n "$GL_SYS_A_DEV" ] || [ -n "$GL_SYS_B_DEV" ] || [ -n "$GL_BOOT_DEV" ]; then
-            sd_ready=1
+        if [ -n "$GL_BOOT_DEV" ]; then
+            boot_usb_ready=1
             break
         fi
         usleep 50000
         i=$((i + 1))
     done
 
-    if [ "$sd_ready" -eq 1 ]; then
-        echo "SD_DISCOVERED: boot=${GL_BOOT_DEV:-none} sys_a=${GL_SYS_A_DEV:-none} sys_b=${GL_SYS_B_DEV:-none} data=${GL_DATA_DEV:-none} usb_media=${GL_USB_MEDIA_DEV:-none}"
-        # If SD enumerated early (e.g. 0.3s) while /lib/stock/ffx00-stock.bin exists, continue
+    if [ "$boot_usb_ready" -eq 1 ]; then
+        echo "USB_BOOT_DISCOVERED: boot=${GL_BOOT_DEV:-none} usb_media=${GL_USB_MEDIA_DEV:-none}"
+        # If Live USB enumerated early while /lib/stock/ffx00-stock.bin exists, continue
         # non-blocking background USB escape-hatch scanning (~4s) for slower USB Port 2 drives!
         if [ -f /lib/stock/ffx00-stock.bin ] && [ ! -L /lib/stock/ffx00-stock.bin ]; then
             (
@@ -627,12 +617,13 @@ HEOF
             ) &
         fi
     else
-        echo "SD_DISCOVERED: none (elapsed 5s, usb_media=${GL_USB_MEDIA_DEV:-none})"
+        echo "USB_BOOT_DISCOVERED: none (elapsed 5s, usb_media=${GL_USB_MEDIA_DEV:-none})"
     fi
 
-    # 5a-2. Direct-IBC fast vault restore (#46): when Stage-1 RAM vault (0x37ff2000) was absent,
-    #       mount CMUBOOT strictly RO for <20 ms and unpack greenlight-vault.bin via greenlight-boot
-    #       so Wi-Fi AP + BlueZ + CarPlay unblock immediately without waiting for GL_SYS_A!
+    # 5a-2. Fast vault restore + GREENLIGHT_DRIVE_DIAG marker probe: when Stage-1 RAM vault
+    #       (0x37ff2000) and Phase 2B boot1 were absent, mount Live USB strictly RO for <20 ms
+    #       and unpack greenlight-vault.bin via greenlight-boot so Wi-Fi AP + BlueZ + CarPlay
+    #       unblock immediately!
     if [ "$GL_VAULT_PRESTAGED" -eq 0 ] && [ -n "$GL_BOOT_DEV" ] && [ -b "$GL_BOOT_DEV" ]; then
         if mount -t vfat -o ro,noatime,nosuid,nodev,noexec "$GL_BOOT_DEV" /mnt/cmuboot 2>/dev/null; then
             if [ -f /mnt/cmuboot/GREENLIGHT_DRIVE_DIAG ] && [ ! -L /mnt/cmuboot/GREENLIGHT_DRIVE_DIAG ]; then
@@ -652,7 +643,7 @@ HEOF
                     fi
                 fi
                 # Unblock Step 4 wireless bring-up immediately ONLY when vault is complete
-                # (partial vaults fall through to Step 5c greenlight-persist restore from GL_DATA).
+                # (partial vaults fall through to Step 5b init_live_usb_persistence restore).
                 if [ -s /run/greenlight/wifi-psk ] && [ -s /var/lib/greenlight/carplay/homekit.bin ] \
                     && find_expected_bt_adapter_mac /var/lib/bluetooth /dev/null >/dev/null 2>&1; then
                     : > /run/greenlight/persist-ready 2>/dev/null || true
@@ -662,79 +653,14 @@ HEOF
         fi
     fi
 
-    # 5b. Mount persistent GL_DATA (p4 ext4) at /mnt/data FIRST (#27 seam / #41 P0-2) — strictly
-    #     BEFORE /mnt/usb and /mnt/sys. Verify fstype=ext4 + expected GL_DATA_DEV so an auto-mounted
-    #     FAT32 USB music stick can NEVER shadow real GL_DATA!
-    GL_DATA_MOUNTED=0
-    if is_ext4_mount /mnt/data "$GL_DATA_DEV" /proc/mounts; then
-        GL_DATA_MOUNTED=1
-        echo "GL_DATA_MOUNTED: dev=${GL_DATA_DEV:-auto} mount=/mnt/data mode=already_mounted"
-    else
-        if awk '$2 == "/mnt/data" { found = 1; exit } END { exit(found ? 0 : 1) }' /proc/mounts 2>/dev/null; then
-            bad_src=$(awk '$2 == "/mnt/data" { print $1 " (" $3 ")"; exit }' /proc/mounts 2>/dev/null || echo "unknown")
-            echo "GL_DATA_WRONG_MOUNT_EVICT: mount=/mnt/data was=${bad_src} expected=${GL_DATA_DEV:-ext4}"
-            umount /mnt/data 2>/dev/null || umount -l /mnt/data 2>/dev/null || true
-        fi
-        if [ -n "$GL_DATA_DEV" ] && [ -b "$GL_DATA_DEV" ]; then
-            if mount -t ext4 -o rw,noatime,sync,nosuid,nodev,noexec "$GL_DATA_DEV" /mnt/data 2>/dev/null; then
-                GL_DATA_MOUNTED=1
-                echo "GL_DATA_MOUNTED: dev=$GL_DATA_DEV mount=/mnt/data mode=rw"
-            elif mount -t ext4 -o ro,noatime,nosuid,nodev,noexec "$GL_DATA_DEV" /mnt/data 2>/dev/null; then
-                GL_DATA_MOUNTED=1
-                echo "GL_DATA_MOUNTED: dev=$GL_DATA_DEV mount=/mnt/data mode=ro"
-            elif is_ext4_mount /mnt/data "$GL_DATA_DEV" /proc/mounts; then
-                GL_DATA_MOUNTED=1
-                echo "GL_DATA_MOUNTED: dev=$GL_DATA_DEV mount=/mnt/data mode=already_mounted"
-            fi
-        fi
-    fi
-
-    if [ "$GL_DATA_MOUNTED" -eq 1 ]; then
-        # Hydrate persisted Mesa 24.0.9 etnaviv shader cache into RAM cache dir (zero SD SIGBUS risk)
-        hydrate_mesa_shader_cache /mnt/data /var/cache/mesa-shader-cache
-        # Only override T=0 TZ (cmdline or vault) when GL_DATA explicitly persists a timezone file!
-        if [ -z "$GL_TZ_CMDLINE" ] && { [ -f /mnt/data/greenlight-data/timezone ] || [ -f /mnt/data/etc/TZ ]; }; then
-            NEW_TZ=$(resolve_timezone "" /mnt/data)
-            if [ "$NEW_TZ" != "$TZ" ]; then
-                TZ="$NEW_TZ"
-                export TZ
-                printf '%s\n' "$TZ" > /run/greenlight/timezone 2>/dev/null || true
-                printf '%s\n' "$TZ" > /etc/TZ 2>/dev/null || true
-                echo "TZ_UPDATED_FROM_DATA: tz=$TZ"
-            fi
-        fi
-    fi
-
-    # 5c. Activate secondary offline userspace runtime from read-only GL_SYS_A / GL_SYS_B
-    #     (carries greenlight-persist, greenlight-recorder, glctl, bluetoothctl, & camera tools)
-    RUNTIME_LOADED=0
-    if [ "$GL_SLOT" = "b" ]; then
-        PRIMARY_SYS="$GL_SYS_B_DEV"
-        FALLBACK_SYS="$GL_SYS_A_DEV"
-    else
-        PRIMARY_SYS="$GL_SYS_A_DEV"
-        FALLBACK_SYS="$GL_SYS_B_DEV"
-    fi
-
-    for sys_dev in "$PRIMARY_SYS" "$FALLBACK_SYS"; do
-        [ -n "$sys_dev" ] && [ -b "$sys_dev" ] || continue
-        if mount -t ext4 -o ro,noatime,nosuid,nodev "$sys_dev" /mnt/sys 2>/dev/null; then
-            link_sysroot_overlay /mnt/sys /
-            RUNTIME_LOADED=1
-            boot_stage "sysroot_mounted"
-            echo "OFFLINE_SYSROOT_OK: dev=$sys_dev slot=$GL_SLOT mode=ro"
-            break
-        fi
-    done
-
-    # Hydrate per-car CSPRNG Wi-Fi PSK + BlueZ/CarPlay vaults from GL_DATA when Stage-1 RAM vault
-    # was absent OR partial/empty (greenlight-persist lives in GL_SYS_A to keep T=0 initramfs lean).
+    # 5b. On-demand 1-partition FAT32 Live-USB persistence bootstrap (strictly skipped on Phase 2B
+    #     fastboot-emmc-boot1 where /dev/mmcblk0boot1 owns persistence).
     vault_complete=0
     if [ "$GL_VAULT_PRESTAGED" -eq 1 ] && [ -s /var/lib/greenlight/carplay/homekit.bin ] \
         && find_expected_bt_adapter_mac /var/lib/bluetooth /dev/null >/dev/null 2>&1; then
         vault_complete=1
     fi
-    if [ "$GL_DATA_MOUNTED" -eq 0 ] && [ ! -b /dev/mmcblk0boot1 ] && [ -n "$GL_BOOT_DEV" ] && [ -b "$GL_BOOT_DEV" ]; then
+    if [ ! -b /dev/mmcblk0boot1 ] && [ -n "$GL_BOOT_DEV" ] && [ -b "$GL_BOOT_DEV" ]; then
         if init_live_usb_persistence "$GL_BOOT_DEV" /run/greenlight /var/lib/bluetooth /var/lib/greenlight/carplay /mnt/liveusb /run/greenlight/usb-fat32.lock "$vault_complete"; then
             if [ -z "$GL_TZ_CMDLINE" ] && [ -f /run/greenlight/timezone ] && [ ! -L /run/greenlight/timezone ] && [ -r /run/greenlight/timezone ]; then
                 lu_tz=$(head -n 1 /run/greenlight/timezone 2>/dev/null | tr -d '\r\n ')
@@ -746,19 +672,6 @@ HEOF
                 fi
             fi
         fi
-    else
-        for pbin in /bin/greenlight-persist /usr/bin/greenlight-persist; do
-            if [ -x "$pbin" ]; then
-                if [ "$GL_VAULT_PRESTAGED" -eq 0 ] || [ ! -s /run/greenlight/wifi-psk ]; then
-                    "$pbin" wifi-psk --no-auto-mount --out /run/greenlight/wifi-psk >/tmp/persist-init.log 2>&1 || true
-                fi
-                if [ "$vault_complete" -eq 0 ] && [ "$GL_DATA_MOUNTED" -eq 1 ]; then
-                    "$pbin" restore --no-auto-mount >>/tmp/persist-init.log 2>&1 || true
-                    echo "GL_PERSIST_RESTORE_DONE: bin=$pbin prestaged=$GL_VAULT_PRESTAGED"
-                fi
-                break
-            fi
-        done
     fi
     # Guarantee /run/greenlight/wifi-psk exists atomically BEFORE unblocking wireless bring-up (P0-C fix!)
     ensure_shared_wifi_psk >/dev/null 2>&1 || true
@@ -805,8 +718,6 @@ HEOF
             echo "BENCH_TELNETD_SKIPPED: refusing wildcard bind (eth0, valid bench_ip, or telnetd -b unavailable)"
         fi
     fi
-
-    : > /run/greenlight/sysroot-ready 2>/dev/null || true
 
     # Legacy convenience symlinks for bench scripts if binaries exist
     [ -x /usr/bin/greenlight-h264-shm ] && ln -sf /usr/bin/greenlight-h264-shm /tmp/greenlight-h264-shm 2>/dev/null || true

@@ -3,8 +3,7 @@
 #
 # Strict POSIX sh (BusyBox ash / dash / macOS sh compatible) helpers for:
 # - Fail-closed kernel cmdline parsing (production defaults: ZERO bench HTTP, ZERO telnetd, ZERO mock GPS)
-# - Sector-aligned ext4 & FAT32 volume label discovery (zero dependency on blkid/udev)
-# - Safe read-only GL_SYS_A/GL_SYS_B tree linking into / without overlayfs
+# - Sector-aligned FAT32/ext4 volume discovery (1-partition FAT32 Live USB + external USB media; zero blkid/udev)
 # - Validated POSIX TZ resolution (never hardcoded to CST6CDT)
 # - Validated last-paired iPhone Bluetooth MAC extraction for Warm Fast-Connect
 
@@ -12,16 +11,12 @@ GL_BENCH=0
 GL_TELNET=0
 GL_BENCH_GPS=0
 GL_VERBOSE=0
-GL_SLOT="a"
 GL_TZ_CMDLINE=""
 GL_BENCH_IP=""
 GL_BENCH_GW=""
 
 GL_BOOT_DEV=""
 GL_BOOT_DISK=""
-GL_SYS_A_DEV=""
-GL_SYS_B_DEV=""
-GL_DATA_DEV=""
 GL_USB_MEDIA_DEV=""
 GL_USB_MEDIA_FSTYPE=""
 
@@ -120,7 +115,6 @@ parse_cmdline() {
     GL_TELNET=0
     GL_BENCH_GPS=0
     GL_VERBOSE=0
-    GL_SLOT="a"
     GL_TZ_CMDLINE=""
     GL_BENCH_IP=""
     GL_BENCH_GW=""
@@ -141,18 +135,6 @@ parse_cmdline() {
                 ;;
             greenlight.verbose=1)
                 GL_VERBOSE=1
-                ;;
-            greenlight.slot=a)
-                GL_SLOT="a"
-                ;;
-            greenlight.slot=b)
-                GL_SLOT="b"
-                ;;
-            root=/dev/sd[a-z]2)
-                GL_SLOT="a"
-                ;;
-            root=/dev/sd[a-z]3)
-                GL_SLOT="b"
                 ;;
             greenlight.tz=*)
                 val="${tok#greenlight.tz=}"
@@ -176,7 +158,7 @@ parse_cmdline() {
     done
 }
 
-# Resolve POSIX TZ cleanly: cmdline -> GL_DATA persisted file -> UTC0.
+# Resolve POSIX TZ cleanly: cmdline -> persisted data_dir file -> UTC0.
 # NEVER hardcodes Madison / CST6CDT.
 resolve_timezone() {
     cmdline_tz="$1"
@@ -202,7 +184,7 @@ resolve_timezone() {
     printf 'UTC0\n'
 }
 
-# Read per-car CSPRNG WPA2 PSK from /run/greenlight/wifi-psk or GL_DATA (#27), falling back
+# Read per-car CSPRNG WPA2 PSK from /run/greenlight/wifi-psk or optional data_dir (#27), falling back
 # to a fresh BusyBox-universal CSPRNG passphrase (NEVER a hardcoded static passphrase!).
 read_wifi_psk() {
     data_dir="$1"
@@ -434,7 +416,7 @@ init_live_usb_persistence() {
 # Usage: ensure_atomic_wifi_psk [psk_file] [data_dir] [lock_dir]
 ensure_atomic_wifi_psk() {
     ep_file="${1:-/run/greenlight/wifi-psk}"
-    ep_data="${2:-/mnt/data}"
+    ep_data="${2:-}"
     ep_lock="${3:-/run/greenlight/wifi-psk.lock}"
 
     if [ -f "$ep_file" ] && [ ! -L "$ep_file" ] && [ -r "$ep_file" ]; then
@@ -611,7 +593,7 @@ compute_bt_mac_from_wlan_mac() {
 }
 
 # Resolve expected local Bluetooth adapter BD_ADDR for cold-boot WL1285Q 0xFC06 programming (#41/#42):
-#   1. Bonded adapter directory under <bluez_dir>/<ADAPTER_MAC>/<PEER>/info (instant from vault/GL_DATA)
+#   1. Bonded adapter directory under <bluez_dir>/<ADAPTER_MAC>/<PEER>/info (instant from vault/Live-USB/boot1)
 #   2. Sole valid-MAC adapter directory under <bluez_dir>/<ADAPTER_MAC>
 #   3. Factory wlan0 MAC - 1 read from <wlan_addr_file>
 find_expected_bt_adapter_mac() {
@@ -651,19 +633,6 @@ find_expected_bt_adapter_mac() {
     fi
 
     return 1
-}
-
-# Verify <mountpoint> is actually mounted as ext4 (and matches <expected_dev> when provided).
-# Prevents a FAT32 USB music stick auto-mounted at /mnt/data from shadowing real GL_DATA (#41 P0-2).
-is_ext4_mount() {
-    m_target="$1"
-    m_expected_dev="${2:-}"
-    m_mounts="${3:-/proc/mounts}"
-    [ -r "$m_mounts" ] || return 1
-    awk -v tgt="$m_target" -v edev="$m_expected_dev" '
-        $2 == tgt && $3 == "ext4" && (edev == "" || $1 == edev) { found = 1; exit }
-        END { exit(found ? 0 : 1) }
-    ' "$m_mounts" 2>/dev/null
 }
 
 # Deterministically program TI WL1285Q BD_ADDR via in-tree `greenlight-boot bt-addr` (#47/#50):
@@ -793,8 +762,9 @@ probe_fat_has_cmuboot() {
     return "$pf_ok"
 }
 
-# Discover Greenlight SD/USB boot partitions (CMUBOOT, GL_SYS_A, GL_SYS_B, GL_DATA) AND any separate
-# removable USB media partition (strictly excluding GL_BOOT_DISK so CMUBOOT never collides with /mnt/usb,
+# Discover the 1-partition FAT32 Greenlight Live USB (`CMUBOOT` label or unlabeled FAT16/FAT32
+# containing regular non-symlink `cmu-boot.toml` + `greenlight-boot`) AND any separate removable
+# USB media partition (strictly excluding GL_BOOT_DISK so Live USB never collides with /mnt/usb,
 # and strictly scanning USB /dev/sd* so internal eMMC /dev/mmcblk* is NEVER touched).
 # Usage: discover_storage_partitions [/dev] [probe_seen_file]
 discover_storage_partitions() {
@@ -802,14 +772,10 @@ discover_storage_partitions() {
     probe_seen="${2:-}"
     GL_BOOT_DEV=""
     GL_BOOT_DISK=""
-    GL_SYS_A_DEV=""
-    GL_SYS_B_DEV=""
-    GL_DATA_DEV=""
     GL_USB_MEDIA_DEV=""
     GL_USB_MEDIA_FSTYPE=""
 
-    # Pass 1a: Lock onto the primary CMUBOOT FAT32 partition first so all system/data partitions
-    # bind strictly to the same disk even if two Greenlight SD cards are attached simultaneously.
+    # Pass 1a: Lock onto a labeled FAT32 CMUBOOT Live USB partition first.
     for dev in "$dev_dir"/sd[a-z][0-9]*; do
         [ -e "$dev" ] || continue
         disk=$(disk_name_of_part "$dev") || continue
@@ -820,46 +786,9 @@ discover_storage_partitions() {
         fi
     done
 
-    # Pass 1b: Identify GL_SYS_A, GL_SYS_B, GL_DATA bound to GL_BOOT_DISK (or lock GL_BOOT_DISK
-    # on first hit if p1 was hand-formatted without BPB CMUBOOT label).
-    for dev in "$dev_dir"/sd[a-z][0-9]*; do
-        [ -e "$dev" ] || continue
-        disk=$(disk_name_of_part "$dev") || continue
-        if [ -n "$GL_BOOT_DISK" ] && [ "$disk" != "$GL_BOOT_DISK" ]; then
-            continue
-        fi
-
-        if lbl=$(read_ext4_label "$dev"); then
-            case "$lbl" in
-                GL_SYS_A)
-                    [ -z "$GL_BOOT_DISK" ] && GL_BOOT_DISK="$disk"
-                    [ -z "$GL_SYS_A_DEV" ] && GL_SYS_A_DEV="$dev"
-                    ;;
-                GL_SYS_B)
-                    [ -z "$GL_BOOT_DISK" ] && GL_BOOT_DISK="$disk"
-                    [ -z "$GL_SYS_B_DEV" ] && GL_SYS_B_DEV="$dev"
-                    ;;
-                GL_DATA)
-                    [ -z "$GL_BOOT_DISK" ] && GL_BOOT_DISK="$disk"
-                    [ -z "$GL_DATA_DEV" ] && GL_DATA_DEV="$dev"
-                    ;;
-            esac
-        fi
-    done
-
-    # Fallback: If GL_SYS_A/B/DATA identified GL_BOOT_DISK without a BPB "CMUBOOT" label,
-    # check p1 on GL_BOOT_DISK (covers hand-formatted FAT32 partitions where BPB VolLab is "NO NAME").
-    if [ -z "$GL_BOOT_DEV" ] && [ -n "$GL_BOOT_DISK" ]; then
-        p1="$dev_dir/${GL_BOOT_DISK}1"
-        if [ -e "$p1" ] && read_fat_label "$p1" >/dev/null 2>&1; then
-            GL_BOOT_DEV="$p1"
-        fi
-    fi
-
-    # Pass 1c (Drive #2 unlabeled Live-CD USB fix): When GL_BOOT_DEV is STILL empty (single FAT16/FAT32
-    # Live-CD stick labeled "NO NAME" with no GL_SYS_A/B/DATA), probe removable /dev/sd* FAT partitions
+    # Pass 1b (unlabeled Live-USB stick, e.g. "NO NAME"): probe removable /dev/sd* FAT partitions
     # strictly RO once (with optional negative-cache seen file so music sticks are never re-mounted)
-    # looking for regular non-symlink cmu-boot.toml + greenlight-boot at root!
+    # looking for regular non-symlink cmu-boot.toml + greenlight-boot at root.
     if [ -z "$GL_BOOT_DEV" ]; then
         for dev in "$dev_dir"/sd[a-z][0-9]* "$dev_dir"/sd[a-z]; do
             [ -e "$dev" ] || continue
@@ -894,7 +823,7 @@ discover_storage_partitions() {
         [ -e "$dev" ] || continue
         disk=$(disk_name_of_part "$dev") || continue
 
-        # Skip the entire Greenlight OS SD card disk
+        # Skip the entire Greenlight OS Live USB disk
         if [ -n "$GL_BOOT_DISK" ] && [ "$disk" = "$GL_BOOT_DISK" ]; then
             continue
         fi
@@ -915,176 +844,12 @@ discover_storage_partitions() {
             GL_USB_MEDIA_FSTYPE="vfat"
             break
         fi
-        if lbl=$(read_ext4_label "$dev"); then
-            case "$lbl" in
-                GL_SYS_A|GL_SYS_B|GL_DATA) continue ;;
-            esac
+        if read_ext4_label "$dev" >/dev/null 2>&1; then
             GL_USB_MEDIA_DEV="$dev"
             GL_USB_MEDIA_FSTYPE="ext4"
             break
         fi
     done
-}
-
-# Recursive, non-destructive read-only symlink merger from src_dir -> dst_dir.
-# Never overwrites live initramfs files; creates O(1) dir symlinks for non-existent subtrees.
-# Runs recursive descent inside a subshell so POSIX function variables are never clobbered.
-_link_tree_merge() {
-    src_dir="$1"
-    dst_dir="$2"
-
-    [ -d "$src_dir" ] || return 0
-    if [ ! -e "$dst_dir" ] && [ ! -L "$dst_dir" ]; then
-        mkdir -p "$(dirname "$dst_dir")"
-        ln -s "$src_dir" "$dst_dir"
-        return 0
-    fi
-    # If destination already exists as a file or symlink (not a real dir), keep existing
-    [ -d "$dst_dir" ] && [ ! -L "$dst_dir" ] || return 0
-
-    for entry in "$src_dir"/*; do
-        [ -e "$entry" ] || [ -L "$entry" ] || continue
-        name=$(basename "$entry")
-        dst_entry="$dst_dir/$name"
-        if [ ! -e "$dst_entry" ] && [ ! -L "$dst_entry" ]; then
-            ln -s "$entry" "$dst_entry"
-        elif [ -d "$entry" ] && [ ! -L "$entry" ] && [ -d "$dst_entry" ] && [ ! -L "$dst_entry" ]; then
-            ( _link_tree_merge "$entry" "$dst_entry" )
-        fi
-    done
-}
-
-_is_safe_manifest_relpath() {
-    case "$1" in
-        ""|/*|*/|.|..|./*|*/.|*/./*|../*|*/..|*/../*|*//*) return 1 ;;
-        *[!A-Za-z0-9._/+-]*) return 1 ;;
-    esac
-    case "$1" in
-        usr/bin/*|usr/sbin/*|usr/lib/*|usr/share/*|lib/*|etc/ssl/certs/ca-certificates.crt)
-            return 0
-            ;;
-    esac
-    return 1
-}
-
-_is_safe_manifest_basename() {
-    case "$1" in
-        ""|.|..|*/*|*[!A-Za-z0-9._+-]*) return 1 ;;
-    esac
-    return 0
-}
-
-# Verify no component along relative path $2 under root $1 is a symlink.
-_has_no_symlink_ancestors() {
-    anc_root="${1%/}"
-    anc_rest="$2"
-    anc_cur="$anc_root"
-    while [ -n "$anc_rest" ]; do
-        case "$anc_rest" in
-            */*)
-                anc_part="${anc_rest%%/*}"
-                anc_rest="${anc_rest#*/}"
-                ;;
-            *)
-                anc_part="$anc_rest"
-                anc_rest=""
-                ;;
-        esac
-        anc_cur="${anc_cur}/${anc_part}"
-        if [ -L "$anc_cur" ]; then
-            return 1
-        fi
-    done
-    return 0
-}
-
-# Issue #4 real-silicon fix: materialize --with-postdrive-sta binaries, xtables plugins,
-# transitive shared libs, udhcpc hook, and ca-certificates.crt from GL_SYS_A/B into RAM root
-# BEFORE _link_tree_merge so the Mazda Gen-1 0.486 s ACC-OFF USB/SD rail drop never causes
-# demand-paged SIGBUS. Strictly opt-in (no-op when postdrive-sta.manifest is absent).
-materialize_postdrive_sta_to_ram() {
-    m_sys_root="${1%/}"
-    m_target_root="${2:-/}"
-    m_target_root="${m_target_root%/}"
-    m_manifest="${m_sys_root}/etc/greenlight/postdrive-sta.manifest"
-
-    [ -f "$m_manifest" ] && [ ! -L "$m_manifest" ] || return 0
-    _has_no_symlink_ancestors "$m_sys_root" "etc/greenlight/postdrive-sta.manifest" || return 0
-
-    while IFS=' ' read -r m_kind m_rel m_arg3 m_arg4 || [ -n "$m_kind" ]; do
-        case "$m_kind" in
-            ""|\#*) continue ;;
-        esac
-        [ -z "$m_arg4" ] || continue
-        _is_safe_manifest_relpath "$m_rel" || continue
-
-        m_dst="${m_target_root}/${m_rel}"
-        m_dst_dir=$(dirname "$m_dst")
-        case "$m_rel" in
-            */*) m_parent_rel="${m_rel%/*}" ;;
-            *)   m_parent_rel="" ;;
-        esac
-
-        case "$m_kind" in
-            F)
-                [ -z "$m_arg3" ] || continue
-                m_src="${m_sys_root}/${m_rel}"
-                [ -f "$m_src" ] && [ ! -L "$m_src" ] || continue
-                _has_no_symlink_ancestors "$m_sys_root" "$m_rel" || continue
-                [ ! -e "$m_dst" ] && [ ! -L "$m_dst" ] || continue
-                if [ -n "$m_parent_rel" ]; then
-                    _has_no_symlink_ancestors "$m_target_root" "$m_parent_rel" || continue
-                fi
-                mkdir -p "$m_dst_dir" || continue
-                if cp "$m_src" "$m_dst"; then
-                    if [ -x "$m_src" ]; then
-                        chmod 755 "$m_dst"
-                    else
-                        chmod 644 "$m_dst"
-                    fi
-                fi
-                ;;
-            L)
-                _is_safe_manifest_basename "$m_arg3" || continue
-                [ ! -e "$m_dst" ] && [ ! -L "$m_dst" ] || continue
-                if [ -n "$m_parent_rel" ]; then
-                    _has_no_symlink_ancestors "$m_target_root" "$m_parent_rel" || continue
-                fi
-                mkdir -p "$m_dst_dir" || continue
-                ln -s "$m_arg3" "$m_dst"
-                ;;
-        esac
-    done < "$m_manifest"
-}
-
-# Link only approved read-only runtime directories from mounted GL_SYS_A/B into target root.
-# Usage: link_sysroot_overlay /mnt/sys /
-link_sysroot_overlay() {
-    sys_root="$1"
-    target_root="${2:-/}"
-    target_root="${target_root%/}"
-
-    # Issue #4: Materialize opt-in post-drive STA runtime into RAM BEFORE symlinking /mnt/sys
-    # so ACC-OFF USB/SD rail drop (+0.486 s) never causes SIGBUS on demand-paged binaries/libs.
-    materialize_postdrive_sta_to_ram "$sys_root" "$target_root"
-
-    for rel in usr/bin usr/sbin usr/libexec usr/lib usr/share lib etc/dbus-1 etc/greenlight; do
-        if [ -d "$sys_root/$rel" ]; then
-            _link_tree_merge "$sys_root/$rel" "${target_root}/${rel}"
-        fi
-    done
-
-    # Issue #4: Materialize /etc/ssl/certs/ca-certificates.crt as a regular 0644 file
-    # (never a symlink) when staged in GL_SYS_A/B so CurlOtaTransport's O_NOFOLLOW check passes.
-    if [ -f "$sys_root/etc/ssl/certs/ca-certificates.crt" ] && [ ! -L "$sys_root/etc/ssl/certs/ca-certificates.crt" ]; then
-        mkdir -p "${target_root}/etc/ssl/certs"
-        if [ -d "${target_root}/etc/ssl/certs" ] && [ ! -L "${target_root}/etc/ssl/certs" ] \
-            && [ ! -e "${target_root}/etc/ssl/certs/ca-certificates.crt" ] \
-            && [ ! -L "${target_root}/etc/ssl/certs/ca-certificates.crt" ]; then
-            cp "$sys_root/etc/ssl/certs/ca-certificates.crt" "${target_root}/etc/ssl/certs/ca-certificates.crt"
-            chmod 644 "${target_root}/etc/ssl/certs/ca-certificates.crt"
-        fi
-    fi
 }
 
 # Portable microsecond sleep helper (uses BusyBox usleep on target; no-op when 0 or absent on host tests).
@@ -1218,41 +983,6 @@ unpack_cmuboot_vault_file() {
             ;;
     esac
     return 1
-}
-
-# Bounded recursive non-symlink regular-file copy helper (depth-limited for POSIX safety).
-_copy_tree_regular_files() {
-    c_src="$1"
-    c_dst="$2"
-    c_depth="$3"
-    [ "$c_depth" -gt 0 ] || return 0
-    [ -d "$c_src" ] && [ ! -L "$c_src" ] || return 0
-    mkdir -p "$c_dst" 2>/dev/null || return 0
-    [ -d "$c_dst" ] && [ ! -L "$c_dst" ] || return 0
-
-    for c_entry in "$c_src"/*; do
-        [ -e "$c_entry" ] || continue
-        [ -L "$c_entry" ] && continue
-        c_name=$(basename "$c_entry")
-        if [ -f "$c_entry" ]; then
-            if [ ! -e "${c_dst}/${c_name}" ] && [ ! -L "${c_dst}/${c_name}" ]; then
-                cp "$c_entry" "${c_dst}/${c_name}" 2>/dev/null || true
-            fi
-        elif [ -d "$c_entry" ]; then
-            ( _copy_tree_regular_files "$c_entry" "${c_dst}/${c_name}" $((c_depth - 1)) )
-        fi
-    done
-}
-
-# Copy persisted Mesa 24.0.9 etnaviv shader-cache files from GL_DATA into RAM cache_dir
-# (fail-closed against symlinks so SD rail drops on ACC-OFF can never SIGBUS Mesa!).
-# Usage: hydrate_mesa_shader_cache <data_dir> <cache_dir>
-hydrate_mesa_shader_cache() {
-    h_src="${1%/}/greenlight-data/mesa-shader-cache"
-    h_dst="${2%/}"
-    [ -d "$h_src" ] && [ ! -L "$h_src" ] || return 0
-    [ -n "$h_dst" ] || return 0
-    ( _copy_tree_regular_files "$h_src" "$h_dst" 4 )
 }
 
 # Opt-in Phase 2B Fast-Boot eMMC boot1 persistence restore (Issues #52, #54):

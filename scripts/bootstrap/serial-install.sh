@@ -187,12 +187,13 @@ One-Time Commands on the CMU Shell (with staged FAT32 USB drive plugged in):
        sh /tmp/gl-bs/greenlight-bootstrap.sh status
        rm -rf /tmp/gl-bs
 
-  5. Power OFF ignition, unplug the USB stick, insert your Greenlight SD card
-     (built via `scripts/pack-sd-card.sh`), and turn ignition ACC ON!
+  5. Power OFF ignition, unplug the bootstrapper USB stick, plug in your plain
+     1-partition FAT32 Greenlight Live USB (staged via `greenlight-boot pack`),
+     and turn ignition ACC ON!
 
 Forever After (Zero Flash Writes):
-  - Plug Greenlight SD card -> boots Greenlight OS (~zero internal flash writes).
-  - Pull Greenlight SD card -> boots 100% stock Mazda Connect (or Open Connect).
+  - Plug Greenlight Live USB -> boots Greenlight OS (zero internal flash writes).
+  - Pull Greenlight Live USB -> boots 100% stock Mazda Connect (or Open Connect).
 
 One-Command Clean Uninstall (Restores Stock & Preserves Open Connect):
   sh /tmp/gl-bs/greenlight-bootstrap.sh uninstall

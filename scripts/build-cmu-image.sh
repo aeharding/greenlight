@@ -7,10 +7,9 @@
 #   3. Fast-boot single-stage RAM-resident `initramfs` (uncompressed `.cpio` compressed ONCE by
 #      `CONFIG_KERNEL_LZ4=y` — carries real glibc `greenlightd`, static `greenlight-boot` (with
 #      native `bt-addr`), slim `hostapd`/`dbus-daemon`/`bluetoothd`, `iw`, `amixer`, `aplay`,
-#      `greenlight-vpu`, optional `greenlight-carplay-rx`, & offline `/init` for ZERO `/dev/sda2` wait!)
-#   4. Self-contained offline SD userspace `rootfs-a/` (for p2 `GL_SYS_A`: `greenlight-persist`,
-#      `greenlight-recorder`, `glctl`, `bluetoothctl`, backup camera tools, & optional post-drive STA)
-#   5. Mainline Linux 7.3.7 LZ4 `zImage + DTB` (imx-drm KMS + imx-ldb + panel-lvds + CODA960 + CAAM TRNG + PM/GPC)
+#      `greenlight-vpu`, `greenlight-v4l2-cam`, `greenlight-persist`, optional `greenlight-carplay-rx`,
+#      & offline `/init` for both 1-partition FAT32 Live USB and `mzd-boot` Phase 2B!)
+#   4. Mainline Linux 7.3.7 LZ4 `zImage + DTB` (imx-drm KMS + imx-ldb + panel-lvds + CODA960 + CAAM TRNG + PM/GPC)
 #      and RAM-only `oc_kexec_jump-hw11.ko` soft-kexec module (ZERO flash writes!).
 #
 # Runtime-only proprietary blobs (NXP VPU firmware, TI WL1285 firmware, Bookworm armhf sysroot,
@@ -18,11 +17,12 @@
 #
 # Usage:
 #   ./scripts/build-cmu-image.sh --check-deps            # Verify Docker images, volumes, and host blobs
-#   ./scripts/build-cmu-image.sh                         # Production 100% offline SD build (ZERO telnetd/HTTP!)
+#   ./scripts/build-cmu-image.sh                         # Production 100% offline Live-USB build (ZERO telnetd/HTTP!)
+#   ./scripts/build-cmu-image.sh --fastboot-emmc-boot1   # Opt-in mzd-boot Phase 2B Split-TOOB build
 #   ./scripts/build-cmu-image.sh --bench                 # Opt-in bench/lab build (appends greenlight.bench=1 telnet=1)
-#   ./scripts/build-cmu-image.sh --carplay-rx-bin <BIN>  # Stage external CarPlay receiver into rootfs-a/overlay
+#   ./scripts/build-cmu-image.sh --carplay-rx-bin <BIN>  # Stage external CarPlay receiver into RAM initramfs
 #
-# See docs/building.md for environment variables and FAT32 CMUBOOT SD-card packing.
+# See docs/building.md for environment variables, 1-partition FAT32 Live USB packing, and mzd-boot.
 
 set -euo pipefail
 
@@ -127,7 +127,7 @@ Options:
   --with-postdrive-sta         Opt-in Post-1.0 (#4) STA/OTA overlay staging: stages wpa_supplicant,
                                iptables (+ xtables conntrack/state plugins), curl, ca-certificates.crt,
                                greenlight-sync, and greenlight-mazda-atod (default OFF for v1.0 baseline).
-  --carplay-rx-bin <PATH>      Stage an external ARMv7 greenlight-carplay-rx binary into rootfs-a & overlay
+  --carplay-rx-bin <PATH>      Stage an external ARMv7 greenlight-carplay-rx binary into RAM initramfs
                                (out-of-repo only; never vendored in git).
   --boot-cmdline-extra <STR>   Append extra validated tokens to built DTB /chosen/bootargs (e.g. greenlight.tz=...).
   -h, --help                   Show this help message.
@@ -159,7 +159,7 @@ Environment variables (defaults contain zero personal/scratch paths):
   GREENLIGHT_CARGO_REG_VOL Docker volume for Cargo registry      (default: greenlight-cargo-reg)
   GREENLIGHT_CARGO_GIT_VOL Docker volume for Cargo git cache     (default: greenlight-cargo-git)
 
-See docs/building.md and docs/carrier-hook.md for full setup instructions.
+See docs/building.md and docs/boot-spec.md for full setup instructions.
 EOF
       exit 0
       ;;
@@ -674,7 +674,7 @@ docker run --rm \
 set -euo pipefail
 ROOT=/scratch/arm-tools/rootfs
 
-# --- A. Self-contained offline SD userspace (GL_SYS_A rootfs-a + backwards-compatible overlay cpio) ---
+# --- A. Intermediate ARMv7 userspace staging ($OVL -> copied into single-stage RAM initramfs) ---
 OVL=/tmp/ovl-stage
 rm -rf "$OVL"
 mkdir -p "$OVL"/{usr/bin,usr/sbin,usr/libexec/bluetooth,usr/share/greenlight/assets,lib/arm-linux-gnueabihf,usr/lib/arm-linux-gnueabihf,etc/dbus-1/system.d}
@@ -686,7 +686,7 @@ for b in usr/bin/amixer usr/bin/aplay usr/bin/bluetoothctl \
 done
 
 # Overlay slim cross-built dbus-daemon, libdbus-1, bluetoothd, and CONFIG_TLS=internal hostapd (#50)
-# so neither initramfs nor rootfs-a pulls libsystemd/libgcrypt/libzstd/liblz4/libdw/libnl-route!
+# so the RAM initramfs never pulls libsystemd/libgcrypt/libzstd/liblz4/libdw/libnl-route!
 if [ "${INCLUDE_SLIM_RADIO:-1}" = "1" ]; then
   for sb in usr/bin/dbus-daemon usr/libexec/bluetooth/bluetoothd usr/sbin/hostapd lib/arm-linux-gnueabihf/libdbus-1.so.3; do
     if [ ! -f "/slim-radio/$sb" ]; then
@@ -1043,124 +1043,11 @@ if profile == "trixie":
                     if nm.group(1) not in verdef_cache[cur_file]:
                         miss_vers.append(f"{cur_file}:{nm.group(1)}(by {os.path.basename(elf)})")
     if miss_libs:
-        raise SystemExit("ERROR: Unresolved DT_NEEDED in Trixie rootfs-a overlay: " + " ".join(sorted(set(miss_libs))))
+        raise SystemExit("ERROR: Unresolved DT_NEEDED in Trixie userspace stage: " + " ".join(sorted(set(miss_libs))))
     if miss_vers:
-        raise SystemExit("ERROR: Unresolved VERNEED in Trixie rootfs-a overlay: " + " ".join(sorted(set(miss_vers))))
+        raise SystemExit("ERROR: Unresolved VERNEED in Trixie userspace stage: " + " ".join(sorted(set(miss_vers))))
 print(f"Offline sysroot bins={len(bins)} libs={len(copied)} profile={profile}")
 PYEOF
-
-if [ "${GREENLIGHT_STAGE_POSTDRIVE_STA:-0}" = "1" ]; then
-  python3 - "$OVL" << "POSTDRIVE_MANIFEST_PYEOF"
-import os, subprocess, sys
-
-ovl = sys.argv[1]
-lib_dir = os.path.join(ovl, "lib/arm-linux-gnueabihf")
-
-def readelf_needed(path):
-    try:
-        out = subprocess.check_output(["arm-linux-gnueabihf-readelf", "-d", path], text=True, stderr=subprocess.DEVNULL)
-    except subprocess.CalledProcessError:
-        return []
-    return [line.split("[")[1].split("]")[0] for line in out.splitlines() if "(NEEDED)" in line and "[" in line]
-
-# Seed every binary, xtables plugin, and NSS resolver required during ACC-OFF post-drive STA/OTA
-# and ACC-ON CarPlay AP restore so link_sysroot_overlay materializes them into RAM before the
-# Mazda Gen-1 ACC-OFF USB/SD rail drop cuts /dev/sda2 (eliminates demand-paged SIGBUS!).
-required_rels = (
-    "usr/sbin/wpa_supplicant",
-    "usr/bin/curl",
-    "usr/bin/iw",
-    "usr/sbin/hostapd",
-    "usr/bin/greenlight-sync",
-    "usr/bin/greenlight-mazda-atod",
-)
-seed_rels = []
-for rel in required_rels:
-    p = os.path.join(ovl, rel)
-    if not (os.path.isfile(p) and not os.path.islink(p)):
-        raise SystemExit(f"ERROR: --with-postdrive-sta RAM manifest missing required binary {rel}")
-    seed_rels.append(rel)
-
-have_xt_bin = False
-for rel in ("usr/sbin/xtables-nft-multi", "usr/sbin/xtables-legacy-multi", "usr/sbin/iptables"):
-    p = os.path.join(ovl, rel)
-    if os.path.isfile(p) and not os.path.islink(p):
-        seed_rels.append(rel)
-        have_xt_bin = True
-if not have_xt_bin:
-    raise SystemExit("ERROR: --with-postdrive-sta RAM manifest missing iptables/xtables binary")
-
-for rel in (
-    "usr/sbin/udhcpc",
-    "lib/arm-linux-gnueabihf/libnss_files.so.2",
-    "lib/arm-linux-gnueabihf/libnss_dns.so.2",
-):
-    p = os.path.join(ovl, rel)
-    if os.path.isfile(p) and not os.path.islink(p):
-        seed_rels.append(rel)
-
-xt_dir = os.path.join(ovl, "usr/lib/arm-linux-gnueabihf/xtables")
-xt_count = 0
-if os.path.isdir(xt_dir):
-    for fname in sorted(os.listdir(xt_dir)):
-        if (fname.startswith("libxt_") or fname.startswith("libipt_")) and fname.endswith(".so"):
-            p = os.path.join(xt_dir, fname)
-            if os.path.isfile(p) and not os.path.islink(p):
-                seed_rels.append(os.path.join("usr/lib/arm-linux-gnueabihf/xtables", fname))
-                xt_count += 1
-if xt_count == 0:
-    raise SystemExit("ERROR: --with-postdrive-sta RAM manifest missing xtables match plugins")
-
-files = set(seed_rels)
-queue = [os.path.join(ovl, r) for r in seed_rels]
-seen_libs = set()
-missing = []
-while queue:
-    cur = queue.pop()
-    for soname in readelf_needed(cur):
-        if soname.startswith("ld-linux") or soname in seen_libs:
-            continue
-        seen_libs.add(soname)
-        lib_rel = os.path.join("lib/arm-linux-gnueabihf", soname)
-        lib_path = os.path.join(ovl, lib_rel)
-        if os.path.isfile(lib_path) and not os.path.islink(lib_path):
-            files.add(lib_rel)
-            queue.append(lib_path)
-        else:
-            missing.append(f"{soname}(by {os.path.basename(cur)})")
-if missing:
-    raise SystemExit("ERROR: --with-postdrive-sta RAM manifest missing DT_NEEDED in overlay: " + " ".join(sorted(set(missing))))
-
-for extra_file in ("usr/share/udhcpc/default.script", "etc/ssl/certs/ca-certificates.crt"):
-    p = os.path.join(ovl, extra_file)
-    if not (os.path.isfile(p) and not os.path.islink(p)):
-        raise SystemExit(f"ERROR: --with-postdrive-sta RAM manifest missing regular file {extra_file}")
-    files.add(extra_file)
-
-links = []
-for link_name in ("iptables", "iptables-nft", "iptables-legacy"):
-    link_rel = os.path.join("usr/sbin", link_name)
-    link_path = os.path.join(ovl, link_rel)
-    if os.path.islink(link_path):
-        target = os.readlink(link_path)
-        if "/" in target or target in ("", ".", ".."):
-            raise SystemExit(f"ERROR: unsafe postdrive symlink target {link_rel} -> {target}")
-        if os.path.join("usr/sbin", target) not in files:
-            raise SystemExit(f"ERROR: postdrive symlink target missing from RAM manifest: {link_rel} -> {target}")
-        links.append((link_rel, target))
-
-manifest_path = os.path.join(ovl, "etc/greenlight/postdrive-sta.manifest")
-os.makedirs(os.path.dirname(manifest_path), exist_ok=True)
-with open(manifest_path, "w", encoding="utf-8") as mf:
-    mf.write("# Auto-generated by build-cmu-image.sh --with-postdrive-sta (#4 RAM staging)\n")
-    for rel in sorted(files):
-        mf.write(f"F {rel}\n")
-    for rel, target in sorted(links):
-        mf.write(f"L {rel} {target}\n")
-os.chmod(manifest_path, 0o644)
-print(f"Generated #4 RAM-staging manifest: {len(files)} regular files, {len(links)} same-dir symlinks")
-POSTDRIVE_MANIFEST_PYEOF
-fi
 
 cp -a "$ROOT/usr/share/alsa" "$OVL/usr/share/" 2>/dev/null || true
 cp -a "$ROOT/usr/share/dbus-1" "$OVL/usr/share/" 2>/dev/null || true
@@ -1171,12 +1058,10 @@ fi
 printf "schema=1\nimage_tag=%s\n" "$IMAGE_TAG" > "$OVL/etc/greenlight-sysroot"
 chmod -R a+rX "$OVL/usr/share" "$OVL/etc/dbus-1" "$OVL/etc/greenlight-sysroot"
 
-rm -f /preview/greenlight-overlay.cpio.gz
-
-# --- B. Single-stage RAM-resident initramfs (ZERO /dev/sda2 wait for display, VPU, Wi-Fi AP, BT, Audio & CarPlay!) ---
+# --- B. Single-stage RAM-resident initramfs (100% self-contained for Live USB & mzd-boot!) ---
 STAGE=/tmp/initramfs-stage
 rm -rf "$STAGE"
-mkdir -p "$STAGE"/{bin,sbin,usr/bin,usr/sbin,usr/libexec/bluetooth,usr/share/greenlight/assets,etc/dbus-1,etc/greenlight/init,lib/arm-linux-gnueabihf,lib/stock,usr/lib/arm-linux-gnueabihf,run/dbus,var/run/hostapd,var/lib/bluetooth,var/lib/greenlight/carplay,var/lib/misc,run/greenlight,dev/shm,proc,sys/kernel/debug,tmp,mnt/cmuboot,mnt/liveusb,mnt/sys,mnt/data,mnt/usb,lib/firmware/ti-connectivity,lib/firmware/vpu,lib/firmware/imx/sdma}
+mkdir -p "$STAGE"/{bin,sbin,usr/bin,usr/sbin,usr/libexec/bluetooth,usr/share/greenlight/assets,etc/dbus-1,etc/greenlight/init,lib/arm-linux-gnueabihf,lib/stock,usr/lib/arm-linux-gnueabihf,run/dbus,var/run/hostapd,var/lib/bluetooth,var/lib/greenlight/carplay,var/lib/misc,run/greenlight,dev/shm,proc,sys/kernel/debug,tmp,mnt/cmuboot,mnt/liveusb,mnt/usb,lib/firmware/ti-connectivity,lib/firmware/vpu,lib/firmware/imx/sdma}
 ln -sf /run/dbus "$STAGE/var/run/dbus"
 
 mkdir -p /tmp/base-ir
@@ -1227,7 +1112,7 @@ if [ -f /preview/greenlight-boot ]; then
 fi
 
 # Stage lean T=0 RAM-resident radio, Bluetooth, VPU, Camera, Persist, Audio & optional CarPlay receiver into initramfs (#41/#50/Drive #2)
-# Works identically across BOTH Live-CD USB (single FAT32, no GL_SYS_A) AND Phase 2B Zero-SD Split-TOOB!
+# Works identically across BOTH 1-partition FAT32 Live USB AND mzd-boot Phase 2B Split-TOOB!
 for ram_bin in \
   usr/sbin/hostapd \
   usr/bin/dbus-daemon \
@@ -1280,7 +1165,7 @@ AutoEnable = true
 BTEOF
 chmod 644 "$STAGE/etc/bluetooth/main.conf"
 
-# In Zero-SD Phase 2B Fast-Boot mode (no GL_SYS_A SD partition), also embed static musl option-a2-ffx00 in type=1 initrd!
+# In Phase 2B Fast-Boot mode (mzd-boot Split-TOOB), also embed static musl option-a2-ffx00 in type=1 initrd!
 if [ "${GREENLIGHT_FASTBOOT_PROFILE:-0}" = "1" ]; then
   if [ ! -f /preview/option-a2-ffx00 ] || [ -L /preview/option-a2-ffx00 ]; then
     echo "ERROR: --fastboot-emmc-boot1 requires static ARMv7 musl /preview/option-a2-ffx00 (pass --option-a2-bin <MUSL_BIN>)!" >&2
@@ -1324,7 +1209,7 @@ if [ "${INCLUDE_SLIM_RADIO:-1}" = "1" ]; then
   chmod 755 "$STAGE/lib/arm-linux-gnueabihf/libdbus-1.so.3"
 fi
 if [ -d "$OVL/usr/share/alsa" ]; then
-  # Stage minimal ALSA confs (alsa.conf + aliases + ctl/default.conf + pcm) in T=0 initramfs; full cards/ stays in GL_SYS_A (-160 KiB)
+  # Stage minimal ALSA confs (alsa.conf + aliases + ctl/default.conf + pcm) in T=0 initramfs (-160 KiB vs full cards/)
   mkdir -p "$STAGE/usr/share/alsa/cards" "$STAGE/usr/share/alsa/ctl" "$STAGE/usr/share/alsa/pcm"
   [ -f "$OVL/usr/share/alsa/alsa.conf" ] && cp -f "$OVL/usr/share/alsa/alsa.conf" "$STAGE/usr/share/alsa/alsa.conf"
   [ -f "$OVL/usr/share/alsa/cards/aliases.conf" ] && cp -f "$OVL/usr/share/alsa/cards/aliases.conf" "$STAGE/usr/share/alsa/cards/aliases.conf"
@@ -1416,6 +1301,67 @@ if [ "${INCLUDE_ETNAVIV:-1}" = "1" ]; then
     exit 1
   fi
   echo "Staged lean Mesa etnaviv+kmsro GLES2 userspace (layout=$MESA_LAYOUT, profile=${GREENLIGHT_SYSROOT_PROFILE:-bookworm})"
+fi
+
+# Opt-in Post-1.0 (#4) STA/OTA tools: stage directly into RAM initramfs ($STAGE) before the
+# DT_NEEDED/VERNEED closure pass so ACC-OFF USB rail drops never SIGBUS demand-paged files!
+if [ "${GREENLIGHT_STAGE_POSTDRIVE_STA:-0}" = "1" ]; then
+  for sta_bin in usr/sbin/wpa_supplicant usr/bin/curl usr/bin/greenlight-sync usr/bin/greenlight-mazda-atod; do
+    if [ ! -f "$OVL/$sta_bin" ] || [ -L "$OVL/$sta_bin" ]; then
+      echo "ERROR: --with-postdrive-sta missing required binary $sta_bin in userspace stage!" >&2
+      exit 1
+    fi
+    cp -f "$OVL/$sta_bin" "$STAGE/$sta_bin"
+    chmod 755 "$STAGE/$sta_bin"
+  done
+  if [ -f "$OVL/usr/sbin/udhcpc" ] && [ ! -L "$OVL/usr/sbin/udhcpc" ]; then
+    cp -f "$OVL/usr/sbin/udhcpc" "$STAGE/usr/sbin/udhcpc"
+    chmod 755 "$STAGE/usr/sbin/udhcpc"
+  fi
+  sta_xt_bins=0
+  for xt_bin in usr/sbin/xtables-nft-multi usr/sbin/xtables-legacy-multi usr/sbin/iptables; do
+    if [ -f "$OVL/$xt_bin" ] && [ ! -L "$OVL/$xt_bin" ]; then
+      cp -f "$OVL/$xt_bin" "$STAGE/$xt_bin"
+      chmod 755 "$STAGE/$xt_bin"
+      sta_xt_bins=$((sta_xt_bins + 1))
+    fi
+  done
+  if [ "$sta_xt_bins" -eq 0 ]; then
+    echo "ERROR: --with-postdrive-sta missing iptables/xtables binary in userspace stage!" >&2
+    exit 1
+  fi
+  for xt_link in iptables iptables-nft iptables-legacy; do
+    if [ -L "$OVL/usr/sbin/$xt_link" ]; then
+      cp -a "$OVL/usr/sbin/$xt_link" "$STAGE/usr/sbin/$xt_link"
+    fi
+  done
+  mkdir -p "$STAGE/usr/lib/arm-linux-gnueabihf/xtables"
+  sta_xt_mods=0
+  for xt_so in "$OVL"/usr/lib/arm-linux-gnueabihf/xtables/libxt_*.so "$OVL"/usr/lib/arm-linux-gnueabihf/xtables/libipt_*.so; do
+    if [ -f "$xt_so" ] && [ ! -L "$xt_so" ]; then
+      cp -f "$xt_so" "$STAGE/usr/lib/arm-linux-gnueabihf/xtables/"
+      chmod 755 "$STAGE/usr/lib/arm-linux-gnueabihf/xtables/$(basename "$xt_so")"
+      sta_xt_mods=$((sta_xt_mods + 1))
+    fi
+  done
+  if [ "$sta_xt_mods" -eq 0 ]; then
+    echo "ERROR: --with-postdrive-sta missing xtables match plugins in userspace stage!" >&2
+    exit 1
+  fi
+  if [ ! -s "$OVL/etc/ssl/certs/ca-certificates.crt" ] || [ -L "$OVL/etc/ssl/certs/ca-certificates.crt" ]; then
+    echo "ERROR: --with-postdrive-sta missing regular etc/ssl/certs/ca-certificates.crt!" >&2
+    exit 1
+  fi
+  mkdir -p "$STAGE/etc/ssl/certs" "$STAGE/usr/share/udhcpc"
+  cp -f "$OVL/etc/ssl/certs/ca-certificates.crt" "$STAGE/etc/ssl/certs/ca-certificates.crt"
+  chmod 644 "$STAGE/etc/ssl/certs/ca-certificates.crt"
+  if [ ! -f "$OVL/usr/share/udhcpc/default.script" ] || [ -L "$OVL/usr/share/udhcpc/default.script" ]; then
+    echo "ERROR: --with-postdrive-sta missing regular usr/share/udhcpc/default.script!" >&2
+    exit 1
+  fi
+  cp -f "$OVL/usr/share/udhcpc/default.script" "$STAGE/usr/share/udhcpc/default.script"
+  chmod 755 "$STAGE/usr/share/udhcpc/default.script"
+  echo "Staged opt-in #4 Post-Drive STA/OTA tools directly into RAM initramfs (xt_bins=$sta_xt_bins, xt_mods=$sta_xt_mods)"
 fi
 
 # Populate transitive DT_NEEDED shared library closure for ALL RAM-resident initramfs ELFs,
@@ -1582,7 +1528,7 @@ if missing_libs:
     raise SystemExit("ERROR: Unresolved DT_NEEDED in single-stage initramfs: " + " ".join(sorted(set(missing_libs))))
 if missing_vers:
     raise SystemExit("ERROR: Unresolved ELF VERNEED symbol versions in single-stage initramfs: " + " ".join(sorted(set(missing_vers))))
-if os.environ.get("INCLUDE_SLIM_RADIO", "1") == "1":
+if os.environ.get("INCLUDE_SLIM_RADIO", "1") == "1" and os.environ.get("GREENLIGHT_STAGE_POSTDRIVE_STA", "0") != "1":
     # Note: libreadline + libtinfo are explicitly required by RAM-resident bluetoothctl.
     forbidden_slim = ("libsystemd", "libgcrypt", "libgpg-error", "libzstd", "liblz4", "libdw", "libelf", "libnl-route")
     leaked = [
@@ -1690,114 +1636,6 @@ else
   (cd "$STAGE" && find . -print0 | cpio --null -ov --format=newc 2>/dev/null | gzip -9 > "$INITRAMFS_OUT")
 fi
 ls -lh "$INITRAMFS_OUT"
-
-# Emit stripped, deduplicated GL_SYS_A directory (/preview/rootfs-a) for scripts/pack-sd-card.sh --rootfs-a (#41 P1-4):
-# Prunes executables already resident in RAM initramfs ($STAGE) and strips all remaining ELFs so
-# zImage-initramfs + rootfs-a have ZERO duplicate binaries, ZERO duplicate firmware, and ZERO unstripped ELFs!
-rm -rf /preview/rootfs-a
-mkdir -p /preview/rootfs-a
-cp -a "$OVL/." /preview/rootfs-a/
-python3 - "$STAGE" /preview/rootfs-a << "ROOTFS_HYGIENE_PYEOF"
-import hashlib, os, struct, subprocess, sys
-
-stage, rootfs = sys.argv[1], sys.argv[2]
-bin_prefixes = ("bin", "sbin", "usr/bin", "usr/sbin", "usr/libexec")
-
-def is_elf(path):
-    try:
-        with open(path, "rb") as f:
-            return f.read(4) == b"\x7fELF"
-    except OSError:
-        return False
-
-def file_sha256(path):
-    h = hashlib.sha256()
-    with open(path, "rb") as f:
-        for chunk in iter(lambda: f.read(65536), b""):
-            h.update(chunk)
-    return h.hexdigest()
-
-def has_symtab(path):
-    with open(path, "rb") as f:
-        data = f.read()
-    if len(data) < 52 or data[:4] != b"\x7fELF" or data[4] != 1:
-        return False
-    endian = "<" if data[5] == 1 else ">"
-    e_type, _, _, _, _, e_shoff, _, _, _, _, e_shentsize, e_shnum, _ = struct.unpack_from(endian + "HHIIIIIHHHHHH", data, 16)
-    if e_type == 1 or e_shoff == 0:
-        return False
-    for i in range(e_shnum):
-        off = e_shoff + i * e_shentsize
-        if off + 8 > len(data):
-            break
-        _, sh_type = struct.unpack_from(endian + "II", data, off)
-        if sh_type == 2:
-            return True
-    return False
-
-stage_bin_names = set()
-stage_bin_shas = set()
-stage_bin_links = set()
-for pfx in bin_prefixes:
-    d = os.path.join(stage, pfx)
-    if not os.path.isdir(d):
-        continue
-    for dp, _, files in os.walk(d):
-        for fn in files:
-            p = os.path.join(dp, fn)
-            rel = os.path.relpath(p, stage)
-            if os.path.islink(p):
-                stage_bin_links.add(rel)
-            elif os.path.isfile(p) and is_elf(p):
-                stage_bin_names.add(fn)
-                stage_bin_shas.add(file_sha256(p))
-
-pruned_bins = 0
-pruned_links = 0
-for pfx in bin_prefixes:
-    d = os.path.join(rootfs, pfx)
-    if not os.path.isdir(d):
-        continue
-    for dp, _, files in os.walk(d):
-        for fn in sorted(files):
-            p = os.path.join(dp, fn)
-            rel = os.path.relpath(p, rootfs)
-            if os.path.islink(p):
-                if rel in stage_bin_links:
-                    os.unlink(p)
-                    pruned_links += 1
-            elif os.path.isfile(p) and is_elf(p):
-                if fn in stage_bin_names or file_sha256(p) in stage_bin_shas:
-                    os.unlink(p)
-                    pruned_bins += 1
-
-stripped = 0
-saved = 0
-seen_inodes = set()
-unstripped = []
-for dp, _, files in os.walk(rootfs):
-    for fn in sorted(files):
-        p = os.path.join(dp, fn)
-        if os.path.islink(p) or not os.path.isfile(p) or not is_elf(p):
-            continue
-        st = os.stat(p)
-        ino = (st.st_dev, st.st_ino)
-        if ino in seen_inodes:
-            continue
-        seen_inodes.add(ino)
-        if not fn.startswith("ld-linux"):
-            before = st.st_size
-            rc = subprocess.run(["arm-linux-gnueabihf-strip", "--strip-unneeded", p], stderr=subprocess.DEVNULL).returncode
-            if rc == 0:
-                stripped += 1
-                saved += max(0, before - os.path.getsize(p))
-        if has_symtab(p):
-            unstripped.append(os.path.relpath(p, rootfs))
-
-if unstripped:
-    raise SystemExit("ERROR: Unstripped ELFs remain in rootfs-a: " + " ".join(unstripped))
-print(f"GL_SYS_A rootfs-a hygiene PASS (pruned_initramfs_bins={pruned_bins}, pruned_links={pruned_links}, stripped_elfs={stripped}, saved={saved // 1024} KiB, 0 unstripped ELFs)")
-ROOTFS_HYGIENE_PYEOF
 
 # --- C. Build Linux 7.3.7 zImage + DTB + RAM-only oc_kexec module ---
 cp -f /gl/board/mazda-gen1/imx6q-mazda-cmu.dts /build/linux/arch/arm/boot/dts/nxp/imx/imx6q-mazda-cmu.dts
@@ -2383,7 +2221,5 @@ print(f"  Projected (+3.803 MiB Stock CPIO):  {tot_with_stock:>10,d} B ({tot_wit
 FB_SUM_PYEOF
 fi
 
-echo "=== [3/3] DONE (profile=$([ "$GREENLIGHT_FASTBOOT_PROFILE" = "1" ] && echo fastboot-${GREENLIGHT_KERNEL_COMP} || echo sd-only), kexec_mode=${GREENLIGHT_KEXEC_MODE}, initramfs=${GREENLIGHT_INITRAMFS_COMPRESS}, bench=${GREENLIGHT_BENCH_MODE}): $GREENLIGHT_OUT_DIR ==="
-echo "Offline SD rootfs staged at: $GREENLIGHT_OUT_DIR/rootfs-a"
-echo "Next: pack a verified 4-partition offline SD card image with:"
-echo "  ./scripts/pack-sd-card.sh --artifact-dir \"$GREENLIGHT_OUT_DIR\" --rootfs-a \"$GREENLIGHT_OUT_DIR/rootfs-a\" --output-image \"$GREENLIGHT_OUT_DIR/greenlight-sd.img\" --build-carrier"
+echo "=== [3/3] DONE (profile=$([ "$GREENLIGHT_FASTBOOT_PROFILE" = "1" ] && echo fastboot-${GREENLIGHT_KERNEL_COMP} || echo live-usb), kexec_mode=${GREENLIGHT_KEXEC_MODE}, initramfs=${GREENLIGHT_INITRAMFS_COMPRESS}, bench=${GREENLIGHT_BENCH_MODE}): $GREENLIGHT_OUT_DIR ==="
+echo "Next: stage onto a plain 1-partition FAT32 Live USB with \`greenlight-boot pack --artifact-dir \"$GREENLIGHT_OUT_DIR\" --out-dir <USB_MOUNT>\` (or flash via mzd-boot)."

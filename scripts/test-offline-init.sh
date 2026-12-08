@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Greenlight OS — Offline SD Boot, Settle, Supervisor, Fast-Connect & Carrier Hook Test Suite (#26)
+# Greenlight OS — Offline Live-USB / mzd-boot Init, Settle, Supervisor & Fast-Connect Test Suite (#26)
 #
 # Runs 100% unprivileged on macOS and Linux (zero root, zero loop devices, zero bench hardware).
 
@@ -8,7 +8,6 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 INIT_DIR="${REPO_DIR}/board/mazda-gen1/init"
-HOOK_DIR="${REPO_DIR}/scripts/carrier-hook"
 
 PASS_COUNT=0
 FAIL_COUNT=0
@@ -36,16 +35,14 @@ sha256_file() {
 TMP_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/gl-offline-test.XXXXXX")"
 trap 'rm -rf "$TMP_ROOT"' EXIT
 
-echo "=== Greenlight OS Offline Runtime & Carrier Hook Verification (#26) ==="
+echo "=== Greenlight OS Offline Runtime Verification (#26) ==="
 
 # ---------------------------------------------------------------------------
 # 1. Syntax & Static Production-Security Audit
 # ---------------------------------------------------------------------------
-echo "[1/14] POSIX sh / bash syntax & static security audit"
+echo "[1/18] POSIX sh / bash syntax & static security audit"
 for f in "${INIT_DIR}/init" "${INIT_DIR}/lib-runtime.sh" "${INIT_DIR}/supervise.sh" \
-         "${INIT_DIR}/settle-boot.sh" "${INIT_DIR}/drive-diag.sh" \
-         "${HOOK_DIR}/greenlight-carrier-hook.sh" "${HOOK_DIR}/install-carrier-hook.sh" \
-         "${HOOK_DIR}/uninstall-carrier-hook.sh"; do
+         "${INIT_DIR}/settle-boot.sh" "${INIT_DIR}/drive-diag.sh"; do
     if sh -n "$f"; then
         pass "sh -n $(basename "$f")"
     else
@@ -192,28 +189,28 @@ fi
 # ---------------------------------------------------------------------------
 # 2. parse_cmdline Fail-Closed Production Defaults & Injection Rejection
 # ---------------------------------------------------------------------------
-echo "[2/14] parse_cmdline fail-closed security & slot/tz/ip parsing"
+echo "[2/18] parse_cmdline fail-closed security & tz/ip parsing"
 run_parse() {
     local line="$1"
     local f="${TMP_ROOT}/cmdline"
     printf '%s\n' "$line" > "$f"
-    sh -c ". '${INIT_DIR}/lib-runtime.sh'; parse_cmdline '${f}'; printf '%s|%s|%s|%s|%s|%s|%s\n' \"\$GL_BENCH\" \"\$GL_TELNET\" \"\$GL_BENCH_GPS\" \"\$GL_SLOT\" \"\$GL_TZ_CMDLINE\" \"\$GL_BENCH_IP\" \"\$GL_BENCH_GW\""
+    sh -c ". '${INIT_DIR}/lib-runtime.sh'; parse_cmdline '${f}'; printf '%s|%s|%s|%s|%s|%s\n' \"\$GL_BENCH\" \"\$GL_TELNET\" \"\$GL_BENCH_GPS\" \"\$GL_TZ_CMDLINE\" \"\$GL_BENCH_IP\" \"\$GL_BENCH_GW\""
 }
 
 out="$(run_parse "console=ttymxc1,115200 cma=128M loglevel=3 clk_ignore_unused rdinit=/init")"
-assert_eq "$out" "0|0|0|a|||" "production default cmdline disables bench, telnet, bench_gps and leaves lab endpoints empty"
+assert_eq "$out" "0|0|0|||" "production default cmdline disables bench, telnet, bench_gps and leaves lab endpoints empty"
 
 out="$(run_parse "console=ttymxc1,115200 greenlight.bench=1")"
-assert_eq "$out" "1|0|0|a|||" "greenlight.bench=1 does NOT auto-enable telnet or bench_gps"
+assert_eq "$out" "1|0|0|||" "greenlight.bench=1 does NOT auto-enable telnet or bench_gps"
 
-out="$(run_parse "greenlight.bench=true greenlight.telnet=yes greenlight.bench_gps=true greenlight.slot=c")"
-assert_eq "$out" "0|0|0|a|||" "non-'1' values fail closed"
+out="$(run_parse "greenlight.bench=true greenlight.telnet=yes greenlight.bench_gps=true")"
+assert_eq "$out" "0|0|0|||" "non-'1' values fail closed"
 
-out="$(run_parse "greenlight.bench=1 greenlight.telnet=1 greenlight.bench_gps=1 greenlight.slot=b greenlight.tz=EST5EDT,M3.2.0,M11.1.0 greenlight.bench_ip=192.0.2.22/24 greenlight.bench_gw=192.0.2.1")"
-assert_eq "$out" "1|1|1|b|EST5EDT,M3.2.0,M11.1.0|192.0.2.22/24|192.0.2.1" "explicit opt-in tokens parsed accurately"
+out="$(run_parse "greenlight.bench=1 greenlight.telnet=1 greenlight.bench_gps=1 greenlight.tz=EST5EDT,M3.2.0,M11.1.0 greenlight.bench_ip=192.0.2.22/24 greenlight.bench_gw=192.0.2.1")"
+assert_eq "$out" "1|1|1|EST5EDT,M3.2.0,M11.1.0|192.0.2.22/24|192.0.2.1" "explicit opt-in tokens parsed accurately"
 
-out="$(run_parse "root=/dev/sda3 greenlight.tz=../../etc/passwd greenlight.bench_ip=999.0.0.1/24 greenlight.bench_gw=999.0.0.1")"
-assert_eq "$out" "0|0|0|b|||" "malicious tz/ip/gw tokens rejected; root=/dev/sda3 selects slot b"
+out="$(run_parse "greenlight.tz=../../etc/passwd greenlight.bench_ip=999.0.0.1/24 greenlight.bench_gw=999.0.0.1")"
+assert_eq "$out" "0|0|0|||" "malicious tz/ip/gw tokens rejected"
 
 # #41: greenlight.verbose=1 fail-closed opt-in check
 printf 'console=ttymxc1,115200 quiet\n' > "${TMP_ROOT}/cmdline_v0"
@@ -226,7 +223,7 @@ assert_eq "$(sh -c ". '${INIT_DIR}/lib-runtime.sh'; parse_cmdline '${TMP_ROOT}/c
 # ---------------------------------------------------------------------------
 # 3. resolve_timezone & read_wifi_psk (including symlink rejection)
 # ---------------------------------------------------------------------------
-echo "[3/14] resolve_timezone & read_wifi_psk validation"
+echo "[3/18] resolve_timezone & read_wifi_psk validation"
 DATA_MOCK="${TMP_ROOT}/data"
 mkdir -p "${DATA_MOCK}/greenlight-data"
 
@@ -268,7 +265,7 @@ fi
 # ---------------------------------------------------------------------------
 # 4. Bluetooth MAC validation & GL_DATA / BlueZ paired-device extraction
 # ---------------------------------------------------------------------------
-echo "[4/14] validate_bt_mac & find_last_paired_bt_mac"
+echo "[4/18] validate_bt_mac & find_last_paired_bt_mac"
 for bad_mac in "" "00:00:00:00:00:00" "ff:ff:ff:ff:ff:ff" "AA:BB:CC:DD:EE" "AA:BB:CC:DD:EE:GG" "AA:BB:CC:DD:EE:FF;id"; do
     if sh -c ". '${INIT_DIR}/lib-runtime.sh'; validate_bt_mac \"\$1\"" -- "$bad_mac"; then
         fail "validate_bt_mac should reject '$bad_mac'"
@@ -335,9 +332,9 @@ assert_eq "$(sh -c ". '${INIT_DIR}/lib-runtime.sh'; find_expected_bt_adapter_mac
 assert_eq "$(sh -c ". '${INIT_DIR}/lib-runtime.sh'; find_expected_bt_adapter_mac '${TMP_ROOT}/empty-bluez' '${WLAN_ADDR_MOCK}'")" "0E:D9:C1:8D:89:37" "#41/#42/Drive #2: find_expected_bt_adapter_mac falls back to LAA wlan0 MAC - 1"
 
 # ---------------------------------------------------------------------------
-# 5. Sector-Aligned Partition Discovery & CMUBOOT vs /mnt/usb Deconfliction
+# 5. Sector-Aligned Live-USB Discovery & CMUBOOT vs /mnt/usb Deconfliction
 # ---------------------------------------------------------------------------
-echo "[5/14] Sector-aligned ext4/FAT32 partition discovery & CMUBOOT vs /mnt/usb separation"
+echo "[5/18] Sector-aligned FAT32/ext4 Live-USB discovery & CMUBOOT vs /mnt/usb separation"
 python3 - "${TMP_ROOT}" << 'PYEOF'
 import os, struct, sys
 
@@ -358,68 +355,51 @@ def make_ext4(path, label, trailing_garbage=b""):
         f.write(buf)
 
 root = sys.argv[1]
-# Case A: SD card on sda1..sda4 (with trailing garbage past NUL in ext4 label), Music USB on sdb1,
+# Case A: 1-partition FAT32 Live USB on sda1, Music USB on sdb1,
 # plus forbidden internal flash decoys mmcblk0p1 (eMMC usdhc3!), mmcblk1p1, mtdblock0
 dev_a = os.path.join(root, "dev_a")
 os.makedirs(dev_a)
 make_fat32(os.path.join(dev_a, "sda1"), "CMUBOOT")
-make_ext4(os.path.join(dev_a, "sda2"), "GL_SYS_A", b"STALE")
-make_ext4(os.path.join(dev_a, "sda3"), "GL_SYS_B")
-make_ext4(os.path.join(dev_a, "sda4"), "GL_DATA")
 make_fat32(os.path.join(dev_a, "sdb1"), "MY_MUSIC")
 make_fat32(os.path.join(dev_a, "mmcblk0p1"), "CMUBOOT")  # internal eMMC usdhc3 decoy!
-make_ext4(os.path.join(dev_a, "mmcblk0p2"), "GL_SYS_A")  # internal eMMC decoy!
 make_fat32(os.path.join(dev_a, "mmcblk1p1"), "CMUBOOT")  # internal eMMC decoy!
-make_ext4(os.path.join(dev_a, "mtdblock0"), "GL_SYS_A")  # internal MTD decoy!
+make_ext4(os.path.join(dev_a, "mtdblock0"), "MTD_DECOY")  # internal MTD decoy!
 
-# Case B: Music USB enumerates FIRST on sda1, Greenlight SD card on sdb1..sdb4
+# Case B: Music USB enumerates FIRST on sda1, Live USB on sdb1
 dev_b = os.path.join(root, "dev_b")
 os.makedirs(dev_b)
 make_fat32(os.path.join(dev_b, "sda1"), "CAR_MP3")
 make_fat32(os.path.join(dev_b, "sdb1"), "CMUBOOT")
-make_ext4(os.path.join(dev_b, "sdb2"), "GL_SYS_A")
-make_ext4(os.path.join(dev_b, "sdb3"), "GL_SYS_B")
-make_ext4(os.path.join(dev_b, "sdb4"), "GL_DATA")
 
-# Case C: ONLY Greenlight SD card on sda1..sda4, NO external USB drive
+# Case C: ONLY Greenlight Live USB on sda1, NO external USB music drive
 dev_c = os.path.join(root, "dev_c")
 os.makedirs(dev_c)
 make_fat32(os.path.join(dev_c, "sda1"), "CMUBOOT")
-make_ext4(os.path.join(dev_c, "sda2"), "GL_SYS_A")
-make_ext4(os.path.join(dev_c, "sda3"), "GL_SYS_B")
-make_ext4(os.path.join(dev_c, "sda4"), "GL_DATA")
 
-# Case D (P2-3): Two Greenlight SD cards attached (sda + sdb) plus external USB music on sdc1
+# Case D (P2-3): Two Greenlight Live USBs attached (sda1 + sdb1) plus ext4 USB music on sdc1
 dev_d = os.path.join(root, "dev_d")
 os.makedirs(dev_d)
 make_fat32(os.path.join(dev_d, "sda1"), "CMUBOOT")
-make_ext4(os.path.join(dev_d, "sda2"), "GL_SYS_A")
-make_ext4(os.path.join(dev_d, "sda3"), "GL_SYS_B")
-make_ext4(os.path.join(dev_d, "sda4"), "GL_DATA")
 make_fat32(os.path.join(dev_d, "sdb1"), "CMUBOOT")
-make_ext4(os.path.join(dev_d, "sdb2"), "GL_SYS_A")
-make_ext4(os.path.join(dev_d, "sdb3"), "GL_SYS_B")
-make_ext4(os.path.join(dev_d, "sdb4"), "GL_DATA")
-make_ext4(os.path.join(dev_d, "sdc1"), "FLAC_LIB")
+make_ext4(os.path.join(dev_d, "sdc1"), "FLAC_LIB", b"STALE")
 
 # Case E (P0-2): ONLY internal mmcblk0* present -> MUST discover NOTHING!
 dev_e = os.path.join(root, "dev_e")
 os.makedirs(dev_e)
 make_fat32(os.path.join(dev_e, "mmcblk0p1"), "CMUBOOT")
-make_ext4(os.path.join(dev_e, "mmcblk0p2"), "GL_SYS_A")
-make_ext4(os.path.join(dev_e, "mmcblk0p4"), "GL_DATA")
+make_ext4(os.path.join(dev_e, "mmcblk0p2"), "EMMC_DEC")
 PYEOF
 
 run_disc() {
     local d="$1"
-    sh -c ". '${INIT_DIR}/lib-runtime.sh'; discover_storage_partitions '${d}'; printf '%s|%s|%s|%s|%s|%s|%s\n' \"\$(basename \"\${GL_BOOT_DEV:-none}\")\" \"\${GL_BOOT_DISK:-none}\" \"\$(basename \"\${GL_SYS_A_DEV:-none}\")\" \"\$(basename \"\${GL_SYS_B_DEV:-none}\")\" \"\$(basename \"\${GL_DATA_DEV:-none}\")\" \"\$(basename \"\${GL_USB_MEDIA_DEV:-none}\")\" \"\${GL_USB_MEDIA_FSTYPE:-none}\""
+    sh -c ". '${INIT_DIR}/lib-runtime.sh'; discover_storage_partitions '${d}'; printf '%s|%s|%s|%s\n' \"\$(basename \"\${GL_BOOT_DEV:-none}\")\" \"\${GL_BOOT_DISK:-none}\" \"\$(basename \"\${GL_USB_MEDIA_DEV:-none}\")\" \"\${GL_USB_MEDIA_FSTYPE:-none}\""
 }
 
-assert_eq "$(run_disc "${TMP_ROOT}/dev_a")" "sda1|sda|sda2|sda3|sda4|sdb1|vfat" "Case A: SD=sda (NUL-stopped ext4 label), Music USB=sdb1 (vfat), mmcblk0/1/mtd ignored"
-assert_eq "$(run_disc "${TMP_ROOT}/dev_b")" "sdb1|sdb|sdb2|sdb3|sdb4|sda1|vfat" "Case B: Music USB=sda1 first, SD=sdb1..4 second"
-assert_eq "$(run_disc "${TMP_ROOT}/dev_c")" "sda1|sda|sda2|sda3|sda4|none|none" "Case C: No USB music stick -> CMUBOOT never mounted on /mnt/usb"
-assert_eq "$(run_disc "${TMP_ROOT}/dev_d")" "sda1|sda|sda2|sda3|sda4|sdc1|ext4" "Case D (P2-3): Two Greenlight SD cards stay bound to sda; USB music=sdc1 (ext4)"
-assert_eq "$(run_disc "${TMP_ROOT}/dev_e")" "none|none|none|none|none|none|none" "Case E (P0-2): Internal mmcblk0* strictly ignored even when labeled CMUBOOT/GL_SYS_A"
+assert_eq "$(run_disc "${TMP_ROOT}/dev_a")" "sda1|sda|sdb1|vfat" "Case A: Live USB=sda1, Music USB=sdb1 (vfat), mmcblk0/1/mtd ignored"
+assert_eq "$(run_disc "${TMP_ROOT}/dev_b")" "sdb1|sdb|sda1|vfat" "Case B: Music USB=sda1 first, Live USB=sdb1 second"
+assert_eq "$(run_disc "${TMP_ROOT}/dev_c")" "sda1|sda|none|none" "Case C: No USB music stick -> CMUBOOT never mounted on /mnt/usb"
+assert_eq "$(run_disc "${TMP_ROOT}/dev_d")" "sda1|sda|sdc1|ext4" "Case D (P2-3): Two Live USBs skip both CMUBOOTs for media; USB music=sdc1 (ext4)"
+assert_eq "$(run_disc "${TMP_ROOT}/dev_e")" "none|none|none|none" "Case E (P0-2): Internal mmcblk0* strictly ignored even when labeled CMUBOOT"
 
 for bad_dev in /dev/mmcblk0 /dev/mmcblk0p1 /dev/mmcblk1p1 /dev/mtdblock0; do
     if sh -c ". '${INIT_DIR}/lib-runtime.sh'; disk_name_of_part \"\$1\" >/dev/null" -- "$bad_dev"; then
@@ -429,191 +409,10 @@ for bad_dev in /dev/mmcblk0 /dev/mmcblk0p1 /dev/mmcblk1p1 /dev/mtdblock0; do
     fi
 done
 
-# #41 P0-2: is_ext4_mount rejects FAT32 USB sticks shadowing /mnt/data and verifies expected dev
-MOUNTS_VFAT="${TMP_ROOT}/mounts-vfat"
-MOUNTS_EXT4="${TMP_ROOT}/mounts-ext4"
-printf '/dev/sdb1 /mnt/data vfat rw,relatime 0 0\n' > "$MOUNTS_VFAT"
-printf '/dev/sda4 /mnt/data ext4 rw,noatime 0 0\n' > "$MOUNTS_EXT4"
-if sh -c ". '${INIT_DIR}/lib-runtime.sh'; is_ext4_mount /mnt/data '' '${MOUNTS_VFAT}'"; then
-    fail "#41 P0-2: is_ext4_mount must reject vfat mount at /mnt/data"
-else
-    pass "#41 P0-2: is_ext4_mount rejects vfat USB stick shadowing /mnt/data"
-fi
-if sh -c ". '${INIT_DIR}/lib-runtime.sh'; is_ext4_mount /mnt/data /dev/sda4 '${MOUNTS_EXT4}'"; then
-    pass "#41 P0-2: is_ext4_mount accepts matching ext4 GL_DATA mount"
-else
-    fail "#41 P0-2: is_ext4_mount failed to accept matching ext4 mount"
-fi
-if sh -c ". '${INIT_DIR}/lib-runtime.sh'; is_ext4_mount /mnt/data /dev/sdb4 '${MOUNTS_EXT4}'"; then
-    fail "#41 P0-2: is_ext4_mount must reject mismatched block device"
-else
-    pass "#41 P0-2: is_ext4_mount rejects mismatched block device"
-fi
-
 # ---------------------------------------------------------------------------
-# 6. link_sysroot_overlay Non-Destructive RO Linking (including P0-1 recursion isolation!)
+# 6. Real End-to-End settle-boot.sh + Real greenlight-boot Integration
 # ---------------------------------------------------------------------------
-echo "[6/14] link_sysroot_overlay non-destructive RO linking & P0-1 recursion isolation"
-SYS_MOCK="${TMP_ROOT}/mnt_sys"
-ROOT_MOCK="${TMP_ROOT}/mock_root"
-mkdir -p "${SYS_MOCK}"/{usr/bin,usr/libexec/bluetooth,usr/share/alsa,usr/share/udhcpc,usr/lib/arm-linux-gnueabihf,lib/arm-linux-gnueabihf,etc/ssl/certs}
-mkdir -p "${ROOT_MOCK}"/{usr/lib/arm-linux-gnueabihf,lib/arm-linux-gnueabihf,etc}
-printf 'vpu-bin\n' > "${SYS_MOCK}/usr/bin/greenlight-vpu"
-printf 'bluez-bin\n' > "${SYS_MOCK}/usr/libexec/bluetooth/bluetoothd"
-printf 'alsa-cfg\n' > "${SYS_MOCK}/usr/share/alsa/alsa.conf"
-printf '#!/bin/sh\nexit 0\n' > "${SYS_MOCK}/usr/share/udhcpc/default.script"
-printf 'pem-ca-bundle\n' > "${SYS_MOCK}/etc/ssl/certs/ca-certificates.crt"
-printf 'sysroot-libc\n' > "${SYS_MOCK}/lib/arm-linux-gnueabihf/libc.so.6"
-printf 'openh264-lib\n' > "${SYS_MOCK}/lib/arm-linux-gnueabihf/libopenh264.so.7"
-printf 'sub-lib\n' > "${SYS_MOCK}/usr/lib/arm-linux-gnueabihf/libsub.so"
-printf 'zzz-sibling\n' > "${SYS_MOCK}/usr/lib/libzzz_sibling.so"
-printf 'ld-sibling\n' > "${SYS_MOCK}/lib/ld-linux-armhf.so.3"
-printf 'tampered-passwd\n' > "${SYS_MOCK}/etc/passwd"
-printf 'initramfs-libc\n' > "${ROOT_MOCK}/lib/arm-linux-gnueabihf/libc.so.6"
-printf 'initramfs-usr-libc\n' > "${ROOT_MOCK}/usr/lib/arm-linux-gnueabihf/libc.so.6"
-printf 'initramfs-passwd\n' > "${ROOT_MOCK}/etc/passwd"
-
-sh -c ". '${INIT_DIR}/lib-runtime.sh'; link_sysroot_overlay '${SYS_MOCK}' '${ROOT_MOCK}'"
-assert_eq "$(cat "${ROOT_MOCK}/usr/bin/greenlight-vpu")" "vpu-bin" "links usr/bin/greenlight-vpu"
-assert_eq "$(cat "${ROOT_MOCK}/usr/libexec/bluetooth/bluetoothd")" "bluez-bin" "links usr/libexec/bluetooth/bluetoothd"
-assert_eq "$(cat "${ROOT_MOCK}/usr/share/alsa/alsa.conf")" "alsa-cfg" "links usr/share/alsa/alsa.conf"
-assert_eq "$(cat "${ROOT_MOCK}/lib/arm-linux-gnueabihf/libopenh264.so.7")" "openh264-lib" "links missing shared library"
-assert_eq "$(cat "${ROOT_MOCK}/lib/arm-linux-gnueabihf/libc.so.6")" "initramfs-libc" "preserves existing initramfs libc.so.6"
-assert_eq "$(cat "${ROOT_MOCK}/etc/passwd")" "initramfs-passwd" "never overwrites /etc/passwd from sysroot"
-# P0-1 exact regression assertions: siblings sorting AFTER shared subdir MUST land in parent dir!
-assert_eq "$(cat "${ROOT_MOCK}/usr/lib/arm-linux-gnueabihf/libsub.so")" "sub-lib" "P0-1: links subdir libsub.so"
-assert_eq "$(cat "${ROOT_MOCK}/usr/lib/libzzz_sibling.so")" "zzz-sibling" "P0-1: sibling libzzz_sibling.so lands in parent usr/lib/"
-assert_eq "$(cat "${ROOT_MOCK}/lib/ld-linux-armhf.so.3")" "ld-sibling" "P0-1: sibling ld-linux-armhf.so.3 lands in parent lib/"
-if [ ! -e "${ROOT_MOCK}/usr/lib/arm-linux-gnueabihf/libzzz_sibling.so" ] && [ ! -L "${ROOT_MOCK}/usr/lib/arm-linux-gnueabihf/libzzz_sibling.so" ]; then
-    pass "P0-1: sibling libzzz_sibling.so NOT misplaced inside arm-linux-gnueabihf/"
-else
-    fail "P0-1: sibling libzzz_sibling.so was misplaced inside arm-linux-gnueabihf/"
-fi
-# Issue #4 P1-2 & P1-3: ca-certificates.crt MUST be materialized as a regular non-symlink file (O_NOFOLLOW safe)
-if [ -f "${ROOT_MOCK}/etc/ssl/certs/ca-certificates.crt" ] && [ ! -L "${ROOT_MOCK}/etc/ssl/certs/ca-certificates.crt" ]; then
-    pass "P1-2: link_sysroot_overlay materializes /etc/ssl/certs/ca-certificates.crt as regular non-symlink file"
-else
-    fail "P1-2: /etc/ssl/certs/ca-certificates.crt missing or symlinked in overlay root"
-fi
-assert_eq "$(cat "${ROOT_MOCK}/etc/ssl/certs/ca-certificates.crt")" "pem-ca-bundle" "P1-2: ca-certificates.crt contents match sysroot"
-assert_eq "$(cat "${ROOT_MOCK}/usr/share/udhcpc/default.script")" "$(printf '#!/bin/sh\nexit 0')" "P1-3: links /usr/share/udhcpc/default.script via usr/share"
-# Issue #4 P1-2 adversarial: symlinked ca-certificates.crt in sysroot MUST NOT be copied
-SYS_SYM_CA="${TMP_ROOT}/mnt_sys_sym_ca"
-ROOT_SYM_CA="${TMP_ROOT}/mock_root_sym_ca"
-mkdir -p "${SYS_SYM_CA}/etc/ssl/certs" "${ROOT_SYM_CA}"
-ln -s /etc/hosts "${SYS_SYM_CA}/etc/ssl/certs/ca-certificates.crt"
-sh -c ". '${INIT_DIR}/lib-runtime.sh'; link_sysroot_overlay '${SYS_SYM_CA}' '${ROOT_SYM_CA}'"
-if [ ! -e "${ROOT_SYM_CA}/etc/ssl/certs/ca-certificates.crt" ] && [ ! -L "${ROOT_SYM_CA}/etc/ssl/certs/ca-certificates.crt" ]; then
-    pass "P1-2: symlinked ca-certificates.crt in sysroot is rejected fail-closed"
-else
-    fail "P1-2: symlinked ca-certificates.crt was copied into target root"
-fi
-
-# Issue #4 Real-Silicon 0.486 s USB/SD Rail-Drop Survival: RAM-staged postdrive-sta.manifest
-SYS_STA="${TMP_ROOT}/mnt_sys_postdrive_sta"
-ROOT_STA="${TMP_ROOT}/mock_root_postdrive_sta"
-mkdir -p "${SYS_STA}"/{usr/sbin,usr/bin,usr/lib/arm-linux-gnueabihf/xtables,usr/share/udhcpc,lib/arm-linux-gnueabihf,etc/ssl/certs,etc/greenlight}
-mkdir -p "${ROOT_STA}"/{lib/arm-linux-gnueabihf,etc}
-printf 'initramfs-libc\n' > "${ROOT_STA}/lib/arm-linux-gnueabihf/libc.so.6"
-printf 'initramfs-passwd\n' > "${ROOT_STA}/etc/passwd"
-printf '#!/bin/sh\necho wpa\n' > "${SYS_STA}/usr/sbin/wpa_supplicant" && chmod 755 "${SYS_STA}/usr/sbin/wpa_supplicant"
-printf '#!/bin/sh\necho curl\n' > "${SYS_STA}/usr/bin/curl" && chmod 755 "${SYS_STA}/usr/bin/curl"
-printf '#!/bin/sh\necho iw\n' > "${SYS_STA}/usr/bin/iw" && chmod 755 "${SYS_STA}/usr/bin/iw"
-printf '#!/bin/sh\necho hostapd\n' > "${SYS_STA}/usr/sbin/hostapd" && chmod 755 "${SYS_STA}/usr/sbin/hostapd"
-printf '#!/bin/sh\necho xtables\n' > "${SYS_STA}/usr/sbin/xtables-nft-multi" && chmod 755 "${SYS_STA}/usr/sbin/xtables-nft-multi"
-ln -s xtables-nft-multi "${SYS_STA}/usr/sbin/iptables"
-printf 'xt-conntrack\n' > "${SYS_STA}/usr/lib/arm-linux-gnueabihf/xtables/libxt_conntrack.so" && chmod 755 "${SYS_STA}/usr/lib/arm-linux-gnueabihf/xtables/libxt_conntrack.so"
-printf 'libcurl-so\n' > "${SYS_STA}/lib/arm-linux-gnueabihf/libcurl.so.4" && chmod 755 "${SYS_STA}/lib/arm-linux-gnueabihf/libcurl.so.4"
-printf 'libnss-dns-so\n' > "${SYS_STA}/lib/arm-linux-gnueabihf/libnss_dns.so.2" && chmod 755 "${SYS_STA}/lib/arm-linux-gnueabihf/libnss_dns.so.2"
-printf 'sysroot-libc\n' > "${SYS_STA}/lib/arm-linux-gnueabihf/libc.so.6" && chmod 755 "${SYS_STA}/lib/arm-linux-gnueabihf/libc.so.6"
-printf '#!/bin/sh\nexit 0\n' > "${SYS_STA}/usr/share/udhcpc/default.script" && chmod 755 "${SYS_STA}/usr/share/udhcpc/default.script"
-printf 'ca-bundle-pem\n' > "${SYS_STA}/etc/ssl/certs/ca-certificates.crt" && chmod 644 "${SYS_STA}/etc/ssl/certs/ca-certificates.crt"
-printf 'non-sta-vpu\n' > "${SYS_STA}/usr/bin/greenlight-vpu" && chmod 755 "${SYS_STA}/usr/bin/greenlight-vpu"
-printf 'evil-passwd\n' > "${SYS_STA}/etc/passwd"
-ln -s /etc/hosts "${SYS_STA}/usr/bin/sym-evil"
-cat > "${SYS_STA}/etc/greenlight/postdrive-sta.manifest" << 'EOF'
-# Test manifest including valid STA entries AND adversarial lines that MUST be rejected!
-F usr/sbin/wpa_supplicant
-F usr/bin/curl
-F usr/bin/iw
-F usr/sbin/hostapd
-F usr/sbin/xtables-nft-multi
-L usr/sbin/iptables xtables-nft-multi
-F usr/lib/arm-linux-gnueabihf/xtables/libxt_conntrack.so
-F lib/arm-linux-gnueabihf/libcurl.so.4
-F lib/arm-linux-gnueabihf/libnss_dns.so.2
-F lib/arm-linux-gnueabihf/libc.so.6
-F usr/share/udhcpc/default.script
-F etc/ssl/certs/ca-certificates.crt
-F ../escape
-F /etc/passwd
-F etc/passwd
-F usr/bin/sym-evil
-F usr/bin/*
-L usr/sbin/badlink ../mnt/sys/evil
-L usr/sbin/badabs /etc/passwd
-EOF
-
-sh -c ". '${INIT_DIR}/lib-runtime.sh'; link_sysroot_overlay '${SYS_STA}' '${ROOT_STA}'"
-# Simulate exact Mazda Gen-1 +0.486 s ACC-OFF USB/SD rail drop: /mnt/sys vanishes completely!
-rm -rf "${SYS_STA}"
-
-for ram_f in \
-    usr/sbin/wpa_supplicant \
-    usr/bin/curl \
-    usr/bin/iw \
-    usr/sbin/hostapd \
-    usr/sbin/xtables-nft-multi \
-    usr/lib/arm-linux-gnueabihf/xtables/libxt_conntrack.so \
-    lib/arm-linux-gnueabihf/libcurl.so.4 \
-    lib/arm-linux-gnueabihf/libnss_dns.so.2 \
-    usr/share/udhcpc/default.script \
-    etc/ssl/certs/ca-certificates.crt; do
-    if [ -f "${ROOT_STA}/${ram_f}" ] && [ ! -L "${ROOT_STA}/${ram_f}" ]; then
-        pass "Issue #4 RAM-stage: ${ram_f} survives /mnt/sys disappearance as real RAM file"
-    else
-        fail "Issue #4 RAM-stage: ${ram_f} missing or symlinked after /mnt/sys drop"
-    fi
-done
-if [ -x "${ROOT_STA}/usr/sbin/wpa_supplicant" ] && [ -x "${ROOT_STA}/usr/bin/iw" ] && [ -x "${ROOT_STA}/usr/sbin/hostapd" ] && [ -x "${ROOT_STA}/usr/sbin/iptables" ] && [ "$(readlink "${ROOT_STA}/usr/sbin/iptables")" = "xtables-nft-multi" ]; then
-    pass "Issue #4 RAM-stage: executable bits (wpa_supplicant/iw/hostapd/iptables) & relative RAM symlink survive rail drop"
-else
-    fail "Issue #4 RAM-stage: executable bit or relative symlink broken after rail drop"
-fi
-assert_eq "$(cat "${ROOT_STA}/lib/arm-linux-gnueabihf/libc.so.6")" "initramfs-libc" "Issue #4 RAM-stage: preserves initramfs libc.so.6"
-assert_eq "$(cat "${ROOT_STA}/etc/passwd")" "initramfs-passwd" "Issue #4 RAM-stage: rejects manifest etc/passwd overwrite"
-if [ ! -e "${ROOT_STA}/usr/bin/greenlight-vpu" ]; then
-    pass "Issue #4 RAM-stage: non-STA binary remained symlink to /mnt/sys (zero unnecessary RAM bloat)"
-else
-    fail "Issue #4 RAM-stage: non-STA binary unexpectedly copied into RAM"
-fi
-if [ ! -e "${ROOT_STA}/usr/sbin/badlink" ] && [ ! -L "${ROOT_STA}/usr/sbin/badlink" ] \
-    && [ ! -e "${ROOT_STA}/usr/sbin/badabs" ] && [ ! -L "${ROOT_STA}/usr/sbin/badabs" ] \
-    && [ ! -f "${ROOT_STA}/usr/bin/sym-evil" ]; then
-    pass "Issue #4 RAM-stage: adversarial traversal, symlinked source, glob & cross-dir L entries rejected"
-else
-    fail "Issue #4 RAM-stage: adversarial manifest entry was not rejected"
-fi
-
-# Adversarial: symlinked postdrive-sta.manifest MUST be rejected fail-closed
-SYS_SYM_MAN="${TMP_ROOT}/mnt_sys_sym_man"
-ROOT_SYM_MAN="${TMP_ROOT}/mock_root_sym_man"
-mkdir -p "${SYS_SYM_MAN}/etc/greenlight" "${SYS_SYM_MAN}/usr/bin" "${ROOT_SYM_MAN}"
-printf 'real-curl\n' > "${SYS_SYM_MAN}/usr/bin/curl"
-printf 'F usr/bin/curl\n' > "${TMP_ROOT}/outside.manifest"
-ln -s "${TMP_ROOT}/outside.manifest" "${SYS_SYM_MAN}/etc/greenlight/postdrive-sta.manifest"
-sh -c ". '${INIT_DIR}/lib-runtime.sh'; link_sysroot_overlay '${SYS_SYM_MAN}' '${ROOT_SYM_MAN}'"
-rm -rf "${SYS_SYM_MAN}"
-if [ ! -e "${ROOT_SYM_MAN}/usr/bin/curl" ]; then
-    pass "Issue #4 RAM-stage: symlinked postdrive-sta.manifest rejected fail-closed"
-else
-    fail "Issue #4 RAM-stage: symlinked postdrive-sta.manifest was followed"
-fi
-
-# ---------------------------------------------------------------------------
-# 7. Real End-to-End settle-boot.sh + Real greenlight-boot Integration
-# ---------------------------------------------------------------------------
-echo "[7/14] Real greenlight-boot settle gating & atomic state reset"
+echo "[6/18] Real greenlight-boot settle gating & atomic state reset"
 BOOT_BIN="${CARGO_TARGET_DIR:-${REPO_DIR}/target}/debug/greenlight-boot"
 if [ ! -x "$BOOT_BIN" ]; then
     cargo build --manifest-path "${REPO_DIR}/Cargo.toml" -p greenlight-boot --quiet
@@ -696,107 +495,10 @@ assert_eq "$(grep '^status=' "${CMUBOOT_MOCK}/cmu-boot.state")" "status=settled"
 assert_eq "$(grep '^remaining_attempts=' "${CMUBOOT_MOCK}/cmu-boot.state")" "remaining_attempts=2" "cmu-boot.state remaining_attempts restored to 2"
 assert_eq "$(grep '^boot_count=' "${CMUBOOT_MOCK}/cmu-boot.state")" "boot_count=1" "cmu-boot.state preserves boot_count=1"
 
-# 7d (#41 / #45 / P0-2): settle-boot.sh refreshes CMUBOOT/greenlight-vault.bin atomically and fail-closed
-VAULT_LOG="${TMP_ROOT}/vault-pack-calls.log"
-VAULT_DATA_MOCK="${TMP_ROOT}/vault-data-mock"
-mkdir -p "${VAULT_DATA_MOCK}/vaults"
-printf 'MyCarSecretKey2026!\n' > "${VAULT_DATA_MOCK}/wifi_psk"
-printf 'mock-bluez-vault\n' > "${VAULT_DATA_MOCK}/vaults/bluez.vault"
-cat > "${TMP_ROOT}/mock-boot-vault.sh" << EOF
-#!/bin/sh
-echo "\$*" >> "$VAULT_LOG"
-if [ "\$1" = "vault-pack" ]; then
-    out=""
-    while [ \$# -gt 0 ]; do
-        if [ "\$1" = "--out" ]; then out="\$2"; shift 2; continue; fi
-        shift
-    done
-    sz="\${MOCK_VAULT_BYTES:-100}"
-    if [ -n "\$out" ]; then
-        dd if=/dev/zero bs=1 count="\$sz" of="\$out" 2>/dev/null
-    fi
-fi
-exit 0
-EOF
-chmod +x "${TMP_ROOT}/mock-boot-vault.sh"
-rm -f "${CMUBOOT_MOCK}/greenlight-vault.bin" "${CMUBOOT_MOCK}/.greenlight-vault.bin.tmp"
-if MOCK_VAULT_BYTES=100 GL_HEALTH_FILE="$HEALTH_MOCK" GL_SETTLED_STAMP="$SETTLED_MOCK" GL_SETTLE_TIMEOUT_S=2 \
-    GL_BOOT_BIN="${TMP_ROOT}/mock-boot-vault.sh" GL_VAULT_DATA_DIR="$VAULT_DATA_MOCK" \
-    sh "${INIT_DIR}/settle-boot.sh" --dir-mode "$CMUBOOT_MOCK" >/dev/null; then
-    v_written_sz=$(wc -c < "${CMUBOOT_MOCK}/greenlight-vault.bin" 2>/dev/null | tr -d ' \t\r\n' || echo 0)
-    if grep -Fq "vault-pack --data-dir ${VAULT_DATA_MOCK} --out ${CMUBOOT_MOCK}/.greenlight-vault.bin.tmp" "$VAULT_LOG" \
-        && [ "$v_written_sz" = "100" ] && [ ! -e "${CMUBOOT_MOCK}/.greenlight-vault.bin.tmp" ]; then
-        pass "#41/#45: settle-boot.sh atomically refreshes CMUBOOT/greenlight-vault.bin via tmp->mv"
-    else
-        fail "#41/#45: settle-boot.sh vault-pack mismatch (sz=${v_written_sz}): $(cat "$VAULT_LOG")"
-    fi
-else
-    fail "#41/#45: settle-boot.sh failed with mock vault-pack"
-fi
-
-# 7d-2 (P0-2): 44 B empty/TZ-only vault MUST NOT clobber an existing populated greenlight-vault.bin!
-dd if=/dev/zero bs=1 count=300 of="${CMUBOOT_MOCK}/greenlight-vault.bin" 2>/dev/null
-if MOCK_VAULT_BYTES=44 GL_HEALTH_FILE="$HEALTH_MOCK" GL_SETTLED_STAMP="$SETTLED_MOCK" GL_SETTLE_TIMEOUT_S=2 \
-    GL_BOOT_BIN="${TMP_ROOT}/mock-boot-vault.sh" GL_VAULT_DATA_DIR="$VAULT_DATA_MOCK" \
-    sh "${INIT_DIR}/settle-boot.sh" --dir-mode "$CMUBOOT_MOCK" >/dev/null; then
-    v_kept_sz=$(wc -c < "${CMUBOOT_MOCK}/greenlight-vault.bin" 2>/dev/null | tr -d ' \t\r\n' || echo 0)
-    if [ "$v_kept_sz" = "300" ] && [ ! -e "${CMUBOOT_MOCK}/.greenlight-vault.bin.tmp" ]; then
-        pass "#41 P0-2: degenerate 44 B vault rejected without clobbering existing 300 B vault"
-    else
-        fail "#41 P0-2: 44 B vault clobbered existing vault (sz=${v_kept_sz})"
-    fi
-else
-    fail "#41 P0-2: settle-boot.sh failed on 44 B vault rejection test"
-fi
-
-# 7d-3 (P0-2): existing >256 B vault must NOT be downgraded to <=128 B stub when BlueZ/HomeKit vaults absent
-rm -f "${VAULT_DATA_MOCK}/vaults/bluez.vault"
-if MOCK_VAULT_BYTES=64 GL_HEALTH_FILE="$HEALTH_MOCK" GL_SETTLED_STAMP="$SETTLED_MOCK" GL_SETTLE_TIMEOUT_S=2 \
-    GL_BOOT_BIN="${TMP_ROOT}/mock-boot-vault.sh" GL_VAULT_DATA_DIR="$VAULT_DATA_MOCK" \
-    sh "${INIT_DIR}/settle-boot.sh" --dir-mode "$CMUBOOT_MOCK" >/dev/null; then
-    v_kept_sz=$(wc -c < "${CMUBOOT_MOCK}/greenlight-vault.bin" 2>/dev/null | tr -d ' \t\r\n' || echo 0)
-    assert_eq "$v_kept_sz" "300" "#41 P0-2: populated vault preserved when pairings absent and new pack <=128 B"
-else
-    fail "#41 P0-2: settle-boot.sh failed on downgrade protection test"
-fi
-
-# 7d-4 (P0-2): non-ext4 /mnt/data (FAT32 USB stick) skips vault-pack cleanly
-: > "$VAULT_LOG"
-printf 'mock-bluez-vault\n' > "${VAULT_DATA_MOCK}/vaults/bluez.vault"
-if MOCK_VAULT_BYTES=400 GL_VAULT_CHECK_EXT4=1 GL_MOUNTS_FILE="$MOUNTS_VFAT" \
-    GL_HEALTH_FILE="$HEALTH_MOCK" GL_SETTLED_STAMP="$SETTLED_MOCK" GL_SETTLE_TIMEOUT_S=2 \
-    GL_BOOT_BIN="${TMP_ROOT}/mock-boot-vault.sh" GL_VAULT_DATA_DIR="$VAULT_DATA_MOCK" \
-    sh "${INIT_DIR}/settle-boot.sh" --dir-mode "$CMUBOOT_MOCK" >/dev/null; then
-    if ! grep -Fq "vault-pack" "$VAULT_LOG"; then
-        pass "#41 P0-2: settle-boot.sh skips vault-pack when /mnt/data is vfat (USB stick)"
-    else
-        fail "#41 P0-2: settle-boot.sh ran vault-pack against vfat /mnt/data!"
-    fi
-else
-    fail "#41 P0-2: settle-boot.sh failed on vfat /mnt/data skip test"
-fi
-
-# 7d-5 (P0-2): empty data dir (settings.glp only, no PSK/pairings/vaults) skips vault-pack
-VAULT_EMPTY_MOCK="${TMP_ROOT}/vault-empty-mock"
-mkdir -p "$VAULT_EMPTY_MOCK"
-printf 'settings-only\n' > "${VAULT_EMPTY_MOCK}/settings.glp"
-: > "$VAULT_LOG"
-if MOCK_VAULT_BYTES=400 GL_HEALTH_FILE="$HEALTH_MOCK" GL_SETTLED_STAMP="$SETTLED_MOCK" GL_SETTLE_TIMEOUT_S=2 \
-    GL_BOOT_BIN="${TMP_ROOT}/mock-boot-vault.sh" GL_VAULT_DATA_DIR="$VAULT_EMPTY_MOCK" \
-    sh "${INIT_DIR}/settle-boot.sh" --dir-mode "$CMUBOOT_MOCK" >/dev/null; then
-    if ! grep -Fq "vault-pack" "$VAULT_LOG"; then
-        pass "#41 P0-2: settle-boot.sh skips vault-pack when GL_DATA lacks credential/pairing files"
-    else
-        fail "#41 P0-2: settle-boot.sh ran vault-pack on empty GL_DATA!"
-    fi
-else
-    fail "#41 P0-2: settle-boot.sh failed on empty GL_DATA skip test"
-fi
-
 # ---------------------------------------------------------------------------
-# 8. supervise.sh Crash-Restart, Log Rotation & Clean SIGTERM
+# 7. supervise.sh Crash-Restart, Log Rotation & Clean SIGTERM
 # ---------------------------------------------------------------------------
-echo "[8/14] supervise.sh crash-restart, bounded log rotation & SIGTERM"
+echo "[7/18] supervise.sh crash-restart, bounded log rotation & SIGTERM"
 SUP_RUN="${TMP_ROOT}/sup-run"
 SUP_LOG="${TMP_ROOT}/sup.log"
 CRASH_COUNT="${TMP_ROOT}/crash-count"
@@ -843,7 +545,7 @@ fi
 # ---------------------------------------------------------------------------
 # 9. Cold-Boot WL1285Q BD_ADDR Programming via Native `greenlight-boot bt-addr` (#47/#50)
 # ---------------------------------------------------------------------------
-echo "[9/14] sync_bt_public_addr native greenlight-boot bt-addr wiring (cold, warm, wlan0-1 fallback)"
+echo "[8/18] sync_bt_public_addr native greenlight-boot bt-addr wiring (cold, warm, wlan0-1 fallback)"
 
 if "$BOOT_BIN" --help 2>&1 | grep -Fq "greenlight-boot bt-addr"; then
     pass "#47/#50: real greenlight-boot supports native bt-addr subcommand"
@@ -898,101 +600,9 @@ else
 fi
 
 # ---------------------------------------------------------------------------
-# 10. Carrier Hook Reversible Install / Fallback / Factory Uninstall (P1-2 & P1-3)
+# 9. Phase 2 Gate 2A Cold Direct-IBC DTS, CONFIG_KEXEC=y & /init Safety Net (#46)
 # ---------------------------------------------------------------------------
-echo "[10/14] Carrier hook install, Pull-SD-to-Stock, noexec/fmask & byte-identical uninstall"
-CMU_MOCK="${TMP_ROOT}/stock-cmu"
-mkdir -p "${CMU_MOCK}/jci/scripts"
-printf '#!/bin/sh\necho stock-stage1\nexit 0\n' > "${CMU_MOCK}/jci/scripts/stage_1.sh"
-chmod 755 "${CMU_MOCK}/jci/scripts/stage_1.sh"
-ORIG_SHA="$(sha256_file "${CMU_MOCK}/jci/scripts/stage_1.sh")"
-
-sh "${HOOK_DIR}/install-carrier-hook.sh" --root "$CMU_MOCK" >/dev/null
-# Idempotent re-install must not duplicate hook block
-sh "${HOOK_DIR}/install-carrier-hook.sh" --root "$CMU_MOCK" >/dev/null
-marker_hits="$(grep -c '^# BEGIN GREENLIGHT CARRIER HOOK$' "${CMU_MOCK}/jci/scripts/stage_1.sh")"
-assert_eq "$marker_hits" "1" "install-carrier-hook.sh is idempotent"
-
-# P1-3: Hook block must be inserted BEFORE trailing `exit 0` (right after shebang)
-hook_line="$(grep -n '^# BEGIN GREENLIGHT CARRIER HOOK$' "${CMU_MOCK}/jci/scripts/stage_1.sh" | cut -d: -f1)"
-exit_line="$(grep -n '^exit 0$' "${CMU_MOCK}/jci/scripts/stage_1.sh" | cut -d: -f1)"
-if [ "$hook_line" -lt "$exit_line" ]; then
-    pass "P1-3: carrier hook inserted before trailing exit 0 (line $hook_line < $exit_line)"
-else
-    fail "P1-3: carrier hook shadowed by trailing exit 0 (line $hook_line >= $exit_line)"
-fi
-
-# P1-3: Missing/removed hook script must NOT make stage_1.sh return non-zero
-if sh "${CMU_MOCK}/jci/scripts/stage_1.sh" >/dev/null 2>&1; then
-    pass "P1-3: stage_1.sh exits 0 cleanly even when /jci/scripts/greenlight-carrier-hook.sh is absent on host"
-else
-    fail "P1-3: stage_1.sh exited non-zero when hook binary missing"
-fi
-
-# P1-2: Verify carrier hook scans 3-slot USB hub (/dev/sdc1)
-if grep -Fq '/dev/sdc1' "${CMU_MOCK}/jci/scripts/greenlight-carrier-hook.sh"; then
-    pass "P1-2: carrier hook probes /dev/sdc1 (3-slot USB hub)"
-else
-    fail "P1-2: carrier hook missing /dev/sdc1 scan"
-fi
-
-# Pull-SD-to-Stock fallback: absent SD exits 0 cleanly
-if GL_HOOK_MOUNT_CANDIDATES="${TMP_ROOT}/no-sd" GL_HOOK_SKIP_DEV_SCAN=1 \
-    sh "${CMU_MOCK}/jci/scripts/greenlight-carrier-hook.sh"; then
-    pass "carrier hook falls through cleanly (exit 0) when SD absent"
-else
-    fail "carrier hook returned non-zero when SD absent"
-fi
-
-# P1-2: Non-executable (fmask=0133 / noexec FAT32) greenlight-boot is staged to 0700 tmp, executed, & cleaned up
-REV_BOOT="${TMP_ROOT}/rev-cmuboot"
-HOOK_TMP="${TMP_ROOT}/hook-tmp"
-HOOK_RAN="${TMP_ROOT}/hook-ran-marker"
-mkdir -p "$REV_BOOT" "$HOOK_TMP"
-printf 'schema = 1\n' > "${REV_BOOT}/cmu-boot.toml"
-printf '#!/bin/sh\necho "ran:$*" > "%s"\nexit 13\n' "$HOOK_RAN" > "${REV_BOOT}/greenlight-boot"
-chmod 644 "${REV_BOOT}/greenlight-boot"
-if GL_HOOK_MOUNT_CANDIDATES="$REV_BOOT" GL_HOOK_TMP_DIR="$HOOK_TMP" GL_HOOK_SKIP_DEV_SCAN=1 GL_BOOT_STATE_FILE="${TMP_ROOT}/carrier-boot-state" \
-    sh "${CMU_MOCK}/jci/scripts/greenlight-carrier-hook.sh"; then
-    pass "P1-2: carrier hook stages non-+x binary to 0700 tmp and falls through (exit 0) on Reverse exit 13"
-else
-    fail "P1-2: carrier hook returned non-zero on non-+x Reverse deferral"
-fi
-if [ -f "$HOOK_RAN" ] && grep -Fq "boot --boot-dir ${REV_BOOT}" "$HOOK_RAN"; then
-    pass "P1-2: staged non-+x greenlight-boot executed with exact --boot-dir"
-else
-    fail "P1-2: staged non-+x greenlight-boot did not execute"
-fi
-if [ -z "$(ls -A "$HOOK_TMP")" ]; then
-    pass "P1-2: temporary 0700 staged binary cleaned up on fallthrough"
-else
-    fail "P1-2: temporary staged binary left behind in $HOOK_TMP"
-fi
-
-# Clean uninstall must restore exact factory SHA-256 and remove hook files
-sh "${HOOK_DIR}/uninstall-carrier-hook.sh" --root "$CMU_MOCK" >/dev/null
-AFTER_SHA="$(sha256_file "${CMU_MOCK}/jci/scripts/stage_1.sh")"
-assert_eq "$AFTER_SHA" "$ORIG_SHA" "uninstall-carrier-hook.sh restores byte-identical factory stage_1.sh"
-if [ ! -e "${CMU_MOCK}/jci/scripts/greenlight-carrier-hook.sh" ] && [ ! -e "${CMU_MOCK}/jci/scripts/stage_1.sh.greenlight-orig" ]; then
-    pass "uninstall-carrier-hook.sh removes hook script and backup cleanly"
-else
-    fail "uninstall-carrier-hook.sh left residual files"
-fi
-
-# P1-3: Uninstall awk fallback (when .greenlight-orig missing) MUST preserve 0755 executable bit!
-sh "${HOOK_DIR}/install-carrier-hook.sh" --root "$CMU_MOCK" >/dev/null
-rm -f "${CMU_MOCK}/jci/scripts/stage_1.sh.greenlight-orig"
-sh "${HOOK_DIR}/uninstall-carrier-hook.sh" --root "$CMU_MOCK" >/dev/null
-if [ -x "${CMU_MOCK}/jci/scripts/stage_1.sh" ] && ! grep -Fq 'GREENLIGHT CARRIER HOOK' "${CMU_MOCK}/jci/scripts/stage_1.sh"; then
-    pass "P1-3: uninstall awk fallback strips hook block AND preserves executable bit (0755)"
-else
-    fail "P1-3: uninstall awk fallback left stage_1.sh non-executable or unstripped"
-fi
-
-# ---------------------------------------------------------------------------
-# 11. Phase 2 Gate 2A Cold Direct-IBC DTS, CONFIG_KEXEC=y & /init Safety Net (#46)
-# ---------------------------------------------------------------------------
-echo "[11/14] Direct-IBC cold DTS/Kconfig, gpio106/DO_WDI safety net, CMUBOOT vault & Mesa shader cache (#46)"
+echo "[9/18] Direct-IBC cold DTS/Kconfig, gpio106/DO_WDI safety net & CMUBOOT vault (#46)"
 DTS_FILE="${REPO_DIR}/board/mazda-gen1/imx6q-mazda-cmu.dts"
 KFRAG_FILE="${REPO_DIR}/board/mazda-gen1/kernel.fragment"
 
@@ -1097,26 +707,10 @@ else
     pass "#46: unpack_cmuboot_vault_file rejects symlinked vault file fail-closed"
 fi
 
-# 11d: hydrate_mesa_shader_cache copies 3-level regular Mesa cache files and rejects symlinks
-MESA_DATA="${TMP_ROOT}/mesa-data"
-MESA_DST="${TMP_ROOT}/mesa-ram-cache"
-mkdir -p "${MESA_DATA}/greenlight-data/mesa-shader-cache/mesa_shader_cache/ab"
-printf 'shader-blob\n' > "${MESA_DATA}/greenlight-data/mesa-shader-cache/mesa_shader_cache/ab/cdef0123"
-printf 'foz-index\n' > "${MESA_DATA}/greenlight-data/mesa-shader-cache/index"
-ln -s /etc/hosts "${MESA_DATA}/greenlight-data/mesa-shader-cache/mesa_shader_cache/ab/evil-link"
-sh -c ". '${INIT_DIR}/lib-runtime.sh'; hydrate_mesa_shader_cache '${MESA_DATA}' '${MESA_DST}'"
-assert_eq "$(cat "${MESA_DST}/mesa_shader_cache/ab/cdef0123")" "shader-blob" "#46: hydrate_mesa_shader_cache copies 3-level nested Mesa shader cache file"
-assert_eq "$(cat "${MESA_DST}/index")" "foz-index" "#46: hydrate_mesa_shader_cache copies top-level index file"
-if [ ! -e "${MESA_DST}/mesa_shader_cache/ab/evil-link" ] && [ ! -L "${MESA_DST}/mesa_shader_cache/ab/evil-link" ]; then
-    pass "#46: hydrate_mesa_shader_cache rejects symlinked cache entry fail-closed"
-else
-    fail "#46: hydrate_mesa_shader_cache copied symlinked cache entry"
-fi
-
 # ---------------------------------------------------------------------------
-# 12. Phase 2B Split-TOOB boot1 Restore, Crash-Loop Rescue & USB Escape Hatch (#52)
+# 10. Phase 2B Split-TOOB boot1 Restore, Crash-Loop Rescue & USB Escape Hatch (#52)
 # ---------------------------------------------------------------------------
-echo "[12/14] Phase 2B boot1 persistence restore, crash-loop auto-rescue & headless USB escape hatch (#52)"
+echo "[10/18] Phase 2B boot1 persistence restore, crash-loop auto-rescue & headless USB escape hatch (#52)"
 
 # 12a: restore_boot1_persistence rejects non-boot1 & symlinked devices fail-closed, accepts valid boot1 image
 B1_MOCK_P="${TMP_ROOT}/mock-boot1-persist"
@@ -1229,7 +823,7 @@ fi
 # ---------------------------------------------------------------------------
 # 13. Drive #2 Initramfs Camera+BT, Atomic PSK Race Fix, Unlabeled USB Settle & Opt-In Auto-Diag
 # ---------------------------------------------------------------------------
-echo "[13/14] Drive #2 camera+BT staging, atomic PSK race fix, unlabeled Live-CD USB & opt-in auto-diag"
+echo "[11/18] Drive #2 camera+BT staging, atomic PSK race fix, unlabeled Live-CD USB & opt-in auto-diag"
 
 # 13a: Static wiring checks for in-tree greenlight_v4l2_cam.c, /init, and build-cmu-image.sh
 CAM_SRC="${REPO_DIR}/tools/greenlight-v4l2-cam/greenlight_v4l2_cam.c"
@@ -1294,7 +888,7 @@ if [ "$PSK_MATCH_OK" -eq 1 ] && [ ! -d "$PSK_LOCK" ] && ! ls "${PSK_FILE}".tmp.*
 else
     fail "Drive #2 P0-C: concurrent ensure_atomic_wifi_psk diverged or left stale lock/tmp"
 fi
-PSK_PERM="$(stat -f '%Lp' "$PSK_FILE" 2>/dev/null || stat -c '%a' "$PSK_FILE" 2>/dev/null || echo '')"
+PSK_PERM="$(stat -c '%a' "$PSK_FILE" 2>/dev/null || stat -f '%Lp' "$PSK_FILE" 2>/dev/null || echo '')"
 assert_eq "$PSK_PERM" "600" "Drive #2 P0-C: ensure_atomic_wifi_psk writes wifi-psk with 0600 permissions"
 
 # 13c: Shared cmuboot-rw.lock mutual exclusion & dead-PID stale lock recovery
@@ -1487,7 +1081,7 @@ fi
 # ---------------------------------------------------------------------------
 # 14. Drive #3 Camera FIM + IN_LOCK Snap, Black Free-Run, ALSA ctl/default.conf & Diag Polish
 # ---------------------------------------------------------------------------
-echo "[14/14] Drive #3 camera FIM + IN_LOCK V-sync snap, black free-run, ALSA ctl/default.conf & diag polish"
+echo "[12/18] Drive #3 camera FIM + IN_LOCK V-sync snap, black free-run, ALSA ctl/default.conf & diag polish"
 
 # 14a: greenlight_v4l2_cam.c FIM + ADV7182 IN_LOCK snap + cached row RGB565 ping-pong + NTSC std + reserved[2] signal_state
 if grep -Fq '0x009819b0' "$CAM_SRC" \
@@ -1625,7 +1219,7 @@ fi
 # ---------------------------------------------------------------------------
 # 15. Drive #4 Camera Zero-Roll / No-1s-Reset, VPU Prewarm SPS Compatibility & Retro Gates
 # ---------------------------------------------------------------------------
-echo "[15/15] Drive #4 camera adi,adv7182 + FIM/0x60 fixes, VPU prewarm SPS compatibility & AGENTS.md retro gates"
+echo "[13/18] Drive #4 camera adi,adv7182 + FIM/0x60 fixes, VPU prewarm SPS compatibility & AGENTS.md retro gates"
 
 DTS_FILE="${REPO_DIR}/board/mazda-gen1/imx6q-mazda-cmu.dts"
 if grep -Fq 'compatible = "adi,adv7182";' "$DTS_FILE" \
@@ -1721,7 +1315,7 @@ fi
 # ---------------------------------------------------------------------------
 # 16. Drive #5/#6 Camera Stock BT.656-4 Kernel Patch 0012, Zero Racing I2C & 2-Slot RGB565 Ping-Pong SHM
 # ---------------------------------------------------------------------------
-echo "[16/17] Drive #5/#6 ADV7182 kernel patch 0012 (Stock BT.656-4 + diff-CVBS), zero post-STREAMON I2C & 2-slot RGB565 ping-pong SHM"
+echo "[14/18] Drive #5/#6 ADV7182 kernel patch 0012 (Stock BT.656-4 + diff-CVBS), zero post-STREAMON I2C & 2-slot RGB565 ping-pong SHM"
 
 if [ -f "$ADV_PATCH" ] \
     && grep -Fq 'ADV7182_EXTENDED_OUTPUT_CONTROL_BT656_4' "$ADV_PATCH" \
@@ -1789,7 +1383,7 @@ fi
 # ---------------------------------------------------------------------------
 # 17. Drive #6 /dev/video6 (CSI1->IC_PRP->IC_PRPVF), CKO2 12MHz Pin, Stock Mic Gain & Audio/Clock Diag
 # ---------------------------------------------------------------------------
-echo "[17/17] Drive #6 /dev/video6 unconditional zero-roll pipeline, CKO2 12MHz pin, Stock mic gain & audio/clock diag"
+echo "[15/18] Drive #6 /dev/video6 unconditional zero-roll pipeline, CKO2 12MHz pin, Stock mic gain & audio/clock diag"
 
 if grep -Fq '[ -c /dev/video6 ]' "${INIT_DIR}/init" \
     && grep -Fq "'ipu2_csi1':2->'ipu2_csi1 capture':0[0]" "${INIT_DIR}/init" \
@@ -1910,7 +1504,7 @@ fi
 # 18. Drive #7: Patch 0013 SSI1 Reset, Full-Scan Quiet Wi-Fi Channel,
 #     3-Hour Flight-Recorder Logging, Crash Archives & v4l2-cam Timestamps
 # ---------------------------------------------------------------------------
-echo "[18/18] Drive #7 SSI1 reset, Wi-Fi auto-channel, flight-recorder telemetry & crash archives"
+echo "[16/18] Drive #7 SSI1 reset, Wi-Fi auto-channel, flight-recorder telemetry & crash archives"
 
 # 18a: Patch 0013 + build-cmu-image.sh fail-closed gate
 P0013="${REPO_DIR}/board/mazda-gen1/patches/0013-asoc-fsl-ssi-reset-stale-registers-on-probe.patch"
@@ -2228,7 +1822,7 @@ fi
 # ---------------------------------------------------------------------------
 # 19. Drive #9: Patch 0014 wlcore AP CAM + Open Connect hostapd & TCP Parity
 # ---------------------------------------------------------------------------
-echo "[19/20] Drive #9 Patch 0014 wlcore AP CAM & Open Connect Wi-Fi/TCP Parity"
+echo "[17/18] Drive #9 Patch 0014 wlcore AP CAM & Open Connect Wi-Fi/TCP Parity"
 
 P0014="${REPO_DIR}/board/mazda-gen1/patches/0014-wlcore-ap-sleep-auth-cam.patch"
 if [ -f "$P0014" ] \
@@ -2270,7 +1864,7 @@ else
 fi
 
 # 20: Drive #8 Track 4 — On-Demand FAT32 Live-USB Persistence & Shared Lock Helpers
-echo "[20/20] Drive #8 On-Demand FAT32 Live-USB Persistence Helpers"
+echo "[18/18] Drive #8 On-Demand FAT32 Live-USB Persistence Helpers"
 D8_ROOT="${TMP_ROOT}/d8-liveusb"
 D8_USB="${D8_ROOT}/usb"
 D8_RUN="${D8_ROOT}/run"

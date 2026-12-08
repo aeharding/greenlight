@@ -1,10 +1,10 @@
-# Building Greenlight OS & Packing a Verified `CMUBOOT` SD Card
+# Building Greenlight OS & Staging a 1-Partition FAT32 Live USB
 
 This guide covers reproducible builds for:
 1. Desktop unit tests and simulator (`macOS` / `Linux`),
-2. The zero-brick SD-card chainloader (`greenlight-boot` v1) — including **Linux 3.0.35 ARMv7 static linking & ABI compatibility**,
-3. The full Mazda Connect Gen-1 CMU image (`scripts/build-cmu-image.sh`), and
-4. Packing, verifying, and deploying a FAT32 `CMUBOOT` SD card.
+2. The zero-brick chainloader (`greenlight-boot` v1) — including **Linux 3.0.35 ARMv7 static linking & ABI compatibility**,
+3. The full Mazda Connect Gen-1 CMU image (`scripts/build-cmu-image.sh` — both **1-partition FAT32 Live USB** and **`--fastboot-emmc-boot1` / `mzd-boot`**), and
+4. Packing, verifying, and deploying a plain 1-partition FAT32 Live USB stick.
 
 ---
 
@@ -144,11 +144,11 @@ On completion, `$GREENLIGHT_OUT_DIR` contains all four SD-card chainload payload
 
 ---
 
-## 4. Packing & Verifying a FAT32 `CMUBOOT` SD Card
+## 4. Staging & Verifying a Plain 1-Partition FAT32 Live USB
 
-Format partition 1 of your SD card as **FAT32** with volume label **`CMUBOOT`** (see `docs/boot-spec.md` for the full 4-partition layout).
+Format any USB flash drive as a single standard **FAT32** partition (optionally labeled **`CMUBOOT`**; see `docs/boot-spec.md`).
 
-### Step A — Pack the SD Card (`pack`)
+### Step A — Stage the Live USB (`pack`)
 
 ```bash
 # Auto-discovers oc_kexec*.ko, zImage*, *.dtb, initramfs*.cpio.gz from $GREENLIGHT_OUT_DIR,

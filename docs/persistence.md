@@ -6,12 +6,14 @@ Enable true self-contained in-car driving across power cycles with **zero writes
 
 ---
 
-## Storage Layout (`p4` Data Partition)
+## Storage Layout (1-Partition FAT32 Live USB & `mzd-boot` `boot1`)
 
-Per `docs/boot-spec.md`, persistent runtime data lives on **partition 4 (`ext4`, `noatime,sync,nosuid,nodev,noexec`)** of the removable SD card behind `usbh1` (`/dev/sda4`, mounted at `/mnt/data/greenlight-data`) — or on a verified removable USB drive (`/mnt/usb/greenlight-data`, mounted `vfat` with `fmask=0177,dmask=0077,shortname=mixed,utf8` so secret keys are owner-only `0600`/`0700` even on FAT32):
+Per `docs/boot-spec.md`, Greenlight OS runs in two storage-backed modes:
+1. **1-Partition FAT32 Live USB (default):** On-demand burst persistence mounts the removable FAT32 Live USB strictly under the shared `/run/greenlight/usb-fat32.lock` kernel `flock(2)` lock (`fmask=0177,dmask=0077,shortname=mixed,utf8` so secret keys are owner-only `0600`/`0700` even on FAT32) and stores state under `<USB>/greenlight-data/` plus the `<8 KiB` Stage-1 RAM cache `<USB>/greenlight-vault.bin`, unmounting immediately after each atomic commit.
+2. **`mzd-boot` Phase 2B (`--fastboot-emmc-boot1`):** Stores `GLC1`/`GLB1`/`GLM1` vaults + Mesa shader cache directly in eMMC `boot1` (`/dev/mmcblk0boot1`).
 
 ```text
-/mnt/data/greenlight-data/
+<USB>/greenlight-data/
 ├── settings.glp              # 0644 GLP1 CRC32-framed UserSettings (schema v1)
 ├── settings.glp.bak          # Double-buffered last-known-good settings backup
 ├── carplay_pairings.glp      # 0600 GLP1 CRC32-framed CarPlay/HomeKit Ed25519 keys

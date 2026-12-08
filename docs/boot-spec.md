@@ -1,23 +1,21 @@
-# Generic CMU SD-Card Chainload Boot Specification (`greenlight-boot` v1)
+# Generic CMU Live-USB Chainload Boot Specification (`greenlight-boot` v1)
 
 ## Goal
 
 Decouple **how an alternative OS boots on a Mazda Connect CMU** from **Greenlight OS itself**.
 
-Any bootloader hook (such as an optional module in **Open Connect**, or a future minimal standalone USB bootstrapper) that implements this specification can cleanly, safely chainload **Greenlight OS**, **PostmarketOS**, **Yocto**, or any custom mainline Linux kernel straight from a standard FAT32/ext4 SD card — with **zero flash writes and zero brick risk**.
+Any bootloader hook (such as `scripts/bootstrap/` or an optional module in **Open Connect**) that implements this specification can cleanly, safely chainload **Greenlight OS**, **PostmarketOS**, **Yocto**, or any custom mainline Linux kernel straight from a plain 1-partition FAT32 Live USB stick — with **zero flash writes and zero brick risk**.
 
 ---
 
-## SD Card Partition Layout
+## Live USB Partition Layout
 
-The Mazda CMU's SD card slot sits behind the USB 2.0 hub (`usbh1`, `0424:4040`).
-
-| Partition | Filesystem | Mount / Role |
-|---|---|---|
-| `p1` (Boot, 128–256 MiB) | `FAT32` (label `CMUBOOT`) | Holds `cmu-boot.toml`, kernel image (`zImage`), DTB, initramfs, and signed/hashed kexec payload. Easily editable on macOS/Windows/Linux! |
-| `p2` (System A, 1 GiB) | `ext4` or `squashfs` (RO) | Atomic A/B OS image slot A (verified read-only) |
-| `p3` (System B, 1 GiB) | `ext4` or `squashfs` (RO) | Atomic A/B OS image slot B (for rollback-safe OTA updates) |
-| `p4` (Data, remainder) | `ext4` (`noatime,sync`) | User config, CarPlay/AA pairing keys, logs |
+Greenlight OS supports **two clean boot modes**:
+1. **Plain 1-partition FAT32 Live USB** (works in any Mazda center-console USB port or USB SD reader behind `usbh1`):
+   - Single standard `FAT32` partition (optionally labeled `CMUBOOT`, or unlabeled — discovered automatically via `cmu-boot.toml` + `greenlight-boot`).
+   - Holds `cmu-boot.toml`, `cmu-boot.state`, static ARMv7 `greenlight-boot`, `boot/{oc_kexec_jump*.ko, zImage*, *.dtb}`, `greenlight-vault.bin` (`<8 KiB` Stage-1 RAM handoff cache), and `greenlight-data/` (on-demand atomic persistence via `greenlight-persist` under `/run/greenlight/usb-fat32.lock`).
+   - Completely RAM-resident single-stage initramfs — **no** `GL_SYS_A`/`GL_SYS_B`/`GL_DATA` ext4 partitions required.
+2. **`mzd-boot` (Phase 2B Split-TOOB Fast-Boot)**: direct IBC boot with eMMC `boot1` persistence (`--fastboot-emmc-boot1`).
 
 ---
 
@@ -38,7 +36,7 @@ dtb = "boot/imx6q-mazda-cmu.dtb"
 initramfs = "boot/initramfs.cpio.gz"
 
 # Optional kernel cmdline override
-cmdline = "console=ttymxc1,115200 quiet loglevel=4 root=/dev/sda2 ro"
+cmdline = "console=ttymxc1,115200 quiet loglevel=3 clk_ignore_unused rdinit=/init"
 
 # Integrity (required — chainloader refuses to boot on SHA-256 mismatch)
 [sha256]

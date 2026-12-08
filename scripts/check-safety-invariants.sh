@@ -1404,7 +1404,7 @@ if [[ -d "${ROOT_DIR}/board/mazda-gen1/init" ]]; then
     [[ -n "${f}" ]] && TARGET_SH_FILES+=("${f}")
   done < <(find "${ROOT_DIR}/board/mazda-gen1/init" -maxdepth 1 -type f | sort)
 fi
-for sh_dir in "scripts/carrier-hook" "scripts/early-boot" "scripts/bootstrap" "scripts/usb-key"; do
+for sh_dir in "scripts/early-boot" "scripts/bootstrap" "scripts/usb-key"; do
   if [[ -d "${ROOT_DIR}/${sh_dir}" ]]; then
     TARGET_SH_DIRS_PRESENT=$((TARGET_SH_DIRS_PRESENT + 1))
     while IFS= read -r f; do

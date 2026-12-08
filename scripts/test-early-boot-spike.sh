@@ -8,7 +8,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 EARLY_DIR="${REPO_DIR}/scripts/early-boot"
-CARRIER_DIR="${REPO_DIR}/scripts/carrier-hook"
+BOOTSTRAP_DIR="${REPO_DIR}/scripts/bootstrap"
 
 PASS_COUNT=0
 FAIL_COUNT=0
@@ -46,7 +46,7 @@ for f in "${EARLY_DIR}/greenlight-early-hook.sh" \
          "${EARLY_DIR}/install-early-hook.sh" \
          "${EARLY_DIR}/uninstall-early-hook.sh" \
          "${EARLY_DIR}/bench-probe-early-boot.sh" \
-         "${CARRIER_DIR}/greenlight-carrier-hook.sh"; do
+         "${BOOTSTRAP_DIR}/greenlight-bootstrap-hook.sh"; do
     if sh -n "$f"; then
         pass "sh -n $(basename "$f")"
     else
@@ -215,8 +215,10 @@ else
 fi
 
 GL_HOOK_MOUNT_CANDIDATES="$CMUBOOT_MOCK" GL_HOOK_TMP_DIR="$HOOK_TMP" GL_HOOK_SKIP_DEV_SCAN=1 GL_BOOT_STATE_FILE="$STATE_MOCK" \
-    sh "${CARRIER_DIR}/greenlight-carrier-hook.sh"
-assert_eq "$(cat "$RUN_COUNT")" "1" "secondary stage_1.sh carrier hook skips when state='ran' (zero double-invoke)"
+    GL_HOOK_LOCK_DIR="${TMP_ROOT}/bs-hook.lock" GL_HOOK_DEFER_LOCK_DIR="${TMP_ROOT}/bs-defer.lock" \
+    GL_HOOK_DEFER_LOG="${TMP_ROOT}/bs-defer.log" GL_HOOK_BOOT_LOG="${TMP_ROOT}/bs-boot.log" GL_HOOK_DEFER_MAX_S=0 \
+    sh "${BOOTSTRAP_DIR}/greenlight-bootstrap-hook.sh"
+assert_eq "$(cat "$RUN_COUNT")" "1" "secondary stage_1.sh bootstrap hook skips when state='ran' (zero double-invoke)"
 
 # Case B: Early hook finds NO USB block devices -> records `deferred_no_usb` -> secondary stage_1.sh hook RUNS!
 rm -f "$STATE_MOCK" "$RUN_COUNT"
@@ -230,12 +232,14 @@ else
 fi
 
 GL_HOOK_MOUNT_CANDIDATES="$CMUBOOT_MOCK" GL_HOOK_TMP_DIR="$HOOK_TMP" GL_HOOK_SKIP_DEV_SCAN=1 GL_BOOT_STATE_FILE="$STATE_MOCK" \
-    sh "${CARRIER_DIR}/greenlight-carrier-hook.sh"
-assert_eq "$(cat "$RUN_COUNT")" "1" "secondary stage_1.sh carrier hook runs after deferred_no_usb handoff"
+    GL_HOOK_LOCK_DIR="${TMP_ROOT}/bs-hook.lock" GL_HOOK_DEFER_LOCK_DIR="${TMP_ROOT}/bs-defer.lock" \
+    GL_HOOK_DEFER_LOG="${TMP_ROOT}/bs-defer.log" GL_HOOK_BOOT_LOG="${TMP_ROOT}/bs-boot.log" GL_HOOK_DEFER_MAX_S=0 \
+    sh "${BOOTSTRAP_DIR}/greenlight-bootstrap-hook.sh"
+assert_eq "$(cat "$RUN_COUNT")" "1" "secondary stage_1.sh bootstrap hook runs after deferred_no_usb handoff"
 assert_eq "$(cat "$STATE_MOCK")" "ran" "secondary hook transitions state to 'ran'"
 
 # Case C (P1-3 regression): Early staging failure (read-only TMP_EXEC_DIR) emits `deferred_env`,
-# NEVER `ran`, so secondary stage_1.sh carrier hook still executes greenlight-boot!
+# NEVER `ran`, so secondary stage_1.sh bootstrap hook still executes greenlight-boot!
 rm -f "$STATE_MOCK" "$RUN_COUNT"
 RO_TMP="${TMP_ROOT}/ro-tmp"
 mkdir -p "$RO_TMP"
@@ -250,7 +254,9 @@ else
     fail "P1-3: unexpectedly invoked greenlight-boot on RO tmp"
 fi
 GL_HOOK_MOUNT_CANDIDATES="$CMUBOOT_MOCK" GL_HOOK_TMP_DIR="$HOOK_TMP" GL_HOOK_SKIP_DEV_SCAN=1 GL_BOOT_STATE_FILE="$STATE_MOCK" \
-    sh "${CARRIER_DIR}/greenlight-carrier-hook.sh"
+    GL_HOOK_LOCK_DIR="${TMP_ROOT}/bs-hook.lock" GL_HOOK_DEFER_LOCK_DIR="${TMP_ROOT}/bs-defer.lock" \
+    GL_HOOK_DEFER_LOG="${TMP_ROOT}/bs-defer.log" GL_HOOK_BOOT_LOG="${TMP_ROOT}/bs-boot.log" GL_HOOK_DEFER_MAX_S=0 \
+    sh "${BOOTSTRAP_DIR}/greenlight-bootstrap-hook.sh"
 assert_eq "$(cat "$RUN_COUNT")" "1" "P1-3: secondary stage_1.sh hook still executes after early deferred_env"
 
 # ---------------------------------------------------------------------------
