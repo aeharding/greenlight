@@ -17,6 +17,12 @@
 #   hold-back / skip-once 14, or error 15), cleans up temp files, unmounts any hook mount,
 #   restores RO on pre-mounted CMUBOOT, AND ensures `/tmp/mnt/data_persist` is left RW so
 #   Open Connect and Stock Mazda Connect boot normally with zero interference!
+# - Self-Updating Hook (Mode A Upgrade Catch-22 Fix): before launching `greenlight-boot`,
+#   if `$BOOT_DIR/greenlight-bootstrap/greenlight-bootstrap-hook.sh` + `SHA256SUMS` exist
+#   and differ from the installed hook (`! cmp -s`), stages to `0700` RAM `/tmp`, verifies
+#   exact SHA-256 + `sh -n` syntax + hook identity, atomically replaces the installed hook
+#   (remounting `/` RW->RO only when live `/jci/scripts/` is RO), and re-execs once with
+#   `GL_HOOK_SELF_UPDATED=1` loop guard. Identical hooks incur 0 ms & zero flash writes.
 # - Post-Reverse Deferred Boot Auto-Retry (Drive #10): when `greenlight-boot` exits strictly
 #   `13` (`defer_on_reverse`), immediately cleans up & returns `0` to Stock Mazda while
 #   spawning a single detached RAM-only watcher (`/tmp/greenlight-boot-defer.lock`, bounded
@@ -43,6 +49,10 @@ LOCK_DIR="${GL_HOOK_LOCK_DIR:-/tmp/.greenlight-boot-hook.lock}"
 DEFER_LOCK_DIR="${GL_HOOK_DEFER_LOCK_DIR:-/tmp/greenlight-boot-defer.lock}"
 DEFER_LOG_FILE="${GL_HOOK_DEFER_LOG:-/tmp/greenlight-boot-defer.log}"
 BOOT_LOG_FILE="${GL_HOOK_BOOT_LOG:-/tmp/greenlight-boot.log}"
+SELF_UPDATE_LOG_FILE="${GL_HOOK_SELF_UPDATE_LOG:-/tmp/greenlight-boot-selfupdate.log}"
+SELF_UPDATE_NO_REMOUNT="${GL_HOOK_SELF_UPDATE_NO_REMOUNT:-0}"
+DISABLE_SELF_UPDATE="${GL_HOOK_DISABLE_SELF_UPDATE:-0}"
+MAX_HOOK_BYTES=65536
 PROC_MOUNTS="${GL_HOOK_PROC_MOUNTS:-/proc/mounts}"
 DATA_PERSIST_MP="${GL_HOOK_DATA_PERSIST:-/tmp/mnt/data_persist}"
 REVERSE_GPIO_OVERRIDE="${GL_HOOK_REVERSE_GPIO:-}"
@@ -82,6 +92,9 @@ LOCK_ACQUIRED=0
 DEFER_LOCK_OWNED=0
 MOUNTED_BY_HOOK=0
 REMOUNTED_RO_RESTORE=0
+ROOT_REMOUNTED=0
+UPD_TMP=""
+UPD_DST_TMP=""
 BOOT_DIR=""
 BOOT_DEV=""
 TMP_EXEC=""
@@ -110,6 +123,19 @@ ensure_data_persist_rw() {
 }
 
 cleanup() {
+    if [ -n "$UPD_DST_TMP" ]; then
+        rm -f "$UPD_DST_TMP" 2>/dev/null || true
+        UPD_DST_TMP=""
+    fi
+    if [ "$ROOT_REMOUNTED" -eq 1 ]; then
+        sync
+        mount -o remount,ro / 2>/dev/null || true
+        ROOT_REMOUNTED=0
+    fi
+    if [ -n "$UPD_TMP" ]; then
+        rm -rf "$UPD_TMP" 2>/dev/null || true
+        UPD_TMP=""
+    fi
     if [ -n "$TMP_EXEC" ]; then
         rm -f "$TMP_EXEC" 2>/dev/null || true
         TMP_EXEC=""
@@ -137,6 +163,195 @@ defer_log() {
     if [ -n "$DEFER_LOG_FILE" ] && [ ! -L "$DEFER_LOG_FILE" ] && [ ! -d "$DEFER_LOG_FILE" ]; then
         ( umask 077 && printf '%s\n' "$1" >> "$DEFER_LOG_FILE" ) 2>/dev/null || true
     fi
+}
+
+self_update_log() {
+    if [ -n "$SELF_UPDATE_LOG_FILE" ] && [ ! -L "$SELF_UPDATE_LOG_FILE" ] && [ ! -d "$SELF_UPDATE_LOG_FILE" ]; then
+        ( umask 077 && printf '%s\n' "$1" >> "$SELF_UPDATE_LOG_FILE" ) 2>/dev/null || true
+    fi
+}
+
+compute_sha256() {
+    target="$1"
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$target" | awk '{print $1}'
+    elif command -v openssl >/dev/null 2>&1; then
+        openssl dgst -sha256 "$target" | awk '{print $NF}'
+    elif command -v shasum >/dev/null 2>&1; then
+        shasum -a 256 "$target" | awk '{print $1}'
+    else
+        return 1
+    fi
+}
+
+# Mode A Bootstrap Upgrade Catch-22 Fix:
+# Returns 0 ONLY when `$SELF_SCRIPT` was atomically updated from a SHA-256 & syntax-verified
+# copy on `$BOOT_DIR/greenlight-bootstrap/` (caller must then `cleanup` and re-exec once with
+# `GL_HOOK_SELF_UPDATED=1`). Returns 1 on up-to-date no-op or any validation failure (leaving
+# the existing installed hook 100% untouched).
+maybe_self_update_hook() {
+    [ "${GL_HOOK_SELF_UPDATED:-0}" != "1" ] || return 1
+    [ "$DISABLE_SELF_UPDATE" != "1" ] || return 1
+    [ -n "$SELF_DIR" ] && [ -d "$SELF_DIR" ] && [ ! -L "$SELF_DIR" ] || return 1
+    [ -n "$SELF_SCRIPT" ] && [ -f "$SELF_SCRIPT" ] && [ ! -L "$SELF_SCRIPT" ] || return 1
+    [ -n "$BOOT_DIR" ] && [ -d "$BOOT_DIR" ] && [ ! -L "$BOOT_DIR" ] || return 1
+
+    # Respect uninstall and escape-hatch markers (never mutate rootfs when escaping/uninstalling).
+    if [ -e "$BOOT_DIR/UNINSTALL_GREENLIGHT_BOOTSTRAP" ] || [ -L "$BOOT_DIR/UNINSTALL_GREENLIGHT_BOOTSTRAP" ]; then
+        return 1
+    fi
+    if has_escape_hatch_flag; then
+        return 1
+    fi
+
+    upd_dir="$BOOT_DIR/greenlight-bootstrap"
+    upd_hook="$upd_dir/greenlight-bootstrap-hook.sh"
+    upd_sums="$upd_dir/SHA256SUMS"
+    [ -d "$upd_dir" ] && [ ! -L "$upd_dir" ] || return 1
+    [ -f "$upd_hook" ] && [ ! -L "$upd_hook" ] || return 1
+    [ -f "$upd_sums" ] && [ ! -L "$upd_sums" ] || return 1
+
+    # Fast 0 ms identical check: already up to date -> zero flash writes.
+    if cmp -s "$upd_hook" "$SELF_SCRIPT" 2>/dev/null; then
+        return 1
+    fi
+
+    hook_sz=$(wc -c < "$upd_hook" 2>/dev/null | tr -d ' \t\r\n')
+    sums_sz=$(wc -c < "$upd_sums" 2>/dev/null | tr -d ' \t\r\n')
+    case "$hook_sz" in
+        ""|*[!0-9]*) self_update_log "SELF_UPDATE_REJECT: bad_hook_size"; return 1 ;;
+    esac
+    case "$sums_sz" in
+        ""|*[!0-9]*) self_update_log "SELF_UPDATE_REJECT: bad_sums_size"; return 1 ;;
+    esac
+    if [ "$hook_sz" -le 0 ] || [ "$hook_sz" -gt "$MAX_HOOK_BYTES" ] \
+        || [ "$sums_sz" -le 0 ] || [ "$sums_sz" -gt "$MAX_HOOK_BYTES" ]; then
+        self_update_log "SELF_UPDATE_REJECT: size_out_of_bounds hook=$hook_sz sums=$sums_sz"
+        return 1
+    fi
+
+    # Stage BOTH files into private 0700 RAM temp dir FIRST (closes TOCTOU!).
+    UPD_TMP="${TMP_EXEC_DIR}/greenlight-hook-upd.$$"
+    rm -rf "$UPD_TMP" 2>/dev/null || true
+    if ! ( umask 077 && mkdir -p "$UPD_TMP" && chmod 700 "$UPD_TMP" \
+        && cp -f "$upd_sums" "$UPD_TMP/SHA256SUMS" \
+        && cp -f "$upd_hook" "$UPD_TMP/greenlight-bootstrap-hook.sh" ); then
+        rm -rf "$UPD_TMP" 2>/dev/null || true
+        UPD_TMP=""
+        self_update_log "SELF_UPDATE_REJECT: stage_failed"
+        return 1
+    fi
+
+    # Parse SHA256SUMS fail-closed for exact single `greenlight-bootstrap-hook.sh` digest.
+    exp_hash=""
+    seen_hook=0
+    bad_sums=0
+    while IFS= read -r line || [ -n "$line" ]; do
+        [ -n "$line" ] || continue
+        h=$(printf '%s\n' "$line" | awk '{print $1}')
+        f=$(printf '%s\n' "$line" | awk '{print $2}')
+        extra=$(printf '%s\n' "$line" | awk '{print $3}')
+        if [ -n "$extra" ] || [ "${#h}" -ne 64 ]; then
+            bad_sums=1
+            break
+        fi
+        case "$h" in
+            *[!0-9a-f]*) bad_sums=1; break ;;
+        esac
+        if [ "$f" = "greenlight-bootstrap-hook.sh" ]; then
+            exp_hash="$h"
+            seen_hook=$((seen_hook + 1))
+        fi
+    done < "$UPD_TMP/SHA256SUMS"
+
+    if [ "$bad_sums" -ne 0 ] || [ "$seen_hook" -ne 1 ] || [ -z "$exp_hash" ]; then
+        rm -rf "$UPD_TMP" 2>/dev/null || true
+        UPD_TMP=""
+        self_update_log "SELF_UPDATE_REJECT: invalid_sha256sums seen=$seen_hook"
+        return 1
+    fi
+
+    if ! got_hash=$(compute_sha256 "$UPD_TMP/greenlight-bootstrap-hook.sh"); then
+        rm -rf "$UPD_TMP" 2>/dev/null || true
+        UPD_TMP=""
+        self_update_log "SELF_UPDATE_REJECT: no_sha256_tool"
+        return 1
+    fi
+    if [ "$got_hash" != "$exp_hash" ]; then
+        rm -rf "$UPD_TMP" 2>/dev/null || true
+        UPD_TMP=""
+        self_update_log "SELF_UPDATE_REJECT: sha256_mismatch exp=$exp_hash got=$got_hash"
+        return 1
+    fi
+
+    # Validate POSIX syntax and hook identity sentinel before touching installed hook.
+    if ! sh -n "$UPD_TMP/greenlight-bootstrap-hook.sh" >/dev/null 2>&1; then
+        rm -rf "$UPD_TMP" 2>/dev/null || true
+        UPD_TMP=""
+        self_update_log "SELF_UPDATE_REJECT: syntax_check_failed"
+        return 1
+    fi
+    first_line=$(head -n 1 "$UPD_TMP/greenlight-bootstrap-hook.sh" 2>/dev/null || true)
+    if [ "$first_line" != "#!/bin/sh" ] \
+        || ! awk 'index($0, "has_valid_cmuboot") > 0 { ok = 1; exit } END { exit(ok ? 0 : 1) }' "$UPD_TMP/greenlight-bootstrap-hook.sh" 2>/dev/null; then
+        rm -rf "$UPD_TMP" 2>/dev/null || true
+        UPD_TMP=""
+        self_update_log "SELF_UPDATE_REJECT: sentinel_check_failed"
+        return 1
+    fi
+
+    # Remount `/` RW ONLY on live CMU `/jci/scripts/` when `/` is RO and remount is enabled.
+    ROOT_REMOUNTED=0
+    if [ "$SELF_UPDATE_NO_REMOUNT" != "1" ]; then
+        case "$SELF_SCRIPT" in
+            /jci/scripts/*)
+                if mount_has_opt "/" "ro"; then
+                    if mount -o remount,rw / 2>/dev/null; then
+                        ROOT_REMOUNTED=1
+                    else
+                        rm -rf "$UPD_TMP" 2>/dev/null || true
+                        UPD_TMP=""
+                        self_update_log "SELF_UPDATE_REJECT: root_remount_rw_failed"
+                        return 1
+                    fi
+                fi
+                ;;
+        esac
+    fi
+
+    UPD_DST_TMP="${SELF_SCRIPT}.upd.$$"
+    upd_ok=0
+    if [ ! -L "$UPD_DST_TMP" ] && [ ! -L "$SELF_SCRIPT" ]; then
+        if cp -f "$UPD_TMP/greenlight-bootstrap-hook.sh" "$UPD_DST_TMP" 2>/dev/null \
+            && chmod 755 "$UPD_DST_TMP" 2>/dev/null \
+            && sync \
+            && mv -f "$UPD_DST_TMP" "$SELF_SCRIPT" 2>/dev/null \
+            && sync \
+            && cmp -s "$UPD_TMP/greenlight-bootstrap-hook.sh" "$SELF_SCRIPT" 2>/dev/null; then
+            upd_ok=1
+            UPD_DST_TMP=""
+        else
+            rm -f "$UPD_DST_TMP" 2>/dev/null || true
+            UPD_DST_TMP=""
+        fi
+    else
+        UPD_DST_TMP=""
+    fi
+
+    if [ "$ROOT_REMOUNTED" -eq 1 ]; then
+        sync
+        mount -o remount,ro / 2>/dev/null || true
+        ROOT_REMOUNTED=0
+    fi
+    rm -rf "$UPD_TMP" 2>/dev/null || true
+    UPD_TMP=""
+
+    if [ "$upd_ok" -eq 1 ]; then
+        self_update_log "SELF_UPDATE_OK: sha256=$exp_hash"
+        return 0
+    fi
+    self_update_log "SELF_UPDATE_REJECT: atomic_replace_failed"
+    return 1
 }
 
 release_defer_lock() {
@@ -538,6 +753,16 @@ fi
 # 3. Pull-SD-to-Stock guarantee: no Greenlight SD card present -> exit 0 cleanly
 if [ -z "$BOOT_DIR" ]; then
     exit 0
+fi
+
+# 3b. Mode A Bootstrap Upgrade Catch-22 Fix: if the USB stick ships a newer SHA-256-verified
+#     `greenlight-bootstrap/greenlight-bootstrap-hook.sh`, atomically update `$SELF_SCRIPT` and
+#     re-exec once (`GL_HOOK_SELF_UPDATED=1`) BEFORE writing `$STATE_FILE` or running `greenlight-boot`!
+if maybe_self_update_hook; then
+    cleanup
+    GL_HOOK_SELF_UPDATED=1
+    export GL_HOOK_SELF_UPDATED
+    exec sh "$SELF_SCRIPT"
 fi
 
 # 4 & 5. Remount RO CMUBOOT briefly if needed, validate <= 8 MiB regular binary & stage to 0700 /tmp
