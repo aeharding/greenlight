@@ -17,10 +17,11 @@ use super::data::{
 use super::settings::settings_row_screen_y;
 use super::springs::rubber_band;
 use super::{
-    ease_out_cubic_01, AudioSource, AudioStream, ConfirmKind, FmMode, KodoAction, KodoEngine,
-    LifecycleOpState, Screen, SettingKind, SettingsRowAction, SettingsZone, StandbyMode,
-    TouchEventKind, UninstallHoldSource, VolHudPhase, SET_ROW_PITCH, SET_ROW_TOP,
-    SET_VISIBLE_ROWS, STANDBY_ROW_PITCH, STANDBY_ROW_TOP,
+    ease_out_cubic_01, inverse_perceptual_volume_taper, AudioSource, AudioStream, ConfirmKind,
+    FmMode, KodoAction, KodoEngine, LifecycleOpState, Screen, SettingKind, SettingsRowAction,
+    SettingsZone, StandbyMode, TouchEventKind, UninstallHoldSource, VolHudPhase, SET_ROW_PITCH,
+    SET_ROW_TOP, SET_VISIBLE_ROWS, STANDBY_ROW_PITCH, STANDBY_ROW_TOP, VOL_TOUCH_Y_BOT,
+    VOL_TOUCH_Y_TOP,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -109,12 +110,12 @@ impl KodoEngine {
                 && matches!(self.lifecycle.op_state, LifecycleOpState::Failed { .. }),
         };
 
-        // Priority 1: Direct vertical drag along active Concept #7 right crescent (x >= 680, y = 68..=412)
+        // Priority 1: Direct vertical drag along active Macro Right Crescent (x >= 680, y = 34..=446)
         // (allowed during Reverse even when a non-Reverse confirmation overlay is hidden behind Reverse, P2-5).
         if self.vol_phase != VolHudPhase::Hidden
             && self.effective_vol_alpha() > 0.35
             && x >= 680.0
-            && (68.0..=412.0).contains(&y)
+            && (34.0..=446.0).contains(&y)
             && (self.screen == Screen::Reverse
                 || (self.confirm.is_none() && !self.is_lifecycle_op_blocking_input()))
         {
@@ -611,8 +612,8 @@ impl KodoEngine {
                         return;
                     }
                     let stops_len = self.paired_devices.len() + 1;
-                    if (406.0..=458.0).contains(&y) {
-                        let pitch = 20.0f32;
+                    if (406.0..=462.0).contains(&y) {
+                        let pitch = 26.0f32;
                         let sx = 400.0 - ((stops_len.saturating_sub(1)) as f32 * pitch) * 0.5;
                         let half_span = ((stops_len.saturating_sub(1)) as f32 * pitch) * 0.5 + 24.0;
                         if (x - 400.0).abs() <= half_span {
@@ -647,9 +648,9 @@ impl KodoEngine {
                     return;
                 }
                 // Bottom 4-bead liquid-mercury indicator jumps straight to stop 0..3
-                if (398.0..=454.0).contains(&y) && (315.0..=485.0).contains(&x) {
+                if (400.0..=458.0).contains(&y) && (315.0..=485.0).contains(&x) {
                     let max_b = (HOME_ITEMS.len() - 1) as i32;
-                    let b = (((x - 349.0) / 34.0).round() as i32).clamp(0, max_b) as usize;
+                    let b = (((x - 346.0) / 36.0).round() as i32).clamp(0, max_b) as usize;
                     self.home_idx = b;
                     if b != 0 {
                         self.disarm_boot_auto_launch();
@@ -690,7 +691,7 @@ impl KodoEngine {
                     return;
                 }
                 // Top-right live CarPlay dot + Wi-Fi jumps straight back into CarPlay
-                if y < 64.0 && (650.0..=718.0).contains(&x) && self.carplay_live {
+                if y < 64.0 && (624.0..=718.0).contains(&x) && self.carplay_live {
                     if self.set_zone == SettingsZone::Adjust {
                         self.set_zone = SettingsZone::Pane;
                     }
@@ -712,7 +713,7 @@ impl KodoEngine {
                             exp_e,
                             self.springs.set_scroll_y.v,
                         );
-                        let act_y = exp_y + 48.0;
+                        let act_y = exp_y + 54.0;
                         if (y - act_y).abs() < 34.0 {
                             self.phone_inline_action = if x < 400.0 { 0 } else { 1 };
                             self.springs.phone_inline_action_s.target =
@@ -720,7 +721,7 @@ impl KodoEngine {
                             self.execute_expanded_phone_action();
                             return;
                         }
-                        if y < exp_y - 34.0 || y > exp_y + 88.0 {
+                        if y < exp_y - 34.0 || y > exp_y + 96.0 {
                             self.collapse_expanded_phone(false);
                             return;
                         }
@@ -811,15 +812,15 @@ impl KodoEngine {
                     return;
                 }
                 // Top-right live CarPlay dot + Wi-Fi jumps straight back into CarPlay
-                if y < 64.0 && (650.0..=718.0).contains(&x) && self.carplay_live {
+                if y < 64.0 && (624.0..=718.0).contains(&x) && self.carplay_live {
                     self.go_screen(Screen::CarPlay);
                     return;
                 }
-                if y < 64.0 && (64.0..118.0).contains(&x) {
+                if y < 64.0 && (64.0..122.0).contains(&x) {
                     self.set_audio_source(AudioSource::Fm);
                     return;
                 }
-                if y < 64.0 && (118.0..188.0).contains(&x) {
+                if y < 64.0 && (122.0..196.0).contains(&x) {
                     self.set_audio_source(AudioSource::Usb);
                     return;
                 }
@@ -911,8 +912,10 @@ impl KodoEngine {
         self.latched_vol_stream = Some(s);
         self.vol_hud_stream = Some(s);
         let min_vol: u8 = if s == AudioStream::Music { 0 } else { 4 };
-        // Concept #7 sculpted right crescent vertical span: bottom tip y=403 -> 0.0, top tip y=77 -> 1.0
-        let norm = ((403.0 - y) / (403.0 - 77.0)).clamp(0.0, 1.0);
+        // Macro Right Crescent vertical span: bottom tip y=436 -> 0.0, top tip y=44 -> 1.0,
+        // inverted through the perceptual audio taper so finger position matches visual fill 1:1.
+        let vis_norm = ((VOL_TOUCH_Y_BOT - y) / (VOL_TOUCH_Y_BOT - VOL_TOUCH_Y_TOP)).clamp(0.0, 1.0);
+        let norm = inverse_perceptual_volume_taper(vis_norm);
         let v = ((norm * 40.0).round() as u8).clamp(min_vol, 40);
         let prev_v = self.stream_volume(s);
         let prev_norm = self.current_vol_remembered_norm(s);

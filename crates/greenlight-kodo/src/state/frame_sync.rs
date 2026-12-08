@@ -250,7 +250,6 @@ impl KodoEngine {
             self.stream_volume(cur_vol_stream)
         };
         self.frame.vol_impulse = self.vol_impulse;
-        self.frame.vol_tick_flash = self.vol_tick_flash;
         self.frame.active_call_secs = if self.live_mode {
             self.external_call_secs
         } else {
@@ -441,7 +440,6 @@ impl KodoEngine {
         self.frame.vol_wave_pulse = self.springs.vol_wave_pulse.v;
         self.frame.vol_mute_s = self.springs.vol_mute_s.v;
         self.frame.vol_pearl_w = self.springs.vol_pearl_w.v;
-        self.frame.vol_tick_flash = self.vol_tick_flash;
         self.frame.vol_label_w = self.springs.vol_label_w.v;
         self.frame.vol_rgb = [
             self.springs.vol_cr.v,

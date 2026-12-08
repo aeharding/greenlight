@@ -1118,23 +1118,37 @@ fn volume_touch_drag_usb_scrub_wrap_and_tone_presets() {
     let t = step_frames(&mut eng, 25, 1.0 / 60.0, 2.0);
     assert!(eng.frame().vol_alpha > 0.35);
 
-    // Touch drag along Concept #7 right crescent (x >= 680, y=403 bottom -> y=77 top) adjusts
-    // latched Nav stream and enforces min 4
+    // Touch drag along Macro Right Crescent (x >= 680, y=436 bottom -> y=44 top) adjusts
+    // latched Nav stream with inverse perceptual taper and enforces min 4
     eng.handle_input(
         KodoInput::Touch {
             kind: TouchEventKind::Down,
             x: 760.0,
-            y: 403.0,
+            y: 436.0,
         },
         t,
     );
     assert_eq!(eng.frame().vol_stream, AudioStream::Nav);
     assert_eq!(eng.frame().vol_level, 4);
+    // Mid-drag at 36% visual height (~y=295) must invert v^0.68 back to ~22% linear (~9/40)!
     eng.handle_input(
         KodoInput::Touch {
             kind: TouchEventKind::Move,
             x: 760.0,
-            y: 77.0,
+            y: 436.0 - 0.36 * (436.0 - 44.0),
+        },
+        t + 0.01,
+    );
+    assert!(
+        (8..=10).contains(&eng.frame().vol_level),
+        "36% visual crescent drag must invert perceptual taper back to ~22% linear (9/40), got {}",
+        eng.frame().vol_level
+    );
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Move,
+            x: 760.0,
+            y: 44.0,
         },
         t + 0.02,
     );
@@ -1143,7 +1157,7 @@ fn volume_touch_drag_usb_scrub_wrap_and_tone_presets() {
         KodoInput::Touch {
             kind: TouchEventKind::Up,
             x: 760.0,
-            y: 77.0,
+            y: 44.0,
         },
         t + 0.03,
     );
@@ -4209,9 +4223,9 @@ fn drive8_concept7_crescent_ignition_retract_pearl_hysteresis_and_wave_pulse() {
     t = step_frames(&mut eng, 2, dt, t);
     assert!(eng.frame().vol_pearl_w < 0.01);
 
-    // 3. Kodo Crescent Ignition (280 ms) + directional wave breath + quarter-tick glint + Hold + Retract (320 ms)
+    // 3. Kodo Crescent Ignition (280 ms) + directional wave breath + Perceptual Taper + Hold + Retract (320 ms)
     eng.handle_input(KodoInput::GoScreen(Screen::CarPlay), t);
-    eng.handle_input(KodoInput::VolumeDelta(6), t); // 16 -> 22 (crosses 0.50 quarter-tick!)
+    eng.handle_input(KodoInput::VolumeDelta(6), t); // 16 -> 22
     assert_eq!(eng.frame().vol_phase, VolHudPhase::Entering);
     t = step_frames(&mut eng, 5, dt, t); // ~83 ms into 280 ms Ignition
     assert_eq!(eng.frame().vol_phase, VolHudPhase::Entering);
@@ -4223,10 +4237,28 @@ fn drive8_concept7_crescent_ignition_retract_pearl_hysteresis_and_wave_pulse() {
     );
     t = step_frames(&mut eng, 16, dt, t); // past 280 ms -> Shown
     assert_eq!(eng.frame().vol_phase, VolHudPhase::Shown);
+
+    // Strictly monotonic perceptual audio taper (0->0, 1->1, cruising 0.22 -> ~0.357, exact inverse!)
+    assert_eq!(perceptual_volume_taper(0.0), 0.0);
+    assert_eq!(perceptual_volume_taper(1.0), 1.0);
+    assert_eq!(inverse_perceptual_volume_taper(0.0), 0.0);
+    assert_eq!(inverse_perceptual_volume_taper(1.0), 1.0);
+    let cruise_vis = perceptual_volume_taper(0.22);
     assert!(
-        eng.frame().vol_tick_flash[1] > 0.0,
-        "crossing 50% must glint quarter-tick #1"
+        (cruise_vis - 0.357).abs() < 0.01,
+        "cruising 22% linear volume must taper to ~36% visually, got {cruise_vis}"
     );
+    let mut prev_taper = -1.0f32;
+    for step in 0..=63 {
+        let lin = step as f32 / 63.0;
+        let vis = perceptual_volume_taper(lin);
+        assert!(vis > prev_taper, "perceptual taper must be strictly monotonic");
+        assert!(
+            (inverse_perceptual_volume_taper(vis) - lin).abs() < 1e-4,
+            "inverse perceptual taper must round-trip cleanly"
+        );
+        prev_taper = vis;
+    }
 
     // Volume DOWN drives negative directional wave breath (reverses cleanly within ~150 ms)
     eng.handle_input(KodoInput::VolumeDelta(-4), t);

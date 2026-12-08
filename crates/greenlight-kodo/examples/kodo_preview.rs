@@ -1688,6 +1688,73 @@ pub fn run() -> Result<(), String> {
     step_settled(&mut sp_conn, 42, &mut sp_t);
     shot("87-spatial-device-horizon-connecting", &sp_conn, &mut renderer)?;
 
+    // 88..89: Volume HUD v2 Macro Right Crescent at realistic cruising volume (~22% linear -> ~36% tapered, 2 waves!)
+    let mut cv_t = 600.0f64;
+    let mut cvol = KodoEngine::new_live();
+    cvol.handle_input(KodoInput::CarPlayConnected(true), cv_t);
+    cvol.handle_input(KodoInput::CarPlayVideoReady(true), cv_t);
+    cvol.handle_input(KodoInput::GoScreen(Screen::CarPlay), cv_t);
+    step_settled(&mut cvol, 35, &mut cv_t);
+    renderer.upload_carplay_rgba(&day_maps_rgba);
+    cvol.handle_input(KodoInput::RightEdgeLuma(Some(236)), cv_t);
+    cvol.handle_input(KodoInput::ActiveAudioStreamChanged(AudioStream::Music), cv_t);
+    cvol.handle_input(
+        KodoInput::AudioVolumeSync {
+            stream: AudioStream::Music,
+            level: 8,
+            muted: false,
+            show_overlay: false,
+        },
+        cv_t,
+    );
+    cvol.handle_input(KodoInput::VolumeDelta(1), cv_t); // 8 -> 9/40 = 22.5% linear -> 36.3% tapered (2 waves!)
+    step_settled(&mut cvol, 22, &mut cv_t);
+    shot("88-vol-v2-pearl-cruising-22pct", &cvol, &mut renderer)?;
+
+    step_settled(&mut cvol, 160, &mut cv_t);
+    renderer.seed_demo_textures(false);
+    cvol.handle_input(KodoInput::RightEdgeLuma(Some(28)), cv_t);
+    cvol.handle_input(KodoInput::VolumeDelta(0), cv_t);
+    cvol.handle_input(
+        KodoInput::AudioVolumeSync {
+            stream: AudioStream::Music,
+            level: 8,
+            muted: false,
+            show_overlay: false,
+        },
+        cv_t,
+    );
+    cvol.handle_input(KodoInput::VolumeDelta(1), cv_t); // 9/40 = 22.5% linear -> 36.3% tapered in Night Smoked!
+    step_settled(&mut cvol, 22, &mut cv_t);
+    shot("89-vol-v2-night-cruising-22pct", &cvol, &mut renderer)?;
+
+    // 90. Home Stop 0 + Volume HUD v2 (proves lightweight zero-VOL_VEIL curved obsidian cushion over flanking "FM Radio"!)
+    step_settled(&mut cvol, 160, &mut cv_t);
+    cvol.handle_input(
+        KodoInput::ClockSync {
+            hour_24: 10,
+            minute: 14,
+            date_label: StackStr::from_str_trunc("SUN · DEC 7"),
+            clock_valid: true,
+            outside_temp_f: Some(46),
+        },
+        cv_t,
+    );
+    cvol.set_paired_devices(&[
+        PairedDeviceUi::new("Alex's iPhone", true, false),
+        PairedDeviceUi::new_with_projection(
+            "Sarah's Pixel 9",
+            PhoneProjectionKind::AndroidAuto,
+            false,
+            false,
+        ),
+    ]);
+    cvol.handle_input(KodoInput::GoScreen(Screen::Home), cv_t);
+    step_settled(&mut cvol, 45, &mut cv_t);
+    cvol.handle_input(KodoInput::VolumeDelta(1), cv_t);
+    step_settled(&mut cvol, 22, &mut cv_t);
+    shot("90-home-with-vol-v2-night", &cvol, &mut renderer)?;
+
     // Benchmark 120 frames of Home + Kawase + Ribbons + MSDF for frame-time report
     let b0 = Instant::now();
     for _ in 0..120 {

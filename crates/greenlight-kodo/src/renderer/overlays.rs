@@ -1,14 +1,16 @@
 //! PASS 8 / 8a / 8b: Unified Top Bar, Volume Veil, and Focus Confirmation overlays.
 
 use core::fmt::Write;
+use std::f32::consts::PI;
 
 use super::geometry::{concept7_motion, concept7_night_accent, smoothstep};
 use super::{day_mix, format_mm_ss, KodoRenderer, ORTHO_800X480};
 use crate::msdf::{FontWeight, TextAlign};
 use crate::renderer::gl::*;
 use crate::state::{
-    format_ssp_passkey, AudioSource, CarPlayLinkStatus, ConfirmKind, KodoEngine, KodoFrameState,
-    LifecycleOpKind, LifecycleOpState, Screen, UsbKeyKind,
+    format_ssp_passkey, perceptual_volume_taper, AudioSource, CarPlayLinkStatus, ConfirmKind,
+    KodoEngine, KodoFrameState, LifecycleOpKind, LifecycleOpState, Screen, UsbKeyKind, VOL_ARC_CX,
+    VOL_ARC_CY, VOL_ARC_HALF_ANGLE, VOL_ARC_RADIUS,
 };
 use crate::{SCREEN_H, SCREEN_W};
 
@@ -91,14 +93,14 @@ impl KodoRenderer {
             self.str_buf.as_str(),
             720.0,
             400.0,
-            118.0,
+            116.0,
             FontWeight::Regular,
-            22.0,
+            24.0,
             TextAlign::Center,
-            [0.796, 0.835, 0.882, a],
+            [0.835, 0.871, 0.914, a],
         );
 
-        // 3. Hero focal (y=198): 68px Semibold 3+3 tabular digits for SSP; 34px Med question otherwise
+        // 3. Hero focal (y=198): 72px Semibold 3+3 tabular digits for SSP; 38px Med question otherwise
         match kind {
             ConfirmKind::SspPasskey { passkey, .. } => {
                 let formatted = format_ssp_passkey(passkey);
@@ -107,7 +109,7 @@ impl KodoRenderer {
                     400.0,
                     198.0,
                     FontWeight::Semibold,
-                    68.0,
+                    72.0,
                     TextAlign::Center,
                     [1.0, 1.0, 1.0, a],
                 );
@@ -118,7 +120,7 @@ impl KodoRenderer {
                     400.0,
                     198.0,
                     FontWeight::Medium,
-                    34.0,
+                    38.0,
                     TextAlign::Center,
                     [1.0, 1.0, 1.0, a],
                 );
@@ -129,7 +131,7 @@ impl KodoRenderer {
                     400.0,
                     198.0,
                     FontWeight::Medium,
-                    34.0,
+                    38.0,
                     TextAlign::Center,
                     [1.0, 1.0, 1.0, a],
                 );
@@ -140,7 +142,7 @@ impl KodoRenderer {
                     400.0,
                     198.0,
                     FontWeight::Medium,
-                    34.0,
+                    38.0,
                     TextAlign::Center,
                     [1.0, 1.0, 1.0, a],
                 );
@@ -151,7 +153,7 @@ impl KodoRenderer {
                     400.0,
                     198.0,
                     FontWeight::Medium,
-                    34.0,
+                    38.0,
                     TextAlign::Center,
                     [1.0, 1.0, 1.0, a],
                 );
@@ -179,7 +181,7 @@ impl KodoRenderer {
                     400.0,
                     198.0,
                     FontWeight::Medium,
-                    34.0,
+                    38.0,
                     TextAlign::Center,
                     [1.0, 1.0, 1.0, a],
                 );
@@ -208,7 +210,7 @@ impl KodoRenderer {
                     400.0,
                     198.0,
                     FontWeight::Medium,
-                    34.0,
+                    38.0,
                     TextAlign::Center,
                     [1.0, 1.0, 1.0, a],
                 );
@@ -240,11 +242,11 @@ impl KodoRenderer {
             sub_prompt,
             720.0,
             400.0,
-            310.0,
+            312.0,
             FontWeight::Regular,
-            20.0,
+            23.0,
             TextAlign::Center,
-            [0.580, 0.639, 0.722, a],
+            [0.680, 0.740, 0.820, a],
         );
 
         // 6. Two spacious open-space actions (y=388; Left x=260, Right x=540)
@@ -411,9 +413,9 @@ impl KodoRenderer {
 
         // Left action (x=260, y=388)
         let (lw, lsz, lcol) = if !foc_right {
-            (FontWeight::Medium, 26.0, [1.0, 1.0, 1.0, a])
+            (FontWeight::Medium, 29.0, [1.0, 1.0, 1.0, a])
         } else {
-            (FontWeight::Regular, 24.0, [0.796, 0.835, 0.882, 0.65 * a])
+            (FontWeight::Regular, 26.0, [0.835, 0.871, 0.914, 0.74 * a])
         };
         self.text
             .push_text(left_label, 260.0, 388.0, lw, lsz, TextAlign::Center, lcol);
@@ -425,21 +427,21 @@ impl KodoRenderer {
             let g = right_rgb[1] + (1.0 - right_rgb[1]) * hold_p;
             let b = right_rgb[2] + (1.0 - right_rgb[2]) * hold_p;
             if foc_right {
-                (FontWeight::Medium, 26.0, [r, g, b, a])
+                (FontWeight::Medium, 29.0, [r, g, b, a])
             } else {
-                (FontWeight::Regular, 23.0, [r, g, b, 0.62 * a])
+                (FontWeight::Regular, 25.0, [r, g, b, 0.72 * a])
             }
         } else if foc_right {
             (
                 FontWeight::Medium,
-                28.0,
+                30.0,
                 [right_rgb[0], right_rgb[1], right_rgb[2], a],
             )
         } else {
             (
                 FontWeight::Regular,
-                25.0,
-                [right_rgb[0], right_rgb[1], right_rgb[2], 0.62 * a],
+                27.0,
+                [right_rgb[0], right_rgb[1], right_rgb[2], 0.72 * a],
             )
         };
         self.text
@@ -484,18 +486,18 @@ impl KodoRenderer {
                 self.text.push_text(
                     ctx,
                     400.0,
-                    118.0,
+                    116.0,
                     FontWeight::Regular,
-                    22.0,
+                    24.0,
                     TextAlign::Center,
-                    [0.796, 0.835, 0.882, 1.0],
+                    [0.835, 0.871, 0.914, 1.0],
                 );
                 self.text.push_text(
                     hero,
                     400.0,
                     198.0,
                     FontWeight::Medium,
-                    34.0,
+                    38.0,
                     TextAlign::Center,
                     [1.0, 1.0, 1.0, 1.0],
                 );
@@ -553,11 +555,11 @@ impl KodoRenderer {
                     sub,
                     720.0,
                     400.0,
-                    310.0,
+                    312.0,
                     FontWeight::Regular,
-                    20.0,
+                    23.0,
                     TextAlign::Center,
-                    [0.580, 0.639, 0.722, 1.0],
+                    [0.680, 0.740, 0.820, 1.0],
                 );
             }
             LifecycleOpState::Complete { op } => {
@@ -582,18 +584,18 @@ impl KodoRenderer {
                 self.text.push_text(
                     ctx,
                     400.0,
-                    118.0,
+                    116.0,
                     FontWeight::Regular,
-                    22.0,
+                    24.0,
                     TextAlign::Center,
-                    [0.796, 0.835, 0.882, 1.0],
+                    [0.835, 0.871, 0.914, 1.0],
                 );
                 self.text.push_text(
                     hero,
                     400.0,
                     198.0,
                     FontWeight::Medium,
-                    34.0,
+                    38.0,
                     TextAlign::Center,
                     [1.0, 1.0, 1.0, 1.0],
                 );
@@ -608,11 +610,11 @@ impl KodoRenderer {
                 self.text.push_text(
                     sub,
                     400.0,
-                    310.0,
+                    312.0,
                     FontWeight::Regular,
-                    20.0,
+                    23.0,
                     TextAlign::Center,
-                    [0.580, 0.639, 0.722, 1.0],
+                    [0.680, 0.740, 0.820, 1.0],
                 );
             }
             LifecycleOpState::Failed { op, reason, detail } => {
@@ -632,18 +634,18 @@ impl KodoRenderer {
                 self.text.push_text(
                     ctx,
                     400.0,
-                    118.0,
+                    116.0,
                     FontWeight::Regular,
-                    22.0,
+                    24.0,
                     TextAlign::Center,
-                    [0.796, 0.835, 0.882, 1.0],
+                    [0.835, 0.871, 0.914, 1.0],
                 );
                 self.text.push_text(
                     "Greenlight Unchanged",
                     400.0,
                     198.0,
                     FontWeight::Medium,
-                    34.0,
+                    38.0,
                     TextAlign::Center,
                     [1.0, 1.0, 1.0, 1.0],
                 );
@@ -659,20 +661,20 @@ impl KodoRenderer {
                     sub,
                     720.0,
                     400.0,
-                    310.0,
+                    312.0,
                     FontWeight::Regular,
-                    20.0,
+                    23.0,
                     TextAlign::Center,
-                    [0.580, 0.639, 0.722, 1.0],
+                    [0.680, 0.740, 0.820, 1.0],
                 );
 
                 // Single centered action [Done] at (400, 388)
                 self.ribbons
-                    .push_gaussian_aura(400.0, 390.0, 84.0, 34.0, [0.95, 0.97, 1.0, 0.14]);
+                    .push_gaussian_aura(400.0, 390.0, 88.0, 36.0, [0.95, 0.97, 1.0, 0.14]);
                 self.ribbons.push_tapered_h_beam(
                     400.0,
-                    414.0,
-                    66.0,
+                    416.0,
+                    70.0,
                     1.4,
                     4.6,
                     1.25,
@@ -684,7 +686,7 @@ impl KodoRenderer {
                     400.0,
                     388.0,
                     FontWeight::Medium,
-                    26.0,
+                    29.0,
                     TextAlign::Center,
                     [1.0, 1.0, 1.0, 1.0],
                 );
@@ -724,7 +726,8 @@ impl KodoRenderer {
                 };
                 let _ = write!(self.str_buf, "{}:{:02}", hr12, f.clock_min);
             }
-            let clk_size = (22.0 + hw * 4.0).round();
+            let dive_trim = f.dive_s.clamp(0.0, 1.0) * 2.0 * hw;
+            let clk_size = (26.0 + hw * 4.0 - dive_trim).round();
             clock_rendered_w =
                 self.text
                     .measure_width(self.str_buf.as_str(), FontWeight::Medium, clk_size);
@@ -735,7 +738,7 @@ impl KodoRenderer {
                 FontWeight::Medium,
                 clk_size,
                 TextAlign::Right,
-                [1.0, 1.0, 1.0, (0.94 + hw * 0.06) * vis],
+                [1.0, 1.0, 1.0, (0.95 + hw * 0.05) * vis],
             );
         }
 
@@ -750,37 +753,37 @@ impl KodoRenderer {
                 self.ribbons.push_disc(
                     38.0,
                     34.0,
-                    9.5 + 1.5 * breath,
-                    [0.133, 0.773, 0.369, (0.14 + 0.14 * breath) * a],
+                    11.0 + 1.7 * breath,
+                    [0.133, 0.773, 0.369, (0.16 + 0.14 * breath) * a],
                 );
                 self.ribbons
-                    .push_disc(38.0, 34.0, 4.8, [0.133, 0.773, 0.369, a]);
+                    .push_disc(38.0, 34.0, 5.5, [0.133, 0.773, 0.369, a]);
             } else if f.carplay_status == CarPlayLinkStatus::Connecting {
                 // Gentle breathing mint whisper while awaiting First IDR (NEVER solid emerald, #43)
                 let conn_breath = 0.5 + 0.5 * (f.time_s * 5.3407).sin();
                 self.ribbons.push_disc(
                     38.0,
                     34.0,
-                    4.8,
-                    [0.655, 0.953, 0.816, (0.48 + 0.36 * conn_breath) * a],
+                    5.5,
+                    [0.655, 0.953, 0.816, (0.52 + 0.36 * conn_breath) * a],
                 );
             } else if f.carplay_status == CarPlayLinkStatus::Fault {
                 // Calm amber (#F59E0B) indicator on radio / MFi fault (#28)
                 self.ribbons
-                    .push_disc(38.0, 34.0, 5.0, [0.961, 0.620, 0.043, a]);
+                    .push_disc(38.0, 34.0, 5.8, [0.961, 0.620, 0.043, a]);
             } else {
                 self.ribbons
-                    .push_disc(38.0, 34.0, 4.8, [0.357, 0.396, 0.463, a]);
+                    .push_disc(38.0, 34.0, 5.5, [0.420, 0.468, 0.545, a]);
             }
             let wifi_col = if f.carplay_live {
-                [0.945, 0.961, 0.976, 0.92 * a]
+                [0.945, 0.961, 0.976, 0.94 * a]
             } else if f.carplay_status == CarPlayLinkStatus::Connecting {
                 let conn_breath = 0.5 + 0.5 * (f.time_s * 5.3407).sin();
-                [0.655, 0.953, 0.816, (0.62 + 0.24 * conn_breath) * a]
+                [0.655, 0.953, 0.816, (0.64 + 0.24 * conn_breath) * a]
             } else {
-                [0.580, 0.639, 0.722, day_mix(0.45, 0.68, f.day_w) * a]
+                [0.640, 0.700, 0.785, day_mix(0.56, 0.76, f.day_w) * a]
             };
-            self.ribbons.push_wifi_icon(66.0, 34.0, 1.0, wifi_col);
+            self.ribbons.push_wifi_icon(68.0, 34.0, 1.16, wifi_col);
 
             // Real local date (when clock_valid) + CAN ambient temp (when present); NEVER hardcoded "SAT · DEC 5"!
             self.str_buf.clear();
@@ -799,7 +802,7 @@ impl KodoRenderer {
             }
             if !self.str_buf.as_str().is_empty() {
                 let date_x = if f.clock_valid {
-                    (764.0 - clock_rendered_w - 24.0).min(672.0)
+                    764.0 - clock_rendered_w - 22.0
                 } else {
                     764.0
                 };
@@ -808,9 +811,9 @@ impl KodoRenderer {
                     date_x,
                     35.0,
                     FontWeight::Regular,
-                    19.0,
+                    22.0,
                     TextAlign::Right,
-                    [0.769, 0.816, 0.871, day_mix(0.74, 0.90, f.day_w) * a],
+                    [0.824, 0.863, 0.910, day_mix(0.76, 0.92, f.day_w) * a],
                 );
             }
         }
@@ -819,55 +822,61 @@ impl KodoRenderer {
         if sub_w > 0.02 {
             let a = vis * sub_w;
             self.ribbons
-                .push_back_chevron([1.0, 1.0, 1.0, day_mix(0.84, 0.95, f.day_w) * a]);
+                .push_back_chevron([1.0, 1.0, 1.0, day_mix(0.88, 0.96, f.day_w) * a]);
         }
 
         // 3b. Top-right CarPlay dot/Wi-Fi + optional active call timer (Settings & FM/USB)
+        let sub_wifi_x = if f.clock_valid {
+            (764.0 - clock_rendered_w - 28.0).min(670.0)
+        } else {
+            750.0
+        };
+        let sub_dot_x = sub_wifi_x - 26.0;
         if sub_non_standby_w > 0.02 {
             let a = vis * sub_non_standby_w;
             let dot_col = if f.carplay_live {
                 [0.133, 0.773, 0.369, a]
             } else if f.carplay_status == CarPlayLinkStatus::Connecting {
                 let conn_breath = 0.5 + 0.5 * (f.time_s * 5.3407).sin();
-                [0.655, 0.953, 0.816, (0.48 + 0.36 * conn_breath) * a]
+                [0.655, 0.953, 0.816, (0.52 + 0.36 * conn_breath) * a]
             } else if f.carplay_status == CarPlayLinkStatus::Fault {
                 [0.961, 0.620, 0.043, a]
             } else {
-                [0.357, 0.396, 0.463, a]
+                [0.420, 0.468, 0.545, a]
             };
-            self.ribbons.push_disc(654.0, 34.0, 4.6, dot_col);
+            self.ribbons.push_disc(sub_dot_x, 34.0, 5.3, dot_col);
             let wifi_col = if f.carplay_live {
-                [0.945, 0.961, 0.976, 0.90 * a]
+                [0.945, 0.961, 0.976, 0.92 * a]
             } else if f.carplay_status == CarPlayLinkStatus::Connecting {
                 let conn_breath = 0.5 + 0.5 * (f.time_s * 5.3407).sin();
-                [0.655, 0.953, 0.816, (0.62 + 0.24 * conn_breath) * a]
+                [0.655, 0.953, 0.816, (0.64 + 0.24 * conn_breath) * a]
             } else {
-                [0.580, 0.639, 0.722, day_mix(0.45, 0.68, f.day_w) * a]
+                [0.640, 0.700, 0.785, day_mix(0.56, 0.76, f.day_w) * a]
             };
-            self.ribbons.push_wifi_icon(678.0, 34.0, 0.94, wifi_col);
+            self.ribbons.push_wifi_icon(sub_wifi_x, 34.0, 1.10, wifi_col);
 
             // Quiet emerald active-call timer centered at (400, 34) when visiting FM/Settings mid-call
             if let Some(call_secs) = f.active_call_secs {
                 let breath = 0.5 + 0.5 * (f.time_s * 1.8).sin();
                 format_mm_ss(&mut self.str_buf, call_secs as f32);
-                let txt_w = self.text.measure_width(self.str_buf.as_str(), FontWeight::Medium, 20.0);
-                let total_w = 9.0 + 10.0 + txt_w;
+                let txt_w = self.text.measure_width(self.str_buf.as_str(), FontWeight::Medium, 23.0);
+                let total_w = 10.5 + 10.0 + txt_w;
                 let left_x = 400.0 - total_w * 0.5;
-                let dot_x = left_x + 4.5;
+                let dot_x = left_x + 5.2;
                 self.ribbons.push_disc(
                     dot_x,
                     34.0,
-                    8.5 + 1.5 * breath,
-                    [0.133, 0.773, 0.369, (0.14 + 0.14 * breath) * a],
+                    9.8 + 1.6 * breath,
+                    [0.133, 0.773, 0.369, (0.16 + 0.14 * breath) * a],
                 );
                 self.ribbons
-                    .push_disc(dot_x, 34.0, 4.5, [0.133, 0.773, 0.369, a]);
+                    .push_disc(dot_x, 34.0, 5.2, [0.133, 0.773, 0.369, a]);
                 self.text.push_text(
                     self.str_buf.as_str(),
-                    left_x + 19.0,
+                    left_x + 20.5,
                     34.0,
                     FontWeight::Medium,
-                    20.0,
+                    23.0,
                     TextAlign::Left,
                     [0.655, 0.953, 0.816, a],
                 );
@@ -878,22 +887,22 @@ impl KodoRenderer {
         if fw > 0.02 {
             let a = vis * fw;
             let is_usb = f.audio_source == AudioSource::Usb;
-            let dim_src = day_mix(0.38, 0.62, f.day_w);
+            let dim_src = day_mix(0.54, 0.72, f.day_w);
             self.text.push_text(
                 "FM",
                 74.0,
                 34.0,
                 if !is_usb { FontWeight::Medium } else { FontWeight::Regular },
-                22.0,
+                25.0,
                 TextAlign::Left,
                 [1.0, 1.0, 1.0, (if !is_usb { 1.0 } else { dim_src }) * a],
             );
             self.text.push_text(
                 "USB",
-                132.0,
+                138.0,
                 34.0,
                 if is_usb { FontWeight::Medium } else { FontWeight::Regular },
-                22.0,
+                25.0,
                 TextAlign::Left,
                 [1.0, 1.0, 1.0, (if is_usb { 1.0 } else { dim_src }) * a],
             );
@@ -912,12 +921,12 @@ impl KodoRenderer {
             if let Some(badge) = badge {
                 self.text.push_text(
                     badge,
-                    642.0,
+                    sub_dot_x - 20.0,
                     34.0,
                     FontWeight::Regular,
-                    18.0,
+                    21.0,
                     TextAlign::Right,
-                    [0.769, 0.816, 0.871, day_mix(0.74, 0.90, f.day_w) * a],
+                    [0.824, 0.863, 0.910, day_mix(0.78, 0.92, f.day_w) * a],
                 );
             }
         }
@@ -939,8 +948,15 @@ impl KodoRenderer {
             return;
         }
 
-        // 1. Scissor-clipped (`x=528..800`, 272x480) curved frosted optical right wing
-        if m.veil_a > 0.005
+        // 1. Scissor-clipped (`x=528..800`, 272x480) curved frosted optical right wing ONLY on
+        //    live video backdrops (CarPlay / Reverse) or Daylight Pearl!
+        //    On native dark Kodo screens (`!use_video_blur && pearl_w <= 0.01`), skip the 130,560-px
+        //    `VOL_VEIL_FRAG` pass completely and batch a ~38k-px zero-texture silhouette cushion inside
+        //    the single ribbon draw call (eliminates Drive #8 Home+VolumeHUD 30 fps drop on GC2000!).
+        let pearl_w = f.vol_pearl_w.clamp(0.0, 1.0);
+        let use_frosted_veil = use_video_blur || pearl_w > 0.01;
+        if use_frosted_veil
+            && m.veil_a > 0.005
             && m.veil_reach > 0.01
             && let Some(vol_veil) = self.ensure_vol_veil()
         {
@@ -953,16 +969,19 @@ impl KodoRenderer {
             } else {
                 self.tex_carplay
             };
-            let pearl_w = f.vol_pearl_w.clamp(0.0, 1.0);
             let live_vis = 1.0 - f.vol_mute_s.clamp(0.0, 1.0);
-            let raw_norm = f.vol_norm.clamp(0.0, 1.0);
+            let vis_norm = perceptual_volume_taper(f.vol_norm);
             let surge = f.vol_energy.clamp(0.0, 1.0);
-            let tip_alpha = if live_vis > 0.02 && raw_norm > 0.02 {
-                (0.045 + 0.035 * surge) * live_vis * (1.0 - pearl_w) * m.veil_a
+            let tip_alpha = if live_vis > 0.02 && vis_norm > 0.02 {
+                (0.050 + 0.035 * surge) * live_vis * (1.0 - pearl_w) * m.veil_a
             } else {
                 0.0
             };
-            let tip_y = 392.0 - raw_norm * 304.0;
+            let a_bot = PI - VOL_ARC_HALF_ANGLE;
+            let a_cur = a_bot + vis_norm * (2.0 * VOL_ARC_HALF_ANGLE);
+            let (sa, ca) = a_cur.sin_cos();
+            let tip_x = VOL_ARC_CX + m.arc_x + ca * VOL_ARC_RADIUS;
+            let tip_y = VOL_ARC_CY + sa * VOL_ARC_RADIUS;
             let accent = concept7_night_accent(f.vol_stream);
             let gl = &self.gl;
             unsafe {
@@ -981,16 +1000,20 @@ impl KodoRenderer {
                     pearl_w,
                     if use_frost { 1.0 } else { 0.0 },
                 );
-                (gl.uniform_4f)(vol_veil.u_tip_glow, 758.0, tip_y, tip_alpha, 0.0);
+                (gl.uniform_4f)(vol_veil.u_tip_glow, tip_x, tip_y, tip_alpha, 0.0);
                 (gl.uniform_3f)(vol_veil.u_accent_rgb, accent[0], accent[1], accent[2]);
                 self.draw_static_2d_strip(self.vbo_vol_strip);
                 (gl.disable)(GL_SCISSOR_TEST);
             }
             self.last_stats.draw_calls += 1;
+            self.last_stats.vol_veil_ran = true;
         }
 
-        // 2. Pure Borderless Sculpted 8px Right Crescent + Living 40px Floating Stream Icon (ZERO text!)
+        // 2. Pure Borderless Macro 20px Right Crescent + Living 56px Floating Stream Icon (ZERO text!)
         self.ribbons.clear();
+        if !use_frosted_veil {
+            self.ribbons.push_volume_native_cushion(f, &m);
+        }
         self.ribbons.push_volume_crescent(f, &m);
         self.ribbons.push_volume_stream_icon(f, &m);
         self.flush_ribbons(&ORTHO_800X480, false);

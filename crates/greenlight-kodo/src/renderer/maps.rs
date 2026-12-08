@@ -93,7 +93,7 @@ impl KodoRenderer {
                 400.0,
                 196.0,
                 FontWeight::Medium,
-                28.0,
+                32.0,
                 TextAlign::Center,
                 [1.0, 1.0, 1.0, alpha],
             );
@@ -102,9 +102,9 @@ impl KodoRenderer {
                 400.0,
                 326.0,
                 FontWeight::Regular,
-                20.0,
+                23.0,
                 TextAlign::Center,
-                [0.580, 0.639, 0.722, day_mix(0.84, 0.96, f.day_w) * alpha],
+                [0.680, 0.740, 0.820, day_mix(0.88, 0.96, f.day_w) * alpha],
             );
             self.flush_ribbons(&mvp, false);
             self.flush_text(&mvp, false);
@@ -277,11 +277,11 @@ impl KodoRenderer {
                     }
                     let half_w = self
                         .text
-                        .measure_width(text, FontWeight::Regular, 18.0)
-                        .min(220.0)
+                        .measure_width(text, FontWeight::Regular, 20.0)
+                        .min(230.0)
                         * 0.5
                         + 10.0;
-                    let half_h = 13.0f32;
+                    let half_h = 14.5f32;
                     let (x0, y0, x1, y1) = (lx - half_w, ly - half_h, lx + half_w, ly + half_h);
                     if x0 < 20.0 || x1 > 716.0 {
                         continue;
@@ -334,22 +334,22 @@ impl KodoRenderer {
                     for &(ox, oy) in &[(-1.2, -1.0), (1.2, -1.0), (-1.2, 1.3), (1.3, 1.3)] {
                         self.text.push_truncated(
                             text,
-                            220.0,
+                            230.0,
                             lx + ox,
                             ly + oy,
                             FontWeight::Regular,
-                            18.0,
+                            20.0,
                             TextAlign::Center,
                             label_shadow,
                         );
                     }
                     self.text.push_truncated(
                         text,
-                        220.0,
+                        230.0,
                         lx,
                         ly,
                         FontWeight::Regular,
-                        18.0,
+                        20.0,
                         TextAlign::Center,
                         fg_col,
                     );
@@ -398,7 +398,7 @@ impl KodoRenderer {
             );
             match m.guidance_state {
                 MapGuidanceUiState::OffRoute => {
-                    // Calm amber dot (#F59E0B) + "Off Route" (26px Med #FDE68A) + "Return to highlighted route"
+                    // Calm amber dot (#F59E0B) + "Off Route" (30px Med #FDE68A) + "Return to highlighted route"
                     self.ribbons.push_radial_glow(
                         96.0,
                         104.0,
@@ -407,47 +407,47 @@ impl KodoRenderer {
                         [0.961, 0.620, 0.043, 0.28 * maps_vis],
                     );
                     self.ribbons
-                        .push_disc(96.0, 104.0, 7.0, [0.961, 0.620, 0.043, alpha]);
+                        .push_disc(96.0, 104.0, 7.5, [0.961, 0.620, 0.043, alpha]);
                     self.text.push_text(
                         "Off Route",
                         133.2,
-                        93.2,
+                        92.2,
                         FontWeight::Medium,
-                        26.0,
+                        30.0,
                         TextAlign::Left,
                         [0.0, 0.0, 0.0, 0.85 * alpha],
                     );
                     self.text.push_text(
                         "Off Route",
                         132.0,
-                        92.0,
+                        91.0,
                         FontWeight::Medium,
-                        26.0,
+                        30.0,
                         TextAlign::Left,
                         [0.992, 0.902, 0.541, alpha],
                     );
                     self.text.push_text(
                         "Return to highlighted route",
                         133.0,
-                        125.0,
+                        127.0,
                         FontWeight::Regular,
-                        19.0,
+                        23.0,
                         TextAlign::Left,
                         [0.0, 0.0, 0.0, 0.85 * alpha],
                     );
                     self.text.push_text(
                         "Return to highlighted route",
                         132.0,
-                        124.0,
+                        126.0,
                         FontWeight::Regular,
-                        19.0,
+                        23.0,
                         TextAlign::Left,
-                        [0.796, 0.835, 0.882, alpha],
+                        [0.835, 0.871, 0.914, alpha],
                     );
                     self.ribbons.push_tapered_h_beam(
                         248.0,
-                        142.0,
-                        172.0,
+                        146.0,
+                        178.0,
                         1.0,
                         3.2,
                         1.2,
@@ -456,29 +456,29 @@ impl KodoRenderer {
                     );
                 }
                 MapGuidanceUiState::Arrived => {
-                    // Calm emerald mark (#34D399) + "Arrived" (28px Med #A7F3D0) + destination
+                    // Calm emerald mark (#34D399) + "Arrived" (32px Med #A7F3D0) + destination
                     self.ribbons.push_maneuver_arrow(
                         96.0,
                         104.0,
-                        34.0,
+                        36.0,
                         greenlight_hal::HudManeuver::Arrive,
                         [0.204, 0.827, 0.600, alpha],
                     );
                     self.text.push_text(
                         "Arrived",
                         133.2,
-                        93.2,
+                        92.2,
                         FontWeight::Medium,
-                        28.0,
+                        32.0,
                         TextAlign::Left,
                         [0.0, 0.0, 0.0, 0.85 * alpha],
                     );
                     self.text.push_text(
                         "Arrived",
                         132.0,
-                        92.0,
+                        91.0,
                         FontWeight::Medium,
-                        28.0,
+                        32.0,
                         TextAlign::Left,
                         [0.655, 0.953, 0.816, alpha],
                     );
@@ -489,28 +489,28 @@ impl KodoRenderer {
                     };
                     self.text.push_truncated(
                         dest,
-                        328.0,
+                        340.0,
                         133.0,
-                        125.0,
+                        127.0,
                         FontWeight::Regular,
-                        20.0,
+                        23.0,
                         TextAlign::Left,
                         [0.0, 0.0, 0.0, 0.85 * alpha],
                     );
                     self.text.push_truncated(
                         dest,
-                        328.0,
+                        340.0,
                         132.0,
-                        124.0,
+                        126.0,
                         FontWeight::Regular,
-                        20.0,
+                        23.0,
                         TextAlign::Left,
-                        [0.796, 0.835, 0.882, alpha],
+                        [0.835, 0.871, 0.914, alpha],
                     );
                     self.ribbons.push_tapered_h_beam(
                         248.0,
-                        142.0,
-                        172.0,
+                        146.0,
+                        178.0,
                         1.0,
                         3.2,
                         1.2,
@@ -519,11 +519,11 @@ impl KodoRenderer {
                     );
                 }
                 _ => {
-                    // Navigating: 36px cobalt maneuver arrow + 32px distance + 20px road + 2px cobalt underline
+                    // Navigating: 38px cobalt maneuver arrow + 36px distance + 23px road + 2px cobalt underline
                     self.ribbons.push_maneuver_arrow(
                         96.0,
                         104.0,
-                        36.0,
+                        38.0,
                         m.maneuver,
                         [0.376, 0.647, 0.980, alpha],
                     );
@@ -531,47 +531,47 @@ impl KodoRenderer {
                     self.text.push_text(
                         dist_str.as_str(),
                         133.2,
-                        93.2,
+                        91.2,
                         FontWeight::Medium,
-                        32.0,
+                        36.0,
                         TextAlign::Left,
                         [0.0, 0.0, 0.0, 0.85 * alpha],
                     );
                     self.text.push_text(
                         dist_str.as_str(),
                         132.0,
-                        92.0,
+                        90.0,
                         FontWeight::Medium,
-                        32.0,
+                        36.0,
                         TextAlign::Left,
                         [1.0, 1.0, 1.0, alpha],
                     );
                     if !m.road_name.is_empty() {
                         self.text.push_truncated(
                             m.road_name.as_str(),
-                            328.0,
+                            340.0,
                             133.0,
-                            125.0,
+                            127.0,
                             FontWeight::Regular,
-                            20.0,
+                            23.0,
                             TextAlign::Left,
                             [0.0, 0.0, 0.0, 0.85 * alpha],
                         );
                         self.text.push_truncated(
                             m.road_name.as_str(),
-                            328.0,
+                            340.0,
                             132.0,
-                            124.0,
+                            126.0,
                             FontWeight::Regular,
-                            20.0,
+                            23.0,
                             TextAlign::Left,
-                            [0.796, 0.835, 0.882, alpha],
+                            [0.835, 0.871, 0.914, alpha],
                         );
                     }
                     self.ribbons.push_tapered_h_beam(
                         248.0,
-                        142.0,
-                        172.0,
+                        146.0,
+                        178.0,
                         1.0,
                         3.2,
                         1.2,
@@ -589,39 +589,39 @@ impl KodoRenderer {
             self.text.push_text(
                 m.scale_bar_label.as_str(),
                 29.2,
-                439.2,
+                437.2,
                 FontWeight::Regular,
-                18.0,
+                22.0,
                 TextAlign::Left,
                 [0.0, 0.0, 0.0, 0.85 * alpha],
             );
             self.text.push_text(
                 m.scale_bar_label.as_str(),
                 28.0,
-                438.0,
+                436.0,
                 FontWeight::Regular,
-                18.0,
+                22.0,
                 TextAlign::Left,
-                [0.796, 0.835, 0.882, 0.92 * alpha],
+                [0.835, 0.871, 0.914, 0.94 * alpha],
             );
         } else {
             self.text.push_text(
                 "Searching for GPS…",
                 29.2,
-                451.2,
+                449.2,
                 FontWeight::Regular,
-                18.0,
+                22.0,
                 TextAlign::Left,
                 [0.0, 0.0, 0.0, 0.85 * alpha],
             );
             self.text.push_text(
                 "Searching for GPS…",
                 28.0,
-                450.0,
+                448.0,
                 FontWeight::Regular,
-                18.0,
+                22.0,
                 TextAlign::Left,
-                [0.580, 0.639, 0.722, 0.92 * alpha],
+                [0.680, 0.740, 0.820, 0.94 * alpha],
             );
         }
 
@@ -646,53 +646,53 @@ impl KodoRenderer {
             self.ribbons.push_gaussian_aura(
                 400.0,
                 450.0,
-                96.0,
-                20.0,
+                112.0,
+                22.0,
                 [0.0, 0.0, 0.0, 0.62 * follow_vis],
             );
             self.text.push_text(
                 self.str_buf.as_str(),
                 401.2,
-                451.2,
+                450.2,
                 FontWeight::Regular,
-                19.0,
+                23.0,
                 TextAlign::Center,
                 [0.0, 0.0, 0.0, 0.85 * follow_vis * ui_vis],
             );
             self.text.push_text(
                 self.str_buf.as_str(),
                 400.0,
-                450.0,
+                449.0,
                 FontWeight::Regular,
-                19.0,
+                23.0,
                 TextAlign::Center,
-                [0.796, 0.835, 0.882, 0.94 * follow_vis * ui_vis],
+                [0.835, 0.871, 0.914, 0.95 * follow_vis * ui_vis],
             );
         } else if follow_vis > 0.02 && m.guidance_state == MapGuidanceUiState::YieldedToCarPlay {
             self.ribbons.push_gaussian_aura(
                 400.0,
                 450.0,
-                104.0,
-                18.0,
+                118.0,
+                20.0,
                 [0.0, 0.0, 0.0, 0.56 * follow_vis],
             );
             self.text.push_text(
                 "CarPlay Nav Active",
                 401.2,
-                451.2,
+                450.2,
                 FontWeight::Regular,
-                18.0,
+                22.0,
                 TextAlign::Center,
                 [0.0, 0.0, 0.0, 0.85 * follow_vis * ui_vis],
             );
             self.text.push_text(
                 "CarPlay Nav Active",
                 400.0,
-                450.0,
+                449.0,
                 FontWeight::Regular,
-                18.0,
+                22.0,
                 TextAlign::Center,
-                [0.655, 0.953, 0.816, 0.78 * follow_vis * ui_vis],
+                [0.655, 0.953, 0.816, 0.86 * follow_vis * ui_vis],
             );
         }
 
@@ -702,32 +702,32 @@ impl KodoRenderer {
             self.ribbons.push_gaussian_aura(
                 400.0,
                 448.0,
-                72.0,
-                22.0,
+                84.0,
+                24.0,
                 [0.0, 0.0, 0.0, 0.62 * rw],
             );
             self.text.push_text(
                 "Recenter",
                 401.2,
-                447.2,
+                446.2,
                 FontWeight::Medium,
-                20.0,
+                23.0,
                 TextAlign::Center,
                 [0.0, 0.0, 0.0, 0.85 * rw * ui_vis],
             );
             self.text.push_text(
                 "Recenter",
                 400.0,
-                446.0,
+                445.0,
                 FontWeight::Medium,
-                20.0,
+                23.0,
                 TextAlign::Center,
                 [0.729, 0.902, 0.992, rw * ui_vis],
             );
             self.ribbons.push_tapered_h_beam(
                 400.0,
-                462.0,
-                56.0,
+                464.0,
+                64.0,
                 1.2,
                 3.6,
                 1.2,

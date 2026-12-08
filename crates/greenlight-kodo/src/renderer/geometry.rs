@@ -10,8 +10,10 @@ use std::f32::consts::PI;
 use greenlight_hal::HudManeuver;
 
 use crate::state::{
-    ease_in_cubic_01, ease_in_out_cubic_01, ease_out_cubic_01, ease_out_quart_01, AudioStream,
-    KodoFrameState, VolHudPhase, MORPH_N,
+    ease_in_cubic_01, ease_in_out_cubic_01, ease_out_cubic_01, ease_out_quart_01,
+    perceptual_volume_taper, AudioStream, KodoFrameState, VolHudPhase, MORPH_N, VOL_ARC_CX,
+    VOL_ARC_CY, VOL_ARC_HALF_ANGLE, VOL_ARC_RADIUS, VOL_ARC_STROKE_W, VOL_ICON_SIZE, VOL_ICON_X,
+    VOL_ICON_Y,
 };
 
 /// Choreographed Concept #7 Sculpted Right Crescent motion channels (exact `design-volume/index.html`
@@ -586,7 +588,7 @@ impl RibbonBatcher {
         for &(x, y, taper) in &cols {
             self.pts_scratch.push((x, y, [mr, mg, mb, taper * mist_gain]));
         }
-        self.extrude_scratch(24.0, 0.075, false);
+        self.extrude_scratch(19.0, 0.085, false);
 
         // 2. Razor-crisp 1.57 px FWHM luminous core line + emerald CarPlay arrival shimmer pulse
         let cob_core_mix = cobalt * 0.34;
@@ -722,7 +724,7 @@ impl RibbonBatcher {
                 self.pts_scratch
                     .push((400.0 + ang.cos() * rad, 206.0 + sin_a * rad, [rgb[0], rgb[1], rgb[2], a]));
             }
-            self.extrude_scratch(7.0, 0.50, false);
+            self.extrude_scratch(5.2, 0.52, false);
         }
     }
 
@@ -881,7 +883,7 @@ impl RibbonBatcher {
         if alpha <= 0.03 {
             return;
         }
-        let scale = 1.18 * (1.0 + (t_sec * 1.4).sin() * 0.025);
+        let scale = 1.37 * (1.0 + (t_sec * 1.4).sin() * 0.025);
         let mid_morph = ((home_scroll - home_scroll.round()).abs() * 2.0).clamp(0.0, 1.0);
 
         let push_contour = |this: &mut Self,
@@ -939,11 +941,11 @@ impl RibbonBatcher {
         };
 
         // Soft halo behind primary contour A
-        push_contour(self, glyph_a, alpha * 0.24, 7.0, 0.42);
-        // Crisp primary contour A
-        push_contour(self, glyph_a, alpha * 0.94, 2.1, -0.30);
+        push_contour(self, glyph_a, alpha * 0.24, 7.8, 0.39);
+        // Crisp primary contour A (+16% automotive car-scale legibility)
+        push_contour(self, glyph_a, alpha * 0.94, 2.35, -0.28);
         // Secondary contour B
-        push_contour(self, glyph_b, alpha * 0.62, 1.65, -0.32);
+        push_contour(self, glyph_b, alpha * 0.68, 1.85, -0.30);
     }
 
     /// Settings 3D Curved Horizon Ridge (`y = 126 + ridgeX^2 * 6`) + active category crest & aura.
@@ -993,7 +995,7 @@ impl RibbonBatcher {
         for &(x, y, taper) in &cols {
             self.pts_scratch.push((x, y, [mr, mg, mb, taper * mist_gain]));
         }
-        self.extrude_scratch(22.0, 0.075, false);
+        self.extrude_scratch(17.0, 0.088, false);
 
         // Crisp luminous core + active category crest
         let crest_boost = 0.42 + (1.0 - 0.42) * rail_act;
@@ -1111,15 +1113,17 @@ impl RibbonBatcher {
         self.push_disc(cx, cy_arc - 0.5 * scale, 1.55 * scale, color);
     }
 
-    /// Unified sub-screen top-left hairline Back chevron `<` at `(36, 34)`.
+    /// Unified sub-screen top-left hairline Back chevron `<` at `(36, 34)` (+16% car-scale).
     pub fn push_back_chevron(&mut self, color: [f32; 4]) {
-        self.push_segment(41.0, 24.0, 31.0, 34.0, 2.4, color, true);
-        self.push_segment(31.0, 34.0, 41.0, 44.0, 2.4, color, true);
+        self.push_segment(42.0, 22.5, 30.5, 34.0, 2.8, color, true);
+        self.push_segment(30.5, 34.0, 42.0, 45.5, 2.8, color, true);
     }
 
     /// Seamless outward semicircular round cap at `(cx, cy)` facing outward along unit `(tx, ty)`.
-    /// Emits ZERO triangles overlapping the ribbon body so translucent strokes (0.14 groove, 0.34
-    /// muted ghost, fading waves) never show double-blended tip seams!
+    /// Uses a watertight horizontal-chord triangle strip anchored directly to the base diameter
+    /// `(cx ± half_w * n)` with ZERO center hub vertex (eliminating T-junction pinholes along
+    /// the join with `extrude_scratch`) and ZERO overlap onto the ribbon body so translucent
+    /// strokes (0.16/0.18 groove, 0.30/0.34 muted ghost, fading waves) have clean seamless tips.
     #[allow(clippy::too_many_arguments)]
     fn push_round_cap_outward(
         &mut self,
@@ -1139,37 +1143,32 @@ impl RibbonBatcher {
         let uy = ty / len;
         let nx = -uy;
         let ny = ux;
-        const CAP_SEGS: usize = 8;
-        let center = RibbonVertex {
-            x: cx,
-            y: cy,
-            dx: 0.0,
-            dy: 0.0,
+        const CAP_RINGS: usize = 7;
+        let mk = |st: f32, ct: f32| RibbonVertex {
+            x: cx + (ct * ux + st * nx) * half_w,
+            y: cy + (ct * uy + st * ny) * half_w,
+            dx: st,
+            dy: ct,
             falloff: aa,
             r: color[0],
             g: color[1],
             b: color[2],
             a: color[3],
         };
-        let mut prev = RibbonVertex::default();
-        for i in 0..=CAP_SEGS {
-            let theta = -0.5 * PI + (i as f32 / CAP_SEGS as f32) * PI;
-            let (st, ct) = theta.sin_cos(); // ct >= 0 outward, st in [-1, 1] along normal
-            let v = RibbonVertex {
-                x: cx + (ct * ux + st * nx) * half_w,
-                y: cy + (ct * uy + st * ny) * half_w,
-                dx: st,
-                dy: ct,
-                falloff: aa,
-                r: color[0],
-                g: color[1],
-                b: color[2],
-                a: color[3],
-            };
-            if i > 0 && self.verts.len() + 3 <= self.verts.capacity() {
-                self.verts.extend_from_slice(&[center, prev, v]);
-            }
-            prev = v;
+        let mut prev_l = mk(1.0, 0.0);
+        let mut prev_r = mk(-1.0, 0.0);
+        for k in 1..CAP_RINGS {
+            let phi = (k as f32 / CAP_RINGS as f32) * (0.5 * PI);
+            let (ct, st) = phi.sin_cos(); // ct: 0 -> 1 outward along u, st: 1 -> 0 along n
+            let cur_l = mk(st, ct);
+            let cur_r = mk(-st, ct);
+            self.push_quad(prev_l, cur_l, prev_r, cur_r);
+            prev_l = cur_l;
+            prev_r = cur_r;
+        }
+        let apex = mk(0.0, 1.0);
+        if self.verts.len() + 3 <= self.verts.capacity() {
+            self.verts.extend_from_slice(&[prev_l, prev_r, apex]);
         }
     }
 
@@ -1325,45 +1324,122 @@ impl RibbonBatcher {
             self.pts_scratch.push((px, py, col));
         }
         let start_pt = self.pts_scratch[0];
+        let start_next = self.pts_scratch[1];
+        let end_prev = self.pts_scratch[steps - 1];
         let end_pt = self.pts_scratch[steps];
         self.extrude_scratch(half_w, aa, false);
-        // Tangent of circle `(cx + cos(a)*R, cy + sin(a)*R)` increasing with `a` is `(-sin(a), cos(a))`
-        let (s0, c0) = a_start.sin_cos();
-        let (s1, c1) = a_end.sin_cos();
-        self.push_round_cap_outward(start_pt.0, start_pt.1, s0, -c0, half_w, aa, start_pt.2);
-        self.push_round_cap_outward(end_pt.0, end_pt.1, -s1, c1, half_w, aa, end_pt.2);
+        // Use exact first/last segment chord tangents so cap base diameter vertices coincide
+        // identically with `extrude_scratch` (zero wedge gap or T-junction pinhole!).
+        self.push_round_cap_outward(
+            start_pt.0,
+            start_pt.1,
+            start_pt.0 - start_next.0,
+            start_pt.1 - start_next.1,
+            half_w,
+            aa,
+            start_pt.2,
+        );
+        self.push_round_cap_outward(
+            end_pt.0,
+            end_pt.1,
+            end_pt.0 - end_prev.0,
+            end_pt.1 - end_prev.1,
+            half_w,
+            aa,
+            end_pt.2,
+        );
     }
 
-    /// Concept #7 Sculpted 8px Right Crescent (`design-volume/index.html` lines 1569-1708):
-    /// - Concentric arc `(1136 + arc_x, 240)`, `R = 390`, `aBot = PI - 0.43`, `aTop = PI + 0.43`.
-    /// - Quarter watch-escapement ticks (`0.25 / 0.50 / 0.75`) with crossing glints.
-    /// - Borderless 8px translucent glass groove + muted remembered crimson ghost arc.
+    /// Lightweight zero-texture curved obsidian cushion for Volume HUD v2 on native dark Kodo
+    /// screens (Home, Settings, FM, Maps, Standby). Replaces the 130,560-px `VOL_VEIL_FRAG` pass
+    /// with ~38k silhouette-hugging ribbon pixels batched into the exact same ribbon draw call
+    /// (0 texture fetches, 0 shader switches, 0 extra draw calls -> locked 60.0 fps on GC2000!).
+    pub fn push_volume_native_cushion(&mut self, f: &KodoFrameState, m: &Concept7Motion) {
+        if m.veil_a <= 0.005 || m.veil_reach <= 0.01 {
+            return;
+        }
+        let acx = VOL_ARC_CX + m.arc_x;
+        let acy = VOL_ARC_CY;
+        let r = VOL_ARC_RADIUS;
+        let a_bot = PI - VOL_ARC_HALF_ANGLE;
+        let a_top = PI + VOL_ARC_HALF_ANGLE;
+        let sweep = a_top - a_bot;
+
+        let vis_norm = perceptual_volume_taper(f.vol_norm);
+        let vis_mem_norm = perceptual_volume_taper(f.vol_remembered_norm);
+        let a_anchor = if f.vol_muted && vis_mem_norm > 0.005 {
+            a_bot + vis_mem_norm * sweep
+        } else {
+            a_bot + vis_norm * sweep
+        };
+        let pad = 0.04 * m.arc_unfurl;
+        let start_a = lerp_f32(a_anchor, a_bot, m.arc_unfurl) - pad;
+        let end_a = lerp_f32(a_anchor, a_top, m.arc_unfurl) + pad;
+
+        let dark = [0.0157_f32, 0.0314, 0.0588]; // rgb(4,8,15) obsidian cushion
+        if (end_a - start_a) > 0.01 {
+            const STEPS: usize = 20;
+            self.pts_scratch.clear();
+            for i in 0..=STEPS {
+                let u = i as f32 / STEPS as f32;
+                let ang = start_a + (end_a - start_a) * u;
+                let (sa, ca) = ang.sin_cos();
+                let end_fade = smoothstep(0.0, 0.14, u) * smoothstep(1.0, 0.86, u);
+                self.pts_scratch.push((
+                    acx + ca * r,
+                    acy + sa * r,
+                    [dark[0], dark[1], dark[2], 0.80 * m.veil_a * end_fade],
+                ));
+            }
+            self.extrude_scratch(24.0, 0.072, false);
+        }
+
+        // Tight circular cushion directly behind the 56px floating icon at (674, 240)
+        // cleanly separates it from Home's flanking stop title or Settings right-aligned values.
+        let icon_r = 46.0 * (0.65 + 0.35 * m.veil_reach);
+        self.push_radial_glow(
+            VOL_ICON_X + m.icon_x,
+            VOL_ICON_Y,
+            icon_r,
+            0.050,
+            [dark[0], dark[1], dark[2], 0.82 * m.veil_a],
+        );
+    }
+
+    /// Volume HUD v2: Macro 20px Right Crescent (pure sculptural silhouette — ZERO quarter dashes,
+    /// perceptual audio taper `v^0.68`, Auto Daylight Pearl <-> Night Smoked materials):
+    /// - Concentric arc `(1142 + arc_x, 240)`, `R = 404`, `aBot = PI - 0.505`, `aTop = PI + 0.505`
+    ///   (spans `y = 44..436` = 392 px tall, `20.0 px` stroke with seamless outward semicircular caps).
     /// - **Daylight Pearl (`pearl_w == 1.0`)**: 100% FLAT architectural satin ink (`#0F172A` /
-    ///   `#0369A1` / `#047857`), ZERO outer halo, ZERO white inner filament, ZERO 3D marble glow!
-    /// - **Night Smoked (`pearl_w == 0.0`)**: 16px outer halo + 8px gradient + 2.0px white inner
-    ///   filament + luminous starlight/coral jewel ember.
+    ///   `#0369A1` / `#047857`, alpha `0.82 -> 1.0`), `0.18` empty groove, flush `r=10.0` cap,
+    ///   Quiescent Slate `#64748B` mute, ZERO shadow/halo/center-wire!
+    /// - **Night Smoked (`pearl_w == 0.0`)**: `0.16` empty track, `36px` soft outer halo, smooth
+    ///   `20px` OLED blade gradient (`rgba(accent,0.56) -> hex -> #FFFFFF`, NO 2px center wire),
+    ///   leading starlight bloom (`r = 19 + 5*surge`), Quiescent Slate `#94A3B8` mute.
     pub fn push_volume_crescent(&mut self, f: &KodoFrameState, m: &Concept7Motion) {
         if m.arc_a <= 0.005 && m.orb_a <= 0.005 {
             return;
         }
-        let acx = 1136.0 + m.arc_x;
-        let acy = 240.0;
-        let r = 390.0;
-        let a_bot = PI - 0.43;
-        let a_top = PI + 0.43;
+        let acx = VOL_ARC_CX + m.arc_x;
+        let acy = VOL_ARC_CY;
+        let r = VOL_ARC_RADIUS;
+        let a_bot = PI - VOL_ARC_HALF_ANGLE;
+        let a_top = PI + VOL_ARC_HALF_ANGLE;
         let sweep = a_top - a_bot;
+        let thick = VOL_ARC_STROKE_W;
+        let cap_r_base = thick * 0.5; // flush r = 10.0
 
         let pearl_w = f.vol_pearl_w.clamp(0.0, 1.0);
         let night_w = 1.0 - pearl_w;
         let m_prog = f.vol_mute_s.clamp(0.0, 1.0);
         let live_vis = 1.0 - m_prog;
-        let raw_norm = f.vol_norm.clamp(0.0, 1.0);
-        let rem_norm = f.vol_remembered_norm.clamp(0.0, 1.0);
+        let vis_norm = perceptual_volume_taper(f.vol_norm);
+        let vis_mem_norm = perceptual_volume_taper(f.vol_remembered_norm);
         let surge = f.vol_energy.clamp(0.0, 1.0);
 
-        let a_cur = a_bot + raw_norm * sweep;
-        let a_mem = a_bot + rem_norm * sweep;
-        let a_anchor = if f.vol_muted && rem_norm > 0.005 {
+        let a_cur = a_bot + vis_norm * sweep;
+        let a_mem = a_bot + vis_mem_norm * sweep;
+        let a_anchor = if f.vol_muted && vis_mem_norm > 0.005 {
             a_mem
         } else {
             a_cur
@@ -1377,63 +1453,34 @@ impl RibbonBatcher {
         let p_hex = concept7_pearl_hex(f.vol_stream);
         let p_rgb = concept7_pearl_rgb(f.vol_stream);
 
-        // 2a. Crescent track, quarter ticks, muted ghost, and active 8px optical/ink blade
+        // 2a. Pure borderless 20px sculptural crescent track, muted slate ghost, and active blade
         if m.arc_a > 0.005 && (track_end - track_start) > 0.004 {
             let arc_a = m.arc_a;
 
-            // Quiet precision quarter-ticks awakening as unfurling groove sweeps past them
-            let tick_marks = [0.25_f32, 0.50, 0.75];
-            let tick_rgb = lerp_rgb([1.0, 1.0, 1.0], [15.0 / 255.0, 23.0 / 255.0, 42.0 / 255.0], pearl_w);
-            let tick_w = lerp_f32(1.15, 1.25, pearl_w);
-            for (idx, &u) in tick_marks.iter().enumerate() {
-                let ta = a_bot + u * sweep;
-                let margin = (ta - track_start).min(track_end - ta);
-                let tick_vis = smoothstep(-0.01, 0.06, margin);
-                if tick_vis <= 0.01 {
-                    continue;
-                }
-                let fl = f.vol_tick_flash[idx].clamp(0.0, 1.0);
-                let a_night = (0.20 + fl * 0.36) * tick_vis;
-                let a_pearl = (0.36 + fl * 0.44) * tick_vis;
-                let ta_alpha = lerp_f32(a_night, a_pearl, pearl_w) * arc_a;
-                let (sa, ca) = ta.sin_cos();
-                let x0 = acx + ca * (r - 8.5);
-                let y0 = acy + sa * (r - 8.5);
-                let x1 = acx + ca * (r - 13.5);
-                let y1 = acy + sa * (r - 13.5);
-                self.push_segment_outward_caps(
-                    x0,
-                    y0,
-                    x1,
-                    y1,
-                    tick_w,
-                    [tick_rgb[0], tick_rgb[1], tick_rgb[2], ta_alpha],
-                );
-            }
-
-            // Pure borderless 8px translucent glass groove (ZERO outer rim/bezel!)
+            // Empty track groove (Pearl 0.18, Night 0.16 — zero quarter dashes, zero outer rim!)
             let groove_rgb = lerp_rgb(
                 [1.0, 1.0, 1.0],
                 [15.0 / 255.0, 23.0 / 255.0, 42.0 / 255.0],
                 pearl_w,
             );
-            let groove_steps = (((track_end - track_start) / sweep) * 28.0)
+            let groove_a = lerp_f32(0.16, 0.18, pearl_w) * arc_a;
+            let groove_steps = (((track_end - track_start) / sweep) * 36.0)
                 .ceil()
-                .clamp(6.0, 32.0) as usize;
-            let groove_col = [groove_rgb[0], groove_rgb[1], groove_rgb[2], 0.14 * arc_a];
+                .clamp(6.0, 40.0) as usize;
+            let groove_col = [groove_rgb[0], groove_rgb[1], groove_rgb[2], groove_a];
             self.push_arc_stroke_grad(
                 acx,
                 acy,
                 r,
                 track_start,
                 track_end,
-                8.0,
+                thick,
                 groove_steps,
                 |_, _, _| groove_col,
             );
 
             // Remembered-level quiescent neutral slate ghost arc (audio energy powered down)
-            if m_prog > 0.01 && rem_norm > 0.005 {
+            if m_prog > 0.01 && vis_mem_norm > 0.005 {
                 let ghost_start = track_start.max(lerp_f32(a_mem, a_bot, m.arc_unfurl));
                 let ghost_end = track_end.min(a_mem);
                 if (ghost_end - ghost_start) > 0.004 {
@@ -1443,9 +1490,9 @@ impl RibbonBatcher {
                         pearl_w,
                     );
                     let g_alpha = lerp_f32(0.30, 0.34, pearl_w) * m_prog * arc_a;
-                    let g_steps = (((ghost_end - ghost_start) / sweep) * 24.0)
+                    let g_steps = (((ghost_end - ghost_start) / sweep) * 32.0)
                         .ceil()
-                        .clamp(4.0, 28.0) as usize;
+                        .clamp(4.0, 36.0) as usize;
                     let g_col = [g_rgb[0], g_rgb[1], g_rgb[2], g_alpha];
                     self.push_arc_stroke_grad(
                         acx,
@@ -1453,25 +1500,25 @@ impl RibbonBatcher {
                         r,
                         ghost_start,
                         ghost_end,
-                        8.0,
+                        thick,
                         g_steps,
                         |_, _, _| g_col,
                     );
                 }
             }
 
-            // Active 8px Liquid / Flat Architectural Blade (zero downward catch-up ghost!)
-            if live_vis > 0.01 && raw_norm > 0.005 {
+            // Active 20px OLED Blade / Flat Architectural Ink (zero downward catch-up ghost!)
+            if live_vis > 0.01 && vis_norm > 0.005 {
                 let fill_start = lerp_f32(a_cur, a_bot, m.arc_unfurl);
                 if (a_cur - fill_start) > 0.004 {
                     let blade_a = arc_a * live_vis;
-                    let fill_steps = (((a_cur - fill_start) / sweep) * 28.0)
+                    let fill_steps = (((a_cur - fill_start) / sweep) * 36.0)
                         .ceil()
-                        .clamp(4.0, 32.0) as usize;
+                        .clamp(4.0, 40.0) as usize;
 
-                    // Night-only 16px soft outer halo (EXACTLY 0.0 / skipped in Daylight Pearl!)
+                    // Night-only 36px soft outer halo (EXACTLY 0.0 / skipped in Daylight Pearl!)
                     if night_w > 0.01 {
-                        let halo_a = (0.13 + 0.08 * surge) * blade_a * night_w;
+                        let halo_a = (0.14 + 0.08 * surge) * blade_a * night_w;
                         let halo_col = [n_acc[0], n_acc[1], n_acc[2], halo_a];
                         self.push_arc_stroke_grad(
                             acx,
@@ -1479,39 +1526,40 @@ impl RibbonBatcher {
                             r,
                             fill_start,
                             a_cur,
-                            16.0,
+                            thick + 16.0,
                             fill_steps,
                             |_, _, _| halo_col,
                         );
                     }
 
-                    // Primary 8px crescent blade: flat architectural Pearl gradient <-> luminous Night gradient
+                    // Primary 20px macro blade: flat architectural Pearl <-> silky OLED Night gradient
+                    // (NO 2px white center wire on the 20px macro blade!)
                     let ty = acy + a_cur.sin() * r;
-                    let y_top = ty.min(400.0);
-                    let y_span = (403.0 - y_top).max(1.0);
+                    let y_top = ty.min(420.0);
+                    let y_span = (436.0 - y_top).max(1.0);
                     self.push_arc_stroke_grad(
                         acx,
                         acy,
                         r,
                         fill_start,
                         a_cur,
-                        8.0,
+                        thick,
                         fill_steps,
                         |_, _, py| {
-                            let gt = ((403.0 - py) / y_span).clamp(0.0, 1.0);
-                            // Daylight Pearl: 0.00 -> rgba(p_rgb, 0.74), 0.75..1.00 -> p_hex @ 1.0
+                            let gt = ((436.0 - py) / y_span).clamp(0.0, 1.0);
+                            // Daylight Pearl: 0.00 -> rgba(p_rgb, 0.82), 0.75..1.00 -> p_hex @ 1.0
                             let p_col = if gt < 0.75 {
                                 let u = gt / 0.75;
                                 let rgb = lerp_rgb(p_rgb, p_hex, u);
-                                [rgb[0], rgb[1], rgb[2], lerp_f32(0.74, 1.0, u)]
+                                [rgb[0], rgb[1], rgb[2], lerp_f32(0.82, 1.0, u)]
                             } else {
                                 [p_hex[0], p_hex[1], p_hex[2], 1.0]
                             };
-                            // Night Smoked: 0.00 -> rgba(n_acc, 0.52), 0.84 -> n_hex @ 1.0, 1.0 -> #FFF @ 1.0
+                            // Night Smoked: 0.00 -> rgba(n_acc, 0.56), 0.84 -> n_hex @ 1.0, 1.0 -> #FFF @ 1.0
                             let n_col = if gt < 0.84 {
                                 let u = gt / 0.84;
                                 let rgb = lerp_rgb(n_acc, n_hex, u);
-                                [rgb[0], rgb[1], rgb[2], lerp_f32(0.52, 1.0, u)]
+                                [rgb[0], rgb[1], rgb[2], lerp_f32(0.56, 1.0, u)]
                             } else {
                                 let u = (gt - 0.84) / 0.16;
                                 let rgb = lerp_rgb(n_hex, [1.0, 1.0, 1.0], u);
@@ -1522,56 +1570,45 @@ impl RibbonBatcher {
                             c
                         },
                     );
-
-                    // Night-only 2.0px crisp white inner filament (EXACTLY 0.0 / skipped in Pearl!)
-                    if night_w > 0.01 {
-                        let fil_col = [1.0, 1.0, 1.0, 0.82 * blade_a * night_w];
-                        self.push_arc_stroke_grad(
-                            acx,
-                            acy,
-                            r,
-                            fill_start,
-                            a_cur,
-                            2.0,
-                            fill_steps,
-                            |_, _, _| fil_col,
-                        );
-                    }
                 }
             }
         }
 
-        // 2b. Anchor Point / Ember (Night: luminous starlight/coral orb; Pearl: clean flush flat ink dot!)
+        // 2b. Anchor Point / Leading Starlight Bloom (Pearl: clean flush r=10.0 cap; Night: r=19+5*surge bloom!)
         if m.orb_a > 0.005 {
             let (sa, ca) = a_anchor.sin_cos();
             let ex = acx + ca * r;
             let ey = acy + sa * r;
             let orb_a = m.orb_a;
 
-            if m_prog > 0.01 && rem_norm > 0.005 {
-                // Quiescent Neutral Slate Mute: Night brushed titanium + restrained halo; Pearl flat #64748B dot
-                let n_halo_rgb = [148.0 / 255.0, 163.0 / 255.0, 184.0 / 255.0];
+            if m_prog > 0.01 && vis_mem_norm > 0.005 {
+                // Quiescent Neutral Slate Mute: calm matte r=10.0 flush cap (zero halo when settled!)
                 let n_dot_rgb = [186.0 / 255.0, 200.0 / 255.0, 218.0 / 255.0];
                 let p_dot_rgb = [100.0 / 255.0, 116.0 / 255.0, 139.0 / 255.0];
                 let m_rgb = lerp_rgb(n_dot_rgb, p_dot_rgb, pearl_w);
-                if night_w > 0.01 {
-                    let mr = 7.0 + 4.0 * m.orb_spark;
+                if night_w > 0.01 && m.orb_spark > 0.02 {
+                    let mr = 14.0 + 6.0 * m.orb_spark;
                     self.push_radial_glow(
                         ex,
                         ey,
                         mr,
                         2.3 / mr,
-                        [n_halo_rgb[0], n_halo_rgb[1], n_halo_rgb[2], 0.36 * m_prog * orb_a * night_w],
+                        [
+                            148.0 / 255.0,
+                            163.0 / 255.0,
+                            184.0 / 255.0,
+                            0.30 * m.orb_spark * m_prog * orb_a * night_w,
+                        ],
                     );
                 }
-                let dot_r = lerp_f32(4.0 + 0.6 * m.orb_spark, 4.0 + 0.5 * m.orb_spark, pearl_w);
+                let dot_r = cap_r_base + 0.50 + 0.5 * m.orb_spark;
                 let dot_a = lerp_f32(0.86, 0.88, pearl_w) * m_prog * orb_a;
                 self.push_disc(ex, ey, dot_r, [m_rgb[0], m_rgb[1], m_rgb[2], dot_a]);
             }
 
-            if live_vis > 0.01 && (raw_norm > 0.005 || m.orb_spark > 0.05) {
+            if live_vis > 0.01 && (vis_norm > 0.005 || m.orb_spark > 0.05) {
                 if night_w > 0.01 {
-                    let orb_r = 11.0 + 5.0 * surge + 7.0 * m.orb_spark;
+                    let orb_r = 19.0 + 5.0 * surge + 7.0 * m.orb_spark;
                     self.push_radial_glow(
                         ex,
                         ey,
@@ -1581,46 +1618,54 @@ impl RibbonBatcher {
                             n_acc[0],
                             n_acc[1],
                             n_acc[2],
-                            (0.45 + 0.18 * surge + 0.18 * m.orb_spark) * live_vis * orb_a * night_w,
+                            (0.38 + 0.14 * surge + 0.16 * m.orb_spark) * live_vis * orb_a * night_w,
                         ],
                     );
                     self.push_radial_glow(
                         ex,
                         ey,
                         orb_r * 0.52,
-                        2.4 / (orb_r * 0.52),
-                        [1.0, 1.0, 1.0, 0.84 * live_vis * orb_a * night_w],
+                        2.35 / (orb_r * 0.52),
+                        [1.0, 1.0, 1.0, 0.92 * live_vis * orb_a * night_w],
                     );
                 }
-                let cap_rgb = lerp_rgb([1.0, 1.0, 1.0], p_hex, pearl_w);
-                let cap_r = lerp_f32(4.4 + 0.9 * m.orb_spark, 4.0 + 0.5 * m.orb_spark, pearl_w);
-                self.push_disc(
-                    ex,
-                    ey,
-                    cap_r,
-                    [cap_rgb[0], cap_rgb[1], cap_rgb[2], live_vis * orb_a],
-                );
+                // Flush r=10.0 anchor cap during Ignition/Retract or at 0% (when settled & active,
+                // the 20px blade's own outward semicircular cap at a_cur is already flush r=10.0!)
+                let need_anchor_disc = if vis_norm <= 0.005 {
+                    1.0
+                } else {
+                    1.0 - smoothstep(0.18, 0.65, m.arc_unfurl)
+                };
+                if need_anchor_disc > 0.01 {
+                    let cap_rgb = lerp_rgb([1.0, 1.0, 1.0], p_hex, pearl_w);
+                    let cap_r = cap_r_base + 0.50 + 0.5 * m.orb_spark;
+                    self.push_disc(
+                        ex,
+                        ey,
+                        cap_r,
+                        [cap_rgb[0], cap_rgb[1], cap_rgb[2], live_vis * orb_a * need_anchor_disc],
+                    );
+                }
             }
         }
     }
 
-    /// Concept #7 Living 40px Floating Stream Icon at `(704 + icon_x, 240)` (`design-volume/index.html`
-    /// lines 726-817 & 1710-1733):
-    /// - Music speaker (0.22 interior fill + 3 directional breathing acoustic waves + smooth `x`
-    ///   cross-morph via `vol_mute_s`), Nav architectural arrow (0.25 fill), Call handset.
+    /// Volume HUD v2 Living 56px Floating Stream Icon at `(674 + icon_x, 240)`:
+    /// - Music speaker (0.22 interior fill + 3 directional breathing acoustic waves keyed to
+    ///   perceptual audio taper `v^0.68` + smooth `x` cross-morph via `vol_mute_s`), Nav arrow, Call handset.
     /// - Night-only subtle drop shadow; Daylight Pearl has ZERO drop shadow (razor-crisp flat vector!).
     pub fn push_volume_stream_icon(&mut self, f: &KodoFrameState, m: &Concept7Motion) {
         if m.icon_a <= 0.005 {
             return;
         }
-        let cx = 704.0 + m.icon_x;
-        let cy = 240.0;
-        let s = (40.0 / 24.0) * m.icon_scale;
-        let lw = 2.1 * s;
+        let cx = VOL_ICON_X + m.icon_x;
+        let cy = VOL_ICON_Y;
+        let s = (VOL_ICON_SIZE / 24.0) * m.icon_scale;
+        let lw = 2.0 * s;
         let pearl_w = f.vol_pearl_w.clamp(0.0, 1.0);
         let night_w = 1.0 - pearl_w;
         let m_prog = f.vol_mute_s.clamp(0.0, 1.0);
-        let raw_norm = f.vol_norm.clamp(0.0, 1.0);
+        let vis_norm = perceptual_volume_taper(f.vol_norm);
         let dp = f.vol_wave_pulse.clamp(-1.0, 1.0);
 
         let active_rgb = lerp_rgb(
@@ -1638,17 +1683,17 @@ impl RibbonBatcher {
         // Night-only soft backing shadow (EXACTLY 0.0 / skipped in Daylight Pearl!)
         if night_w > 0.02 {
             let sh_a = 0.24 * m.icon_a * night_w;
-            self.push_radial_glow(cx, cy + 1.5, 24.0 * m.icon_scale, 0.11, [0.0, 0.0, 0.0, sh_a]);
+            self.push_radial_glow(cx, cy + 1.5, 28.0 * m.icon_scale, 0.10, [0.0, 0.0, 0.0, sh_a]);
             self.push_stream_icon_pass(
                 f.vol_stream,
                 cx,
                 cy + 1.5,
                 s,
-                lw + 2.0,
+                lw + 2.4,
                 [0.0, 0.0, 0.0],
                 0.28 * m.icon_a * night_w,
                 false,
-                raw_norm,
+                vis_norm,
                 m_prog,
                 dp,
             );
@@ -1664,7 +1709,7 @@ impl RibbonBatcher {
             icon_rgb,
             m.icon_a,
             true,
-            raw_norm,
+            vis_norm,
             m_prog,
             dp,
         );
@@ -1764,9 +1809,9 @@ impl RibbonBatcher {
 
                 if wave_master > 0.01 {
                     let waves: [(f32, f32, f32, f32); 3] = [
-                        (4.6, 0.02, 0.14, 0.78),
-                        (8.2, 0.30, 0.16, 0.82),
-                        (11.6, 0.62, 0.16, 0.84),
+                        (4.6, 0.00, 0.16, 0.78),
+                        (8.2, 0.24, 0.18, 0.82),
+                        (11.6, 0.58, 0.18, 0.84),
                     ];
                     let wcx = cx + 1.2 * s;
                     for (idx, &(wr, thresh, span, max_a)) in waves.iter().enumerate() {
@@ -1841,7 +1886,7 @@ impl RibbonBatcher {
             let a = taper * 0.13 * prog_m * day_boost * vis;
             self.pts_scratch.push((x, y, [rgb[0], rgb[1], rgb[2], a]));
         }
-        self.extrude_scratch(24.0, 0.075, false);
+        self.extrude_scratch(19.0, 0.085, false);
 
         // 2. Razor-crisp 1.57 px FWHM curved core (same 0.88 falloff as Home horizon!)
         if let Some(frac) = progress_frac {

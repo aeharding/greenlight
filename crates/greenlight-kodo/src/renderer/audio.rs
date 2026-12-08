@@ -141,12 +141,12 @@ impl KodoRenderer {
                 );
                 self.ribbons.push_tapered_h_beam(
                     f.fm_preset_x,
-                    432.0,
-                    52.0,
+                    438.0,
+                    54.0,
                     1.5,
                     4.4,
                     1.25,
-                    [0.96, 0.98, 1.0, 0.65 * p_vis * day_boost],
+                    [0.96, 0.98, 1.0, 0.68 * p_vis * day_boost],
                     20,
                 );
             }
@@ -162,7 +162,7 @@ impl KodoRenderer {
                     34.0,
                     118.0,
                     FontWeight::Medium,
-                    44.0,
+                    48.0,
                     TextAlign::Left,
                     [1.0, 1.0, 1.0, plane_alpha],
                 );
@@ -179,37 +179,37 @@ impl KodoRenderer {
                         self.str_buf.as_str(),
                         680.0,
                         34.0,
-                        162.0,
+                        166.0,
                         FontWeight::Regular,
-                        24.0,
+                        26.0,
                         TextAlign::Left,
-                        [0.824, 0.863, 0.918, day_mix(0.82, 0.94, f.day_w) * plane_alpha],
+                        [0.840, 0.878, 0.925, day_mix(0.84, 0.95, f.day_w) * plane_alpha],
                     );
                 }
                 let play_col = if f.usb_playing {
                     [0.655, 0.953, 0.816, plane_alpha]
                 } else {
-                    [0.784, 0.824, 0.878, day_mix(0.68, 0.85, f.day_w) * plane_alpha]
+                    [0.820, 0.858, 0.906, day_mix(0.76, 0.90, f.day_w) * plane_alpha]
                 };
                 self.text.push_text(
                     if f.usb_playing { "Playing" } else { "Paused" },
                     764.0,
                     122.0,
                     FontWeight::Medium,
-                    20.0,
+                    23.0,
                     TextAlign::Right,
                     play_col,
                 );
 
                 // Elapsed / Total MM:SS
-                let tcol = [0.784, 0.831, 0.886, day_mix(0.66, 0.84, f.day_w) * plane_alpha];
+                let tcol = [0.820, 0.858, 0.906, day_mix(0.76, 0.90, f.day_w) * plane_alpha];
                 format_mm_ss(&mut self.str_buf, f.usb_pos_s);
                 self.text.push_text(
                     self.str_buf.as_str(),
                     36.0,
                     326.0,
                     FontWeight::Regular,
-                    19.0,
+                    22.0,
                     TextAlign::Left,
                     tcol,
                 );
@@ -219,7 +219,7 @@ impl KodoRenderer {
                     764.0,
                     326.0,
                     FontWeight::Regular,
-                    19.0,
+                    22.0,
                     TextAlign::Right,
                     tcol,
                 );
@@ -228,19 +228,19 @@ impl KodoRenderer {
                     let cx = 115.0 + i as f32 * 190.0;
                     let is_cur = i == f.usb_idx;
                     let (tw, tsz, tc) = if is_cur {
-                        (FontWeight::Medium, 22.0, [1.0, 1.0, 1.0, plane_alpha])
+                        (FontWeight::Medium, 25.0, [1.0, 1.0, 1.0, plane_alpha])
                     } else {
                         (
                             FontWeight::Regular,
-                            19.0,
-                            [0.784, 0.831, 0.886, day_mix(0.46, 0.68, f.day_w) * plane_alpha],
+                            22.0,
+                            [0.820, 0.863, 0.910, day_mix(0.58, 0.78, f.day_w) * plane_alpha],
                         )
                     };
                     self.text.push_truncated(
                         t_item.title.as_str(),
-                        168.0,
+                        174.0,
                         cx,
-                        388.0,
+                        386.0,
                         tw,
                         tsz,
                         TextAlign::Center,
@@ -248,17 +248,17 @@ impl KodoRenderer {
                     );
                     if !t_item.artist.is_empty() {
                         let ac = if is_cur {
-                            [0.863, 0.902, 0.949, day_mix(0.82, 0.94, f.day_w) * plane_alpha]
+                            [0.886, 0.918, 0.957, day_mix(0.86, 0.96, f.day_w) * plane_alpha]
                         } else {
-                            [0.667, 0.722, 0.784, day_mix(0.42, 0.64, f.day_w) * plane_alpha]
+                            [0.720, 0.772, 0.835, day_mix(0.54, 0.74, f.day_w) * plane_alpha]
                         };
                         self.text.push_truncated(
                             t_item.artist.as_str(),
-                            168.0,
+                            174.0,
                             cx,
-                            416.0,
+                            420.0,
                             FontWeight::Regular,
-                            18.0,
+                            22.0,
                             TextAlign::Center,
                             ac,
                         );
@@ -281,7 +281,7 @@ impl KodoRenderer {
                     400.0,
                     196.0,
                     FontWeight::Medium,
-                    28.0,
+                    32.0,
                     TextAlign::Center,
                     [1.0, 1.0, 1.0, plane_alpha],
                 );
@@ -290,22 +290,22 @@ impl KodoRenderer {
                     400.0,
                     326.0,
                     FontWeight::Regular,
-                    20.0,
+                    23.0,
                     TextAlign::Center,
-                    [0.580, 0.639, 0.722, day_mix(0.82, 0.94, f.day_w) * plane_alpha],
+                    [0.680, 0.740, 0.820, day_mix(0.86, 0.96, f.day_w) * plane_alpha],
                 );
             }
         } else {
             // FM Radio Hero & Honest Live RDS (never fabricates LA station names!)
             self.str_buf.clear();
             let _ = write!(self.str_buf, "{:.1}", f.tuned_freq);
-            let freq_w = self.text.measure_width(self.str_buf.as_str(), FontWeight::Medium, 68.0);
+            let freq_w = self.text.measure_width(self.str_buf.as_str(), FontWeight::Medium, 76.0);
             self.text.push_text(
                 self.str_buf.as_str(),
                 34.0,
                 134.0,
                 FontWeight::Medium,
-                68.0,
+                76.0,
                 TextAlign::Left,
                 [1.0, 1.0, 1.0, plane_alpha],
             );
@@ -314,9 +314,9 @@ impl KodoRenderer {
                 34.0 + freq_w + 10.0,
                 148.0,
                 FontWeight::Regular,
-                22.0,
+                26.0,
                 TextAlign::Left,
-                [0.745, 0.792, 0.847, day_mix(0.74, 0.90, f.day_w) * plane_alpha],
+                [0.784, 0.831, 0.886, day_mix(0.80, 0.94, f.day_w) * plane_alpha],
             );
 
             let live_rds = engine.live_rds().filter(|r| {
@@ -348,28 +348,28 @@ impl KodoRenderer {
                 )
             };
 
-            let ps_w = self.text.measure_width(ps, FontWeight::Medium, 32.0);
+            let ps_w = self.text.measure_width(ps, FontWeight::Medium, 37.0);
             self.text.push_text(
                 ps,
                 764.0,
                 108.0,
                 FontWeight::Medium,
-                32.0,
+                37.0,
                 TextAlign::Right,
                 [1.0, 1.0, 1.0, plane_alpha],
             );
             let pty_col = if is_fine {
                 [0.655, 0.953, 0.816, plane_alpha]
             } else {
-                [0.761, 0.808, 0.863, day_mix(0.70, 0.88, f.day_w) * plane_alpha]
+                [0.800, 0.847, 0.898, day_mix(0.78, 0.92, f.day_w) * plane_alpha]
             };
             if !pty.is_empty() {
                 self.text.push_text(
                     pty,
                     764.0 - ps_w - 14.0,
-                    110.0,
+                    112.0,
                     FontWeight::Regular,
-                    18.0,
+                    22.0,
                     TextAlign::Right,
                     pty_col,
                 );
@@ -379,13 +379,13 @@ impl KodoRenderer {
                     rt,
                     440.0,
                     2,
-                    29.0,
+                    31.0,
                     764.0,
-                    150.0,
+                    152.0,
                     FontWeight::Regular,
-                    23.0,
+                    25.0,
                     TextAlign::Right,
-                    [0.886, 0.910, 0.941, day_mix(0.88, 0.96, f.day_w) * plane_alpha],
+                    [0.900, 0.925, 0.955, day_mix(0.90, 0.97, f.day_w) * plane_alpha],
                 );
             }
 
@@ -396,7 +396,7 @@ impl KodoRenderer {
                 let col = if near {
                     [1.0, 1.0, 1.0, plane_alpha]
                 } else {
-                    [0.769, 0.816, 0.871, day_mix(0.45, 0.68, f.day_w) * plane_alpha]
+                    [0.800, 0.847, 0.898, day_mix(0.58, 0.78, f.day_w) * plane_alpha]
                 };
                 self.str_buf.clear();
                 let _ = write!(self.str_buf, "{freq_tick}");
@@ -405,7 +405,7 @@ impl KodoRenderer {
                     x,
                     326.0,
                     FontWeight::Regular,
-                    18.0,
+                    22.0,
                     TextAlign::Center,
                     col,
                 );
@@ -415,19 +415,19 @@ impl KodoRenderer {
                 let fine_col = [0.820, 0.980, 0.898, plane_alpha];
                 self.text.push_text(
                     "‹",
-                    f.fm_needle_x - 28.0,
+                    f.fm_needle_x - 30.0,
                     266.0,
                     FontWeight::Regular,
-                    22.0,
+                    26.0,
                     TextAlign::Center,
                     fine_col,
                 );
                 self.text.push_text(
                     "›",
-                    f.fm_needle_x + 28.0,
+                    f.fm_needle_x + 30.0,
                     266.0,
                     FontWeight::Regular,
-                    22.0,
+                    26.0,
                     TextAlign::Center,
                     fine_col,
                 );
@@ -435,7 +435,7 @@ impl KodoRenderer {
 
             // 6 borderless bottom presets
             let preset_dim = if is_fine {
-                day_mix(0.35, 0.54, f.day_w)
+                day_mix(0.44, 0.62, f.day_w)
             } else {
                 1.0
             };
@@ -446,29 +446,29 @@ impl KodoRenderer {
                 self.str_buf.clear();
                 let _ = write!(self.str_buf, "{:.1}", p.freq);
                 let (fw, fsz, fcol) = if is_foc {
-                    (FontWeight::Medium, 28.0, [1.0, 1.0, 1.0, a])
+                    (FontWeight::Medium, 29.0, [1.0, 1.0, 1.0, a])
                 } else {
                     (
                         FontWeight::Regular,
-                        22.0,
-                        [0.808, 0.847, 0.894, day_mix(0.50, 0.72, f.day_w) * a],
+                        24.0,
+                        [0.835, 0.875, 0.918, day_mix(0.62, 0.80, f.day_w) * a],
                     )
                 };
-                let freq_y = if p.ps.is_empty() { 398.0 } else { 386.0 };
+                let freq_y = if p.ps.is_empty() { 398.0 } else { 384.0 };
                 self.text
                     .push_text(self.str_buf.as_str(), cx, freq_y, fw, fsz, TextAlign::Center, fcol);
 
                 if !p.ps.is_empty() {
                     let (pw, pcol) = if is_foc {
-                        (FontWeight::Medium, [1.0, 1.0, 1.0, day_mix(0.90, 0.98, f.day_w) * a])
+                        (FontWeight::Medium, [1.0, 1.0, 1.0, day_mix(0.92, 0.98, f.day_w) * a])
                     } else {
                         (
                             FontWeight::Regular,
-                            [0.690, 0.745, 0.808, day_mix(0.48, 0.70, f.day_w) * a],
+                            [0.740, 0.792, 0.850, day_mix(0.60, 0.78, f.day_w) * a],
                         )
                     };
                     self.text
-                        .push_text(p.ps, cx, 414.0, pw, 18.0, TextAlign::Center, pcol);
+                        .push_text(p.ps, cx, 418.0, pw, 22.0, TextAlign::Center, pcol);
                 }
             }
         }
