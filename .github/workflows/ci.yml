@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 name: Greenlight OS CI & Safety Gate
 
 on:
@@ -20,27 +21,20 @@ env:
 
 jobs:
   safety-gate:
-    name: Static Safety, Privacy, Zero-Brick & Shell Syntax Gate
+    name: Pure Guest Safety, Privacy, Script Syntax & HIL Harness Gate
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      - name: Install BusyBox ash for Target Init/Hook Syntax Validation (#44)
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends busybox-static
-
-      - name: Verify Shell & Python Script Syntax (bash -n, BusyBox sh -n & py_compile)
+      - name: Verify Shell & Python Script Syntax (bash -n & py_compile)
         run: |
           for f in scripts/*.sh; do
             [ -f "$f" ] || { echo "Expected shell script not found: $f" >&2; exit 1; }
             bash -n "$f"
-          done
-          for f in board/mazda-gen1/init/* scripts/carrier-hook/*.sh scripts/early-boot/*.sh scripts/bootstrap/*.sh; do
-            [ -f "$f" ] || { echo "Expected POSIX sh script not found: $f" >&2; exit 1; }
-            busybox sh -n "$f"
           done
           PY_TMP="$(mktemp -d /tmp/gl-py-syntax.XXXXXX)"
           trap 'rm -rf "$PY_TMP"' EXIT
@@ -49,25 +43,21 @@ jobs:
             python3 -B -c 'import py_compile, sys; py_compile.compile(sys.argv[1], cfile=sys.argv[2], doraise=True)' "$f" "$PY_TMP/$(basename "$f").pyc"
           done
 
-      - name: Verify Zero-Brick, GLSL, DRM, HAL, Privacy & Scar-Prevention Invariants (11/11)
+      - name: Verify Pure Layer-2 Guest Safety, GLSL ES 1.00, DRM & Privacy Invariants (9/9)
         run: ./scripts/check-safety-invariants.sh --strict
 
-      - name: Run Standalone greenlight-bootstrap, Zero-Serial v74 .up Trigger & Open Connect Co-Residency Suite (#32, #38)
-        run: GL_TEST_REAL_MNT=1 ./scripts/test-greenlight-bootstrap.sh
-
-      - name: Run Early-Boot Hook & Open Connect Co-Residency Suite (#32 Track B)
-        run: ./scripts/test-early-boot-spike.sh
-
-      - name: Run Evergreen Debian Trixie & Mesa 25/26 Profile Suite (#34)
-        run: ./scripts/test-trixie-mesa-profile.sh
+      - name: Run Offline HIL Bench Probes & UART2 Harness Self-Test
+        run: ./scripts/test-hil-harness.sh
 
   rust-linux:
-    name: Rust Workspace Tests, Clippy & v1.0 Offline Ship Gates (Linux)
+    name: Rust Workspace Tests, Clippy & Desktop Simulator (Linux)
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install Pinned Rust Toolchain + Clippy
         uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
@@ -78,48 +68,44 @@ jobs:
       - name: Cache Cargo Build Artifacts
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
-      - name: Install FAT32 Verification Tool (dosfstools / fsck.fat)
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends dosfstools
-
-      - name: Run Full Workspace Test Suite (incl. Deterministic Driving Sim & Soak Harness)
+      - name: Run Full Workspace Test Suite (All Features)
         run: cargo test --locked --workspace --all-features
 
       - name: Enforce Zero Clippy Warnings Across All Features & Targets
         run: cargo clippy --locked --workspace --all-features --all-targets -- -D warnings
 
-      - name: Run Loop-Free 4-Partition SD Packer & Security Regression Suite (#25)
-        run: ./scripts/test-pack-sd-card.sh
-
-      - name: Run v1.0 GA Release Packager & GPL-3.0 Public-vs-Local Blob Gate (#25, #38)
-        run: ./scripts/test-release-v1.sh
-
-      - name: Run Offline SD Init, Settle, Supervisor & Carrier Hook Suite (#26)
-        run: ./scripts/test-offline-init.sh
-
-      - name: Run v1.0 Offline Daily-Driver Ship-Gate Acceptance Harness (#30)
-        run: ./scripts/v1-offline-acceptance.sh --mode sim --out /tmp/v1-ship-gate-report.json
+      - name: Run Desktop Simulator Self-Test (greenlightd --sim)
+        run: |
+          SIM_OUT="$(cargo run --locked -p greenlight-daemon --bin greenlightd -- --sim)"
+          printf '%s\n' "$SIM_OUT"
+          printf '%s\n' "$SIM_OUT" | grep -Fq "GREENLIGHT_SIM_OK"
 
   rust-armv7-cross:
-    name: ARMv7 Cross-Compile & Clippy (i.MX6Q Target, All Features)
+    name: ARMv7 Cross-Compile & Clippy (i.MX6Q Target)
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      - name: Install Pinned Rust Toolchain + ARMv7 Targets + Clippy
+      - name: Install Pinned Rust Toolchain + ARMv7 Target + Clippy
         uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN_VERSION }}
           components: clippy
-          targets: armv7-unknown-linux-gnueabihf,armv7-unknown-linux-musleabihf
+          targets: armv7-unknown-linux-gnueabihf
 
       - name: Cache Cargo Build Artifacts
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: armv7-cross
+
+      - name: Install ARMv7 Cross-Linker
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-arm-linux-gnueabihf
 
       - name: Check Full Workspace (armv7-unknown-linux-gnueabihf, --all-features)
         run: cargo check --locked --target armv7-unknown-linux-gnueabihf --workspace --all-features
@@ -127,41 +113,31 @@ jobs:
       - name: Clippy Full Workspace (armv7-unknown-linux-gnueabihf, --all-features)
         run: cargo clippy --locked --target armv7-unknown-linux-gnueabihf --workspace --all-features --all-targets -- -D warnings
 
-      - name: Check Layer-2 Pure-Rust Crates (armv7-unknown-linux-musleabihf)
+      - name: Link ARMv7 greenlightd Guest Binary (i.MX6Q Target)
+        env:
+          CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_LINKER: arm-linux-gnueabihf-gcc
         run: |
-          cargo check --locked --target armv7-unknown-linux-musleabihf --workspace \
-            --exclude greenlight-hal-mazda-gen1 \
-            --exclude greenlight-daemon
-
-      - name: Build Static ARMv7 musl greenlight-boot & Verify --public-release Bundle (#25, #38)
-        run: |
-          cargo build --locked --release --target armv7-unknown-linux-musleabihf -p greenlight-boot
-          REL_DIR="$(mktemp -d /tmp/gl-ci-public-release.XXXXXX)"
-          trap 'rm -rf "$REL_DIR"' EXIT
-          ./scripts/release-v1.sh \
-            --public-release \
-            --version v1.0.0-ci \
-            --out-dir "$REL_DIR" \
-            --carrier-bin target/armv7-unknown-linux-musleabihf/release/greenlight-boot
-          ./scripts/release-v1.sh --verify-only "$REL_DIR" --public-release
+          cargo build --locked --target armv7-unknown-linux-gnueabihf -p greenlight-daemon --bin greenlightd
+          arm-linux-gnueabihf-readelf -h target/armv7-unknown-linux-gnueabihf/debug/greenlightd | grep -Eq 'Machine:[[:space:]]+ARM$'
 
   cpp-strict:
-    name: C++ Tools, VPU SPS Policy Tests & ARMv7 VPU Strict Compile (-Werror)
+    name: C/C++ Asset Bakers & ARMv7 Bench Probes (-Werror)
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      - name: Install Host & ARMv7 C++ Toolchains + Headers
+      - name: Install Host C++17 & ARMv7 C Toolchains + Headers
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             g++ \
-            g++-arm-linux-gnueabihf \
+            gcc-arm-linux-gnueabihf \
             libfreetype-dev \
             libpng-dev \
-            libopenh264-dev \
             pkg-config
 
       - name: Check Kodo Offline Asset Bakers (Host C++17 -Wall -Wextra -Werror)
@@ -173,18 +149,12 @@ jobs:
             tools/kodo-atlas-baker/mazda_icon.cpp \
             $(pkg-config --cflags libpng)
 
-      - name: Run CODA960 VPU SPS Policy Unit Tests (#22)
+      - name: Cross-Compile ARMv7 HIL Bench Probes (C99 -Wall -Wextra -Werror)
         run: |
-          g++ -std=c++17 -O2 -Wall -Wextra -Werror \
-            tools/greenlight-vpu/test_sps_policy.cpp \
-            -o /tmp/test_sps_policy
-          /tmp/test_sps_policy
-
-      - name: Check Hardware Video Decoder (ARMv7 NEON -Wall -Wextra -Werror)
-        run: |
-          mkdir -p /tmp/wels-inc
-          cp -r /usr/include/wels /tmp/wels-inc/wels
-          arm-linux-gnueabihf-g++ -std=c++17 -O3 -mcpu=cortex-a9 -mfpu=neon -mfloat-abi=hard \
-            -Wall -Wextra -Werror -fsyntax-only \
-            -I/tmp/wels-inc \
-            tools/greenlight-vpu/greenlight_vpu.cpp
+          PROBES_OUT="$(mktemp -d /tmp/gl-armhf-probes.XXXXXX)"
+          trap 'rm -rf "$PROBES_OUT"' EXIT
+          make -C tools/bench-probes CROSS_COMPILE=arm-linux-gnueabihf- STRIP_BINS=1 OUT_DIR="$PROBES_OUT" all
+          for bin in drag_60fps glrec_stat udp_send ab_wire_prof; do
+            [ -x "${PROBES_OUT}/${bin}" ] || { echo "Missing ARMv7 probe: ${bin}" >&2; exit 1; }
+            arm-linux-gnueabihf-readelf -h "${PROBES_OUT}/${bin}" | grep -Eq 'Machine:[[:space:]]+ARM$'
+          done
