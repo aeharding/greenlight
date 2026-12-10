@@ -55,6 +55,16 @@ Read [README.md](README.md), [ARCHITECTURE.md](ARCHITECTURE.md), [docs/architect
    - **Simplicity & single-path deletion:** Delete superseded legacy paths in the same PR and keep modules cohesive (`<1.5k LOC` target).
    - **Log dead ends & failed experiments:** Check [docs/experiments.md](docs/experiments.md) before starting hardware/perf spikes, and append any failed, stalled, or abandoned experiment with its exact silicon measurements and root cause so the team never repeats dead ends.
 
+## Layer-1 / Layer-2 Design Principles
+
+Greenlight is a Layer-2 Guest running on `aeharding/mzd-kit` and follows its shared architecture principles (`aeharding/mzd-kit` `docs/NORTH_STAR.md`):
+
+- **Consume normalized observations; own Guest policy:** `mzd-kit` absorbs Mazda hardware quirks below `/run/mzd/*` and reports normalized facts (with validity and freshness); Greenlight owns UI presentation, source arbitration, and user-facing policy — never duplicate Mazda hardware filtering or bus decoding in Guest crates.
+- **Opt in / override explicitly, never by omission:** `mzd-kit` keeps baseline car safety on by default (Reverse takeover, clean power-down, backlight floors); Greenlight explicitly opts in to `GUEST_CAP_REVERSE_RENDER` to draw its own 0 ms Reverse camera view while keeping L1 failover underneath.
+- **Use plain Linux where Linux already works:** Talk to `/run/mzd/*` only for Mazda hardware interfaces; use plain Linux directly for DRM/GBM/GLES2 (`$MZD_DRM_DEVICE`), ALSA, and system time.
+- **Test strictly against the normalized API:** Guest tests run against `mzd-vm` and the normalized `/run/mzd/*` contract (hardware-level trace tests live in `mzd-kit`).
+- **Be explicit about what's proven & document sharp edges:** Render only verified capabilities (`CapabilitySupport::Verified` / `EvtHello` masks) by default, and record car/silicon footguns and dead ends in [docs/experiments.md](docs/experiments.md).
+
 ## Bench & Field Regression Gates
 
 Every candidate Drive build MUST clear all three gates on the bench CMU before cutting a field USB:

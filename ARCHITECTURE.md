@@ -29,6 +29,8 @@ Greenlight OS is a pure-Rust **Layer-2 automotive infotainment Guest** running o
 | **[`aeharding/cprxd`](https://github.com/aeharding/cprxd)** | Optional clean-room wireless CarPlay receiver sidecar streaming H.264 into `mzd-vpu` and Continuity/HID events to the Guest. Zero proprietary blobs are vendored in `greenlight`. |
 | **`aeharding/greenlight`** *(this repo)* | Pure Layer-2 Guest: locked **60.0 fps** Vivante GC2000 GLES2 UI (`greenlight-kodo`), CarPlay Continuity & ModeArbitrator (`greenlight-carplay`), offline vector maps (`greenlight-maps`), native USB FLAC/MP3/WAV playback (`greenlight-media`), flight recorder (`greenlight-recorder`), and desktop simulator (`greenlight-hal-sim`). Zero direct hardware paths (enforced by `scripts/check-safety-invariants.sh --strict`). |
 
+**Design Principle Boundary:** Per [`mzd-kit`'s Design Principles](https://github.com/aeharding/mzd-kit/blob/main/docs/NORTH_STAR.md#design-principles), Layer 1 absorbs Mazda hardware quirks below `/run/mzd/*`, reports normalized observations without encoding UX taste, leaves standard Linux subsystems (DRM, ALSA, system clock) plain Linux, and keeps baseline car safety on by default (explicit opt-out). Greenlight owns Guest policy and presentation—explicitly opting in to `GUEST_CAP_REVERSE_RENDER`, gating UI controls on verified capabilities, and testing strictly against the normalized API (`mzd-vm`).
+
 ## 2. Key Layer-2 Subsystems
 
 | Subsystem | Architecture |
