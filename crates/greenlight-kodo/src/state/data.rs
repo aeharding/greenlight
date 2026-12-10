@@ -4,7 +4,9 @@
 use core::fmt::{self, Write as _};
 use core::ops::Deref;
 
-use greenlight_hal::{AudioEqParam, HalCapabilities, VehicleSettingKey, VehicleSettingValue};
+use mzd_protocol::{
+    AudioEqParam, CapabilitySupport, HalHello, VehicleSettingKey, VehicleSettingValue,
+};
 
 use super::{
     AudioStream, FmPreset, HomeItemSpec, RowText, SettingCategory, SettingKind, SettingRow,
@@ -361,7 +363,7 @@ pub const AUDIO_EQ_UI_ORDER: [AudioEqParam; 7] = [
     AudioEqParam::Fade,
     AudioEqParam::Balance,
     AudioEqParam::Centerpoint,
-    AudioEqParam::AudioPilot,
+    AudioEqParam::Audiopilot,
     AudioEqParam::SpeedVolume,
 ];
 
@@ -395,22 +397,70 @@ pub const fn audio_eq_param_slot(param: AudioEqParam) -> usize {
         AudioEqParam::Balance => 3,
         AudioEqParam::SpeedVolume => 4,
         AudioEqParam::Centerpoint => 5,
-        AudioEqParam::AudioPilot => 6,
+        AudioEqParam::Audiopilot => 6,
     }
 }
 
-pub const fn vehicle_setting_key_slot(key: VehicleSettingKey) -> usize {
+pub const fn audio_eq_bounds(param: AudioEqParam) -> (i8, i8) {
+    match param {
+        AudioEqParam::Bass | AudioEqParam::Treble => (-6, 6),
+        AudioEqParam::Fade | AudioEqParam::Balance => (-8, 8),
+        AudioEqParam::SpeedVolume => (0, 7),
+        AudioEqParam::Centerpoint | AudioEqParam::Audiopilot => (0, 1),
+    }
+}
+
+pub const fn audio_eq_clamp(param: AudioEqParam, value: i8) -> i8 {
+    let (min, max) = audio_eq_bounds(param);
+    if value < min {
+        min
+    } else if value > max {
+        max
+    } else {
+        value
+    }
+}
+
+pub const fn audio_eq_ui_label(param: AudioEqParam) -> &'static str {
+    match param {
+        AudioEqParam::Bass => "Bass",
+        AudioEqParam::Treble => "Treble",
+        AudioEqParam::Fade => "Fade",
+        AudioEqParam::Balance => "Balance",
+        AudioEqParam::SpeedVolume => "Speed Volume",
+        AudioEqParam::Centerpoint => "Centerpoint",
+        AudioEqParam::Audiopilot => "AudioPilot",
+    }
+}
+
+pub const fn vehicle_setting_key_slot(key: VehicleSettingKey) -> Option<usize> {
+    match key {
+        VehicleSettingKey::WalkAwayLock => Some(0),
+        VehicleSettingKey::ThreeBlinkTurnSignal => Some(1),
+        VehicleSettingKey::AutoHeadlightSensitivity => Some(2),
+        VehicleSettingKey::InteriorLightTimeoutSec => Some(3),
+        VehicleSettingKey::AutoRelockTimeSec => Some(4),
+        VehicleSettingKey::RainSensingWipers => Some(5),
+        VehicleSettingKey::DoorLockMode => Some(6),
+        VehicleSettingKey::HudHeight => Some(7),
+        VehicleSettingKey::HudBrightness => Some(8),
+        VehicleSettingKey::HudTilt => Some(9),
+        VehicleSettingKey::Custom => None,
+    }
+}
+
+pub const fn vehicle_setting_default_i32(key: VehicleSettingKey) -> i32 {
     match key {
         VehicleSettingKey::WalkAwayLock => 0,
-        VehicleSettingKey::ThreeBlinkTurnSignal => 1,
-        VehicleSettingKey::AutoHeadlightSensitivity => 2,
-        VehicleSettingKey::InteriorLightTimeoutSec => 3,
-        VehicleSettingKey::AutoRelockTimeSec => 4,
-        VehicleSettingKey::RainSensingWipers => 5,
-        VehicleSettingKey::DoorLockMode => 6,
-        VehicleSettingKey::HudHeight => 7,
-        VehicleSettingKey::HudBrightness => 8,
-        VehicleSettingKey::HudTilt => 9,
+        VehicleSettingKey::ThreeBlinkTurnSignal | VehicleSettingKey::RainSensingWipers => 1,
+        VehicleSettingKey::AutoHeadlightSensitivity => 3,
+        VehicleSettingKey::InteriorLightTimeoutSec => 15,
+        VehicleSettingKey::AutoRelockTimeSec => 60,
+        VehicleSettingKey::DoorLockMode => 1,
+        VehicleSettingKey::HudHeight
+        | VehicleSettingKey::HudBrightness
+        | VehicleSettingKey::HudTilt
+        | VehicleSettingKey::Custom => 0,
     }
 }
 
@@ -427,6 +477,7 @@ pub const fn vehicle_setting_ui_label(key: VehicleSettingKey) -> &'static str {
         VehicleSettingKey::DoorLockMode => "Door Lock Mode",
         VehicleSettingKey::AutoRelockTimeSec => "Auto Relock",
         VehicleSettingKey::InteriorLightTimeoutSec => "Interior Light",
+        VehicleSettingKey::Custom => "Custom",
     }
 }
 
@@ -480,12 +531,10 @@ pub struct KodoVehicleState {
 impl Default for KodoVehicleState {
     fn default() -> Self {
         let mut bcm_values = [0i32; 10];
-        for &key in &VehicleSettingKey::ALL {
-            let slot = vehicle_setting_key_slot(key);
-            bcm_values[slot] = match key.default_value() {
-                VehicleSettingValue::Bool(b) => i32::from(b),
-                VehicleSettingValue::Int(v) => v,
-            };
+        for &key in &VEHICLE_BCM_UI_ORDER {
+            if let Some(slot) = vehicle_setting_key_slot(key) {
+                bcm_values[slot] = vehicle_setting_default_i32(key);
+            }
         }
         Self {
             bose_amp_present: false,
@@ -500,38 +549,45 @@ impl Default for KodoVehicleState {
 }
 
 impl KodoVehicleState {
-    /// Build a strictly Rule-05-compliant [`KodoVehicleState`] from Layer-2 [`HalCapabilities`]
-    /// and current hardware values. Any control whose `support != Verified` or `!live_tx_enabled`
+    /// Build a strictly Rule-05-compliant [`KodoVehicleState`] from Layer-1 [`HalHello`]
+    /// and current hardware values. Any control whose `support != Verified` or `!live_tx`
     /// is unconditionally hidden.
-    pub fn from_hal_capabilities(
-        caps: &HalCapabilities,
-        bose_amp_present: bool,
+    pub fn from_hal_hello(
+        hello: &HalHello,
         hud_brightness_percent: u8,
         eq_value: impl Fn(AudioEqParam) -> i8,
         bcm_value: impl Fn(VehicleSettingKey) -> VehicleSettingValue,
     ) -> Self {
         let mut st = Self {
-            bose_amp_present,
-            hud_verified: caps.supports_verified_hud() && caps.hud_live_tx_enabled,
+            bose_amp_present: hello.bose_amp,
+            hud_verified: hello.has_hud
+                && hello.hud_support == CapabilitySupport::Verified
+                && hello.hud_live_tx_enabled,
             hud_brightness_percent: hud_brightness_percent.min(100),
             ..Self::default()
         };
-        for desc in &caps.supported_audio_eq {
-            if desc.support.is_verified() && desc.live_tx_enabled {
+        for desc in &hello.audio_eq {
+            if desc.support == CapabilitySupport::Verified && desc.live_tx {
                 let slot = audio_eq_param_slot(desc.param);
                 st.eq_verified[slot] = true;
-                st.eq_values[slot] = desc.param.clamp(eq_value(desc.param));
+                st.eq_values[slot] = audio_eq_clamp(desc.param, eq_value(desc.param));
             }
         }
-        for desc in &caps.supported_vehicle_settings {
-            if desc.support.is_verified() && desc.live_tx_enabled {
-                let slot = vehicle_setting_key_slot(desc.key);
-                st.bcm_verified[slot] = true;
-                let v = bcm_value(desc.key);
-                st.bcm_values[slot] = match v {
-                    VehicleSettingValue::Bool(b) => i32::from(b),
-                    VehicleSettingValue::Int(n) => n,
+        for desc in &hello.vehicle_settings {
+            if desc.support == CapabilitySupport::Verified && desc.live_tx {
+                let key = if desc.key_id != VehicleSettingKey::Custom {
+                    desc.key_id
+                } else {
+                    VehicleSettingKey::from_key_str(&desc.key)
                 };
+                if let Some(slot) = vehicle_setting_key_slot(key) {
+                    st.bcm_verified[slot] = true;
+                    let v = bcm_value(key);
+                    st.bcm_values[slot] = match v {
+                        VehicleSettingValue::Bool(b) => i32::from(b),
+                        VehicleSettingValue::Int(n) => n,
+                    };
+                }
             }
         }
         st
@@ -550,64 +606,66 @@ impl KodoVehicleState {
     }
 
     pub fn set_eq_value(&mut self, param: AudioEqParam, value: i8) {
-        self.eq_values[audio_eq_param_slot(param)] = param.clamp(value);
+        self.eq_values[audio_eq_param_slot(param)] = audio_eq_clamp(param, value);
     }
 
     pub fn bcm_value(&self, key: VehicleSettingKey) -> i32 {
-        self.bcm_values[vehicle_setting_key_slot(key)]
+        vehicle_setting_key_slot(key).map_or(0, |slot| self.bcm_values[slot])
     }
 
     pub fn set_bcm_value(&mut self, key: VehicleSettingKey, value: &VehicleSettingValue) {
-        let slot = vehicle_setting_key_slot(key);
-        self.bcm_values[slot] = match *value {
-            VehicleSettingValue::Bool(b) => i32::from(b),
-            VehicleSettingValue::Int(n) => n,
-        };
+        if let Some(slot) = vehicle_setting_key_slot(key) {
+            self.bcm_values[slot] = match *value {
+                VehicleSettingValue::Bool(b) => i32::from(b),
+                VehicleSettingValue::Int(n) => n,
+            };
+        }
     }
 
     /// Build a Kodo [`SettingRow`] for one verified `AudioEqParam`.
     pub fn build_audio_eq_row(&self, param: AudioEqParam) -> SettingRow {
         let val = i32::from(self.eq_value(param));
+        let (min_v, max_v) = audio_eq_bounds(param);
         let kind = match param {
             AudioEqParam::Bass | AudioEqParam::Treble => SettingKind::Slider {
                 val,
                 step: 1,
-                min: i32::from(param.min_value()),
-                max: i32::from(param.max_value()),
+                min: i32::from(min_v),
+                max: i32::from(max_v),
                 unit: "",
                 format: SliderFormat::Signed,
             },
             AudioEqParam::Fade => SettingKind::Slider {
                 val,
                 step: 1,
-                min: i32::from(param.min_value()),
-                max: i32::from(param.max_value()),
+                min: i32::from(min_v),
+                max: i32::from(max_v),
                 unit: "",
                 format: SliderFormat::Fade,
             },
             AudioEqParam::Balance => SettingKind::Slider {
                 val,
                 step: 1,
-                min: i32::from(param.min_value()),
-                max: i32::from(param.max_value()),
+                min: i32::from(min_v),
+                max: i32::from(max_v),
                 unit: "",
                 format: SliderFormat::Balance,
             },
             AudioEqParam::SpeedVolume => SettingKind::Slider {
                 val,
                 step: 1,
-                min: i32::from(param.min_value()),
-                max: i32::from(param.max_value()),
+                min: i32::from(min_v),
+                max: i32::from(max_v),
                 unit: "",
                 format: SliderFormat::ZeroOff,
             },
-            AudioEqParam::Centerpoint | AudioEqParam::AudioPilot => {
+            AudioEqParam::Centerpoint | AudioEqParam::Audiopilot => {
                 SettingKind::Toggle { on: val != 0 }
             }
         };
         SettingRow {
             id: SettingRowId::AudioEq(param),
-            label: RowText::Static(param.label()),
+            label: RowText::Static(audio_eq_ui_label(param)),
             kind,
         }
     }
@@ -659,6 +717,7 @@ impl KodoVehicleState {
                 options: BCM_INTERIOR_LIGHT_OPTIONS,
                 idx: nearest_bucket_index(raw, &BCM_INTERIOR_LIGHT_VALUES),
             },
+            VehicleSettingKey::Custom => SettingKind::Toggle { on: raw != 0 },
         };
         SettingRow {
             id: SettingRowId::VehicleSetting(key),
@@ -907,11 +966,7 @@ pub fn default_settings_cats() -> Vec<SettingCategory> {
 /// Horizontal spacing between N categories on the Settings Horizon Ridge (`y = 126`):
 /// `180 px` for `N <= 4` (`130, 310, 490, 670`), `156 px` for `N >= 5` (seamless v1.1 expansion).
 pub const fn settings_cat_span(count: usize) -> f32 {
-    if count <= 4 {
-        180.0
-    } else {
-        156.0
-    }
+    if count <= 4 { 180.0 } else { 156.0 }
 }
 
 /// Center X coordinate for category `idx` out of `count` on the curved Settings Horizon Ridge.

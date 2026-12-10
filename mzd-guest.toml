@@ -14,6 +14,7 @@ args = ["--cmu"]
 protocol_version = 1
 healthy_timeout_ms = 5000
 quiesce_budget_ms = 250
+# mzdd = true  # default; set false to disable mzdd and drive hardware directly via libmzd
 
 [display]
 width = 800
@@ -23,14 +24,6 @@ drm_required = true
 
 [storage]
 quota_mib = 16
-
-[permissions]
-state_shm = true
-input_sock = true
-hal_sock = true
-camera_sock = true
-video_sock = true
-carplay_sock = true
 
 [[layers]]
 id = "cprxd"

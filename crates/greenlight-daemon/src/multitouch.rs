@@ -14,7 +14,7 @@
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
 use core::fmt::Write;
-use greenlight_hal::{InputEvent, TouchPhase};
+use mzd_protocol::{InputKind, InputPhase, MzdInputEvent};
 
 pub const MAX_TOUCH_SLOTS: usize = 4;
 pub const TOUCH_MAX_X: u16 = 800;
@@ -120,29 +120,27 @@ impl MultiTouchRouter {
     /// Process one complete valid LVDS UART1 touch poll frame (0..=4 simultaneous contacts).
     pub fn process_lvds_frame(
         &mut self,
-        events: &[InputEvent],
+        events: &[MzdInputEvent],
         now_us: u64,
         carplay_live: bool,
         sleeping_now: bool,
     ) -> TouchFrameOutput {
         let mut next = self.slots;
         let mut seen = [false; MAX_TOUCH_SLOTS];
-        let mut explicit_phase: [Option<TouchPhase>; MAX_TOUCH_SLOTS] = [None; MAX_TOUCH_SLOTS];
+        let mut explicit_phase: [Option<InputPhase>; MAX_TOUCH_SLOTS] = [None; MAX_TOUCH_SLOTS];
 
         for ev in events {
-            if let InputEvent::Touch { slot, x, y, phase } = *ev {
-                let s = usize::from(slot);
+            if ev.kind == InputKind::Touch as u8
+                && let Ok(phase) = InputPhase::try_from(ev.phase)
+            {
+                let s = usize::from(ev.code);
                 if s >= MAX_TOUCH_SLOTS {
                     continue;
                 }
-                let cx = x.min(TOUCH_MAX_X);
-                let cy = y.min(TOUCH_MAX_Y);
-                let down = matches!(phase, TouchPhase::Down | TouchPhase::Move);
-                next[s] = TouchSlot {
-                    down,
-                    x: cx,
-                    y: cy,
-                };
+                let cx = (ev.x.max(0) as u16).min(TOUCH_MAX_X);
+                let cy = (ev.y.max(0) as u16).min(TOUCH_MAX_Y);
+                let down = matches!(phase, InputPhase::Down | InputPhase::Move);
+                next[s] = TouchSlot { down, x: cx, y: cy };
                 seen[s] = true;
                 explicit_phase[s] = Some(phase);
             }
@@ -178,20 +176,16 @@ impl MultiTouchRouter {
         let mut next = self.slots;
         let cx = x.min(TOUCH_MAX_X);
         let cy = y.min(TOUCH_MAX_Y);
-        next[s] = TouchSlot {
-            down,
-            x: cx,
-            y: cy,
-        };
+        next[s] = TouchSlot { down, x: cx, y: cy };
         let mut explicit_phase = [None; MAX_TOUCH_SLOTS];
         explicit_phase[s] = Some(if down {
             if self.slots[s].down {
-                TouchPhase::Move
+                InputPhase::Move
             } else {
-                TouchPhase::Down
+                InputPhase::Down
             }
         } else {
-            TouchPhase::Up
+            InputPhase::Up
         });
         self.apply_next_slots(next, explicit_phase, now_us, carplay_live, sleeping_now)
     }
@@ -199,7 +193,7 @@ impl MultiTouchRouter {
     fn apply_next_slots(
         &mut self,
         next: [TouchSlot; MAX_TOUCH_SLOTS],
-        explicit_phase: [Option<TouchPhase>; MAX_TOUCH_SLOTS],
+        explicit_phase: [Option<InputPhase>; MAX_TOUCH_SLOTS],
         now_us: u64,
         carplay_live: bool,
         sleeping_now: bool,
@@ -253,10 +247,10 @@ impl MultiTouchRouter {
                 2
             } else {
                 match explicit_phase[s] {
-                    Some(TouchPhase::Down) => 0,
-                    Some(TouchPhase::Move) | None => 1,
-                    Some(TouchPhase::Up) => 2,
-                    Some(TouchPhase::Cancel) => 3,
+                    Some(InputPhase::Down) => 0,
+                    Some(InputPhase::Move) | None => 1,
+                    Some(InputPhase::Up) => 2,
+                    Some(InputPhase::Cancel) => 3,
                 }
             };
             out.raw_reports.push(TouchRawReport {
@@ -266,8 +260,9 @@ impl MultiTouchRouter {
                 y: cur.y,
             });
 
-            let pos_changed =
-                !self.last_sent_valid[s] || cur.x != self.last_sent[s].x || cur.y != self.last_sent[s].y;
+            let pos_changed = !self.last_sent_valid[s]
+                || cur.x != self.last_sent[s].x
+                || cur.y != self.last_sent[s].y;
             if pos_changed {
                 any_moved_since_sent = true;
                 if cur.down {
@@ -352,8 +347,8 @@ impl MultiTouchRouter {
 mod tests {
     use super::*;
 
-    fn touch(slot: u8, x: u16, y: u16, phase: TouchPhase) -> InputEvent {
-        InputEvent::Touch { slot, x, y, phase }
+    fn touch(slot: u8, x: u16, y: u16, phase: InputPhase) -> MzdInputEvent {
+        MzdInputEvent::touch(0, slot, phase, x as i16, y as i16, 1)
     }
 
     #[test]
@@ -361,19 +356,19 @@ mod tests {
         let mut r = MultiTouchRouter::new();
 
         // Down -> immediate T 1
-        let o1 = r.process_lvds_frame(&[touch(0, 120, 200, TouchPhase::Down)], 10_000, true, false);
+        let o1 = r.process_lvds_frame(&[touch(0, 120, 200, InputPhase::Down)], 10_000, true, false);
         assert_eq!(o1.primary_hid.as_deref(), Some("T 1 120 200"));
         assert_eq!(o1.pre_up_hid, None);
 
         // Jittered 50 Hz LVDS move at +10 ms (< old 14.5 ms gate!) MUST forward immediately
         // into carplay-rx v3.8.0's 60 Hz PWL-EMA resampler (zero dropped LVDS samples!).
         let o_jitter =
-            r.process_lvds_frame(&[touch(0, 150, 205, TouchPhase::Move)], 20_000, true, false);
+            r.process_lvds_frame(&[touch(0, 150, 205, InputPhase::Move)], 20_000, true, false);
         assert_eq!(o_jitter.primary_hid.as_deref(), Some("T 1 150 205"));
         assert!(!o_jitter.hid_move_held);
 
         // Sub-4 ms burst move (+2 ms) -> held (coalesced)
-        let o2 = r.process_lvds_frame(&[touch(0, 180, 210, TouchPhase::Move)], 22_000, true, false);
+        let o2 = r.process_lvds_frame(&[touch(0, 180, 210, InputPhase::Move)], 22_000, true, false);
         assert_eq!(o2.primary_hid, None);
         assert!(o2.hid_move_held);
 
@@ -389,14 +384,14 @@ mod tests {
         let mut r = MultiTouchRouter::new();
 
         // Finger 0 touches down
-        let o1 = r.process_lvds_frame(&[touch(0, 300, 240, TouchPhase::Down)], 0, true, false);
+        let o1 = r.process_lvds_frame(&[touch(0, 300, 240, InputPhase::Down)], 0, true, false);
         assert_eq!(o1.primary_hid.as_deref(), Some("T 1 300 240"));
 
         // Finger 1 joins -> immediate MT 2 packet (zero pacing wait on edge!)
         let o2 = r.process_lvds_frame(
             &[
-                touch(0, 300, 240, TouchPhase::Move),
-                touch(1, 500, 240, TouchPhase::Down),
+                touch(0, 300, 240, InputPhase::Move),
+                touch(1, 500, 240, InputPhase::Down),
             ],
             5_000,
             true,
@@ -410,8 +405,8 @@ mod tests {
         // Spread fingers after 15 ms -> paced MT 2 move
         let o3 = r.process_lvds_frame(
             &[
-                touch(0, 240, 240, TouchPhase::Move),
-                touch(1, 560, 240, TouchPhase::Move),
+                touch(0, 240, 240, InputPhase::Move),
+                touch(1, 560, 240, InputPhase::Move),
             ],
             20_000,
             true,
@@ -423,7 +418,7 @@ mod tests {
         );
 
         // Finger 1 implicitly lifts (disappears from frame while finger 0 stays down!)
-        let o4 = r.process_lvds_frame(&[touch(0, 240, 240, TouchPhase::Move)], 25_000, true, false);
+        let o4 = r.process_lvds_frame(&[touch(0, 240, 240, InputPhase::Move)], 25_000, true, false);
         assert_eq!(
             o4.primary_hid.as_deref(),
             Some("MT 2 0 1 240 240 1 0 560 240")
@@ -435,7 +430,7 @@ mod tests {
         assert!(!r.any_down());
 
         // Next fresh single-finger tap uses T again
-        let o6 = r.process_lvds_frame(&[touch(0, 400, 240, TouchPhase::Down)], 50_000, true, false);
+        let o6 = r.process_lvds_frame(&[touch(0, 400, 240, InputPhase::Down)], 50_000, true, false);
         assert_eq!(o6.primary_hid.as_deref(), Some("T 1 400 240"));
     }
 
@@ -444,8 +439,8 @@ mod tests {
         let mut r = MultiTouchRouter::new();
         let o1 = r.process_lvds_frame(
             &[
-                touch(0, 200, 200, TouchPhase::Down),
-                touch(1, 600, 200, TouchPhase::Down),
+                touch(0, 200, 200, InputPhase::Down),
+                touch(1, 600, 200, InputPhase::Down),
             ],
             1_000,
             true,
@@ -457,8 +452,8 @@ mod tests {
         // Even after screen wakes mid-gesture, still swallowed until all fingers lift!
         let o2 = r.process_lvds_frame(
             &[
-                touch(0, 210, 200, TouchPhase::Move),
-                touch(1, 590, 200, TouchPhase::Move),
+                touch(0, 210, 200, InputPhase::Move),
+                touch(1, 590, 200, InputPhase::Move),
             ],
             20_000,
             true,
@@ -472,7 +467,7 @@ mod tests {
         assert_eq!(o3.native_ui_touch, Some((0, false, 210, 200)));
 
         // Subsequent tap routes cleanly to CarPlay
-        let o4 = r.process_lvds_frame(&[touch(0, 400, 240, TouchPhase::Down)], 60_000, true, false);
+        let o4 = r.process_lvds_frame(&[touch(0, 400, 240, InputPhase::Down)], 60_000, true, false);
         assert_eq!(o4.primary_hid.as_deref(), Some("T 1 400 240"));
     }
 }

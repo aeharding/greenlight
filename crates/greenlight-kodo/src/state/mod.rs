@@ -22,40 +22,42 @@ mod types;
 mod tests;
 
 pub use data::{
-    audio_eq_param_slot, compute_map_scale_bar, default_settings_cats, format_map_distance_imperial,
-    format_mm_ss, format_slider_row, format_slider_val, format_slider_value, format_ssp_passkey,
-    freq_to_x, get_vol_stream_colors, preset_center_x, settings_cat_index_at_x, settings_cat_span,
-    settings_cat_x, settings_cat_y, station_for_freq, tone_palette,
-    vehicle_setting_cycle_to_value, vehicle_setting_key_slot, vehicle_setting_ui_label,
     AUDIO_EQ_UI_ORDER, AUDIO_ROW_NAV_DUCKING, AUDIO_ROW_STARTUP_VOL_CAP, BCM_AUTO_RELOCK_OPTIONS,
     BCM_AUTO_RELOCK_VALUES, BCM_DOOR_LOCK_OPTIONS, BCM_HEADLIGHT_SENS_OPTIONS,
     BCM_INTERIOR_LIGHT_OPTIONS, BCM_INTERIOR_LIGHT_VALUES, CARPLAY_PAIRED_START,
     CARPLAY_ROW_COMMANDER_HOME, CARPLAY_ROW_PAIR_NEW, CARPLAY_STANDBY_PALETTE, CAT_AUDIO,
     CAT_CARPLAY, CAT_DISPLAY, CAT_SYSTEM, DISPLAY_ROW_AUDIO_BREATH, DISPLAY_ROW_AUTO_SCREEN_OFF,
-    DISPLAY_ROW_ILLUMINATION, DISPLAY_ROW_NIGHT_TRIM, DISPLAY_ROW_TIMEZONE,
-    DISPLAY_ROW_TIME_FORMAT, DISPLAY_ROW_WAKE_FOR_NAV, FM_PRESETS, HOME_ITEMS, HOME_STOP_CARPLAY,
+    DISPLAY_ROW_ILLUMINATION, DISPLAY_ROW_NIGHT_TRIM, DISPLAY_ROW_TIME_FORMAT,
+    DISPLAY_ROW_TIMEZONE, DISPLAY_ROW_WAKE_FOR_NAV, FM_PRESETS, HOME_ITEMS, HOME_STOP_CARPLAY,
     HOME_STOP_FM, HOME_STOP_MAPS, HOME_STOP_SETTINGS, KodoVehicleState, SETTINGS_CATS,
     SYSTEM_ROW_CLEAR_PAIRINGS, SYSTEM_ROW_OS_VERSION, SYSTEM_ROW_REBOOT_STOCK, SYSTEM_ROW_STORAGE,
     SYSTEM_ROW_VIP_LINK, SettingCategoryId, SettingCategorySpec, SettingRowId, SliderFormat,
-    StackStr, TONES, TONE_OBSIDIAN, TONE_TAKUMI, TonePalette, USB_AUDIO_PALETTE, USB_TRACKS,
-    UsbTrackSpec, VEHICLE_BCM_UI_ORDER,
+    StackStr, TONE_OBSIDIAN, TONE_TAKUMI, TONES, TonePalette, USB_AUDIO_PALETTE, USB_TRACKS,
+    UsbTrackSpec, VEHICLE_BCM_UI_ORDER, audio_eq_bounds, audio_eq_param_slot, audio_eq_ui_label,
+    compute_map_scale_bar, default_settings_cats, format_map_distance_imperial, format_mm_ss,
+    format_slider_row, format_slider_val, format_slider_value, format_ssp_passkey, freq_to_x,
+    get_vol_stream_colors, preset_center_x, settings_cat_index_at_x, settings_cat_span,
+    settings_cat_x, settings_cat_y, station_for_freq, tone_palette, vehicle_setting_cycle_to_value,
+    vehicle_setting_default_i32, vehicle_setting_key_slot, vehicle_setting_ui_label,
 };
-pub use glyph::{morph_glyph_into, sample_all_glyphs, sample_glyph, GlyphShape};
-pub use greenlight_hal::{
-    AudioEqParam, CapabilitySupport, HalCapabilities, HudManeuver, VehicleSettingKey,
-    VehicleSettingValue,
-};
+pub use glyph::{GlyphShape, morph_glyph_into, sample_all_glyphs, sample_glyph};
+pub use greenlight_compositor::HudManeuver;
 pub use greenlight_maps::{
-    fractional_tile_to_geo, geo_to_fractional_tile, GeoCoord, ViewportCamera, PIXELS_PER_TILE,
+    GeoCoord, PIXELS_PER_TILE, ViewportCamera, fractional_tile_to_geo, geo_to_fractional_tile,
+};
+pub use mzd_protocol::{
+    AudioEqDescriptor, AudioEqParam, CapabilitySupport, HalHello, VehicleSettingDescriptor,
+    VehicleSettingKey, VehicleSettingValue,
 };
 pub use pose::{
-    compute_3d_poses, compute_3d_poses_with_recede, hinge_pose_x, pose_to_mvp_800x480,
-    proj_plane_3d, project_plane_point_800x480, ComputedPoses, PERSPECTIVE_PX, PIVOT_X, PIVOT_Y,
+    ComputedPoses, PERSPECTIVE_PX, PIVOT_X, PIVOT_Y, compute_3d_poses,
+    compute_3d_poses_with_recede, hinge_pose_x, pose_to_mvp_800x480, proj_plane_3d,
+    project_plane_point_800x480,
 };
 pub use settings::settings_row_screen_y;
 pub use springs::{
-    rubber_band, smoothstep, step_spring, KodoSprings, Spring, WAKE_REVEAL_D, WAKE_REVEAL_K,
-    WAKE_SLEEP_D, WAKE_SLEEP_K,
+    KodoSprings, Spring, WAKE_REVEAL_D, WAKE_REVEAL_K, WAKE_SLEEP_D, WAKE_SLEEP_K, rubber_band,
+    smoothstep, step_spring,
 };
 pub use types::*;
 
@@ -69,8 +71,8 @@ pub(crate) enum UninstallHoldSource {
 
 /// Displayed Volume HUD level/mute snapshot while `vol_phase != VolHudPhase::Hidden`.
 ///
-/// Updated ONLY by explicit user/overlay actions (`show_overlay == true`, `VolumeDelta`, touch drag,
-/// or `HardKey::Mute` when not locked on Nav/Phone) so background silent syncs (`show_overlay == false`)
+/// Updated ONLY by explicit user/overlay actions (`VolumeUiSync` with `show_overlay == true`,
+/// or touch drag on the right crescent) so background silent syncs (`show_overlay == false`)
 /// update ONLY the hidden per-stream cache and NEVER mutate or jump a visible/retracting slider!
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct VolHudDisplaySnapshot {

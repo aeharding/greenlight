@@ -1,14 +1,17 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Fast (`< 5 s`) Fork A / B / C loopback integration suite for `greenlightd` against `mzd-kit` v1
-//! and `cprxd` `IPC_V1`:
+//! (`mzd-protocol 0.4.0` + `mzd-vm`) and `cprxd` `IPC_V1`:
 //!
 //! 1. `fork_abc_in_process_loopback`: always runs (macOS, Linux, isolated CI/Docker) against an
 //!    in-process mock `mzdd` (`/run/mzd/*`) + mock `cprxd` (`/run/cprxd/{control,hid}.sock`).
-//! 2. `fork_c_live_mzdd_sim_loopback`: spawns the real sibling `mzdd-sim` binary when available
-//!    (via `$MZD_SIM_BIN` or relative `../../../mzd-kit/target/{debug,release}/mzdd-sim`) and
-//!    verifies live `CmdGuestReady(GUEST_CAP_REVERSE_RENDER)`, `mzdd`-owned `healthy`,
-//!    `EvtVolumeUi`, `INPUT_FLAG_L1_CONSUMED`, `CmdSetNightTrimStep`, `CmdSetRadioCoex`, and
-//!    Reverse -> `CmdReversePresented` with zero eviction in `< 1 s`.
+//! 2. `fork_c_live_mzd_vm_loopback`: spawns `mzd-vm` (via `$MZD_VM_BIN` or sibling
+//!    `../../../mzd-kit/target/{debug,release}/mzd-vm`, zero `mzdd-sim` dependency!) and verifies
+//!    live `CmdGuestReady(GUEST_CAP_REVERSE_RENDER)`, `mzd-vm`-owned `healthy`, `EvtVolumeUi`
+//!    with `user_initiated == true` (and zero volume knob echo on `input.sock`), `CmdSetNightTrimStep`,
+//!    `CmdSetRadioCoex`, and Reverse engage/disengage cleanly in `< 1 s`.
+//! 3. `mzd_vm_live_greenlightd_renders_kodo_via_mzd_display`: runs `greenlightd --cmu --exit-on-shutdown`
+//!    inside `mzd-vm` and verifies live Kodo GL rendering through `mzd-display::GlDisplay` +
+//!    Reverse DRM master yield/reclaim + valid `800x480` PNG screenshot!
 
 use greenlight_carplay::{
     ButtonRouterConfig, ContinuityCommand, ContinuityEnvelope, ContinuityEvent, ContinuityMessage,
@@ -16,22 +19,20 @@ use greenlight_carplay::{
 };
 use greenlight_daemon::carplay_hid::CarPlayHidSender;
 use greenlight_daemon::mzd_adapter::{
-    MzdGuestClient, gl_vehicle_key_to_mzd, mzd_hello_to_kodo_vehicle_state, mzd_vol_to_kodo,
-    mzd_volume_ui_to_kodo_input,
+    MzdGuestClient, mzd_hello_to_kodo_vehicle_state, mzd_vol_to_kodo, mzd_volume_ui_to_kodo_input,
 };
 use greenlight_daemon::subsystems::GuestSubsystems;
 use greenlight_daemon::subsystems::unix_ipc::ContinuityIpcBridge;
-use greenlight_hal::VehicleSettingKey as GlVehicleSettingKey;
 use greenlight_kodo::state::{
     AudioStream as KodoAudioStream, KodoEngine, KodoVehicleState, VolHudPhase,
 };
 use mzd_protocol::{
     AckStatus, AudioEqDescriptor, AudioEqParam, AudioStream as MzdAudioStream, CapabilitySupport,
     GUEST_CAP_REVERSE_RENDER, GuestStorageBacking, GuestStorageInfo, HAL_SOCK_FILE, HEALTHY_FILE,
-    HalAck, HalCommand, HalEvent, HalFrame, HalHello, HalServer, INPUT_FLAG_L1_CONSUMED,
-    INPUT_SOCK_FILE, InputServer, MzdFlags, MzdInputEvent, ReverseSource, RotaryId, STATE_SHM_FILE,
-    SimInject, StateShmWriter, StateSnapshot, VehicleRegion, VehicleSettingDescriptor,
-    VehicleSettingKey, VehicleSettingValue, VolumeEventOrigin, VolumeUiEvent,
+    HalAck, HalCommand, HalEvent, HalFrame, HalHello, HalServer, INPUT_SOCK_FILE, InputServer,
+    MzdFlags, MzdInputEvent, ReverseSource, RotaryId, STATE_SHM_FILE, SimInject, StateShmWriter,
+    StateSnapshot, VehicleRegion, VehicleSettingDescriptor, VehicleSettingKey, VehicleSettingValue,
+    VolumeEventOrigin, VolumeUiEvent,
 };
 use std::fs;
 use std::os::unix::net::{UnixDatagram, UnixListener};
@@ -177,7 +178,7 @@ fn fork_abc_in_process_loopback() {
                                     level: 18,
                                     max_level: 63,
                                     music_muted: true,
-                                    show_overlay: false,
+                                    user_initiated: false,
                                     event_origin: VolumeEventOrigin::HardwareSync,
                                 }));
                                 let _ = c.send_event(HalEvent::VolumeUi(VolumeUiEvent {
@@ -186,7 +187,7 @@ fn fork_abc_in_process_loopback() {
                                     level: 32,
                                     max_level: 63,
                                     music_muted: true,
-                                    show_overlay: true,
+                                    user_initiated: true,
                                     event_origin: VolumeEventOrigin::UserKnob,
                                 }));
                                 let _ = c.send_event(HalEvent::VolumeUi(VolumeUiEvent {
@@ -195,21 +196,20 @@ fn fork_abc_in_process_loopback() {
                                     level: 18,
                                     max_level: 63,
                                     music_muted: false,
-                                    show_overlay: true,
+                                    user_initiated: true,
                                     event_origin: VolumeEventOrigin::UserMute,
                                 }));
-                                // Also emit an L1-consumed volume input to confirm flag propagation
-                                let mut ev = MzdInputEvent::rotary(50, RotaryId::Volume, 1, 0);
-                                ev.flags |= INPUT_FLAG_L1_CONSUMED;
+                                // Emit a Commander rotary event on input.sock (L1 never echoes volume)
+                                let ev = MzdInputEvent::rotary(50, RotaryId::Commander, 1, 0);
                                 inp_srv.broadcast(&ev);
                             }
-                            HalCommand::ReversePresented => {
+                            HalCommand::SetVehicleSetting { .. } => {
                                 if want_ack {
                                     let _ = c.send_ack(
                                         id,
                                         HalAck {
                                             status: AckStatus::Ok,
-                                            detail: "presented".into(),
+                                            detail: "setting".into(),
                                             persisted: false,
                                         },
                                     );
@@ -297,7 +297,7 @@ fn fork_abc_in_process_loopback() {
     assert_eq!(engine.latched_vol_stream(), Some(KodoAudioStream::Nav));
     assert!(!engine.frame().music_muted);
 
-    // Verify L1-consumed input flag reached `input.sock`
+    // Verify Commander rotary event reached `input.sock`
     let mut inputs = Vec::new();
     let deadline = Instant::now() + Duration::from_millis(300);
     while Instant::now() < deadline && inputs.is_empty() {
@@ -305,7 +305,7 @@ fn fork_abc_in_process_loopback() {
         thread::sleep(Duration::from_millis(5));
     }
     assert_eq!(inputs.len(), 1);
-    assert_ne!(inputs[0].flags & INPUT_FLAG_L1_CONSUMED, 0);
+    assert_eq!(inputs[0].code, RotaryId::Commander as u8);
 
     // Fork B: `cprxd` emits RadioPriority(true) -> Guest forwards SetRadioCoex(true) to `mzdd`
     cprxd_srv
@@ -374,7 +374,7 @@ fn fork_abc_in_process_loopback() {
         mzd.send_cmd_ack(HalCommand::SetNightTrimStep { step: -3 })
             .is_some()
     );
-    let key_id = gl_vehicle_key_to_mzd(GlVehicleSettingKey::WalkAwayLock);
+    let key_id = VehicleSettingKey::WalkAwayLock;
     assert!(
         mzd.send_cmd_ack(HalCommand::SetVehicleSetting {
             key_id,
@@ -383,7 +383,6 @@ fn fork_abc_in_process_loopback() {
         })
         .is_some()
     );
-    assert!(mzd.send_reverse_presented());
 
     let received = mzd_thread.join().unwrap();
     assert!(received.contains(&HalCommand::GuestReady {
@@ -401,7 +400,6 @@ fn fork_abc_in_process_loopback() {
         key: "walk_away_lock".into(),
         value: VehicleSettingValue::Bool(true),
     }));
-    assert!(received.contains(&HalCommand::ReversePresented));
 }
 
 fn is_host_native_executable(path: &Path) -> bool {
@@ -436,14 +434,14 @@ fn is_host_native_executable(path: &Path) -> bool {
     }
 }
 
-fn find_mzdd_sim_bin() -> Option<(PathBuf, bool)> {
-    if let Some(p) = std::env::var_os("MZD_SIM_BIN").filter(|v| !v.is_empty()) {
+fn find_mzd_vm_bin() -> Option<(PathBuf, bool)> {
+    if let Some(p) = std::env::var_os("MZD_VM_BIN").filter(|v| !v.is_empty()) {
         return Some((PathBuf::from(p), true));
     }
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     for rel in [
-        "../../../mzd-kit/target/debug/mzdd-sim",
-        "../../../mzd-kit/target/release/mzdd-sim",
+        "../../../mzd-kit/target/debug/mzd-vm",
+        "../../../mzd-kit/target/release/mzd-vm",
     ] {
         let cand = manifest_dir.join(rel);
         if cand.is_file() && is_host_native_executable(&cand) {
@@ -464,15 +462,19 @@ fn send_cmd_expect_ack(
     let mut frames = Vec::new();
     while Instant::now() < deadline {
         client.drain_hal(&mut frames);
+        let mut ack_matched = false;
         for f in frames.drain(..) {
             match f {
                 HalFrame::Ack { id: got, ack } if got == id => {
                     assert_eq!(ack.status, expected, "unexpected ack detail={}", ack.detail);
-                    return;
+                    ack_matched = true;
                 }
                 HalFrame::Event(ev) => collected_events.push(ev),
                 _ => {}
             }
+        }
+        if ack_matched {
+            return;
         }
         client.wait_readable(20);
     }
@@ -480,44 +482,44 @@ fn send_cmd_expect_ack(
 }
 
 #[test]
-fn fork_c_live_mzdd_sim_loopback() {
-    let Some((sim_bin, explicit_env)) = find_mzdd_sim_bin() else {
+fn fork_c_live_mzd_vm_loopback() {
+    let Some((vm_bin, explicit_env)) = find_mzd_vm_bin() else {
         eprintln!(
-            "skipping live mzdd-sim loopback (MZD_SIM_BIN not set and host-native sibling binary absent)"
+            "skipping live mzd-vm loopback (MZD_VM_BIN not set and host-native sibling mzd-vm absent)"
         );
         return;
     };
 
-    let tmp = TempDirGuard::new("sim");
+    let tmp = TempDirGuard::new("mzd-vm");
     let run_dir = tmp.path().join("run");
     let guest_dir = tmp.path().join("guest");
     fs::create_dir_all(&run_dir).unwrap();
     fs::create_dir_all(&guest_dir).unwrap();
 
-    let child = match Command::new(&sim_bin)
-        .arg("--run-dir")
+    // Launch `mzd-vm`'s built-in pure API-level simulator (zero `mzdd-sim` dependency!).
+    let child = match Command::new(&vm_bin)
+        .args(["run", "--run-dir"])
         .arg(&run_dir)
-        .arg("--guest-dir")
+        .arg("--data-dir")
         .arg(&guest_dir)
-        .arg("--bose")
-        .arg("--with-hud")
+        .args(["--guest-id", "greenlight", "--", "/bin/sleep", "30"])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
     {
         Ok(c) => c,
         Err(e) if !explicit_env && e.raw_os_error() == Some(libc::ENOEXEC) => {
-            eprintln!("skipping auto-discovered foreign-arch mzdd-sim ({e})");
+            eprintln!("skipping auto-discovered foreign-arch mzd-vm ({e})");
             return;
         }
-        Err(e) => panic!("spawn mzdd-sim ({}): {e}", sim_bin.display()),
+        Err(e) => panic!("spawn mzd-vm ({}): {e}", vm_bin.display()),
     };
     let _guard = ChildGuard(child);
 
     let mut client = MzdGuestClient::new(&run_dir);
     assert!(
         client.connect_with_wait(Duration::from_secs(2)),
-        "failed to connect to live mzdd-sim under {}",
+        "failed to connect to live mzd-vm under {}",
         run_dir.display()
     );
 
@@ -536,9 +538,9 @@ fn fork_c_live_mzdd_sim_loopback() {
             client.wait_readable(20);
         }
     }
-    assert!(got_hello, "mzdd-sim must emit EvtHello on connect");
+    assert!(got_hello, "mzd-vm must emit EvtHello on connect");
 
-    // 2. CmdGuestReady(GUEST_CAP_REVERSE_RENDER) -> mzdd-sim sets GUEST_READY & creates `healthy`
+    // 2. CmdGuestReady(GUEST_CAP_REVERSE_RENDER) -> mzd-vm sets GUEST_READY & creates `healthy`
     let mut events = Vec::new();
     send_cmd_expect_ack(
         &mut client,
@@ -581,7 +583,8 @@ fn fork_c_live_mzdd_sim_loopback() {
         &mut events,
     );
 
-    // 4. SimInject Volume rotary -> real EvtVolumeUi + INPUT_FLAG_L1_CONSUMED on input.sock
+    // 4. mzd-protocol 0.4.0 contract: SimInject Volume rotary -> EvtVolumeUi (user_initiated=true)
+    //    with ZERO volume knob echo on input.sock!
     events.clear();
     send_cmd_expect_ack(
         &mut client,
@@ -610,30 +613,28 @@ fn fork_c_live_mzdd_sim_loopback() {
             HalEvent::VolumeUi(ui) => Some(*ui),
             _ => None,
         })
-        .expect("mzdd-sim must emit EvtVolumeUi on volume knob turn");
-    assert!(vol_ui.show_overlay);
+        .expect("mzd-vm must emit EvtVolumeUi on volume knob turn");
+    assert!(vol_ui.user_initiated);
     let mut engine = KodoEngine::new_live();
     engine.handle_input(mzd_volume_ui_to_kodo_input(vol_ui), 1.0);
     assert_ne!(engine.frame().vol_phase, VolHudPhase::Hidden);
     assert_eq!(
         engine.frame().vol_level,
-        mzd_vol_to_kodo(vol_ui.level, vol_ui.max_level, false)
+        mzd_vol_to_kodo(vol_ui.level, vol_ui.max_level)
     );
 
+    // Confirm volume knob was NOT echoed onto input.sock (L1-only volume handling in v0.4.0).
     let mut inputs = Vec::new();
-    let deadline = Instant::now() + Duration::from_millis(300);
-    while Instant::now() < deadline && inputs.is_empty() {
-        client.drain_input(&mut inputs);
-        thread::sleep(Duration::from_millis(5));
-    }
+    thread::sleep(Duration::from_millis(40));
+    client.drain_input(&mut inputs);
     assert!(
-        inputs
-            .iter()
-            .any(|ev| (ev.flags & INPUT_FLAG_L1_CONSUMED) != 0),
-        "mzdd-sim must flag L1-consumed volume inputs with INPUT_FLAG_L1_CONSUMED"
+        !inputs.iter().any(|ev| ev.code == RotaryId::Volume as u8),
+        "mzd-protocol 0.4.0 must not echo L1-owned volume knob events onto input.sock"
     );
 
-    // 5. SimInject Reverse -> CmdReversePresented -> Ack::Ok with zero DRM failover eviction!
+    // 5. SimInject Reverse -> CAP_REVERSE_RENDER=1 explicit opt-out gives true zero DRM
+    //    interference (never emits EvtYieldDrmMaster, never arms DRM_FAILOVER).
+    events.clear();
     send_cmd_expect_ack(
         &mut client,
         HalCommand::SimInject(SimInject::Reverse {
@@ -645,13 +646,53 @@ fn fork_c_live_mzdd_sim_loopback() {
     );
     assert!(client.read_state().is_reverse());
     assert!(!client.read_state().is_drm_failover());
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, HalEvent::YieldDrmMaster { .. })),
+        "CAP_REVERSE_RENDER=1 opt-out must not emit EvtYieldDrmMaster"
+    );
+
+    // Explicitly sending CmdGuestReady(caps = 0) re-enables safe-by-default cooperative yield!
+    events.clear();
     send_cmd_expect_ack(
         &mut client,
-        HalCommand::ReversePresented,
+        HalCommand::GuestReady { caps: 0 },
         AckStatus::Ok,
         &mut events,
     );
-    assert!(!client.read_state().is_drm_failover());
+    let deadline = Instant::now() + Duration::from_millis(500);
+    while Instant::now() < deadline
+        && !events
+            .iter()
+            .any(|e| matches!(e, HalEvent::YieldDrmMaster { .. }))
+    {
+        client.drain_hal(&mut frames);
+        for f in frames.drain(..) {
+            if let HalFrame::Event(ev) = f {
+                events.push(ev);
+            }
+        }
+        client.wait_readable(20);
+    }
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, HalEvent::YieldDrmMaster { .. })),
+        "explicit CmdGuestReady(0) during Reverse must re-enable cooperative EvtYieldDrmMaster"
+    );
+    send_cmd_expect_ack(
+        &mut client,
+        HalCommand::DrmYielded,
+        AckStatus::Ok,
+        &mut events,
+    );
+    let deadline = Instant::now() + Duration::from_millis(500);
+    while Instant::now() < deadline && !client.read_state().is_drm_failover() {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(client.read_state().is_drm_failover());
+
     send_cmd_expect_ack(
         &mut client,
         HalCommand::SimInject(SimInject::Reverse {
@@ -661,5 +702,66 @@ fn fork_c_live_mzdd_sim_loopback() {
         AckStatus::Ok,
         &mut events,
     );
+    let deadline = Instant::now() + Duration::from_millis(500);
+    while Instant::now() < deadline
+        && (client.read_state().is_reverse() || client.read_state().is_drm_failover())
+    {
+        thread::sleep(Duration::from_millis(10));
+    }
     assert!(!client.read_state().is_reverse());
+    assert!(!client.read_state().is_drm_failover());
+}
+
+#[test]
+fn mzd_vm_live_greenlightd_renders_kodo_via_mzd_display() {
+    let Some((vm_bin, _)) = find_mzd_vm_bin() else {
+        eprintln!(
+            "skipping live greenlightd+mzd-vm render test (MZD_VM_BIN not set and host-native sibling mzd-vm absent)"
+        );
+        return;
+    };
+
+    let tmp = TempDirGuard::new("kodo-render");
+    let run_dir = tmp.path().join("run");
+    let data_dir = tmp.path().join("data");
+    let script_path = tmp.path().join("scenario.txt");
+    let shot_png = tmp.path().join("kodo-home.png");
+    fs::write(
+        &script_path,
+        "sleep 600\nreverse on\nsleep 250\nreverse off\nsleep 450\nacc off\n",
+    )
+    .unwrap();
+
+    let out = Command::new(&vm_bin)
+        .args(["run", "--run-dir"])
+        .arg(&run_dir)
+        .arg("--data-dir")
+        .arg(&data_dir)
+        .args(["--guest-id", "greenlight", "--script"])
+        .arg(&script_path)
+        .arg("--screenshot-on-end")
+        .arg(&shot_png)
+        .arg("--")
+        .arg(env!("CARGO_BIN_EXE_greenlightd"))
+        .args(["--cmu", "--exit-on-shutdown"])
+        .output()
+        .expect("run greenlightd under mzd-vm");
+
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "mzd-vm + greenlightd failed ({:?}):\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        out.status
+    );
+    assert!(
+        stderr.contains("source=guest("),
+        "mzd-vm screenshot must come from live Guest Kodo frame, got:\n{stderr}"
+    );
+    let png_bytes = fs::read(&shot_png).expect("read rendered Kodo PNG");
+    assert!(
+        png_bytes.len() > 20_000 && png_bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
+        "expected valid non-empty 800x480 Kodo PNG, got {} bytes",
+        png_bytes.len()
+    );
 }

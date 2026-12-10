@@ -9,794 +9,643 @@
 
 #[cfg(target_os = "macos")]
 mod macos_preview {
-use core::ffi::{c_char, c_int, c_void};
-use std::fs::{self, File};
-use std::io::Write;
-use std::path::PathBuf;
-use std::time::Instant;
-
-use greenlight_kodo::msdf::MsdfAtlas;
-use greenlight_kodo::renderer::gl::*;
-use greenlight_kodo::renderer::{fill_demo_carplay_rgba, fill_demo_reverse_rgba, KodoRenderer};
-use greenlight_kodo::state::{
-    AudioSource, AudioStream, ConfirmKind, HardKey, HudManeuver, KodoEngine, KodoInput,
-    MapGuidanceUiState, PairedDeviceUi, Screen, StackStr, TouchEventKind,
-    UsbDriveState, CAT_DISPLAY, HOME_STOP_MAPS, HOME_STOP_SETTINGS,
-};
-use greenlight_kodo::{SCREEN_H, SCREEN_W};
-use greenlight_maps::{
-    build_madison_isthmus_store, cull_into_viewport, madison_isthmus_sample_route, ViewportFrame,
-};
-
-mod cgl_host {
-    use super::*;
-
-    type CGLPixelFormatObj = *mut c_void;
-    type CGLContextObj = *mut c_void;
-    type CGLError = c_int;
-
-    const KCGL_PFA_ACCELERATED: c_int = 73;
-    const KCGL_PFA_NO_RECOVERY: c_int = 72;
-    const KCGL_PFA_COLOR_SIZE: c_int = 8;
-    const KCGL_PFA_ALPHA_SIZE: c_int = 11;
-    const KCGL_PFA_OPENGL_PROFILE: c_int = 99;
-    const KCGL_OGLP_VERSION_LEGACY: c_int = 0x1000;
-
-    pub struct OffscreenMacGl {
-        lib: *mut c_void,
-        ctx: CGLContextObj,
-    }
-
-    impl OffscreenMacGl {
-        pub fn new() -> Result<Self, String> {
-            let lib = unsafe {
-                libc::dlopen(
-                    c"/System/Library/Frameworks/OpenGL.framework/OpenGL".as_ptr(),
-                    libc::RTLD_LAZY,
-                )
-            };
-            if lib.is_null() {
-                return Err("dlopen(OpenGL.framework) failed".into());
-            }
-
-            let choose: unsafe extern "C" fn(
-                *const c_int,
-                *mut CGLPixelFormatObj,
-                *mut c_int,
-            ) -> CGLError = unsafe {
-                let sym = libc::dlsym(lib, c"CGLChoosePixelFormat".as_ptr());
-                if sym.is_null() {
-                    return Err("Missing CGLChoosePixelFormat".into());
-                }
-                core::mem::transmute(sym)
-            };
-            let destroy_pf: unsafe extern "C" fn(CGLPixelFormatObj) -> CGLError = unsafe {
-                core::mem::transmute(libc::dlsym(lib, c"CGLDestroyPixelFormat".as_ptr()))
-            };
-            let create_ctx: unsafe extern "C" fn(
-                CGLPixelFormatObj,
-                CGLContextObj,
-                *mut CGLContextObj,
-            ) -> CGLError = unsafe {
-                core::mem::transmute(libc::dlsym(lib, c"CGLCreateContext".as_ptr()))
-            };
-            let set_cur: unsafe extern "C" fn(CGLContextObj) -> CGLError = unsafe {
-                core::mem::transmute(libc::dlsym(lib, c"CGLSetCurrentContext".as_ptr()))
-            };
-
-            // Try hardware-accelerated Legacy 2.1 first (matches GLSL ES 1.00 / 1.20 directly!),
-            // then fall back to generic profile if headless VM has no HW accel.
-            let attrs_hw: [c_int; 9] = [
-                KCGL_PFA_OPENGL_PROFILE,
-                KCGL_OGLP_VERSION_LEGACY,
-                KCGL_PFA_COLOR_SIZE,
-                24,
-                KCGL_PFA_ALPHA_SIZE,
-                8,
-                KCGL_PFA_ACCELERATED,
-                KCGL_PFA_NO_RECOVERY,
-                0,
-            ];
-            let attrs_any: [c_int; 7] = [
-                KCGL_PFA_OPENGL_PROFILE,
-                KCGL_OGLP_VERSION_LEGACY,
-                KCGL_PFA_COLOR_SIZE,
-                24,
-                KCGL_PFA_ALPHA_SIZE,
-                8,
-                0,
-            ];
-
-            let mut pf: CGLPixelFormatObj = core::ptr::null_mut();
-            let mut npix: c_int = 0;
-            let mut err = unsafe { choose(attrs_hw.as_ptr(), &mut pf, &mut npix) };
-            if err != 0 || pf.is_null() {
-                err = unsafe { choose(attrs_any.as_ptr(), &mut pf, &mut npix) };
-            }
-            if err != 0 || pf.is_null() {
-                return Err(format!("CGLChoosePixelFormat failed: err={err}"));
-            }
-
-            let mut ctx: CGLContextObj = core::ptr::null_mut();
-            let err = unsafe { create_ctx(pf, core::ptr::null_mut(), &mut ctx) };
-            unsafe { destroy_pf(pf) };
-            if err != 0 || ctx.is_null() {
-                return Err(format!("CGLCreateContext failed: err={err}"));
-            }
-            let err = unsafe { set_cur(ctx) };
-            if err != 0 {
-                return Err(format!("CGLSetCurrentContext failed: err={err}"));
-            }
-
-            Ok(Self { lib, ctx })
-        }
-
-        pub fn proc_addr(&self, name: &str) -> *const c_void {
-            let mut buf = [0u8; 96];
-            let n = name.len().min(95);
-            buf[..n].copy_from_slice(&name.as_bytes()[..n]);
-            unsafe { libc::dlsym(self.lib, buf.as_ptr() as *const c_char) }
-        }
-    }
-
-    impl Drop for OffscreenMacGl {
-        fn drop(&mut self) {
-            unsafe {
-                let set_cur: unsafe extern "C" fn(CGLContextObj) -> CGLError =
-                    core::mem::transmute(libc::dlsym(self.lib, c"CGLSetCurrentContext".as_ptr()));
-                let destroy_ctx: unsafe extern "C" fn(CGLContextObj) -> CGLError =
-                    core::mem::transmute(libc::dlsym(self.lib, c"CGLDestroyContext".as_ptr()));
-                set_cur(core::ptr::null_mut());
-                destroy_ctx(self.ctx);
-                libc::dlclose(self.lib);
-            }
-        }
-    }
-}
-
-fn step_settled(engine: &mut KodoEngine, frames: usize, t: &mut f64) {
-    let dt = 1.0f32 / 60.0;
-    for _ in 0..frames {
-        *t += dt as f64;
-        engine.step(dt, *t);
-    }
-}
-
-fn capture_fbo_png(gl: &Gl, fbo: GLuint, path: &PathBuf) -> Result<(), String> {
-    let w = SCREEN_W as usize;
-    let h = SCREEN_H as usize;
-    let mut raw = vec![0u8; w * h * 4];
-    unsafe {
-        (gl.bind_framebuffer)(GL_FRAMEBUFFER, fbo);
-        (gl.finish)();
-        (gl.pixel_store_i)(GL_UNPACK_ALIGNMENT, 4);
-        (gl.read_pixels)(
-            0,
-            0,
-            SCREEN_W as GLsizei,
-            SCREEN_H as GLsizei,
-            GL_RGBA,
-            GL_UNSIGNED_BYTE,
-            raw.as_mut_ptr() as *mut c_void,
-        );
-    }
-    // Flip Y from OpenGL bottom-up to top-down PNG
-    let mut flipped = vec![0u8; w * h * 4];
-    for y in 0..h {
-        let src = (h - 1 - y) * w * 4;
-        let dst = y * w * 4;
-        flipped[dst..dst + w * 4].copy_from_slice(&raw[src..src + w * 4]);
-    }
-    write_png_rgba(path, SCREEN_W, SCREEN_H, &flipped)
-}
-
-/// Zero-dependency valid PNG writer (uncompressed zlib stored blocks — fast & lossless!).
-fn write_png_rgba(path: &PathBuf, width: u32, height: u32, rgba: &[u8]) -> Result<(), String> {
-    let mut out = Vec::with_capacity(rgba.len() + 4096);
-    out.extend_from_slice(b"\x89PNG\r\n\x1a\n");
-
-    let mut ihdr = Vec::with_capacity(13);
-    ihdr.extend_from_slice(&width.to_be_bytes());
-    ihdr.extend_from_slice(&height.to_be_bytes());
-    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]); // 8-bit RGBA
-    push_png_chunk(&mut out, b"IHDR", &ihdr);
-
-    let row_bytes = (width as usize) * 4;
-    let mut raw_scanlines = Vec::with_capacity((row_bytes + 1) * (height as usize));
-    for y in 0..(height as usize) {
-        raw_scanlines.push(0u8); // Filter type 0 (None)
-        let row = &rgba[y * row_bytes..(y + 1) * row_bytes];
-        raw_scanlines.extend_from_slice(row);
-    }
-
-    // Wrap raw scanlines in zlib stored blocks (CMF=0x78, FLG=0x01)
-    let mut zlib = Vec::with_capacity(raw_scanlines.len() + 64);
-    zlib.push(0x78);
-    zlib.push(0x01);
-    let mut pos = 0usize;
-    while pos < raw_scanlines.len() {
-        let chunk_len = (raw_scanlines.len() - pos).min(65535);
-        let is_final = if pos + chunk_len >= raw_scanlines.len() { 1u8 } else { 0u8 };
-        zlib.push(is_final);
-        let len16 = chunk_len as u16;
-        zlib.extend_from_slice(&len16.to_le_bytes());
-        zlib.extend_from_slice(&(!len16).to_le_bytes());
-        zlib.extend_from_slice(&raw_scanlines[pos..pos + chunk_len]);
-        pos += chunk_len;
-    }
-    let adler = adler32(&raw_scanlines);
-    zlib.extend_from_slice(&adler.to_be_bytes());
-
-    push_png_chunk(&mut out, b"IDAT", &zlib);
-    push_png_chunk(&mut out, b"IEND", &[]);
-
-    let mut f = File::create(path).map_err(|e| format!("create {}: {e}", path.display()))?;
-    f.write_all(&out).map_err(|e| format!("write {}: {e}", path.display()))
-}
-
-fn push_png_chunk(out: &mut Vec<u8>, tag: &[u8; 4], data: &[u8]) {
-    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
-    out.extend_from_slice(tag);
-    out.extend_from_slice(data);
-    let crc = crc32(tag, data);
-    out.extend_from_slice(&crc.to_be_bytes());
-}
-
-fn adler32(data: &[u8]) -> u32 {
-    const MOD: u32 = 65521;
-    let (mut a, mut b) = (1u32, 0u32);
-    for &byte in data {
-        a = (a + byte as u32) % MOD;
-        b = (b + a) % MOD;
-    }
-    (b << 16) | a
-}
-
-fn crc32(tag: &[u8; 4], data: &[u8]) -> u32 {
-    let mut crc = 0xffff_ffffu32;
-    for &b in tag.iter().chain(data.iter()) {
-        crc ^= b as u32;
-        for _ in 0..8 {
-            crc = if (crc & 1) != 0 {
-                (crc >> 1) ^ 0xedb8_8320
-            } else {
-                crc >> 1
-            };
-        }
-    }
-    !crc
-}
-
-pub fn run() -> Result<(), String> {
-    let out_dir = std::env::args()
-        .nth(1)
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/tmp/kodo-preview"));
-    fs::create_dir_all(&out_dir).map_err(|e| format!("mkdir {}: {e}", out_dir.display()))?;
-
-    let host = cgl_host::OffscreenMacGl::new()?;
-    let gl = Gl::load_with(|name| host.proc_addr(name))?;
-    println!(
-        "GL Context: {} | Renderer: {} | is_gles={}",
-        gl.version_string(),
-        gl.renderer_string(),
-        gl.is_gles
-    );
-
-    // Create 800x480 offscreen target FBO
-    let mut target_fbo: GLuint = 0;
-    let mut target_tex: GLuint = 0;
-    unsafe {
-        (gl.gen_textures)(1, &mut target_tex);
-        (gl.bind_texture)(GL_TEXTURE_2D, target_tex);
-        (gl.tex_parameter_i)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-        (gl.tex_parameter_i)(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-        (gl.tex_image_2d)(
-            GL_TEXTURE_2D,
-            0,
-            GL_RGBA as GLint,
-            SCREEN_W as GLsizei,
-            SCREEN_H as GLsizei,
-            0,
-            GL_RGBA,
-            GL_UNSIGNED_BYTE,
-            core::ptr::null(),
-        );
-        (gl.gen_framebuffers)(1, &mut target_fbo);
-        (gl.bind_framebuffer)(GL_FRAMEBUFFER, target_fbo);
-        (gl.framebuffer_texture_2d)(
-            GL_FRAMEBUFFER,
-            GL_COLOR_ATTACHMENT0,
-            GL_TEXTURE_2D,
-            target_tex,
-            0,
-        );
-        let st = (gl.check_framebuffer_status)(GL_FRAMEBUFFER);
-        if st != GL_FRAMEBUFFER_COMPLETE {
-            return Err(format!("Offscreen 800x480 FBO incomplete: 0x{st:x}"));
-        }
-    }
-
-    let atlas = MsdfAtlas::builtin();
-    println!(
-        "MSDF Atlas: {}x{} ({} glyphs, px_range={})",
-        atlas.width,
-        atlas.height,
-        atlas.glyphs.len(),
-        atlas.px_range
-    );
-
-    let mut renderer = KodoRenderer::new(gl, atlas)?;
-    // Explicitly opt in to synthetic demo CarPlay & Reverse backdrops for this offline preview harness
-    // (live KodoRenderer::new() initializes both textures to pure opaque black per FMVSS 111!).
-    renderer.seed_demo_textures(false);
-    let mut engine = KodoEngine::new();
-    engine.handle_input(
-        KodoInput::CarPlayDeviceName(StackStr::from_str_trunc("Alex's iPhone")),
-        0.0,
-    );
-    engine.set_paired_devices(&[
-        PairedDeviceUi::new("Alex's iPhone", true, false),
-        PairedDeviceUi::new("Sarah's iPhone", false, false),
-    ]);
-    engine.set_system_telemetry(
-        "GL_DATA · Persistent",
-        "v1.0.0 · i.MX6Q",
-        "Online · 0x00e0",
-        "Connected · 60 FPS",
-    );
-    engine.set_live_rds(
-        91_500,
-        Some("WERN-FM"),
-        Some("PUBLIC"),
-        Some("Morning Edition · Wisconsin Public Radio"),
-        true,
-    );
-    let mut t = 0.0f64;
-
-    // Warm up wake breath to full awake
-    step_settled(&mut engine, 90, &mut t);
-
-    let shot = |name: &str, eng: &KodoEngine, ren: &mut KodoRenderer| -> Result<(), String> {
-        let t0 = Instant::now();
-        ren.render_frame(eng, target_fbo);
-        unsafe { (ren.gl().finish)() };
-        let ms = t0.elapsed().as_secs_f64() * 1000.0;
-        let st = ren.last_stats();
-        let path = out_dir.join(format!("{name}.png"));
-        capture_fbo_png(ren.gl(), target_fbo, &path)?;
-        println!(
-            "  [{name:26}] {ms:5.2} ms | draws={:2} | rib_v={:5} | txt_v={:4} | kawase={}",
-            st.draw_calls, st.ribbon_verts, st.text_verts, st.kawase_ran
-        );
-        Ok(())
-    };
-
-    let shot_map = |name: &str,
-                    eng: &KodoEngine,
-                    ren: &mut KodoRenderer,
-                    vf: Option<&ViewportFrame>|
-     -> Result<(), String> {
-        let t0 = Instant::now();
-        ren.render_frame_with_map(eng, target_fbo, vf);
-        unsafe { (ren.gl().finish)() };
-        let ms = t0.elapsed().as_secs_f64() * 1000.0;
-        let st = ren.last_stats();
-        let path = out_dir.join(format!("{name}.png"));
-        capture_fbo_png(ren.gl(), target_fbo, &path)?;
-        println!(
-            "  [{name:26}] {ms:5.2} ms | draws={:2} | rib_v={:5} | txt_v={:4} | kawase={}",
-            st.draw_calls, st.ribbon_verts, st.text_verts, st.kawase_ran
-        );
-        Ok(())
-    };
-
-    // 1. Home Stop 0: CarPlay blurred smoked glass
-    shot("01-home-carplay", &engine, &mut renderer)?;
-
-    // 2. Mid-drag 1:1 morph (CarPlay -> FM Radio, live finger drag!)
-    engine.handle_input(KodoInput::Touch { kind: TouchEventKind::Down, x: 520.0, y: 240.0 }, t);
-    step_settled(&mut engine, 1, &mut t);
-    engine.handle_input(KodoInput::Touch { kind: TouchEventKind::Move, x: 380.0, y: 240.0 }, t);
-    step_settled(&mut engine, 2, &mut t);
-    shot("02-home-mid-drag-morph", &engine, &mut renderer)?;
-    engine.handle_input(KodoInput::Touch { kind: TouchEventKind::Up, x: 380.0, y: 240.0 }, t);
-
-    // 3. Home Stop 1: FM Radio (explicitly target Stop 1 regardless of release inertia)
-    step_settled(&mut engine, 25, &mut t);
-    engine.handle_input(KodoInput::GoScreen(Screen::Home), t);
-    while engine.frame().home_idx < 1 {
-        engine.handle_input(KodoInput::CommanderRotate(1), t);
-    }
-    while engine.frame().home_idx > 1 {
-        engine.handle_input(KodoInput::CommanderRotate(-1), t);
-    }
-    step_settled(&mut engine, 55, &mut t);
-    assert_eq!(engine.frame().home_idx, 1, "Shot 03 must be on Home Stop 1 (FM Radio)");
-    shot("03-home-fm", &engine, &mut renderer)?;
-
-    // 4. Home Stop 3: Settings
-    while engine.frame().home_idx < HOME_STOP_SETTINGS {
-        engine.handle_input(KodoInput::CommanderRotate(1), t);
-    }
-    step_settled(&mut engine, 50, &mut t);
-    shot("04-home-settings", &engine, &mut renderer)?;
-
-    // 5. Settings Horizon Ridge (Z=2, Honest 4-Category N=4 Ridge x=130,310,490,670 -> Display)
-    engine.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t);
-    engine.handle_input(KodoInput::CommanderRotate(1), t); // Audio -> Display (cat 1)
-    assert_eq!(engine.frame().set_cat_idx, CAT_DISPLAY);
-    step_settled(&mut engine, 50, &mut t);
-    shot("05-settings-ridge", &engine, &mut renderer)?;
-
-    // 6. Settings Valley Upright + Inline 3-Strand Living Silk Slider (Display -> Night Trim)
-    engine.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t); // enter Display pane (row 0 = Illumination)
-    step_settled(&mut engine, 20, &mut t);
-    engine.handle_input(KodoInput::CommanderRotate(1), t); // row 1 = Night Trim slider
-    step_settled(&mut engine, 20, &mut t);
-    engine.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t); // expand Night Trim inline silk
-    engine.handle_input(KodoInput::CommanderRotate(1), t); // +1 trim
-    step_settled(&mut engine, 40, &mut t);
-    shot("06-settings-inline-slider", &engine, &mut renderer)?;
-
-    // 7. FM Radio (91.5 KUSC · 7-strand woven silk + 6 starlight preset nodes)
-    engine.handle_input(KodoInput::GoScreen(Screen::Fm), t);
-    engine.handle_input(KodoInput::SetAudioSource(AudioSource::Fm), t);
-    step_settled(&mut engine, 55, &mut t);
-    shot("07-fm-radio", &engine, &mut renderer)?;
-
-    // 8. USB Lossless Audio (Tycho · Awake · 24-BIT FLAC)
-    engine.handle_input(KodoInput::SetAudioSource(AudioSource::Usb), t);
-    step_settled(&mut engine, 55, &mut t);
-    shot("08-usb-audio", &engine, &mut renderer)?;
-
-    // 9. CarPlay Primary (Z=0) + Progressive 112px Vertical Blur Volume Overlay (Nav stream)
-    engine.handle_input(KodoInput::GoScreen(Screen::CarPlay), t);
-    step_settled(&mut engine, 55, &mut t);
-    engine.handle_input(KodoInput::ActiveAudioStreamChanged(AudioStream::Nav), t);
-    engine.handle_input(KodoInput::VolumeDelta(2), t);
-    step_settled(&mut engine, 20, &mut t);
-    shot("09-carplay-volume-nav", &engine, &mut renderer)?;
-
-    // Let volume overlay auto-dismiss (2.0s timer) before Reverse & Daylight shots
-    step_settled(&mut engine, 160, &mut t);
-
-    // 10. Instant 0ms FMVSS 111 Reverse Camera Cut with Dynamic Curved Silk Guides
-    engine.handle_input(KodoInput::ReverseChanged { engaged: true }, t);
-    engine.handle_input(KodoInput::SteeringAngleDeg(-14.0), t);
-    step_settled(&mut engine, 1, &mut t); // literally 1 frame — proves 0ms cut!
-    shot("10-reverse-camera-0ms", &engine, &mut renderer)?;
-    engine.handle_input(KodoInput::ReverseChanged { engaged: false }, t);
-
-    // 11. Daylight Mode (VIP 0x00e0 glare contrast boost) on Home Stop 0
-    let mut day_cp = vec![0u8; (SCREEN_W * SCREEN_H * 4) as usize];
-    fill_demo_carplay_rgba(&mut day_cp, true);
-    renderer.upload_carplay_rgba(&day_cp);
-    let mut day_rev = vec![0u8; (SCREEN_W * SCREEN_H * 4) as usize];
-    fill_demo_reverse_rgba(&mut day_rev, true);
-    renderer.upload_reverse_rgba(&day_rev);
-    engine.handle_input(KodoInput::GoScreen(Screen::Home), t);
-    while engine.frame().home_idx > 0 {
-        engine.handle_input(KodoInput::CommanderRotate(-1), t);
-    }
-    engine.handle_input(KodoInput::IlluminationChanged { day_mode: true }, t);
-    step_settled(&mut engine, 65, &mut t);
-    shot("11-daylight-home", &engine, &mut renderer)?;
-
-    // 12. Settings (Z=2) with Active Phone Call Advisory Timer centered at (400, 34)
-    let mut night_cp = vec![0u8; (SCREEN_W * SCREEN_H * 4) as usize];
-    fill_demo_carplay_rgba(&mut night_cp, false);
-    renderer.upload_carplay_rgba(&night_cp);
-    engine.handle_input(KodoInput::IlluminationChanged { day_mode: false }, t);
-    engine.handle_input(KodoInput::GoScreen(Screen::Settings), t);
-    engine.handle_input(KodoInput::ActiveAudioStreamChanged(AudioStream::Phone), t);
-    // Advance call timer to 02:05 (2500 steps * 0.05s = 125s) while springs settle
-    for _ in 0..2500 {
-        t += 0.05;
-        engine.step(0.05, t);
-    }
-    shot("12-settings-mid-call-timer", &engine, &mut renderer)?;
-    engine.handle_input(KodoInput::ActiveAudioStreamChanged(AudioStream::Music), t);
-    engine.handle_input(KodoInput::GoScreen(Screen::Home), t);
-    step_settled(&mut engine, 50, &mut t);
-
-    // =========================================================================
-    // NEW v1.0 #28 & #29 PREVIEW SHOTS (13..20)
-    // =========================================================================
-    let mut live_eng = KodoEngine::new_live();
-    let mut lt = 0.0f64;
-    step_settled(&mut live_eng, 90, &mut lt);
-
-    // 13. Cold First-Boot Home Stop 0: "No iPhone Paired" / "Push to Pair" (no hardcoded clock/date!)
-    shot("13-home-no-iphone-paired", &live_eng, &mut renderer)?;
-
-    // Give live_eng a real synced wall clock for the remaining Z=2 Standby & Overlay shots
-    live_eng.handle_input(
-        KodoInput::ClockSync {
-            hour_24: 9,
-            minute: 41,
-            date_label: StackStr::from_str_trunc("SAT · DEC 5"),
-            clock_valid: true,
-            outside_temp_f: None,
-        },
-        lt,
-    );
-
-    // 14. CarPlay Standby Mode 1: 120 s Timed BT Discoverability (1:48 remaining whisper)
-    live_eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), lt);
-    live_eng.set_pairing_state(true, 108.0, false, "Mazda Greenlight");
-    step_settled(&mut live_eng, 55, &mut lt);
-    live_eng.set_pairing_state(true, 108.0, false, "Mazda Greenlight");
-    shot("14-carplay-pairing-120s", &live_eng, &mut renderer)?;
-
-    // 15. Reusable Zero-Box Focus Confirmation Overlay: 6-Digit SSP "482  910" (default Pair!)
-    live_eng.handle_input(
-        KodoInput::SspConfirmRequest {
-            device_name: StackStr::from_str_trunc("Sarah's iPhone"),
-            passkey: 482_910,
-        },
-        lt,
-    );
-    step_settled(&mut live_eng, 35, &mut lt);
-    shot("15-ssp-confirm-overlay", &live_eng, &mut renderer)?;
-    live_eng.handle_input(KodoInput::SspConfirmCleared, lt);
-    step_settled(&mut live_eng, 25, &mut lt);
-
-    // 16. CarPlay Standby Mode 2: 1+ Paired Devices List + "Pair New iPhone ›"
-    live_eng.set_paired_devices(&[
-        PairedDeviceUi::new("Alex's iPhone", false, true),
-        PairedDeviceUi::new("Sarah's iPhone", false, false),
-    ]);
-    live_eng.handle_input(KodoInput::GoScreen(Screen::Home), lt);
-    step_settled(&mut live_eng, 20, &mut lt);
-    live_eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), lt);
-    step_settled(&mut live_eng, 55, &mut lt);
-    shot("16-carplay-standby-devices", &live_eng, &mut renderer)?;
-
-    // 17. CarPlay Standby Mode 3: Calm Amber Hardware / MFi Fault + "Retry CarPlay"
-    live_eng.handle_input(
-        KodoInput::CarPlayFault(Some(StackStr::from_str_trunc("Wi-Fi / MFi Auth Fault"))),
-        lt,
-    );
-    step_settled(&mut live_eng, 35, &mut lt);
-    shot("17-carplay-fault", &live_eng, &mut renderer)?;
-    live_eng.handle_input(KodoInput::CarPlayFault(None), lt);
-
-    // 18. Reusable Zero-Box Focus Confirmation Overlay: "Reboot to Stock Mazda?" (default Cancel!)
-    live_eng.handle_input(KodoInput::GoScreen(Screen::Settings), lt);
-    for _ in 0..3 {
-        live_eng.handle_input(KodoInput::CommanderRotate(1), lt);
-    }
-    step_settled(&mut live_eng, 35, &mut lt);
-    live_eng.open_confirm(ConfirmKind::RebootToStock);
-    step_settled(&mut live_eng, 35, &mut lt);
-    shot("18-reboot-confirm-overlay", &live_eng, &mut renderer)?;
-    live_eng.cancel_confirm();
-    step_settled(&mut live_eng, 20, &mut lt);
-
-    // 19. USB Audio Empty / Unplugged State ("No USB Drive Connected" + 0.14 sapphire silk)
-    live_eng.set_usb_tracks(UsbDriveState::Unplugged, &[]);
-    live_eng.handle_input(KodoInput::GoScreen(Screen::Fm), lt);
-    live_eng.handle_input(KodoInput::SetAudioSource(AudioSource::Usb), lt);
-    step_settled(&mut live_eng, 55, &mut lt);
-    shot("19-usb-empty-state", &live_eng, &mut renderer)?;
-
-    // 20. FMVSS 111 Degraded Reverse No-Signal State (pure black, ZERO guides, quiet "R" only)
-    let black_rev = [0u8, 0, 0, 255].repeat((SCREEN_W * SCREEN_H) as usize);
-    renderer.upload_reverse_rgba(&black_rev);
-    live_eng.handle_input(KodoInput::CameraSignalChanged(false), lt);
-    live_eng.handle_input(KodoInput::ReverseChanged { engaged: true }, lt);
-    step_settled(&mut live_eng, 1, &mut lt);
-    shot("20-reverse-no-signal", &live_eng, &mut renderer)?;
-    live_eng.handle_input(KodoInput::ReverseChanged { engaged: false }, lt);
-
-    // =========================================================================
-    // Issue #24: Native Offline Vector Maps Kodo Obsidian Visual Suite (21..26)
-    // =========================================================================
-    let mut map_store = build_madison_isthmus_store(1).map_err(|e| e.to_string())?;
-    let _ = map_store.preload_zoom(15);
-    let _ = map_store.preload_zoom(14);
-    let sample_route = madison_isthmus_sample_route();
-    let mut map_vf = ViewportFrame::with_default_capacities();
-    let pack_center = map_store.pack_center().expect("Madison pack center");
-
-    // 24. Honest Empty State (No .glmap pack installed — pure obsidian + 0.14 cobalt-silver silk)
-    let mut maps_eng = KodoEngine::new_live();
-    let mut mt = 0.0f64;
-    maps_eng.handle_input(
-        KodoInput::ClockSync {
-            hour_24: 10,
-            minute: 14,
-            date_label: StackStr::from_str_trunc("SUN · DEC 6"),
-            clock_valid: true,
-            outside_temp_f: Some(42),
-        },
-        mt,
-    );
-    step_settled(&mut maps_eng, 90, &mut mt);
-    maps_eng.handle_input(KodoInput::KeyPress(HardKey::Nav), mt);
-    step_settled(&mut maps_eng, 55, &mut mt);
-    shot_map("24-maps-no-pack-empty", &maps_eng, &mut renderer, None)?;
-
-    // 25. Pack Installed, No GPS Fix Yet (Overview z=12 on pack bounds center, cursor hidden, "Searching for GPS…")
-    maps_eng.handle_input(
-        KodoInput::MapPackChanged {
-            loaded: true,
-            region: StackStr::from_str_trunc(map_store.region_name()),
-            center_lat: pack_center.lat_deg,
-            center_lon: pack_center.lon_deg,
-        },
-        mt,
-    );
-    step_settled(&mut maps_eng, 45, &mut mt);
-    if let Some((cam, _)) = maps_eng.map_viewport_camera() {
-        cull_into_viewport(&mut map_store, &cam, None, &mut map_vf).map_err(|e| e.to_string())?;
-    }
-    shot_map(
-        "25-maps-no-gps-overview",
-        &maps_eng,
-        &mut renderer,
-        Some(&map_vf),
-    )?;
-
-    // 21. Night Mode Active Vector Map + Brushed Cobalt Route + Zero-Box TBT Banner + Vehicle Chevron
-    maps_eng.handle_input(
-        KodoInput::MapGpsFix {
-            lat_deg: 43.0716,
-            lon_deg: -89.3792,
-            heading_deg: 36.0,
-            speed_mps: 13.4,
-        },
-        mt,
-    );
-    maps_eng.handle_input(
-        KodoInput::MapGuidanceUpdated {
-            state: MapGuidanceUiState::Navigating,
-            maneuver: HudManeuver::Left,
-            distance_to_maneuver_m: 150,
-            remaining_distance_m: 1_920,
-            eta_seconds: 210,
-            road_name: StackStr::from_str_trunc("E Washington Ave"),
-            destination_name: StackStr::from_str_trunc("Wisconsin State Capitol"),
-        },
-        mt,
-    );
-    maps_eng.handle_input(KodoInput::MapSetZoom(14.6), mt);
-    step_settled(&mut maps_eng, 65, &mut mt);
-    if let Some((cam, _)) = maps_eng.map_viewport_camera() {
-        cull_into_viewport(
-            &mut map_store,
-            &cam,
-            Some(&sample_route.polyline),
-            &mut map_vf,
-        )
-        .map_err(|e| e.to_string())?;
-    }
-    shot_map("21-maps-night-tbt", &maps_eng, &mut renderer, Some(&map_vf))?;
-
-    // 21b. Zoomed-in z=16 NorthUp at z=15 tile-corner seam (proves ZERO starburst/wedge after Sutherland-Hodgman clip!)
-    maps_eng.handle_input(
-        KodoInput::MapSetOrientation(greenlight_kodo::state::MapOrientation::NorthUp),
-        mt,
-    );
-    maps_eng.handle_input(KodoInput::MapSetZoom(16.0), mt);
-    maps_eng.handle_input(
-        KodoInput::MapGpsFix {
-            lat_deg: 43.0766,
-            lon_deg: -89.3735,
-            heading_deg: 180.0,
-            speed_mps: 0.0,
-        },
-        mt,
-    );
-    maps_eng.handle_input(
-        KodoInput::MapGuidanceUpdated {
-            state: MapGuidanceUiState::OffRoute,
-            maneuver: greenlight_kodo::state::HudManeuver::OffRoute,
-            distance_to_maneuver_m: 0,
-            remaining_distance_m: 1_900,
-            eta_seconds: 240,
-            road_name: StackStr::new(),
-            destination_name: StackStr::from_str_trunc("Wisconsin State Capitol"),
-        },
-        mt,
-    );
-    step_settled(&mut maps_eng, 65, &mut mt);
-    if let Some((cam, _)) = maps_eng.map_viewport_camera() {
-        cull_into_viewport(
-            &mut map_store,
-            &cam,
-            Some(&sample_route.polyline),
-            &mut map_vf,
-        )
-        .map_err(|e| e.to_string())?;
-    }
-    shot_map("21b-maps-northup-z16-offroute", &maps_eng, &mut renderer, Some(&map_vf))?;
-
-    // Restore z=14.6 HeadingUp Navigating for shots 22, 23, 26
-    maps_eng.handle_input(
-        KodoInput::MapSetOrientation(greenlight_kodo::state::MapOrientation::HeadingUp),
-        mt,
-    );
-    maps_eng.handle_input(KodoInput::MapSetZoom(14.6), mt);
-    maps_eng.handle_input(
-        KodoInput::MapGpsFix {
-            lat_deg: 43.0718,
-            lon_deg: -89.3792,
-            heading_deg: 34.0,
-            speed_mps: 11.2,
-        },
-        mt,
-    );
-    maps_eng.handle_input(
-        KodoInput::MapGuidanceUpdated {
-            state: MapGuidanceUiState::Navigating,
-            maneuver: greenlight_kodo::state::HudManeuver::Left,
-            distance_to_maneuver_m: 150,
-            remaining_distance_m: 1_900,
-            eta_seconds: 240,
-            road_name: StackStr::from_str_trunc("E Washington Ave"),
-            destination_name: StackStr::from_str_trunc("Wisconsin State Capitol"),
-        },
-        mt,
-    );
-    step_settled(&mut maps_eng, 65, &mut mt);
-
-    // 22. Day Mode Active Vector Map (#0E131B smoked slate, high-contrast arterials & labels)
-    maps_eng.handle_input(KodoInput::IlluminationChanged { day_mode: true }, mt);
-    step_settled(&mut maps_eng, 65, &mut mt);
-    if let Some((cam, _)) = maps_eng.map_viewport_camera() {
-        cull_into_viewport(
-            &mut map_store,
-            &cam,
-            Some(&sample_route.polyline),
-            &mut map_vf,
-        )
-        .map_err(|e| e.to_string())?;
-    }
-    shot_map("22-maps-day-tbt", &maps_eng, &mut renderer, Some(&map_vf))?;
-    maps_eng.handle_input(KodoInput::IlluminationChanged { day_mode: false }, mt);
-    step_settled(&mut maps_eng, 65, &mut mt);
-
-    // 23. Off-Center Panned Night Map (center crosshair reticle + bottom-center "Recenter")
-    maps_eng.handle_input(KodoInput::KeyPress(HardKey::Right), mt);
-    maps_eng.handle_input(KodoInput::KeyPress(HardKey::Up), mt + 0.02);
-    step_settled(&mut maps_eng, 45, &mut mt);
-    if let Some((cam, _)) = maps_eng.map_viewport_camera() {
-        cull_into_viewport(
-            &mut map_store,
-            &cam,
-            Some(&sample_route.polyline),
-            &mut map_vf,
-        )
-        .map_err(|e| e.to_string())?;
-    }
-    shot_map(
-        "23-maps-panned-recenter",
-        &maps_eng,
-        &mut renderer,
-        Some(&map_vf),
-    )?;
-
-    // 26. Home Horizon Stop 2 (4-stop Home with sculpted Compass/Chevron focal glyph + 4-bead mercury!)
-    maps_eng.handle_input(KodoInput::MapRecenter, mt);
-    maps_eng.handle_input(KodoInput::KeyPress(HardKey::Home), mt + 0.02);
-    assert_eq!(maps_eng.frame().home_idx, HOME_STOP_MAPS);
-    step_settled(&mut maps_eng, 65, &mut mt);
-    shot("26-home-maps-stop", &maps_eng, &mut renderer)?;
-
-    // =========================================================================
-    // #31 Track 3: Capability-Gated OEM Settings (Default 4-Tab, Bose EQ, Full 5-Tab)
-    // =========================================================================
+    use core::ffi::{c_char, c_int, c_void};
+    use std::fs::{self, File};
+    use std::io::Write;
+    use std::path::PathBuf;
+    use std::time::Instant;
+
+    use greenlight_kodo::msdf::MsdfAtlas;
+    use greenlight_kodo::renderer::gl::*;
+    use greenlight_kodo::renderer::{KodoRenderer, fill_demo_carplay_rgba, fill_demo_reverse_rgba};
     use greenlight_kodo::state::{
-        AudioEqParam, CapabilitySupport, HalCapabilities, KodoVehicleState, SettingCategoryId,
-        VehicleSettingKey, VehicleSettingValue,
+        AudioSource, AudioStream, CAT_DISPLAY, ConfirmKind, HOME_STOP_MAPS, HOME_STOP_SETTINGS,
+        HardKey, HudManeuver, KodoEngine, KodoInput, MapGuidanceUiState, PairedDeviceUi, Screen,
+        StackStr, TouchEventKind, UsbDriveState,
+    };
+    use greenlight_kodo::{SCREEN_H, SCREEN_W};
+    use greenlight_maps::{
+        ViewportFrame, build_madison_isthmus_store, cull_into_viewport,
+        madison_isthmus_sample_route,
     };
 
-    let make_oem_eng = |veh_state: KodoVehicleState, now_t: &mut f64| -> KodoEngine {
-        let mut e = KodoEngine::new_live();
-        e.handle_input(KodoInput::CarPlayConnected(true), *now_t);
-        e.handle_input(
+    mod cgl_host {
+        use super::*;
+
+        type CGLPixelFormatObj = *mut c_void;
+        type CGLContextObj = *mut c_void;
+        type CGLError = c_int;
+
+        const KCGL_PFA_ACCELERATED: c_int = 73;
+        const KCGL_PFA_NO_RECOVERY: c_int = 72;
+        const KCGL_PFA_COLOR_SIZE: c_int = 8;
+        const KCGL_PFA_ALPHA_SIZE: c_int = 11;
+        const KCGL_PFA_OPENGL_PROFILE: c_int = 99;
+        const KCGL_OGLP_VERSION_LEGACY: c_int = 0x1000;
+
+        pub struct OffscreenMacGl {
+            lib: *mut c_void,
+            ctx: CGLContextObj,
+        }
+
+        impl OffscreenMacGl {
+            pub fn new() -> Result<Self, String> {
+                let lib = unsafe {
+                    libc::dlopen(
+                        c"/System/Library/Frameworks/OpenGL.framework/OpenGL".as_ptr(),
+                        libc::RTLD_LAZY,
+                    )
+                };
+                if lib.is_null() {
+                    return Err("dlopen(OpenGL.framework) failed".into());
+                }
+
+                let choose: unsafe extern "C" fn(
+                    *const c_int,
+                    *mut CGLPixelFormatObj,
+                    *mut c_int,
+                ) -> CGLError = unsafe {
+                    let sym = libc::dlsym(lib, c"CGLChoosePixelFormat".as_ptr());
+                    if sym.is_null() {
+                        return Err("Missing CGLChoosePixelFormat".into());
+                    }
+                    core::mem::transmute(sym)
+                };
+                let destroy_pf: unsafe extern "C" fn(CGLPixelFormatObj) -> CGLError = unsafe {
+                    core::mem::transmute(libc::dlsym(lib, c"CGLDestroyPixelFormat".as_ptr()))
+                };
+                let create_ctx: unsafe extern "C" fn(
+                    CGLPixelFormatObj,
+                    CGLContextObj,
+                    *mut CGLContextObj,
+                ) -> CGLError =
+                    unsafe { core::mem::transmute(libc::dlsym(lib, c"CGLCreateContext".as_ptr())) };
+                let set_cur: unsafe extern "C" fn(CGLContextObj) -> CGLError = unsafe {
+                    core::mem::transmute(libc::dlsym(lib, c"CGLSetCurrentContext".as_ptr()))
+                };
+
+                // Try hardware-accelerated Legacy 2.1 first (matches GLSL ES 1.00 / 1.20 directly!),
+                // then fall back to generic profile if headless VM has no HW accel.
+                let attrs_hw: [c_int; 9] = [
+                    KCGL_PFA_OPENGL_PROFILE,
+                    KCGL_OGLP_VERSION_LEGACY,
+                    KCGL_PFA_COLOR_SIZE,
+                    24,
+                    KCGL_PFA_ALPHA_SIZE,
+                    8,
+                    KCGL_PFA_ACCELERATED,
+                    KCGL_PFA_NO_RECOVERY,
+                    0,
+                ];
+                let attrs_any: [c_int; 7] = [
+                    KCGL_PFA_OPENGL_PROFILE,
+                    KCGL_OGLP_VERSION_LEGACY,
+                    KCGL_PFA_COLOR_SIZE,
+                    24,
+                    KCGL_PFA_ALPHA_SIZE,
+                    8,
+                    0,
+                ];
+
+                let mut pf: CGLPixelFormatObj = core::ptr::null_mut();
+                let mut npix: c_int = 0;
+                let mut err = unsafe { choose(attrs_hw.as_ptr(), &mut pf, &mut npix) };
+                if err != 0 || pf.is_null() {
+                    err = unsafe { choose(attrs_any.as_ptr(), &mut pf, &mut npix) };
+                }
+                if err != 0 || pf.is_null() {
+                    return Err(format!("CGLChoosePixelFormat failed: err={err}"));
+                }
+
+                let mut ctx: CGLContextObj = core::ptr::null_mut();
+                let err = unsafe { create_ctx(pf, core::ptr::null_mut(), &mut ctx) };
+                unsafe { destroy_pf(pf) };
+                if err != 0 || ctx.is_null() {
+                    return Err(format!("CGLCreateContext failed: err={err}"));
+                }
+                let err = unsafe { set_cur(ctx) };
+                if err != 0 {
+                    return Err(format!("CGLSetCurrentContext failed: err={err}"));
+                }
+
+                Ok(Self { lib, ctx })
+            }
+
+            pub fn proc_addr(&self, name: &str) -> *const c_void {
+                let mut buf = [0u8; 96];
+                let n = name.len().min(95);
+                buf[..n].copy_from_slice(&name.as_bytes()[..n]);
+                unsafe { libc::dlsym(self.lib, buf.as_ptr() as *const c_char) }
+            }
+        }
+
+        impl Drop for OffscreenMacGl {
+            fn drop(&mut self) {
+                unsafe {
+                    let set_cur: unsafe extern "C" fn(CGLContextObj) -> CGLError =
+                        core::mem::transmute(libc::dlsym(
+                            self.lib,
+                            c"CGLSetCurrentContext".as_ptr(),
+                        ));
+                    let destroy_ctx: unsafe extern "C" fn(CGLContextObj) -> CGLError =
+                        core::mem::transmute(libc::dlsym(self.lib, c"CGLDestroyContext".as_ptr()));
+                    set_cur(core::ptr::null_mut());
+                    destroy_ctx(self.ctx);
+                    libc::dlclose(self.lib);
+                }
+            }
+        }
+    }
+
+    fn step_settled(engine: &mut KodoEngine, frames: usize, t: &mut f64) {
+        let dt = 1.0f32 / 60.0;
+        for _ in 0..frames {
+            *t += dt as f64;
+            engine.step(dt, *t);
+        }
+    }
+
+    fn capture_fbo_png(gl: &Gl, fbo: GLuint, path: &PathBuf) -> Result<(), String> {
+        let w = SCREEN_W as usize;
+        let h = SCREEN_H as usize;
+        let mut raw = vec![0u8; w * h * 4];
+        unsafe {
+            (gl.bind_framebuffer)(GL_FRAMEBUFFER, fbo);
+            (gl.finish)();
+            (gl.pixel_store_i)(GL_UNPACK_ALIGNMENT, 4);
+            (gl.read_pixels)(
+                0,
+                0,
+                SCREEN_W as GLsizei,
+                SCREEN_H as GLsizei,
+                GL_RGBA,
+                GL_UNSIGNED_BYTE,
+                raw.as_mut_ptr() as *mut c_void,
+            );
+        }
+        // Flip Y from OpenGL bottom-up to top-down PNG
+        let mut flipped = vec![0u8; w * h * 4];
+        for y in 0..h {
+            let src = (h - 1 - y) * w * 4;
+            let dst = y * w * 4;
+            flipped[dst..dst + w * 4].copy_from_slice(&raw[src..src + w * 4]);
+        }
+        write_png_rgba(path, SCREEN_W, SCREEN_H, &flipped)
+    }
+
+    /// Zero-dependency valid PNG writer (uncompressed zlib stored blocks — fast & lossless!).
+    fn write_png_rgba(path: &PathBuf, width: u32, height: u32, rgba: &[u8]) -> Result<(), String> {
+        let mut out = Vec::with_capacity(rgba.len() + 4096);
+        out.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+
+        let mut ihdr = Vec::with_capacity(13);
+        ihdr.extend_from_slice(&width.to_be_bytes());
+        ihdr.extend_from_slice(&height.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]); // 8-bit RGBA
+        push_png_chunk(&mut out, b"IHDR", &ihdr);
+
+        let row_bytes = (width as usize) * 4;
+        let mut raw_scanlines = Vec::with_capacity((row_bytes + 1) * (height as usize));
+        for y in 0..(height as usize) {
+            raw_scanlines.push(0u8); // Filter type 0 (None)
+            let row = &rgba[y * row_bytes..(y + 1) * row_bytes];
+            raw_scanlines.extend_from_slice(row);
+        }
+
+        // Wrap raw scanlines in zlib stored blocks (CMF=0x78, FLG=0x01)
+        let mut zlib = Vec::with_capacity(raw_scanlines.len() + 64);
+        zlib.push(0x78);
+        zlib.push(0x01);
+        let mut pos = 0usize;
+        while pos < raw_scanlines.len() {
+            let chunk_len = (raw_scanlines.len() - pos).min(65535);
+            let is_final = if pos + chunk_len >= raw_scanlines.len() {
+                1u8
+            } else {
+                0u8
+            };
+            zlib.push(is_final);
+            let len16 = chunk_len as u16;
+            zlib.extend_from_slice(&len16.to_le_bytes());
+            zlib.extend_from_slice(&(!len16).to_le_bytes());
+            zlib.extend_from_slice(&raw_scanlines[pos..pos + chunk_len]);
+            pos += chunk_len;
+        }
+        let adler = adler32(&raw_scanlines);
+        zlib.extend_from_slice(&adler.to_be_bytes());
+
+        push_png_chunk(&mut out, b"IDAT", &zlib);
+        push_png_chunk(&mut out, b"IEND", &[]);
+
+        let mut f = File::create(path).map_err(|e| format!("create {}: {e}", path.display()))?;
+        f.write_all(&out)
+            .map_err(|e| format!("write {}: {e}", path.display()))
+    }
+
+    fn push_png_chunk(out: &mut Vec<u8>, tag: &[u8; 4], data: &[u8]) {
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        out.extend_from_slice(tag);
+        out.extend_from_slice(data);
+        let crc = crc32(tag, data);
+        out.extend_from_slice(&crc.to_be_bytes());
+    }
+
+    fn adler32(data: &[u8]) -> u32 {
+        const MOD: u32 = 65521;
+        let (mut a, mut b) = (1u32, 0u32);
+        for &byte in data {
+            a = (a + byte as u32) % MOD;
+            b = (b + a) % MOD;
+        }
+        (b << 16) | a
+    }
+
+    fn crc32(tag: &[u8; 4], data: &[u8]) -> u32 {
+        let mut crc = 0xffff_ffffu32;
+        for &b in tag.iter().chain(data.iter()) {
+            crc ^= b as u32;
+            for _ in 0..8 {
+                crc = if (crc & 1) != 0 {
+                    (crc >> 1) ^ 0xedb8_8320
+                } else {
+                    crc >> 1
+                };
+            }
+        }
+        !crc
+    }
+
+    pub fn run() -> Result<(), String> {
+        let out_dir = std::env::args()
+            .nth(1)
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/tmp/kodo-preview"));
+        fs::create_dir_all(&out_dir).map_err(|e| format!("mkdir {}: {e}", out_dir.display()))?;
+
+        let host = cgl_host::OffscreenMacGl::new()?;
+        let gl = Gl::load_with(|name| host.proc_addr(name))?;
+        println!(
+            "GL Context: {} | Renderer: {} | is_gles={}",
+            gl.version_string(),
+            gl.renderer_string(),
+            gl.is_gles
+        );
+
+        // Create 800x480 offscreen target FBO
+        let mut target_fbo: GLuint = 0;
+        let mut target_tex: GLuint = 0;
+        unsafe {
+            (gl.gen_textures)(1, &mut target_tex);
+            (gl.bind_texture)(GL_TEXTURE_2D, target_tex);
+            (gl.tex_parameter_i)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            (gl.tex_parameter_i)(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            (gl.tex_image_2d)(
+                GL_TEXTURE_2D,
+                0,
+                GL_RGBA as GLint,
+                SCREEN_W as GLsizei,
+                SCREEN_H as GLsizei,
+                0,
+                GL_RGBA,
+                GL_UNSIGNED_BYTE,
+                core::ptr::null(),
+            );
+            (gl.gen_framebuffers)(1, &mut target_fbo);
+            (gl.bind_framebuffer)(GL_FRAMEBUFFER, target_fbo);
+            (gl.framebuffer_texture_2d)(
+                GL_FRAMEBUFFER,
+                GL_COLOR_ATTACHMENT0,
+                GL_TEXTURE_2D,
+                target_tex,
+                0,
+            );
+            let st = (gl.check_framebuffer_status)(GL_FRAMEBUFFER);
+            if st != GL_FRAMEBUFFER_COMPLETE {
+                return Err(format!("Offscreen 800x480 FBO incomplete: 0x{st:x}"));
+            }
+        }
+
+        let atlas = MsdfAtlas::builtin();
+        println!(
+            "MSDF Atlas: {}x{} ({} glyphs, px_range={})",
+            atlas.width,
+            atlas.height,
+            atlas.glyphs.len(),
+            atlas.px_range
+        );
+
+        let mut renderer = KodoRenderer::new(gl, atlas)?;
+        // Explicitly opt in to synthetic demo CarPlay & Reverse backdrops for this offline preview harness
+        // (live KodoRenderer::new() initializes both textures to pure opaque black per FMVSS 111!).
+        renderer.seed_demo_textures(false);
+        let mut engine = KodoEngine::new();
+        engine.handle_input(
+            KodoInput::CarPlayDeviceName(StackStr::from_str_trunc("Alex's iPhone")),
+            0.0,
+        );
+        engine.set_paired_devices(&[
+            PairedDeviceUi::new("Alex's iPhone", true, false),
+            PairedDeviceUi::new("Sarah's iPhone", false, false),
+        ]);
+        engine.set_system_telemetry(
+            "GL_DATA · Persistent",
+            "v1.0.0 · i.MX6Q",
+            "Online · 0x00e0",
+            "Connected · 60 FPS",
+        );
+        engine.set_live_rds(
+            91_500,
+            Some("WERN-FM"),
+            Some("PUBLIC"),
+            Some("Morning Edition · Wisconsin Public Radio"),
+            true,
+        );
+        let mut t = 0.0f64;
+
+        // Warm up wake breath to full awake
+        step_settled(&mut engine, 90, &mut t);
+
+        let shot = |name: &str, eng: &KodoEngine, ren: &mut KodoRenderer| -> Result<(), String> {
+            let t0 = Instant::now();
+            ren.render_frame(eng, target_fbo);
+            unsafe { (ren.gl().finish)() };
+            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let st = ren.last_stats();
+            let path = out_dir.join(format!("{name}.png"));
+            capture_fbo_png(ren.gl(), target_fbo, &path)?;
+            println!(
+                "  [{name:26}] {ms:5.2} ms | draws={:2} | rib_v={:5} | txt_v={:4} | kawase={}",
+                st.draw_calls, st.ribbon_verts, st.text_verts, st.kawase_ran
+            );
+            Ok(())
+        };
+
+        let shot_map = |name: &str,
+                        eng: &KodoEngine,
+                        ren: &mut KodoRenderer,
+                        vf: Option<&ViewportFrame>|
+         -> Result<(), String> {
+            let t0 = Instant::now();
+            ren.render_frame_with_map(eng, target_fbo, vf);
+            unsafe { (ren.gl().finish)() };
+            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let st = ren.last_stats();
+            let path = out_dir.join(format!("{name}.png"));
+            capture_fbo_png(ren.gl(), target_fbo, &path)?;
+            println!(
+                "  [{name:26}] {ms:5.2} ms | draws={:2} | rib_v={:5} | txt_v={:4} | kawase={}",
+                st.draw_calls, st.ribbon_verts, st.text_verts, st.kawase_ran
+            );
+            Ok(())
+        };
+
+        // 1. Home Stop 0: CarPlay blurred smoked glass
+        shot("01-home-carplay", &engine, &mut renderer)?;
+
+        // 2. Mid-drag 1:1 morph (CarPlay -> FM Radio, live finger drag!)
+        engine.handle_input(
+            KodoInput::Touch {
+                kind: TouchEventKind::Down,
+                x: 520.0,
+                y: 240.0,
+            },
+            t,
+        );
+        step_settled(&mut engine, 1, &mut t);
+        engine.handle_input(
+            KodoInput::Touch {
+                kind: TouchEventKind::Move,
+                x: 380.0,
+                y: 240.0,
+            },
+            t,
+        );
+        step_settled(&mut engine, 2, &mut t);
+        shot("02-home-mid-drag-morph", &engine, &mut renderer)?;
+        engine.handle_input(
+            KodoInput::Touch {
+                kind: TouchEventKind::Up,
+                x: 380.0,
+                y: 240.0,
+            },
+            t,
+        );
+
+        // 3. Home Stop 1: FM Radio (explicitly target Stop 1 regardless of release inertia)
+        step_settled(&mut engine, 25, &mut t);
+        engine.handle_input(KodoInput::GoScreen(Screen::Home), t);
+        while engine.frame().home_idx < 1 {
+            engine.handle_input(KodoInput::CommanderRotate(1), t);
+        }
+        while engine.frame().home_idx > 1 {
+            engine.handle_input(KodoInput::CommanderRotate(-1), t);
+        }
+        step_settled(&mut engine, 55, &mut t);
+        assert_eq!(
+            engine.frame().home_idx,
+            1,
+            "Shot 03 must be on Home Stop 1 (FM Radio)"
+        );
+        shot("03-home-fm", &engine, &mut renderer)?;
+
+        // 4. Home Stop 3: Settings
+        while engine.frame().home_idx < HOME_STOP_SETTINGS {
+            engine.handle_input(KodoInput::CommanderRotate(1), t);
+        }
+        step_settled(&mut engine, 50, &mut t);
+        shot("04-home-settings", &engine, &mut renderer)?;
+
+        // 5. Settings Horizon Ridge (Z=2, Honest 4-Category N=4 Ridge x=130,310,490,670 -> Display)
+        engine.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t);
+        engine.handle_input(KodoInput::CommanderRotate(1), t); // Audio -> Display (cat 1)
+        assert_eq!(engine.frame().set_cat_idx, CAT_DISPLAY);
+        step_settled(&mut engine, 50, &mut t);
+        shot("05-settings-ridge", &engine, &mut renderer)?;
+
+        // 6. Settings Valley Upright + Inline 3-Strand Living Silk Slider (Display -> Night Trim)
+        engine.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t); // enter Display pane (row 0 = Illumination)
+        step_settled(&mut engine, 20, &mut t);
+        engine.handle_input(KodoInput::CommanderRotate(1), t); // row 1 = Night Trim slider
+        step_settled(&mut engine, 20, &mut t);
+        engine.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t); // expand Night Trim inline silk
+        engine.handle_input(KodoInput::CommanderRotate(1), t); // +1 trim
+        step_settled(&mut engine, 40, &mut t);
+        shot("06-settings-inline-slider", &engine, &mut renderer)?;
+
+        // 7. FM Radio (91.5 KUSC · 7-strand woven silk + 6 starlight preset nodes)
+        engine.handle_input(KodoInput::GoScreen(Screen::Fm), t);
+        engine.handle_input(KodoInput::SetAudioSource(AudioSource::Fm), t);
+        step_settled(&mut engine, 55, &mut t);
+        shot("07-fm-radio", &engine, &mut renderer)?;
+
+        // 8. USB Lossless Audio (Tycho · Awake · 24-BIT FLAC)
+        engine.handle_input(KodoInput::SetAudioSource(AudioSource::Usb), t);
+        step_settled(&mut engine, 55, &mut t);
+        shot("08-usb-audio", &engine, &mut renderer)?;
+
+        // 9. CarPlay Primary (Z=0) + Progressive 112px Vertical Blur Volume Overlay (Nav stream)
+        engine.handle_input(KodoInput::GoScreen(Screen::CarPlay), t);
+        step_settled(&mut engine, 55, &mut t);
+        engine.handle_input(
+            KodoInput::VolumeUiSync {
+                display_stream: AudioStream::Nav,
+                latched_stream: AudioStream::Nav,
+                level: 30,
+                music_muted: false,
+                show_overlay: true,
+                is_user_mute: false,
+            },
+            t,
+        );
+        step_settled(&mut engine, 20, &mut t);
+        shot("09-carplay-volume-nav", &engine, &mut renderer)?;
+
+        // Let volume overlay auto-dismiss (2.0s timer) before Reverse & Daylight shots
+        step_settled(&mut engine, 160, &mut t);
+
+        // 10. Instant 0ms FMVSS 111 Reverse Camera Cut with Dynamic Curved Silk Guides
+        engine.handle_input(KodoInput::ReverseChanged { engaged: true }, t);
+        engine.handle_input(KodoInput::SteeringAngleDeg(-14.0), t);
+        step_settled(&mut engine, 1, &mut t); // literally 1 frame — proves 0ms cut!
+        shot("10-reverse-camera-0ms", &engine, &mut renderer)?;
+        engine.handle_input(KodoInput::ReverseChanged { engaged: false }, t);
+
+        // 11. Daylight Mode (VIP 0x00e0 glare contrast boost) on Home Stop 0
+        let mut day_cp = vec![0u8; (SCREEN_W * SCREEN_H * 4) as usize];
+        fill_demo_carplay_rgba(&mut day_cp, true);
+        renderer.upload_carplay_rgba(&day_cp);
+        let mut day_rev = vec![0u8; (SCREEN_W * SCREEN_H * 4) as usize];
+        fill_demo_reverse_rgba(&mut day_rev, true);
+        renderer.upload_reverse_rgba(&day_rev);
+        engine.handle_input(KodoInput::GoScreen(Screen::Home), t);
+        while engine.frame().home_idx > 0 {
+            engine.handle_input(KodoInput::CommanderRotate(-1), t);
+        }
+        engine.handle_input(KodoInput::IlluminationChanged { day_mode: true }, t);
+        step_settled(&mut engine, 65, &mut t);
+        shot("11-daylight-home", &engine, &mut renderer)?;
+
+        // 12. Settings (Z=2) with Active Phone Call Advisory Timer centered at (400, 34)
+        let mut night_cp = vec![0u8; (SCREEN_W * SCREEN_H * 4) as usize];
+        fill_demo_carplay_rgba(&mut night_cp, false);
+        renderer.upload_carplay_rgba(&night_cp);
+        engine.handle_input(KodoInput::IlluminationChanged { day_mode: false }, t);
+        engine.handle_input(KodoInput::GoScreen(Screen::Settings), t);
+        engine.handle_input(KodoInput::ActiveAudioStreamChanged(AudioStream::Phone), t);
+        // Advance call timer to 02:05 (2500 steps * 0.05s = 125s) while springs settle
+        for _ in 0..2500 {
+            t += 0.05;
+            engine.step(0.05, t);
+        }
+        shot("12-settings-mid-call-timer", &engine, &mut renderer)?;
+        engine.handle_input(KodoInput::ActiveAudioStreamChanged(AudioStream::Music), t);
+        engine.handle_input(KodoInput::GoScreen(Screen::Home), t);
+        step_settled(&mut engine, 50, &mut t);
+
+        // =========================================================================
+        // NEW v1.0 #28 & #29 PREVIEW SHOTS (13..20)
+        // =========================================================================
+        let mut live_eng = KodoEngine::new_live();
+        let mut lt = 0.0f64;
+        step_settled(&mut live_eng, 90, &mut lt);
+
+        // 13. Cold First-Boot Home Stop 0: "No iPhone Paired" / "Push to Pair" (no hardcoded clock/date!)
+        shot("13-home-no-iphone-paired", &live_eng, &mut renderer)?;
+
+        // Give live_eng a real synced wall clock for the remaining Z=2 Standby & Overlay shots
+        live_eng.handle_input(
+            KodoInput::ClockSync {
+                hour_24: 9,
+                minute: 41,
+                date_label: StackStr::from_str_trunc("SAT · DEC 5"),
+                clock_valid: true,
+                outside_temp_f: None,
+            },
+            lt,
+        );
+
+        // 14. CarPlay Standby Mode 1: 120 s Timed BT Discoverability (1:48 remaining whisper)
+        live_eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), lt);
+        live_eng.set_pairing_state(true, 108.0, false, "Mazda Greenlight");
+        step_settled(&mut live_eng, 55, &mut lt);
+        live_eng.set_pairing_state(true, 108.0, false, "Mazda Greenlight");
+        shot("14-carplay-pairing-120s", &live_eng, &mut renderer)?;
+
+        // 15. Reusable Zero-Box Focus Confirmation Overlay: 6-Digit SSP "482  910" (default Pair!)
+        live_eng.handle_input(
+            KodoInput::SspConfirmRequest {
+                device_name: StackStr::from_str_trunc("Sarah's iPhone"),
+                passkey: 482_910,
+            },
+            lt,
+        );
+        step_settled(&mut live_eng, 35, &mut lt);
+        shot("15-ssp-confirm-overlay", &live_eng, &mut renderer)?;
+        live_eng.handle_input(KodoInput::SspConfirmCleared, lt);
+        step_settled(&mut live_eng, 25, &mut lt);
+
+        // 16. CarPlay Standby Mode 2: 1+ Paired Devices List + "Pair New iPhone ›"
+        live_eng.set_paired_devices(&[
+            PairedDeviceUi::new("Alex's iPhone", false, true),
+            PairedDeviceUi::new("Sarah's iPhone", false, false),
+        ]);
+        live_eng.handle_input(KodoInput::GoScreen(Screen::Home), lt);
+        step_settled(&mut live_eng, 20, &mut lt);
+        live_eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), lt);
+        step_settled(&mut live_eng, 55, &mut lt);
+        shot("16-carplay-standby-devices", &live_eng, &mut renderer)?;
+
+        // 17. CarPlay Standby Mode 3: Calm Amber Hardware / MFi Fault + "Retry CarPlay"
+        live_eng.handle_input(
+            KodoInput::CarPlayFault(Some(StackStr::from_str_trunc("Wi-Fi / MFi Auth Fault"))),
+            lt,
+        );
+        step_settled(&mut live_eng, 35, &mut lt);
+        shot("17-carplay-fault", &live_eng, &mut renderer)?;
+        live_eng.handle_input(KodoInput::CarPlayFault(None), lt);
+
+        // 18. Reusable Zero-Box Focus Confirmation Overlay: "Reboot to Stock Mazda?" (default Cancel!)
+        live_eng.handle_input(KodoInput::GoScreen(Screen::Settings), lt);
+        for _ in 0..3 {
+            live_eng.handle_input(KodoInput::CommanderRotate(1), lt);
+        }
+        step_settled(&mut live_eng, 35, &mut lt);
+        live_eng.open_confirm(ConfirmKind::RebootToStock);
+        step_settled(&mut live_eng, 35, &mut lt);
+        shot("18-reboot-confirm-overlay", &live_eng, &mut renderer)?;
+        live_eng.cancel_confirm();
+        step_settled(&mut live_eng, 20, &mut lt);
+
+        // 19. USB Audio Empty / Unplugged State ("No USB Drive Connected" + 0.14 sapphire silk)
+        live_eng.set_usb_tracks(UsbDriveState::Unplugged, &[]);
+        live_eng.handle_input(KodoInput::GoScreen(Screen::Fm), lt);
+        live_eng.handle_input(KodoInput::SetAudioSource(AudioSource::Usb), lt);
+        step_settled(&mut live_eng, 55, &mut lt);
+        shot("19-usb-empty-state", &live_eng, &mut renderer)?;
+
+        // 20. FMVSS 111 Degraded Reverse No-Signal State (pure black, ZERO guides, quiet "R" only)
+        let black_rev = [0u8, 0, 0, 255].repeat((SCREEN_W * SCREEN_H) as usize);
+        renderer.upload_reverse_rgba(&black_rev);
+        live_eng.handle_input(KodoInput::CameraSignalChanged(false), lt);
+        live_eng.handle_input(KodoInput::ReverseChanged { engaged: true }, lt);
+        step_settled(&mut live_eng, 1, &mut lt);
+        shot("20-reverse-no-signal", &live_eng, &mut renderer)?;
+        live_eng.handle_input(KodoInput::ReverseChanged { engaged: false }, lt);
+
+        // =========================================================================
+        // Issue #24: Native Offline Vector Maps Kodo Obsidian Visual Suite (21..26)
+        // =========================================================================
+        let mut map_store = build_madison_isthmus_store(1).map_err(|e| e.to_string())?;
+        let _ = map_store.preload_zoom(15);
+        let _ = map_store.preload_zoom(14);
+        let sample_route = madison_isthmus_sample_route();
+        let mut map_vf = ViewportFrame::with_default_capacities();
+        let pack_center = map_store.pack_center().expect("Madison pack center");
+
+        // 24. Honest Empty State (No .glmap pack installed — pure obsidian + 0.14 cobalt-silver silk)
+        let mut maps_eng = KodoEngine::new_live();
+        let mut mt = 0.0f64;
+        maps_eng.handle_input(
             KodoInput::ClockSync {
                 hour_24: 10,
                 minute: 14,
@@ -804,945 +653,1349 @@ pub fn run() -> Result<(), String> {
                 clock_valid: true,
                 outside_temp_f: Some(42),
             },
-            *now_t,
+            mt,
         );
-        e.set_system_telemetry(
-            "GL_DATA · Persistent",
-            "v1.0.0 · i.MX6Q",
-            "VIP SPI · Online",
-            "Connected · 60 FPS",
+        step_settled(&mut maps_eng, 90, &mut mt);
+        maps_eng.handle_input(KodoInput::KeyPress(HardKey::Nav), mt);
+        step_settled(&mut maps_eng, 55, &mut mt);
+        shot_map("24-maps-no-pack-empty", &maps_eng, &mut renderer, None)?;
+
+        // 25. Pack Installed, No GPS Fix Yet (Overview z=12 on pack bounds center, cursor hidden, "Searching for GPS…")
+        maps_eng.handle_input(
+            KodoInput::MapPackChanged {
+                loaded: true,
+                region: StackStr::from_str_trunc(map_store.region_name()),
+                center_lat: pack_center.lat_deg,
+                center_lon: pack_center.lon_deg,
+            },
+            mt,
         );
-        e.handle_input(KodoInput::VehicleCapabilitiesUpdated(veh_state), *now_t);
-        e.handle_input(KodoInput::GoScreen(Screen::Settings), *now_t);
-        step_settled(&mut e, 55, now_t);
-        e
-    };
+        step_settled(&mut maps_eng, 45, &mut mt);
+        if let Some((cam, _)) = maps_eng.map_viewport_camera() {
+            cull_into_viewport(&mut map_store, &cam, None, &mut map_vf)
+                .map_err(|e| e.to_string())?;
+        }
+        shot_map(
+            "25-maps-no-gps-overview",
+            &maps_eng,
+            &mut renderer,
+            Some(&map_vf),
+        )?;
 
-    // 27. Default Fail-Closed Boot (0 verified OEM controls -> 100% honest 4-tab Audio!)
-    let mut ot = 60.0f64;
-    let oem_default = make_oem_eng(KodoVehicleState::default(), &mut ot);
-    shot("27-settings-default-4tab-honest", &oem_default, &mut renderer)?;
+        // 21. Night Mode Active Vector Map + Brushed Cobalt Route + Zero-Box TBT Banner + Vehicle Chevron
+        maps_eng.handle_input(
+            KodoInput::MapGpsFix {
+                lat_deg: 43.0716,
+                lon_deg: -89.3792,
+                heading_deg: 36.0,
+                speed_mps: 13.4,
+            },
+            mt,
+        );
+        maps_eng.handle_input(
+            KodoInput::MapGuidanceUpdated {
+                state: MapGuidanceUiState::Navigating,
+                maneuver: HudManeuver::Left,
+                distance_to_maneuver_m: 150,
+                remaining_distance_m: 1_920,
+                eta_seconds: 210,
+                road_name: StackStr::from_str_trunc("E Washington Ave"),
+                destination_name: StackStr::from_str_trunc("Wisconsin State Capitol"),
+            },
+            mt,
+        );
+        maps_eng.handle_input(KodoInput::MapSetZoom(14.6), mt);
+        step_settled(&mut maps_eng, 65, &mut mt);
+        if let Some((cam, _)) = maps_eng.map_viewport_camera() {
+            cull_into_viewport(
+                &mut map_store,
+                &cam,
+                Some(&sample_route.polyline),
+                &mut map_vf,
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        shot_map("21-maps-night-tbt", &maps_eng, &mut renderer, Some(&map_vf))?;
 
-    // 28. Bose External Amp + Verified VBS_AM EQ (4 tabs, bipolar center-out sliders + Center neutral tick!)
-    let caps_bose = HalCapabilities {
-        board_id: "mazda-gen1-imx6q".into(),
-        has_backup_camera: true,
-        has_mfi_coprocessor: true,
-        has_hud: false,
-        has_commander_knob: true,
-        display_width: 800,
-        display_height: 480,
-        hud_support: CapabilitySupport::Unsupported,
-        hud_live_tx_enabled: false,
-        supported_audio_eq: AudioEqParam::ALL
-            .iter()
-            .map(|&p| p.descriptor(CapabilitySupport::Verified, true))
-            .collect(),
-        supported_vehicle_settings: Vec::new(),
-    };
-    let st_bose = KodoVehicleState::from_hal_capabilities(
-        &caps_bose,
-        true,
-        60,
-        |p| match p {
-            AudioEqParam::Bass => 3,
-            AudioEqParam::Treble => 1,
-            AudioEqParam::Fade => 2,
-            AudioEqParam::Balance => 0,
-            AudioEqParam::Centerpoint => 1,
-            AudioEqParam::AudioPilot => 0,
-            AudioEqParam::SpeedVolume => 4,
-        },
-        |k| k.default_value(),
-    );
-    let mut oem_bose = make_oem_eng(st_bose, &mut ot);
-    oem_bose.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), ot); // Enter Audio Pane (row 0 = Bass +3)
-    step_settled(&mut oem_bose, 40, &mut ot);
-    shot("28-settings-bose-eq-verified", &oem_bose, &mut renderer)?;
+        // 21b. Zoomed-in z=16 NorthUp at z=15 tile-corner seam (proves ZERO starburst/wedge after Sutherland-Hodgman clip!)
+        maps_eng.handle_input(
+            KodoInput::MapSetOrientation(greenlight_kodo::state::MapOrientation::NorthUp),
+            mt,
+        );
+        maps_eng.handle_input(KodoInput::MapSetZoom(16.0), mt);
+        maps_eng.handle_input(
+            KodoInput::MapGpsFix {
+                lat_deg: 43.0766,
+                lon_deg: -89.3735,
+                heading_deg: 180.0,
+                speed_mps: 0.0,
+            },
+            mt,
+        );
+        maps_eng.handle_input(
+            KodoInput::MapGuidanceUpdated {
+                state: MapGuidanceUiState::OffRoute,
+                maneuver: greenlight_kodo::state::HudManeuver::OffRoute,
+                distance_to_maneuver_m: 0,
+                remaining_distance_m: 1_900,
+                eta_seconds: 240,
+                road_name: StackStr::new(),
+                destination_name: StackStr::from_str_trunc("Wisconsin State Capitol"),
+            },
+            mt,
+        );
+        step_settled(&mut maps_eng, 65, &mut mt);
+        if let Some((cam, _)) = maps_eng.map_viewport_camera() {
+            cull_into_viewport(
+                &mut map_store,
+                &cam,
+                Some(&sample_route.polyline),
+                &mut map_vf,
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        shot_map(
+            "21b-maps-northup-z16-offroute",
+            &maps_eng,
+            &mut renderer,
+            Some(&map_vf),
+        )?;
 
-    // 29. Bipolar Inline 3-Strand Living Silk Slider on Bass +3 (center-out glow + 2x14px neutral tick!)
-    oem_bose.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), ot); // Expand Bass slider
-    step_settled(&mut oem_bose, 45, &mut ot);
-    shot("29-settings-bose-eq-inline-silk", &oem_bose, &mut renderer)?;
+        // Restore z=14.6 HeadingUp Navigating for shots 22, 23, 26
+        maps_eng.handle_input(
+            KodoInput::MapSetOrientation(greenlight_kodo::state::MapOrientation::HeadingUp),
+            mt,
+        );
+        maps_eng.handle_input(KodoInput::MapSetZoom(14.6), mt);
+        maps_eng.handle_input(
+            KodoInput::MapGpsFix {
+                lat_deg: 43.0718,
+                lon_deg: -89.3792,
+                heading_deg: 34.0,
+                speed_mps: 11.2,
+            },
+            mt,
+        );
+        maps_eng.handle_input(
+            KodoInput::MapGuidanceUpdated {
+                state: MapGuidanceUiState::Navigating,
+                maneuver: greenlight_kodo::state::HudManeuver::Left,
+                distance_to_maneuver_m: 150,
+                remaining_distance_m: 1_900,
+                eta_seconds: 240,
+                road_name: StackStr::from_str_trunc("E Washington Ave"),
+                destination_name: StackStr::from_str_trunc("Wisconsin State Capitol"),
+            },
+            mt,
+        );
+        step_settled(&mut maps_eng, 65, &mut mt);
 
-    // 30. Scrolled Bose Audio tab (Centerpoint On, AudioPilot Off, Speed Volume 4, Nav Ducking)
-    oem_bose.handle_input(KodoInput::KeyPress(HardKey::Back), ot); // Exit Adjust -> Pane
-    for _ in 0..5 {
-        oem_bose.handle_input(KodoInput::CommanderRotate(1), ot);
-    }
-    step_settled(&mut oem_bose, 45, &mut ot);
-    shot("30-settings-bose-eq-scrolled-toggles", &oem_bose, &mut renderer)?;
+        // 22. Day Mode Active Vector Map (#0E131B smoked slate, high-contrast arterials & labels)
+        maps_eng.handle_input(KodoInput::IlluminationChanged { day_mode: true }, mt);
+        step_settled(&mut maps_eng, 65, &mut mt);
+        if let Some((cam, _)) = maps_eng.map_viewport_camera() {
+            cull_into_viewport(
+                &mut map_store,
+                &cam,
+                Some(&sample_route.polyline),
+                &mut map_vf,
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        shot_map("22-maps-day-tbt", &maps_eng, &mut renderer, Some(&map_vf))?;
+        maps_eng.handle_input(KodoInput::IlluminationChanged { day_mode: false }, mt);
+        step_settled(&mut maps_eng, 65, &mut mt);
 
-    // 33. System tab with Bose VBS_AM verified -> classy read-only "Amplifier: Bose External" info row!
-    oem_bose.handle_input(
-        KodoInput::FocusSettingsCategory(SettingCategoryId::System),
-        ot,
-    );
-    oem_bose.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), ot);
-    for _ in 0..3 {
-        oem_bose.handle_input(KodoInput::CommanderRotate(1), ot);
-    }
-    step_settled(&mut oem_bose, 45, &mut ot);
-    shot("33-settings-system-bose-amplifier", &oem_bose, &mut renderer)?;
+        // 23. Off-Center Panned Night Map (center crosshair reticle + bottom-center "Recenter")
+        maps_eng.handle_input(KodoInput::KeyPress(HardKey::Right), mt);
+        maps_eng.handle_input(KodoInput::KeyPress(HardKey::Up), mt + 0.02);
+        step_settled(&mut maps_eng, 45, &mut mt);
+        if let Some((cam, _)) = maps_eng.map_viewport_camera() {
+            cull_into_viewport(
+                &mut map_store,
+                &cam,
+                Some(&sample_route.polyline),
+                &mut map_vf,
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        shot_map(
+            "23-maps-panned-recenter",
+            &maps_eng,
+            &mut renderer,
+            Some(&map_vf),
+        )?;
 
-    // 31. Full Verified 5-Tab Layout (Audio · Vehicle · Display · CarPlay · System @ 156px pitch!)
-    let caps_full = HalCapabilities {
-        has_hud: true,
-        hud_support: CapabilitySupport::Verified,
-        hud_live_tx_enabled: true,
-        supported_vehicle_settings: VehicleSettingKey::ALL
-            .iter()
-            .filter(|&&k| k != VehicleSettingKey::HudBrightness) // Exercise 0..=100% ADD HUD Brightness row!
-            .map(|&k| k.descriptor(CapabilitySupport::Verified, true))
-            .collect(),
-        ..caps_bose
-    };
-    let st_full = KodoVehicleState::from_hal_capabilities(
-        &caps_full,
-        true,
-        75,
-        |p| match p {
-            AudioEqParam::Bass => 3,
-            AudioEqParam::Treble => 1,
-            AudioEqParam::Fade => 2,
-            AudioEqParam::Balance => 0,
-            AudioEqParam::Centerpoint => 1,
-            AudioEqParam::SpeedVolume => 4,
-            _ => 0,
-        },
-        |k| match k {
-            VehicleSettingKey::HudHeight => VehicleSettingValue::Int(4),
-            VehicleSettingKey::HudTilt => VehicleSettingValue::Int(0),
-            VehicleSettingKey::WalkAwayLock => VehicleSettingValue::Bool(true),
-            VehicleSettingKey::ThreeBlinkTurnSignal => VehicleSettingValue::Bool(true),
-            VehicleSettingKey::RainSensingWipers => VehicleSettingValue::Bool(true),
-            VehicleSettingKey::AutoHeadlightSensitivity => VehicleSettingValue::Int(3),
-            VehicleSettingKey::DoorLockMode => VehicleSettingValue::Int(2),
-            VehicleSettingKey::AutoRelockTimeSec => VehicleSettingValue::Int(60),
-            VehicleSettingKey::InteriorLightTimeoutSec => VehicleSettingValue::Int(15),
-            _ => k.default_value(),
-        },
-    );
-    let mut oem_full = make_oem_eng(st_full, &mut ot);
-    oem_full.handle_input(
-        KodoInput::FocusSettingsCategory(SettingCategoryId::Vehicle),
-        ot,
-    );
-    oem_full.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), ot); // Enter Vehicle Pane
-    step_settled(&mut oem_full, 45, &mut ot);
-    shot("31-settings-5tab-vehicle-hud-bcm", &oem_full, &mut renderer)?;
+        // 26. Home Horizon Stop 2 (4-stop Home with sculpted Compass/Chevron focal glyph + 4-bead mercury!)
+        maps_eng.handle_input(KodoInput::MapRecenter, mt);
+        maps_eng.handle_input(KodoInput::KeyPress(HardKey::Home), mt + 0.02);
+        assert_eq!(maps_eng.frame().home_idx, HOME_STOP_MAPS);
+        step_settled(&mut maps_eng, 65, &mut mt);
+        shot("26-home-maps-stop", &maps_eng, &mut renderer)?;
 
-    // 32. Scrolled 5-Tab Vehicle BCM cycles (Rain Wipers, Headlight Sens., Door Lock Mode, Auto Relock)
-    for _ in 0..6 {
-        oem_full.handle_input(KodoInput::CommanderRotate(1), ot);
-    }
-    step_settled(&mut oem_full, 45, &mut ot);
-    shot("32-settings-5tab-vehicle-bcm-cycles", &oem_full, &mut renderer)?;
+        // =========================================================================
+        // #31 Track 3: Capability-Gated OEM Settings (Default 4-Tab, Bose EQ, Full 5-Tab)
+        // =========================================================================
+        use greenlight_kodo::state::{
+            AUDIO_EQ_UI_ORDER, AudioEqDescriptor, AudioEqParam, CapabilitySupport, HalHello,
+            KodoVehicleState, SettingCategoryId, VEHICLE_BCM_UI_ORDER, VehicleSettingDescriptor,
+            VehicleSettingKey, VehicleSettingValue, audio_eq_bounds, vehicle_setting_default_i32,
+        };
+        use mzd_protocol::{GuestStorageBacking, GuestStorageInfo, VehicleRegion};
 
-    // =========================================================================
-    // #43 Milestone #2: Zero-Flash Cold Boot & First-IDR CarPlay Attach Previews
-    // =========================================================================
-    let mut cb_eng = KodoEngine::new_live();
-    cb_eng.set_paired_devices(&[PairedDeviceUi::new("iPhone 17", false, true)]);
-    cb_eng.handle_input(
-        KodoInput::ClockSync {
-            hour_24: 10,
-            minute: 14,
-            date_label: StackStr::from_str_trunc("SUN · DEC 6"),
-            clock_valid: true,
-            outside_temp_f: Some(58),
-        },
-        0.0,
-    );
-    cb_eng.arm_cold_boot_reveal();
-    let mut ct = 0.0f64;
-    step_settled(&mut cb_eng, 1, &mut ct);
-    // 34. Frame-0 pure #000000 zero-shader obsidian scanout (0 draw calls!)
-    shot("34-cold-boot-frame0-black", &cb_eng, &mut renderer)?;
-    assert_eq!(renderer.last_stats().draw_calls, 0, "Frame 0 must issue 0 GL draws");
+        let eq_desc = |param: AudioEqParam, support: CapabilitySupport, live_tx: bool| {
+            let (min, max) = audio_eq_bounds(param);
+            AudioEqDescriptor {
+                param,
+                support,
+                min,
+                max,
+                default: 0,
+                live_tx,
+            }
+        };
+        let bcm_desc = |key: VehicleSettingKey, support: CapabilitySupport, live_tx: bool| {
+            let is_bool = matches!(
+                key,
+                VehicleSettingKey::WalkAwayLock
+                    | VehicleSettingKey::ThreeBlinkTurnSignal
+                    | VehicleSettingKey::RainSensingWipers
+            );
+            VehicleSettingDescriptor {
+                key_id: key,
+                key: key.as_str().to_string(),
+                support,
+                value_kind: u8::from(!is_bool),
+                live_tx,
+            }
+        };
+        let bcm_default = |key: VehicleSettingKey| match key {
+            VehicleSettingKey::WalkAwayLock
+            | VehicleSettingKey::ThreeBlinkTurnSignal
+            | VehicleSettingKey::RainSensingWipers => {
+                VehicleSettingValue::Bool(vehicle_setting_default_i32(key) != 0)
+            }
+            _ => VehicleSettingValue::Int(vehicle_setting_default_i32(key)),
+        };
 
-    // 35. Cold-boot First Breath mid-reveal (~130 ms into ~300 ms bloom)
-    cb_eng.begin_cold_boot_reveal();
-    step_settled(&mut cb_eng, 8, &mut ct);
-    shot("35-cold-boot-wake-spark-mid-reveal", &cb_eng, &mut renderer)?;
+        let make_oem_eng = |veh_state: KodoVehicleState, now_t: &mut f64| -> KodoEngine {
+            let mut e = KodoEngine::new_live();
+            e.handle_input(KodoInput::CarPlayConnected(true), *now_t);
+            e.handle_input(
+                KodoInput::ClockSync {
+                    hour_24: 10,
+                    minute: 14,
+                    date_label: StackStr::from_str_trunc("SUN · DEC 6"),
+                    clock_valid: true,
+                    outside_temp_f: Some(42),
+                },
+                *now_t,
+            );
+            e.set_system_telemetry(
+                "GL_DATA · Persistent",
+                "v1.0.0 · i.MX6Q",
+                "VIP SPI · Online",
+                "Connected · 60 FPS",
+            );
+            e.handle_input(KodoInput::VehicleCapabilitiesUpdated(veh_state), *now_t);
+            e.handle_input(KodoInput::GoScreen(Screen::Settings), *now_t);
+            step_settled(&mut e, 55, now_t);
+            e
+        };
 
-    // 36. Stage 1 Pre-IDR CarPlay Connecting on Home Stop 0 (breathing mint whisper + carrier arcs, cp_bg_vis=0)
-    step_settled(&mut cb_eng, 45, &mut ct);
-    shot("36-home-carplay-connecting-pre-idr", &cb_eng, &mut renderer)?;
+        // 27. Default Fail-Closed Boot (0 verified OEM controls -> 100% honest 4-tab Audio!)
+        let mut ot = 60.0f64;
+        let oem_default = make_oem_eng(KodoVehicleState::default(), &mut ot);
+        shot(
+            "27-settings-default-4tab-honest",
+            &oem_default,
+            &mut renderer,
+        )?;
 
-    // 37. Stage 2 First-IDR CarPlay Rack-Focus (~100 ms into ~250 ms smoked glass materialization)
-    renderer.seed_demo_textures(false);
-    cb_eng.handle_input(KodoInput::CarPlayConnected(true), ct);
-    step_settled(&mut cb_eng, 6, &mut ct);
-    shot("37-carplay-first-idr-rack-focus", &cb_eng, &mut renderer)?;
+        // 28. Bose External Amp + Verified VBS_AM EQ (4 tabs, bipolar center-out sliders + Center neutral tick!)
+        let hello_bose = HalHello {
+            board_id: "mazda-gen1-imx6q".into(),
+            display: [800, 480],
+            has_backup_camera: true,
+            has_carplay: true,
+            has_tuner: true,
+            has_hud: false,
+            hud_support: CapabilitySupport::Unsupported,
+            hud_live_tx_enabled: false,
+            bose_amp: true,
+            max_volume: 63,
+            region: VehicleRegion::NorthAmerica,
+            boot1_bytes: 0,
+            verified_eq_mask: 0x7f,
+            verified_bcm_mask: 0,
+            audio_eq: AUDIO_EQ_UI_ORDER
+                .iter()
+                .map(|&p| eq_desc(p, CapabilitySupport::Verified, true))
+                .collect(),
+            vehicle_settings: Vec::new(),
+            guest_storage: GuestStorageInfo {
+                path: "/var/lib/mzd/guest/greenlight".into(),
+                backing: GuestStorageBacking::Memory,
+                quota_bytes: 0,
+            },
+        };
+        let st_bose = KodoVehicleState::from_hal_hello(
+            &hello_bose,
+            60,
+            |p| match p {
+                AudioEqParam::Bass => 3,
+                AudioEqParam::Treble => 1,
+                AudioEqParam::Fade => 2,
+                AudioEqParam::Balance => 0,
+                AudioEqParam::Centerpoint => 1,
+                AudioEqParam::Audiopilot => 0,
+                AudioEqParam::SpeedVolume => 4,
+            },
+            bcm_default,
+        );
+        let mut oem_bose = make_oem_eng(st_bose, &mut ot);
+        oem_bose.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), ot); // Enter Audio Pane (row 0 = Bass +3)
+        step_settled(&mut oem_bose, 40, &mut ot);
+        shot("28-settings-bose-eq-verified", &oem_bose, &mut renderer)?;
 
-    // =========================================================================
-    // #55 Phase 2B Track 4: Dual-Boot, 2.0 s Hold-to-Uninstall & Zero-SD UX
-    // =========================================================================
-    use greenlight_kodo::state::{
-        ConfirmKind as P2bConfirmKind, InterlockBlockReason, LifecycleOpKind, LifecycleOpState,
-        StorageMode, SystemLifecycleUiState, TouchEventKind as P2bTouchKind, UsbKeyKind,
-        VerifiedUsbKeyUi,
-    };
+        // 29. Bipolar Inline 3-Strand Living Silk Slider on Bass +3 (center-out glow + 2x14px neutral tick!)
+        oem_bose.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), ot); // Expand Bass slider
+        step_settled(&mut oem_bose, 45, &mut ot);
+        shot("29-settings-bose-eq-inline-silk", &oem_bose, &mut renderer)?;
 
-    let make_p2b_eng = |now_t: &mut f64| -> KodoEngine {
-        let mut e = KodoEngine::new_live();
-        e.set_paired_devices(&[PairedDeviceUi::new("Alex's iPhone", false, false)]);
-        e.handle_input(
+        // 30. Scrolled Bose Audio tab (Centerpoint On, AudioPilot Off, Speed Volume 4, Nav Ducking)
+        oem_bose.handle_input(KodoInput::KeyPress(HardKey::Back), ot); // Exit Adjust -> Pane
+        for _ in 0..5 {
+            oem_bose.handle_input(KodoInput::CommanderRotate(1), ot);
+        }
+        step_settled(&mut oem_bose, 45, &mut ot);
+        shot(
+            "30-settings-bose-eq-scrolled-toggles",
+            &oem_bose,
+            &mut renderer,
+        )?;
+
+        // 33. System tab with Bose VBS_AM verified -> classy read-only "Amplifier: Bose External" info row!
+        oem_bose.handle_input(
+            KodoInput::FocusSettingsCategory(SettingCategoryId::System),
+            ot,
+        );
+        oem_bose.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), ot);
+        for _ in 0..3 {
+            oem_bose.handle_input(KodoInput::CommanderRotate(1), ot);
+        }
+        step_settled(&mut oem_bose, 45, &mut ot);
+        shot(
+            "33-settings-system-bose-amplifier",
+            &oem_bose,
+            &mut renderer,
+        )?;
+
+        // 31. Full Verified 5-Tab Layout (Audio · Vehicle · Display · CarPlay · System @ 156px pitch!)
+        let hello_full = HalHello {
+            has_hud: true,
+            hud_support: CapabilitySupport::Verified,
+            hud_live_tx_enabled: true,
+            vehicle_settings: VEHICLE_BCM_UI_ORDER
+                .iter()
+                .filter(|&&k| k != VehicleSettingKey::HudBrightness) // Exercise 0..=100% ADD HUD Brightness row!
+                .map(|&k| bcm_desc(k, CapabilitySupport::Verified, true))
+                .collect(),
+            ..hello_bose
+        };
+        let st_full = KodoVehicleState::from_hal_hello(
+            &hello_full,
+            75,
+            |p| match p {
+                AudioEqParam::Bass => 3,
+                AudioEqParam::Treble => 1,
+                AudioEqParam::Fade => 2,
+                AudioEqParam::Balance => 0,
+                AudioEqParam::Centerpoint => 1,
+                AudioEqParam::SpeedVolume => 4,
+                _ => 0,
+            },
+            |k| match k {
+                VehicleSettingKey::HudHeight => VehicleSettingValue::Int(4),
+                VehicleSettingKey::HudTilt => VehicleSettingValue::Int(0),
+                VehicleSettingKey::WalkAwayLock => VehicleSettingValue::Bool(true),
+                VehicleSettingKey::ThreeBlinkTurnSignal => VehicleSettingValue::Bool(true),
+                VehicleSettingKey::RainSensingWipers => VehicleSettingValue::Bool(true),
+                VehicleSettingKey::AutoHeadlightSensitivity => VehicleSettingValue::Int(3),
+                VehicleSettingKey::DoorLockMode => VehicleSettingValue::Int(2),
+                VehicleSettingKey::AutoRelockTimeSec => VehicleSettingValue::Int(60),
+                VehicleSettingKey::InteriorLightTimeoutSec => VehicleSettingValue::Int(15),
+                _ => bcm_default(k),
+            },
+        );
+        let mut oem_full = make_oem_eng(st_full, &mut ot);
+        oem_full.handle_input(
+            KodoInput::FocusSettingsCategory(SettingCategoryId::Vehicle),
+            ot,
+        );
+        oem_full.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), ot); // Enter Vehicle Pane
+        step_settled(&mut oem_full, 45, &mut ot);
+        shot("31-settings-5tab-vehicle-hud-bcm", &oem_full, &mut renderer)?;
+
+        // 32. Scrolled 5-Tab Vehicle BCM cycles (Rain Wipers, Headlight Sens., Door Lock Mode, Auto Relock)
+        for _ in 0..6 {
+            oem_full.handle_input(KodoInput::CommanderRotate(1), ot);
+        }
+        step_settled(&mut oem_full, 45, &mut ot);
+        shot(
+            "32-settings-5tab-vehicle-bcm-cycles",
+            &oem_full,
+            &mut renderer,
+        )?;
+
+        // =========================================================================
+        // #43 Milestone #2: Zero-Flash Cold Boot & First-IDR CarPlay Attach Previews
+        // =========================================================================
+        let mut cb_eng = KodoEngine::new_live();
+        cb_eng.set_paired_devices(&[PairedDeviceUi::new("iPhone 17", false, true)]);
+        cb_eng.handle_input(
             KodoInput::ClockSync {
                 hour_24: 10,
                 minute: 14,
                 date_label: StackStr::from_str_trunc("SUN · DEC 6"),
                 clock_valid: true,
-                outside_temp_f: Some(46),
+                outside_temp_f: Some(58),
             },
-            *now_t,
+            0.0,
         );
-        e.set_system_telemetry(
-            "Internal · Persistent",
-            "v2.0.0 · i.MX6Q",
-            "VIP SPI · Online",
-            "Standby · MFi Ready",
+        cb_eng.arm_cold_boot_reveal();
+        let mut ct = 0.0f64;
+        step_settled(&mut cb_eng, 1, &mut ct);
+        // 34. Frame-0 pure #000000 zero-shader obsidian scanout (0 draw calls!)
+        shot("34-cold-boot-frame0-black", &cb_eng, &mut renderer)?;
+        assert_eq!(
+            renderer.last_stats().draw_calls,
+            0,
+            "Frame 0 must issue 0 GL draws"
         );
-        step_settled(&mut e, 45, now_t);
-        e
-    };
 
-    let mut pt = 120.0f64;
+        // 35. Cold-boot First Breath mid-reveal (~130 ms into ~300 ms bloom)
+        cb_eng.begin_cold_boot_reveal();
+        step_settled(&mut cb_eng, 8, &mut ct);
+        shot("35-cold-boot-wake-spark-mid-reveal", &cb_eng, &mut renderer)?;
 
-    // 38. First-Boot Removable-USB Quiet Bottom Notice on Zero-SD Home
-    let mut p2b = make_p2b_eng(&mut pt);
-    let first_boot_state = SystemLifecycleUiState {
-        storage_mode: StorageMode::InternalPersistent,
-        sd_card_present: false,
-        direct_ibc_installed: true,
-        first_boot_usb_notice: true,
-        vehicle_parked: true,
-        speed_kph_x10: 0,
-        interlock_block: None,
-        usb_key: None,
-        op_state: LifecycleOpState::Idle,
-    };
-    p2b.handle_input(KodoInput::SystemLifecycleUpdated(first_boot_state), pt);
-    step_settled(&mut p2b, 20, &mut pt);
-    shot("38-p2b-first-boot-usb-notice", &p2b, &mut renderer)?;
+        // 36. Stage 1 Pre-IDR CarPlay Connecting on Home Stop 0 (breathing mint whisper + carrier arcs, cp_bg_vis=0)
+        step_settled(&mut cb_eng, 45, &mut ct);
+        shot("36-home-carplay-connecting-pre-idr", &cb_eng, &mut renderer)?;
 
-    // 39. Optional-SD Maps Empty State (!sd_card_present: "Insert SD Card for Offline Maps")
-    p2b.handle_input(
-        KodoInput::SystemLifecycleUpdated(SystemLifecycleUiState {
-            first_boot_usb_notice: false,
-            ..first_boot_state
-        }),
-        pt,
-    );
-    p2b.handle_input(KodoInput::GoScreen(Screen::Maps), pt);
-    step_settled(&mut p2b, 55, &mut pt);
-    shot_map("39-p2b-maps-optional-sd-empty", &p2b, &mut renderer, None)?;
+        // 37. Stage 2 First-IDR CarPlay Rack-Focus (~100 ms into ~250 ms smoked glass materialization)
+        renderer.seed_demo_textures(false);
+        cb_eng.handle_input(KodoInput::CarPlayConnected(true), ct);
+        step_settled(&mut cb_eng, 6, &mut ct);
+        shot("37-carplay-first-idr-rack-focus", &cb_eng, &mut renderer)?;
 
-    // 40. Settings -> System on Zero-SD Direct-IBC (Parked, showing Uninstall + Internal · Persistent!)
-    let direct_usb_parked = SystemLifecycleUiState {
-        storage_mode: StorageMode::InternalPersistent,
-        sd_card_present: false,
-        direct_ibc_installed: true,
-        first_boot_usb_notice: false,
-        vehicle_parked: true,
-        speed_kph_x10: 0,
-        interlock_block: None,
-        usb_key: Some(VerifiedUsbKeyUi::new(UsbKeyKind::Update, "v2.1", false)),
-        op_state: LifecycleOpState::Idle,
-    };
-    p2b.handle_input(KodoInput::GoScreen(Screen::Settings), pt);
-    p2b.handle_input(KodoInput::SystemLifecycleUpdated(direct_usb_parked), pt);
-    p2b.handle_input(KodoInput::FocusSettingsCategory(SettingCategoryId::System), pt);
-    p2b.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), pt); // Rail -> Pane row 0
-    for _ in 0..4 {
-        p2b.handle_input(KodoInput::CommanderRotate(1), pt); // Focus row 4: Uninstall Greenlight (shows rows 2..5 incl. Storage!)
-    }
-    step_settled(&mut p2b, 45, &mut pt);
-    shot("40-p2b-system-direct-ibc-parked", &p2b, &mut renderer)?;
+        // =========================================================================
+        // #55 Phase 2B Track 4: Dual-Boot, 2.0 s Hold-to-Uninstall & Zero-SD UX
+        // =========================================================================
+        use greenlight_kodo::state::{
+            ConfirmKind as P2bConfirmKind, InterlockBlockReason, LifecycleOpKind, LifecycleOpState,
+            StorageMode, SystemLifecycleUiState, TouchEventKind as P2bTouchKind, UsbKeyKind,
+            VerifiedUsbKeyUi,
+        };
 
-    // 41. Settings -> System Moving ("Park Required" @ 0.46 alpha on Uninstall + 3s bottom notice!)
-    p2b.handle_input(
-        KodoInput::SystemLifecycleUpdated(SystemLifecycleUiState {
-            vehicle_parked: false,
-            speed_kph_x10: 450,
-            ..direct_usb_parked
-        }),
-        pt,
-    );
-    p2b.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), pt); // Triggers "Shift to Park to Uninstall"
-    step_settled(&mut p2b, 30, &mut pt);
-    shot("41-p2b-system-moving-park-required", &p2b, &mut renderer)?;
+        let make_p2b_eng = |now_t: &mut f64| -> KodoEngine {
+            let mut e = KodoEngine::new_live();
+            e.set_paired_devices(&[PairedDeviceUi::new("Alex's iPhone", false, false)]);
+            e.handle_input(
+                KodoInput::ClockSync {
+                    hour_24: 10,
+                    minute: 14,
+                    date_label: StackStr::from_str_trunc("SUN · DEC 6"),
+                    clock_valid: true,
+                    outside_temp_f: Some(46),
+                },
+                *now_t,
+            );
+            e.set_system_telemetry(
+                "Internal · Persistent",
+                "v2.0.0 · i.MX6Q",
+                "VIP SPI · Online",
+                "Standby · MFi Ready",
+            );
+            step_settled(&mut e, 45, now_t);
+            e
+        };
 
-    // Restore Parked for Confirm & Hold shots
-    p2b.handle_input(KodoInput::SystemLifecycleUpdated(direct_usb_parked), pt);
-    p2b.set_status_notice(None);
+        let mut pt = 120.0f64;
 
-    // 42. One-Shot Reboot to Stock Mazda Confirm Overlay (default LEFT Cancel)
-    p2b.open_confirm(P2bConfirmKind::RebootToStock);
-    step_settled(&mut p2b, 35, &mut pt);
-    shot("42-p2b-confirm-reboot-stock", &p2b, &mut renderer)?;
-
-    // 43. Uninstall Step 1 Confirm Overlay (warm-coral horizon, default LEFT Cancel)
-    p2b.open_confirm(P2bConfirmKind::UninstallStep1);
-    step_settled(&mut p2b, 35, &mut pt);
-    shot("43-p2b-uninstall-step1-confirm", &p2b, &mut renderer)?;
-
-    // 44. Uninstall Step 2: 2.0 s Hold-to-Uninstall at 60% Mid-Hold Fill (216 px coral track + leading bead!)
-    p2b.open_confirm(P2bConfirmKind::UninstallHold);
-    step_settled(&mut p2b, 20, &mut pt);
-    p2b.handle_input(
-        KodoInput::Touch {
-            kind: P2bTouchKind::Down,
-            x: 540.0,
-            y: 388.0,
-        },
-        pt,
-    );
-    step_settled(&mut p2b, 72, &mut pt); // 1.20 s / 2.00 s = 60% hold fill!
-    shot("44-p2b-uninstall-step2-hold-60pct", &p2b, &mut renderer)?;
-
-    // 45. Uninstall Step 3: Pure-Obsidian (#000000) "Restoring Factory Mazda…" Progress Screen
-    p2b.handle_input(
-        KodoInput::SystemLifecycleUpdated(SystemLifecycleUiState {
-            op_state: LifecycleOpState::InProgress {
-                op: LifecycleOpKind::Uninstall,
-                progress_pct: None,
-            },
-            ..direct_usb_parked
-        }),
-        pt,
-    );
-    step_settled(&mut p2b, 20, &mut pt);
-    shot("45-p2b-uninstall-step3-progress", &p2b, &mut renderer)?;
-
-    // 46. Parked Verified Ed25519 USB Key Auto-Prompt on Home ([Not Now] · Update)
-    let mut usb_eng = make_p2b_eng(&mut pt);
-    usb_eng.handle_input(
-        KodoInput::SystemLifecycleUpdated(SystemLifecycleUiState {
+        // 38. First-Boot Removable-USB Quiet Bottom Notice on Zero-SD Home
+        let mut p2b = make_p2b_eng(&mut pt);
+        let first_boot_state = SystemLifecycleUiState {
             storage_mode: StorageMode::InternalPersistent,
             sd_card_present: false,
             direct_ibc_installed: true,
+            first_boot_usb_notice: true,
             vehicle_parked: true,
-            usb_key: Some(VerifiedUsbKeyUi::new(UsbKeyKind::Update, "v2.1", true)),
+            speed_kph_x10: 0,
+            interlock_block: None,
+            usb_key: None,
             op_state: LifecycleOpState::Idle,
-            ..SystemLifecycleUiState::default()
-        }),
-        pt,
-    );
-    step_settled(&mut usb_eng, 35, &mut pt);
-    shot("46-p2b-usb-key-prompt-parked", &usb_eng, &mut renderer)?;
+        };
+        p2b.handle_input(KodoInput::SystemLifecycleUpdated(first_boot_state), pt);
+        step_settled(&mut p2b, 20, &mut pt);
+        shot("38-p2b-first-boot-usb-notice", &p2b, &mut renderer)?;
 
-    // 47. Step 3 Fail-Closed Cancel Screen ("Uninstall Canceled" / "Greenlight Unchanged" / [Done])
-    p2b.handle_input(
-        KodoInput::SystemLifecycleUpdated(SystemLifecycleUiState {
-            op_state: LifecycleOpState::Failed {
-                op: LifecycleOpKind::Uninstall,
-                reason: Some(InterlockBlockReason::VehicleMoving),
-                detail: StackStr::new(),
-            },
-            ..direct_usb_parked
-        }),
-        pt,
-    );
-    step_settled(&mut p2b, 20, &mut pt);
-    shot("47-p2b-uninstall-step3-failed", &p2b, &mut renderer)?;
+        // 39. Optional-SD Maps Empty State (!sd_card_present: "Insert SD Card for Offline Maps")
+        p2b.handle_input(
+            KodoInput::SystemLifecycleUpdated(SystemLifecycleUiState {
+                first_boot_usb_notice: false,
+                ..first_boot_state
+            }),
+            pt,
+        );
+        p2b.handle_input(KodoInput::GoScreen(Screen::Maps), pt);
+        step_settled(&mut p2b, 55, &mut pt);
+        shot_map("39-p2b-maps-optional-sd-empty", &p2b, &mut renderer, None)?;
 
-    // 48. Settings -> System Top Rows with Verified Ed25519 USB Key ("Update Greenlight · v2.1 · USB ›")
-    p2b.handle_input(KodoInput::SystemLifecycleUpdated(direct_usb_parked), pt);
-    for _ in 0..3 {
-        p2b.handle_input(KodoInput::CommanderRotate(-1), pt); // Focus row 1: Update Greenlight
-    }
-    step_settled(&mut p2b, 45, &mut pt);
-    shot("48-p2b-system-usb-update-row", &p2b, &mut renderer)?;
-
-    // 49..54: Drive #8 Zero-CRUD Spatial Down-Bump Home Collapse & Spatial Device Horizon!
-    let mut bt_t = 100.0f64;
-    let mut bt_eng = KodoEngine::new_live();
-    bt_eng.handle_input(
-        KodoInput::ClockSync {
-            hour_24: 10,
-            minute: 14,
-            date_label: StackStr::from_str_trunc("SUN · DEC 7"),
-            clock_valid: true,
-            outside_temp_f: Some(46),
-        },
-        bt_t,
-    );
-    renderer.reset_carplay_to_black();
-    step_settled(&mut bt_eng, 40, &mut bt_t);
-    // 49. Home Stop 0 with 0 phones paired ("Pair Phone" sapphire-ice #7DD3FC, NO downward chevron!)
-    shot("49-spatial-home-0-phones", &bt_eng, &mut renderer)?;
-
-    // 50. Home Stop 0 with 1 phone paired (clean collapse — NO downward chevron!)
-    bt_eng.set_paired_devices(&[PairedDeviceUi::new("Alex's iPhone", true, false)]);
-    bt_eng.handle_input(KodoInput::CarPlayConnected(true), bt_t);
-    bt_eng.handle_input(KodoInput::GoScreen(Screen::Home), bt_t);
-    renderer.seed_demo_textures(false);
-    step_settled(&mut bt_eng, 55, &mut bt_t);
-    shot("50-spatial-home-1-phone-collapse", &bt_eng, &mut renderer)?;
-
-    // 51. Home Stop 0 with 2+ phones paired (whisper-subtle animated downward chevron ⌄ below Connected!)
-    bt_eng.set_paired_devices(&[
-        PairedDeviceUi::new("Alex's iPhone", true, false),
-        PairedDeviceUi::new("Sarah's iPhone", false, false),
-    ]);
-    step_settled(&mut bt_eng, 20, &mut bt_t);
-    shot("51-spatial-home-2-phones-chevron", &bt_eng, &mut renderer)?;
-
-    // 52. Spatial Device Horizon via Mazda Down-Bump — Connected phone hero ("⌃ CarPlay" breadcrumb, NO top-left `<`!)
-    bt_eng.handle_input(KodoInput::KeyPress(HardKey::Down), bt_t);
-    step_settled(&mut bt_eng, 55, &mut bt_t);
-    shot("52-spatial-device-horizon-connected", &bt_eng, &mut renderer)?;
-
-    // 53. Spatial Device Horizon rotated to idle phone ("Sarah's iPhone" · "CarPlay")
-    bt_eng.handle_input(KodoInput::CommanderRotate(1), bt_t);
-    step_settled(&mut bt_eng, 50, &mut bt_t);
-    shot("53-spatial-device-horizon-idle-phone", &bt_eng, &mut renderer)?;
-
-    // 54. Spatial Device Horizon rotated to "Pair Phone" stop (#7DD3FC Bluetooth rune · "Wireless CarPlay")
-    bt_eng.handle_input(KodoInput::CommanderRotate(1), bt_t);
-    step_settled(&mut bt_eng, 50, &mut bt_t);
-    shot("54-spatial-device-horizon-pair-stop", &bt_eng, &mut renderer)?;
-
-    // =========================================================================
-    // 55..66: Drive #7 Polish Bundle (Home Live Blur, #60a/b/c, Reverse Veil/Fade, #58 Exhale)
-    // =========================================================================
-    let mut d7_t = 200.0f64;
-    let mut d7 = KodoEngine::new_live();
-    d7.handle_input(
-        KodoInput::ClockSync {
-            hour_24: 10,
-            minute: 14,
-            date_label: StackStr::from_str_trunc("SUN · DEC 7"),
-            clock_valid: true,
-            outside_temp_f: Some(46),
-        },
-        d7_t,
-    );
-    d7.handle_input(KodoInput::CarPlayConnected(true), d7_t);
-    d7.handle_input(KodoInput::GoScreen(Screen::Home), d7_t);
-    renderer.seed_demo_textures(false);
-    step_settled(&mut d7, 60, &mut d7_t);
-    // 55. Lush Home blurred CarPlay (Night, vib=0.78, smokedMist=0.22)
-    shot("55-drive7-home-blur-night", &d7, &mut renderer)?;
-
-    // 56. Lush Home blurred CarPlay (Day, vib=0.68)
-    renderer.seed_demo_textures(true);
-    d7.handle_input(KodoInput::IlluminationChanged { day_mode: true }, d7_t);
-    step_settled(&mut d7, 60, &mut d7_t);
-    shot("56-drive7-home-blur-day", &d7, &mut renderer)?;
-
-    // 57. Retained Home CarPlay blur across transient DMABUF detach (Night)
-    renderer.seed_demo_textures(false);
-    d7.handle_input(KodoInput::IlluminationChanged { day_mode: false }, d7_t);
-    step_settled(&mut d7, 60, &mut d7_t);
-    renderer.snapshot_carplay_blur_before_detach(d7.frame().day_w);
-    renderer.set_external_carplay_texture(None);
-    shot("57-drive7-home-blur-retained", &d7, &mut renderer)?;
-
-    // 58. #60a StandbyMode::Pairing active Bluetooth rune emblem (#7DD3FC + side arcs)
-    let mut d7_pair = KodoEngine::new_live();
-    d7_pair.handle_input(
-        KodoInput::ClockSync {
-            hour_24: 10,
-            minute: 14,
-            date_label: StackStr::from_str_trunc("SUN · DEC 7"),
-            clock_valid: true,
-            outside_temp_f: Some(46),
-        },
-        d7_t,
-    );
-    step_settled(&mut d7_pair, 20, &mut d7_t);
-    d7_pair.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), d7_t); // -> StandbyMode::Pairing
-    step_settled(&mut d7_pair, 60, &mut d7_t);
-    shot("58-drive7-standby-bt-pairing-rune", &d7_pair, &mut renderer)?;
-
-    // 59. #60a StandbyMode::Pairing paused titanium Bluetooth rune
-    d7_pair.set_pairing_state(false, 0.0, true, "Mazda Greenlight");
-    step_settled(&mut d7_pair, 20, &mut d7_t);
-    shot("59-drive7-standby-bt-paused", &d7_pair, &mut renderer)?;
-
-    // 60. #60b Maps optional-SD empty state (Night: living cobalt mist + weaving perspective roads)
-    renderer.reset_carplay_to_black();
-    let mut d7_maps = KodoEngine::new_live();
-    d7_maps.handle_input(
-        KodoInput::ClockSync {
-            hour_24: 10,
-            minute: 14,
-            date_label: StackStr::from_str_trunc("SUN · DEC 7"),
-            clock_valid: true,
-            outside_temp_f: Some(46),
-        },
-        d7_t,
-    );
-    d7_maps.handle_input(KodoInput::GoScreen(Screen::Maps), d7_t);
-    step_settled(&mut d7_maps, 65, &mut d7_t);
-    shot_map("60-drive7-maps-empty-roads-night", &d7_maps, &mut renderer, None)?;
-
-    // 61. #60b Maps optional-SD empty state (Day)
-    d7_maps.handle_input(KodoInput::IlluminationChanged { day_mode: true }, d7_t);
-    step_settled(&mut d7_maps, 65, &mut d7_t);
-    shot_map("61-drive7-maps-empty-roads-day", &d7_maps, &mut renderer, None)?;
-
-    // 62..64. Reverse entry 140 ms dimming veil -> 160 ms fade-in -> 220 ms exit crossfade
-    renderer.seed_demo_textures(false);
-    d7.handle_input(
-        KodoInput::ReverseCameraSignal {
-            locked: false,
-            warming_up: true,
-        },
-        d7_t,
-    );
-    d7.handle_input(KodoInput::ReverseChanged { engaged: true }, d7_t);
-    step_settled(&mut d7, 5, &mut d7_t); // ~83 ms into 140 ms entry veil
-    shot("62-drive7-reverse-entry-veil", &d7, &mut renderer)?;
-
-    // 63. Reverse LiveVideo mid fade-in (~50 ms into 160 ms)
-    d7.handle_input(
-        KodoInput::ReverseCameraSignal {
-            locked: true,
-            warming_up: false,
-        },
-        d7_t,
-    );
-    step_settled(&mut d7, 3, &mut d7_t);
-    shot("63-drive7-reverse-fadein-50ms", &d7, &mut renderer)?;
-
-    // Settle Reverse then exit -> 64. Mid 220 ms exit crossfade (~83 ms into 220 ms)
-    step_settled(&mut d7, 15, &mut d7_t);
-    d7.handle_input(KodoInput::ReverseChanged { engaged: false }, d7_t);
-    step_settled(&mut d7, 5, &mut d7_t);
-    shot("64-drive7-reverse-exit-crossfade", &d7, &mut renderer)?;
-
-    // 65..66. #58 ACC-OFF Horizon Exhale (t=83 ms collapsing horizon + t=166 ms starlight ember)
-    step_settled(&mut d7, 20, &mut d7_t);
-    d7.handle_input(KodoInput::WakeSleep { awake: false }, d7_t);
-    step_settled(&mut d7, 5, &mut d7_t); // ~83 ms into 220 ms exhale
-    shot("65-drive7-acc-off-exhale-83ms", &d7, &mut renderer)?;
-    step_settled(&mut d7, 5, &mut d7_t); // ~166 ms into 220 ms exhale (pinpoint starlight ember!)
-    shot("66-drive7-acc-off-exhale-166ms", &d7, &mut renderer)?;
-
-    // =========================================================================
-    // 67..73: Drive #8 In-Place Pairing Bloom, Settings -> Phones & Single-Pass Transitions
-    // =========================================================================
-    let mut d8_t = 300.0f64;
-    let mut d8 = KodoEngine::new_live();
-    d8.handle_input(
-        KodoInput::ClockSync {
-            hour_24: 10,
-            minute: 14,
-            date_label: StackStr::from_str_trunc("SUN · DEC 7"),
-            clock_valid: true,
-            outside_temp_f: Some(46),
-        },
-        d8_t,
-    );
-    d8.set_paired_devices(&[
-        PairedDeviceUi::new("Alex's iPhone", true, false),
-        PairedDeviceUi::new("Sarah's iPhone", false, false),
-    ]);
-    renderer.reset_carplay_to_black();
-    step_settled(&mut d8, 25, &mut d8_t);
-    // 67. Bloomed In-Place Pairing View on the exact same Curved Horizon!
-    d8.handle_input(KodoInput::KeyPress(HardKey::Down), d8_t); // -> Spatial Device Horizon
-    d8.handle_input(KodoInput::CommanderRotate(2), d8_t); // -> "Pair Phone" stop
-    d8.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), d8_t); // Bloom In-Place Pairing!
-    step_settled(&mut d8, 55, &mut d8_t);
-    shot("67-spatial-inplace-pairing-bloom", &d8, &mut renderer)?;
-
-    // 68. Settings -> Phones resting clean rows ("Phones" tab, sapphire-ice "Pair New Phone ›", co-mingled phones!)
-    d8.handle_input(KodoInput::KeyPress(HardKey::Home), d8_t);
-    d8.handle_input(KodoInput::CarPlayConnected(true), d8_t);
-    d8.set_system_telemetry(
-        "Live USB · Persistent",
-        "v1.0.0 · i.MX6Q",
-        "Online",
-        "Connected · 60 FPS",
-    );
-    d8.handle_input(KodoInput::GoScreen(Screen::Settings), d8_t);
-    d8.handle_input(
-        KodoInput::FocusSettingsCategory(SettingCategoryId::CarPlay),
-        d8_t,
-    );
-    d8.handle_input(KodoInput::KeyPress(HardKey::Down), d8_t); // Rail -> Pane row 0 ("Pair New Phone")
-    d8.handle_input(KodoInput::CommanderRotate(1), d8_t); // focus "Alex's iPhone"
-    step_settled(&mut d8, 45, &mut d8_t);
-    shot("68-settings-phones-clean-rows", &d8, &mut renderer)?;
-
-    // 69. CarPlay -> Reverse 200 ms single-pass optical crossfade (mid-crossfade at ~67 ms!)
-    renderer.seed_demo_textures(false);
-    d8.handle_input(KodoInput::KeyPress(HardKey::Back), d8_t);
-    d8.handle_input(KodoInput::CarPlayConnected(true), d8_t);
-    d8.handle_input(KodoInput::CarPlayVideoReady(true), d8_t);
-    d8.handle_input(KodoInput::GoScreen(Screen::CarPlay), d8_t);
-    step_settled(&mut d8, 30, &mut d8_t);
-    renderer.render_frame(&d8, target_fbo);
-    d8.handle_input(
-        KodoInput::ReverseCameraSignal {
-            locked: false,
-            warming_up: true,
-        },
-        d8_t,
-    );
-    d8.handle_input(KodoInput::ReverseChanged { engaged: true }, d8_t);
-    step_settled(&mut d8, 10, &mut d8_t);
-    // Lock CVBS -> frame 0 snapshots CarPlay blur -> capture mid-crossfade (~50 ms)!
-    d8.handle_input(
-        KodoInput::ReverseCameraSignal {
-            locked: true,
-            warming_up: false,
-        },
-        d8_t,
-    );
-    for _ in 0..3 {
-        d8_t += 1.0 / 60.0;
-        d8.step(1.0 / 60.0, d8_t);
-        renderer.render_frame(&d8, target_fbo);
-    }
-    shot("69-drive8-reverse-entry-singlepass-50ms", &d8, &mut renderer)?;
-
-    // 70. Reverse Exit Phase 2 HoldingCarPlay: serene 1.06x blurred Reverse + 0.14 smoke!
-    step_settled(&mut d8, 16, &mut d8_t);
-    renderer.render_frame(&d8, target_fbo);
-    d8.handle_input(KodoInput::CarPlayVideoReady(false), d8_t);
-    d8.handle_input(KodoInput::ReverseChanged { engaged: false }, d8_t);
-    for _ in 0..12 {
-        d8_t += 1.0 / 60.0;
-        d8.step(1.0 / 60.0, d8_t);
-        renderer.render_frame(&d8, target_fbo);
-    }
-    shot("70-drive8-reverse-exit-blur-hold", &d8, &mut renderer)?;
-
-    // 71. Reverse Exit Phase 3 UnblurringCarPlay: mid rack-focus blurred Reverse -> crisp CarPlay!
-    d8.handle_input(KodoInput::CarPlayVideoReady(true), d8_t);
-    for _ in 0..5 {
-        d8_t += 1.0 / 60.0;
-        d8.step(1.0 / 60.0, d8_t);
-        renderer.render_frame(&d8, target_fbo);
-    }
-    shot("71-drive8-reverse-exit-unblur-carplay", &d8, &mut renderer)?;
-
-    // 72. Home -> CarPlay mid-exhale + serene 1.18x blurred CarPlay hold awaiting fresh IDR!
-    step_settled(&mut d8, 16, &mut d8_t);
-    d8.handle_input(KodoInput::GoScreen(Screen::Home), d8_t);
-    step_settled(&mut d8, 35, &mut d8_t);
-    renderer.render_frame(&d8, target_fbo);
-    renderer.snapshot_carplay_blur_before_detach(d8.frame().day_w);
-    renderer.set_external_carplay_texture(None);
-    d8.handle_input(KodoInput::CarPlayVideoReady(false), d8_t);
-    d8.handle_input(KodoInput::GoScreen(Screen::CarPlay), d8_t);
-    for _ in 0..5 {
-        d8_t += 1.0 / 60.0;
-        d8.step(1.0 / 60.0, d8_t);
-        renderer.render_frame(&d8, target_fbo);
-    }
-    shot("72-drive8-home-to-carplay-exhale-83ms", &d8, &mut renderer)?;
-    for _ in 0..10 {
-        d8_t += 1.0 / 60.0;
-        d8.step(1.0 / 60.0, d8_t);
-        renderer.render_frame(&d8, target_fbo);
-    }
-    shot("73-drive8-home-to-carplay-blur-hold", &d8, &mut renderer)?;
-
-    // =========================================================================
-    // 74..83: Drive #8 Concept #7 Sculpted Right Crescent Volume HUD (Auto Pearl <-> Night!)
-    // =========================================================================
-    // Realistic bright white Apple Maps Daylight CarPlay stress-test texture (right-edge Y ~= 236)
-    let mut day_maps_rgba = vec![0u8; (SCREEN_W * SCREEN_H * 4) as usize];
-    for y in 0..SCREEN_H {
-        for x in 0..SCREEN_W {
-            let fx = x as f32;
-            let fy = y as f32;
-            // Warm daylight map land base (#F3F1EA)
-            let mut r = 243u8;
-            let mut g = 241u8;
-            let mut b = 234u8;
-            // Subtle city block street grid
-            if (x % 46 < 3) || (y % 42 < 3) {
-                r = 255;
-                g = 255;
-                b = 255;
-            }
-            // Coastal blue bay on upper-right (tests frosted pearl glass tinting!)
-            let bay_edge = 600.0 + (fy * 0.015).sin() * 28.0 + (fy - 220.0) * 0.18;
-            if fx > bay_edge && fy < 210.0 {
-                r = 182;
-                g = 216;
-                b = 242;
-            }
-            // Green urban park patch on lower-right
-            let dx_p = (fx - 690.0) / 86.0;
-            let dy_p = (fy - 340.0) / 68.0;
-            if dx_p * dx_p + dy_p * dy_p < 1.0 {
-                r = 205;
-                g = 232;
-                b = 197;
-            }
-            // Golden arterial highway curving right through x=580..760
-            let hwy_x = 650.0 + (fy - 240.0) * 0.28 + (fy * 0.014).sin() * 22.0;
-            let d_hwy = (fx - hwy_x).abs();
-            if d_hwy < 7.5 {
-                r = 250;
-                g = 204;
-                b = 78;
-            } else if d_hwy < 10.0 {
-                r = 214;
-                g = 158;
-                b = 46;
-            }
-            // Active CarPlay navigation route (saturated blue) along center
-            let rt_x = 390.0 + (fy - 240.0) * 0.14;
-            if (fx - rt_x).abs() < 6.0 {
-                r = 37;
-                g = 132;
-                b = 246;
-            }
-            // Left CarPlay sidebar dock (#E5E7EB)
-            if x < 64 {
-                r = 229;
-                g = 231;
-                b = 235;
-            }
-            let off = ((y * SCREEN_W + x) * 4) as usize;
-            day_maps_rgba[off] = r;
-            day_maps_rgba[off + 1] = g;
-            day_maps_rgba[off + 2] = b;
-            day_maps_rgba[off + 3] = 255;
+        // 40. Settings -> System on Zero-SD Direct-IBC (Parked, showing Uninstall + Internal · Persistent!)
+        let direct_usb_parked = SystemLifecycleUiState {
+            storage_mode: StorageMode::InternalPersistent,
+            sd_card_present: false,
+            direct_ibc_installed: true,
+            first_boot_usb_notice: false,
+            vehicle_parked: true,
+            speed_kph_x10: 0,
+            interlock_block: None,
+            usb_key: Some(VerifiedUsbKeyUi::new(UsbKeyKind::Update, "v2.1", false)),
+            op_state: LifecycleOpState::Idle,
+        };
+        p2b.handle_input(KodoInput::GoScreen(Screen::Settings), pt);
+        p2b.handle_input(KodoInput::SystemLifecycleUpdated(direct_usb_parked), pt);
+        p2b.handle_input(
+            KodoInput::FocusSettingsCategory(SettingCategoryId::System),
+            pt,
+        );
+        p2b.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), pt); // Rail -> Pane row 0
+        for _ in 0..4 {
+            p2b.handle_input(KodoInput::CommanderRotate(1), pt); // Focus row 4: Uninstall Greenlight (shows rows 2..5 incl. Storage!)
         }
+        step_settled(&mut p2b, 45, &mut pt);
+        shot("40-p2b-system-direct-ibc-parked", &p2b, &mut renderer)?;
+
+        // 41. Settings -> System Moving ("Park Required" @ 0.46 alpha on Uninstall + 3s bottom notice!)
+        p2b.handle_input(
+            KodoInput::SystemLifecycleUpdated(SystemLifecycleUiState {
+                vehicle_parked: false,
+                speed_kph_x10: 450,
+                ..direct_usb_parked
+            }),
+            pt,
+        );
+        p2b.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), pt); // Triggers "Shift to Park to Uninstall"
+        step_settled(&mut p2b, 30, &mut pt);
+        shot("41-p2b-system-moving-park-required", &p2b, &mut renderer)?;
+
+        // Restore Parked for Confirm & Hold shots
+        p2b.handle_input(KodoInput::SystemLifecycleUpdated(direct_usb_parked), pt);
+        p2b.set_status_notice(None);
+
+        // 42. One-Shot Reboot to Stock Mazda Confirm Overlay (default LEFT Cancel)
+        p2b.open_confirm(P2bConfirmKind::RebootToStock);
+        step_settled(&mut p2b, 35, &mut pt);
+        shot("42-p2b-confirm-reboot-stock", &p2b, &mut renderer)?;
+
+        // 43. Uninstall Step 1 Confirm Overlay (warm-coral horizon, default LEFT Cancel)
+        p2b.open_confirm(P2bConfirmKind::UninstallStep1);
+        step_settled(&mut p2b, 35, &mut pt);
+        shot("43-p2b-uninstall-step1-confirm", &p2b, &mut renderer)?;
+
+        // 44. Uninstall Step 2: 2.0 s Hold-to-Uninstall at 60% Mid-Hold Fill (216 px coral track + leading bead!)
+        p2b.open_confirm(P2bConfirmKind::UninstallHold);
+        step_settled(&mut p2b, 20, &mut pt);
+        p2b.handle_input(
+            KodoInput::Touch {
+                kind: P2bTouchKind::Down,
+                x: 540.0,
+                y: 388.0,
+            },
+            pt,
+        );
+        step_settled(&mut p2b, 72, &mut pt); // 1.20 s / 2.00 s = 60% hold fill!
+        shot("44-p2b-uninstall-step2-hold-60pct", &p2b, &mut renderer)?;
+
+        // 45. Uninstall Step 3: Pure-Obsidian (#000000) "Restoring Factory Mazda…" Progress Screen
+        p2b.handle_input(
+            KodoInput::SystemLifecycleUpdated(SystemLifecycleUiState {
+                op_state: LifecycleOpState::InProgress {
+                    op: LifecycleOpKind::Uninstall,
+                    progress_pct: None,
+                },
+                ..direct_usb_parked
+            }),
+            pt,
+        );
+        step_settled(&mut p2b, 20, &mut pt);
+        shot("45-p2b-uninstall-step3-progress", &p2b, &mut renderer)?;
+
+        // 46. Parked Verified Ed25519 USB Key Auto-Prompt on Home ([Not Now] · Update)
+        let mut usb_eng = make_p2b_eng(&mut pt);
+        usb_eng.handle_input(
+            KodoInput::SystemLifecycleUpdated(SystemLifecycleUiState {
+                storage_mode: StorageMode::InternalPersistent,
+                sd_card_present: false,
+                direct_ibc_installed: true,
+                vehicle_parked: true,
+                usb_key: Some(VerifiedUsbKeyUi::new(UsbKeyKind::Update, "v2.1", true)),
+                op_state: LifecycleOpState::Idle,
+                ..SystemLifecycleUiState::default()
+            }),
+            pt,
+        );
+        step_settled(&mut usb_eng, 35, &mut pt);
+        shot("46-p2b-usb-key-prompt-parked", &usb_eng, &mut renderer)?;
+
+        // 47. Step 3 Fail-Closed Cancel Screen ("Uninstall Canceled" / "Greenlight Unchanged" / [Done])
+        p2b.handle_input(
+            KodoInput::SystemLifecycleUpdated(SystemLifecycleUiState {
+                op_state: LifecycleOpState::Failed {
+                    op: LifecycleOpKind::Uninstall,
+                    reason: Some(InterlockBlockReason::VehicleMoving),
+                    detail: StackStr::new(),
+                },
+                ..direct_usb_parked
+            }),
+            pt,
+        );
+        step_settled(&mut p2b, 20, &mut pt);
+        shot("47-p2b-uninstall-step3-failed", &p2b, &mut renderer)?;
+
+        // 48. Settings -> System Top Rows with Verified Ed25519 USB Key ("Update Greenlight · v2.1 · USB ›")
+        p2b.handle_input(KodoInput::SystemLifecycleUpdated(direct_usb_parked), pt);
+        for _ in 0..3 {
+            p2b.handle_input(KodoInput::CommanderRotate(-1), pt); // Focus row 1: Update Greenlight
+        }
+        step_settled(&mut p2b, 45, &mut pt);
+        shot("48-p2b-system-usb-update-row", &p2b, &mut renderer)?;
+
+        // 49..54: Drive #8 Zero-CRUD Spatial Down-Bump Home Collapse & Spatial Device Horizon!
+        let mut bt_t = 100.0f64;
+        let mut bt_eng = KodoEngine::new_live();
+        bt_eng.handle_input(
+            KodoInput::ClockSync {
+                hour_24: 10,
+                minute: 14,
+                date_label: StackStr::from_str_trunc("SUN · DEC 7"),
+                clock_valid: true,
+                outside_temp_f: Some(46),
+            },
+            bt_t,
+        );
+        renderer.reset_carplay_to_black();
+        step_settled(&mut bt_eng, 40, &mut bt_t);
+        // 49. Home Stop 0 with 0 phones paired ("Pair Phone" sapphire-ice #7DD3FC, NO downward chevron!)
+        shot("49-spatial-home-0-phones", &bt_eng, &mut renderer)?;
+
+        // 50. Home Stop 0 with 1 phone paired (clean collapse — NO downward chevron!)
+        bt_eng.set_paired_devices(&[PairedDeviceUi::new("Alex's iPhone", true, false)]);
+        bt_eng.handle_input(KodoInput::CarPlayConnected(true), bt_t);
+        bt_eng.handle_input(KodoInput::GoScreen(Screen::Home), bt_t);
+        renderer.seed_demo_textures(false);
+        step_settled(&mut bt_eng, 55, &mut bt_t);
+        shot("50-spatial-home-1-phone-collapse", &bt_eng, &mut renderer)?;
+
+        // 51. Home Stop 0 with 2+ phones paired (whisper-subtle animated downward chevron ⌄ below Connected!)
+        bt_eng.set_paired_devices(&[
+            PairedDeviceUi::new("Alex's iPhone", true, false),
+            PairedDeviceUi::new("Sarah's iPhone", false, false),
+        ]);
+        step_settled(&mut bt_eng, 20, &mut bt_t);
+        shot("51-spatial-home-2-phones-chevron", &bt_eng, &mut renderer)?;
+
+        // 52. Spatial Device Horizon via Mazda Down-Bump — Connected phone hero ("⌃ CarPlay" breadcrumb, NO top-left `<`!)
+        bt_eng.handle_input(KodoInput::KeyPress(HardKey::Down), bt_t);
+        step_settled(&mut bt_eng, 55, &mut bt_t);
+        shot(
+            "52-spatial-device-horizon-connected",
+            &bt_eng,
+            &mut renderer,
+        )?;
+
+        // 53. Spatial Device Horizon rotated to idle phone ("Sarah's iPhone" · "CarPlay")
+        bt_eng.handle_input(KodoInput::CommanderRotate(1), bt_t);
+        step_settled(&mut bt_eng, 50, &mut bt_t);
+        shot(
+            "53-spatial-device-horizon-idle-phone",
+            &bt_eng,
+            &mut renderer,
+        )?;
+
+        // 54. Spatial Device Horizon rotated to "Pair Phone" stop (#7DD3FC Bluetooth rune · "Wireless CarPlay")
+        bt_eng.handle_input(KodoInput::CommanderRotate(1), bt_t);
+        step_settled(&mut bt_eng, 50, &mut bt_t);
+        shot(
+            "54-spatial-device-horizon-pair-stop",
+            &bt_eng,
+            &mut renderer,
+        )?;
+
+        // =========================================================================
+        // 55..66: Drive #7 Polish Bundle (Home Live Blur, #60a/b/c, Reverse Veil/Fade, #58 Exhale)
+        // =========================================================================
+        let mut d7_t = 200.0f64;
+        let mut d7 = KodoEngine::new_live();
+        d7.handle_input(
+            KodoInput::ClockSync {
+                hour_24: 10,
+                minute: 14,
+                date_label: StackStr::from_str_trunc("SUN · DEC 7"),
+                clock_valid: true,
+                outside_temp_f: Some(46),
+            },
+            d7_t,
+        );
+        d7.handle_input(KodoInput::CarPlayConnected(true), d7_t);
+        d7.handle_input(KodoInput::GoScreen(Screen::Home), d7_t);
+        renderer.seed_demo_textures(false);
+        step_settled(&mut d7, 60, &mut d7_t);
+        // 55. Lush Home blurred CarPlay (Night, vib=0.78, smokedMist=0.22)
+        shot("55-drive7-home-blur-night", &d7, &mut renderer)?;
+
+        // 56. Lush Home blurred CarPlay (Day, vib=0.68)
+        renderer.seed_demo_textures(true);
+        d7.handle_input(KodoInput::IlluminationChanged { day_mode: true }, d7_t);
+        step_settled(&mut d7, 60, &mut d7_t);
+        shot("56-drive7-home-blur-day", &d7, &mut renderer)?;
+
+        // 57. Retained Home CarPlay blur across transient DMABUF detach (Night)
+        renderer.seed_demo_textures(false);
+        d7.handle_input(KodoInput::IlluminationChanged { day_mode: false }, d7_t);
+        step_settled(&mut d7, 60, &mut d7_t);
+        renderer.snapshot_carplay_blur_before_detach(d7.frame().day_w);
+        renderer.set_external_carplay_texture(None);
+        shot("57-drive7-home-blur-retained", &d7, &mut renderer)?;
+
+        // 58. #60a StandbyMode::Pairing active Bluetooth rune emblem (#7DD3FC + side arcs)
+        let mut d7_pair = KodoEngine::new_live();
+        d7_pair.handle_input(
+            KodoInput::ClockSync {
+                hour_24: 10,
+                minute: 14,
+                date_label: StackStr::from_str_trunc("SUN · DEC 7"),
+                clock_valid: true,
+                outside_temp_f: Some(46),
+            },
+            d7_t,
+        );
+        step_settled(&mut d7_pair, 20, &mut d7_t);
+        d7_pair.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), d7_t); // -> StandbyMode::Pairing
+        step_settled(&mut d7_pair, 60, &mut d7_t);
+        shot("58-drive7-standby-bt-pairing-rune", &d7_pair, &mut renderer)?;
+
+        // 59. #60a StandbyMode::Pairing paused titanium Bluetooth rune
+        d7_pair.set_pairing_state(false, 0.0, true, "Mazda Greenlight");
+        step_settled(&mut d7_pair, 20, &mut d7_t);
+        shot("59-drive7-standby-bt-paused", &d7_pair, &mut renderer)?;
+
+        // 60. #60b Maps optional-SD empty state (Night: living cobalt mist + weaving perspective roads)
+        renderer.reset_carplay_to_black();
+        let mut d7_maps = KodoEngine::new_live();
+        d7_maps.handle_input(
+            KodoInput::ClockSync {
+                hour_24: 10,
+                minute: 14,
+                date_label: StackStr::from_str_trunc("SUN · DEC 7"),
+                clock_valid: true,
+                outside_temp_f: Some(46),
+            },
+            d7_t,
+        );
+        d7_maps.handle_input(KodoInput::GoScreen(Screen::Maps), d7_t);
+        step_settled(&mut d7_maps, 65, &mut d7_t);
+        shot_map(
+            "60-drive7-maps-empty-roads-night",
+            &d7_maps,
+            &mut renderer,
+            None,
+        )?;
+
+        // 61. #60b Maps optional-SD empty state (Day)
+        d7_maps.handle_input(KodoInput::IlluminationChanged { day_mode: true }, d7_t);
+        step_settled(&mut d7_maps, 65, &mut d7_t);
+        shot_map(
+            "61-drive7-maps-empty-roads-day",
+            &d7_maps,
+            &mut renderer,
+            None,
+        )?;
+
+        // 62..64. Reverse entry 140 ms dimming veil -> 160 ms fade-in -> 220 ms exit crossfade
+        renderer.seed_demo_textures(false);
+        d7.handle_input(
+            KodoInput::ReverseCameraSignal {
+                locked: false,
+                warming_up: true,
+            },
+            d7_t,
+        );
+        d7.handle_input(KodoInput::ReverseChanged { engaged: true }, d7_t);
+        step_settled(&mut d7, 5, &mut d7_t); // ~83 ms into 140 ms entry veil
+        shot("62-drive7-reverse-entry-veil", &d7, &mut renderer)?;
+
+        // 63. Reverse LiveVideo mid fade-in (~50 ms into 160 ms)
+        d7.handle_input(
+            KodoInput::ReverseCameraSignal {
+                locked: true,
+                warming_up: false,
+            },
+            d7_t,
+        );
+        step_settled(&mut d7, 3, &mut d7_t);
+        shot("63-drive7-reverse-fadein-50ms", &d7, &mut renderer)?;
+
+        // Settle Reverse then exit -> 64. Mid 220 ms exit crossfade (~83 ms into 220 ms)
+        step_settled(&mut d7, 15, &mut d7_t);
+        d7.handle_input(KodoInput::ReverseChanged { engaged: false }, d7_t);
+        step_settled(&mut d7, 5, &mut d7_t);
+        shot("64-drive7-reverse-exit-crossfade", &d7, &mut renderer)?;
+
+        // 65..66. #58 ACC-OFF Horizon Exhale (t=83 ms collapsing horizon + t=166 ms starlight ember)
+        step_settled(&mut d7, 20, &mut d7_t);
+        d7.handle_input(KodoInput::WakeSleep { awake: false }, d7_t);
+        step_settled(&mut d7, 5, &mut d7_t); // ~83 ms into 220 ms exhale
+        shot("65-drive7-acc-off-exhale-83ms", &d7, &mut renderer)?;
+        step_settled(&mut d7, 5, &mut d7_t); // ~166 ms into 220 ms exhale (pinpoint starlight ember!)
+        shot("66-drive7-acc-off-exhale-166ms", &d7, &mut renderer)?;
+
+        // =========================================================================
+        // 67..73: Drive #8 In-Place Pairing Bloom, Settings -> Phones & Single-Pass Transitions
+        // =========================================================================
+        let mut d8_t = 300.0f64;
+        let mut d8 = KodoEngine::new_live();
+        d8.handle_input(
+            KodoInput::ClockSync {
+                hour_24: 10,
+                minute: 14,
+                date_label: StackStr::from_str_trunc("SUN · DEC 7"),
+                clock_valid: true,
+                outside_temp_f: Some(46),
+            },
+            d8_t,
+        );
+        d8.set_paired_devices(&[
+            PairedDeviceUi::new("Alex's iPhone", true, false),
+            PairedDeviceUi::new("Sarah's iPhone", false, false),
+        ]);
+        renderer.reset_carplay_to_black();
+        step_settled(&mut d8, 25, &mut d8_t);
+        // 67. Bloomed In-Place Pairing View on the exact same Curved Horizon!
+        d8.handle_input(KodoInput::KeyPress(HardKey::Down), d8_t); // -> Spatial Device Horizon
+        d8.handle_input(KodoInput::CommanderRotate(2), d8_t); // -> "Pair Phone" stop
+        d8.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), d8_t); // Bloom In-Place Pairing!
+        step_settled(&mut d8, 55, &mut d8_t);
+        shot("67-spatial-inplace-pairing-bloom", &d8, &mut renderer)?;
+
+        // 68. Settings -> Phones resting clean rows ("Phones" tab, sapphire-ice "Pair New Phone ›", co-mingled phones!)
+        d8.handle_input(KodoInput::KeyPress(HardKey::Home), d8_t);
+        d8.handle_input(KodoInput::CarPlayConnected(true), d8_t);
+        d8.set_system_telemetry(
+            "Live USB · Persistent",
+            "v1.0.0 · i.MX6Q",
+            "Online",
+            "Connected · 60 FPS",
+        );
+        d8.handle_input(KodoInput::GoScreen(Screen::Settings), d8_t);
+        d8.handle_input(
+            KodoInput::FocusSettingsCategory(SettingCategoryId::CarPlay),
+            d8_t,
+        );
+        d8.handle_input(KodoInput::KeyPress(HardKey::Down), d8_t); // Rail -> Pane row 0 ("Pair New Phone")
+        d8.handle_input(KodoInput::CommanderRotate(1), d8_t); // focus "Alex's iPhone"
+        step_settled(&mut d8, 45, &mut d8_t);
+        shot("68-settings-phones-clean-rows", &d8, &mut renderer)?;
+
+        // 69. CarPlay -> Reverse 200 ms single-pass optical crossfade (mid-crossfade at ~67 ms!)
+        renderer.seed_demo_textures(false);
+        d8.handle_input(KodoInput::KeyPress(HardKey::Back), d8_t);
+        d8.handle_input(KodoInput::CarPlayConnected(true), d8_t);
+        d8.handle_input(KodoInput::CarPlayVideoReady(true), d8_t);
+        d8.handle_input(KodoInput::GoScreen(Screen::CarPlay), d8_t);
+        step_settled(&mut d8, 30, &mut d8_t);
+        renderer.render_frame(&d8, target_fbo);
+        d8.handle_input(
+            KodoInput::ReverseCameraSignal {
+                locked: false,
+                warming_up: true,
+            },
+            d8_t,
+        );
+        d8.handle_input(KodoInput::ReverseChanged { engaged: true }, d8_t);
+        step_settled(&mut d8, 10, &mut d8_t);
+        // Lock CVBS -> frame 0 snapshots CarPlay blur -> capture mid-crossfade (~50 ms)!
+        d8.handle_input(
+            KodoInput::ReverseCameraSignal {
+                locked: true,
+                warming_up: false,
+            },
+            d8_t,
+        );
+        for _ in 0..3 {
+            d8_t += 1.0 / 60.0;
+            d8.step(1.0 / 60.0, d8_t);
+            renderer.render_frame(&d8, target_fbo);
+        }
+        shot(
+            "69-drive8-reverse-entry-singlepass-50ms",
+            &d8,
+            &mut renderer,
+        )?;
+
+        // 70. Reverse Exit Phase 2 HoldingCarPlay: serene 1.06x blurred Reverse + 0.14 smoke!
+        step_settled(&mut d8, 16, &mut d8_t);
+        renderer.render_frame(&d8, target_fbo);
+        d8.handle_input(KodoInput::CarPlayVideoReady(false), d8_t);
+        d8.handle_input(KodoInput::ReverseChanged { engaged: false }, d8_t);
+        for _ in 0..12 {
+            d8_t += 1.0 / 60.0;
+            d8.step(1.0 / 60.0, d8_t);
+            renderer.render_frame(&d8, target_fbo);
+        }
+        shot("70-drive8-reverse-exit-blur-hold", &d8, &mut renderer)?;
+
+        // 71. Reverse Exit Phase 3 UnblurringCarPlay: mid rack-focus blurred Reverse -> crisp CarPlay!
+        d8.handle_input(KodoInput::CarPlayVideoReady(true), d8_t);
+        for _ in 0..5 {
+            d8_t += 1.0 / 60.0;
+            d8.step(1.0 / 60.0, d8_t);
+            renderer.render_frame(&d8, target_fbo);
+        }
+        shot("71-drive8-reverse-exit-unblur-carplay", &d8, &mut renderer)?;
+
+        // 72. Home -> CarPlay mid-exhale + serene 1.18x blurred CarPlay hold awaiting fresh IDR!
+        step_settled(&mut d8, 16, &mut d8_t);
+        d8.handle_input(KodoInput::GoScreen(Screen::Home), d8_t);
+        step_settled(&mut d8, 35, &mut d8_t);
+        renderer.render_frame(&d8, target_fbo);
+        renderer.snapshot_carplay_blur_before_detach(d8.frame().day_w);
+        renderer.set_external_carplay_texture(None);
+        d8.handle_input(KodoInput::CarPlayVideoReady(false), d8_t);
+        d8.handle_input(KodoInput::GoScreen(Screen::CarPlay), d8_t);
+        for _ in 0..5 {
+            d8_t += 1.0 / 60.0;
+            d8.step(1.0 / 60.0, d8_t);
+            renderer.render_frame(&d8, target_fbo);
+        }
+        shot("72-drive8-home-to-carplay-exhale-83ms", &d8, &mut renderer)?;
+        for _ in 0..10 {
+            d8_t += 1.0 / 60.0;
+            d8.step(1.0 / 60.0, d8_t);
+            renderer.render_frame(&d8, target_fbo);
+        }
+        shot("73-drive8-home-to-carplay-blur-hold", &d8, &mut renderer)?;
+
+        // =========================================================================
+        // 74..83: Drive #8 Concept #7 Sculpted Right Crescent Volume HUD (Auto Pearl <-> Night!)
+        // =========================================================================
+        // Realistic bright white Apple Maps Daylight CarPlay stress-test texture (right-edge Y ~= 236)
+        let mut day_maps_rgba = vec![0u8; (SCREEN_W * SCREEN_H * 4) as usize];
+        for y in 0..SCREEN_H {
+            for x in 0..SCREEN_W {
+                let fx = x as f32;
+                let fy = y as f32;
+                // Warm daylight map land base (#F3F1EA)
+                let mut r = 243u8;
+                let mut g = 241u8;
+                let mut b = 234u8;
+                // Subtle city block street grid
+                if (x % 46 < 3) || (y % 42 < 3) {
+                    r = 255;
+                    g = 255;
+                    b = 255;
+                }
+                // Coastal blue bay on upper-right (tests frosted pearl glass tinting!)
+                let bay_edge = 600.0 + (fy * 0.015).sin() * 28.0 + (fy - 220.0) * 0.18;
+                if fx > bay_edge && fy < 210.0 {
+                    r = 182;
+                    g = 216;
+                    b = 242;
+                }
+                // Green urban park patch on lower-right
+                let dx_p = (fx - 690.0) / 86.0;
+                let dy_p = (fy - 340.0) / 68.0;
+                if dx_p * dx_p + dy_p * dy_p < 1.0 {
+                    r = 205;
+                    g = 232;
+                    b = 197;
+                }
+                // Golden arterial highway curving right through x=580..760
+                let hwy_x = 650.0 + (fy - 240.0) * 0.28 + (fy * 0.014).sin() * 22.0;
+                let d_hwy = (fx - hwy_x).abs();
+                if d_hwy < 7.5 {
+                    r = 250;
+                    g = 204;
+                    b = 78;
+                } else if d_hwy < 10.0 {
+                    r = 214;
+                    g = 158;
+                    b = 46;
+                }
+                // Active CarPlay navigation route (saturated blue) along center
+                let rt_x = 390.0 + (fy - 240.0) * 0.14;
+                if (fx - rt_x).abs() < 6.0 {
+                    r = 37;
+                    g = 132;
+                    b = 246;
+                }
+                // Left CarPlay sidebar dock (#E5E7EB)
+                if x < 64 {
+                    r = 229;
+                    g = 231;
+                    b = 235;
+                }
+                let off = ((y * SCREEN_W + x) * 4) as usize;
+                day_maps_rgba[off] = r;
+                day_maps_rgba[off + 1] = g;
+                day_maps_rgba[off + 2] = b;
+                day_maps_rgba[off + 3] = 255;
+            }
+        }
+
+        let mut v_t = 400.0f64;
+        let mut vol_eng = KodoEngine::new_live();
+        vol_eng.handle_input(KodoInput::CarPlayConnected(true), v_t);
+        vol_eng.handle_input(KodoInput::CarPlayVideoReady(true), v_t);
+        vol_eng.handle_input(KodoInput::GoScreen(Screen::CarPlay), v_t);
+        step_settled(&mut vol_eng, 35, &mut v_t);
+
+        // 74. Concept #7 Daylight Pearl — Music Active (100% flat architectural #0F172A, ZERO shadow/halo/text!)
+        renderer.upload_carplay_rgba(&day_maps_rgba);
+        vol_eng.handle_input(KodoInput::RightEdgeLuma(Some(236)), v_t);
+        vol_eng.handle_input(
+            KodoInput::VolumeUiSync {
+                display_stream: AudioStream::Music,
+                latched_stream: AudioStream::Music,
+                level: 32,
+                music_muted: false,
+                show_overlay: true,
+                is_user_mute: false,
+            },
+            v_t,
+        );
+        step_settled(&mut vol_eng, 20, &mut v_t); // settled Shown (0.33s > 280ms Ignition)
+        shot("74-drive8-vol-pearl-music", &vol_eng, &mut renderer)?;
+
+        // 75. Concept #7 Daylight Pearl — Quiescent Neutral Slate Mute (flat architectural #64748B, ZERO red!)
+        vol_eng.handle_input(
+            KodoInput::VolumeUiSync {
+                display_stream: AudioStream::Music,
+                latched_stream: AudioStream::Music,
+                level: 32,
+                music_muted: true,
+                show_overlay: true,
+                is_user_mute: true,
+            },
+            v_t,
+        );
+        step_settled(&mut vol_eng, 28, &mut v_t);
+        shot("75-drive8-vol-pearl-muted", &vol_eng, &mut renderer)?;
+
+        // 76. Concept #7 Daylight Pearl — Nav Active (flat architectural #0369A1 nav arrow & satin crescent!)
+        vol_eng.handle_input(
+            KodoInput::VolumeUiSync {
+                display_stream: AudioStream::Music,
+                latched_stream: AudioStream::Music,
+                level: 32,
+                music_muted: false,
+                show_overlay: false,
+                is_user_mute: false,
+            },
+            v_t,
+        );
+        step_settled(&mut vol_eng, 160, &mut v_t); // let retract cleanly to Hidden so Nav latches cleanly
+        vol_eng.handle_input(
+            KodoInput::VolumeUiSync {
+                display_stream: AudioStream::Nav,
+                latched_stream: AudioStream::Nav,
+                level: 29,
+                music_muted: false,
+                show_overlay: true,
+                is_user_mute: false,
+            },
+            v_t,
+        );
+        step_settled(&mut vol_eng, 22, &mut v_t);
+        shot("76-drive8-vol-pearl-nav", &vol_eng, &mut renderer)?;
+
+        // 77. Concept #7 Daylight Pearl — Call Active (flat architectural #047857 minimalist handset!)
+        step_settled(&mut vol_eng, 160, &mut v_t);
+        vol_eng.handle_input(
+            KodoInput::VolumeUiSync {
+                display_stream: AudioStream::Phone,
+                latched_stream: AudioStream::Phone,
+                level: 25,
+                music_muted: false,
+                show_overlay: true,
+                is_user_mute: false,
+            },
+            v_t,
+        );
+        step_settled(&mut vol_eng, 22, &mut v_t);
+        shot("77-drive8-vol-pearl-call", &vol_eng, &mut renderer)?;
+
+        // 78. Concept #7 Night Smoked — Music Active (luminous 16px halo + 8px blade + 2px white filament + jewel ember!)
+        step_settled(&mut vol_eng, 160, &mut v_t);
+        renderer.seed_demo_textures(false);
+        vol_eng.handle_input(KodoInput::RightEdgeLuma(Some(28)), v_t);
+        vol_eng.handle_input(
+            KodoInput::VolumeUiSync {
+                display_stream: AudioStream::Music,
+                latched_stream: AudioStream::Music,
+                level: 34,
+                music_muted: false,
+                show_overlay: true,
+                is_user_mute: false,
+            },
+            v_t,
+        );
+        step_settled(&mut vol_eng, 22, &mut v_t);
+        shot("78-drive8-vol-night-music", &vol_eng, &mut renderer)?;
+
+        // 79. Concept #7 Night Smoked — Nav Active (#7DD3FC sky luminous blade + arrow!)
+        step_settled(&mut vol_eng, 160, &mut v_t);
+        vol_eng.handle_input(
+            KodoInput::VolumeUiSync {
+                display_stream: AudioStream::Nav,
+                latched_stream: AudioStream::Nav,
+                level: 30,
+                music_muted: false,
+                show_overlay: true,
+                is_user_mute: false,
+            },
+            v_t,
+        );
+        step_settled(&mut vol_eng, 22, &mut v_t);
+        shot("79-drive8-vol-night-nav", &vol_eng, &mut renderer)?;
+
+        // 80. Concept #7 Night Smoked — Call Active (#6EE7B7 mint luminous blade + handset!)
+        step_settled(&mut vol_eng, 160, &mut v_t);
+        vol_eng.handle_input(
+            KodoInput::VolumeUiSync {
+                display_stream: AudioStream::Phone,
+                latched_stream: AudioStream::Phone,
+                level: 26,
+                music_muted: false,
+                show_overlay: true,
+                is_user_mute: false,
+            },
+            v_t,
+        );
+        step_settled(&mut vol_eng, 22, &mut v_t);
+        shot("80-drive8-vol-night-call", &vol_eng, &mut renderer)?;
+
+        // 81. Concept #7 Night Smoked — Quiescent Brushed Titanium Mute (#94A3B8, ZERO red!)
+        step_settled(&mut vol_eng, 160, &mut v_t);
+        vol_eng.handle_input(
+            KodoInput::VolumeUiSync {
+                display_stream: AudioStream::Music,
+                latched_stream: AudioStream::Music,
+                level: 34,
+                music_muted: true,
+                show_overlay: true,
+                is_user_mute: true,
+            },
+            v_t,
+        );
+        step_settled(&mut vol_eng, 28, &mut v_t);
+        shot("81-drive8-vol-night-muted", &vol_eng, &mut renderer)?;
+
+        // 82. Concept #7 Mid-Ignition (~48% into 280 ms Kodo Crescent Ignition: crescent unfurling from ember!)
+        vol_eng.handle_input(
+            KodoInput::VolumeUiSync {
+                display_stream: AudioStream::Music,
+                latched_stream: AudioStream::Music,
+                level: 34,
+                music_muted: false,
+                show_overlay: false,
+                is_user_mute: false,
+            },
+            v_t,
+        );
+        step_settled(&mut vol_eng, 160, &mut v_t); // Hidden
+        vol_eng.handle_input(
+            KodoInput::VolumeUiSync {
+                display_stream: AudioStream::Music,
+                latched_stream: AudioStream::Music,
+                level: 35,
+                music_muted: false,
+                show_overlay: true,
+                is_user_mute: false,
+            },
+            v_t,
+        ); // triggers Entering(0.0)
+        step_settled(&mut vol_eng, 8, &mut v_t); // 8/60s = 133ms (~47.6% into 280ms Ignition!)
+        shot("82-drive8-vol-night-mid-ignition", &vol_eng, &mut renderer)?;
+
+        // 83. Concept #7 Mid-Eclipse-Retract (~47% into 320 ms Retract: symmetrical bow folding into ember!)
+        step_settled(&mut vol_eng, 10, &mut v_t); // finish Ignition -> Shown
+        step_settled(&mut vol_eng, 108, &mut v_t); // finish 1.80s hold -> Exiting(0.0)
+        step_settled(&mut vol_eng, 9, &mut v_t); // 9/60s = 150ms (~46.9% into 320ms Retract!)
+        shot("83-drive8-vol-night-mid-retract", &vol_eng, &mut renderer)?;
+
+        // 84. Concept #7 Late Eclipse-Retract (~69% into 320 ms: pinpoint starlight ember dissolving!)
+        step_settled(&mut vol_eng, 4, &mut v_t); // 13/60s = 217ms (~67.7% into 320ms Retract!)
+        shot("84-drive8-vol-night-late-retract", &vol_eng, &mut renderer)?;
+
+        // 85..87: Drive #8 Settings -> Phones Inline Expansion & Spatial Device Horizon Connecting State!
+        let mut sp_t = 500.0f64;
+        let mut sp = KodoEngine::new_live();
+        sp.handle_input(
+            KodoInput::ClockSync {
+                hour_24: 10,
+                minute: 14,
+                date_label: StackStr::from_str_trunc("SUN · DEC 7"),
+                clock_valid: true,
+                outside_temp_f: Some(46),
+            },
+            sp_t,
+        );
+        sp.set_paired_devices(&[
+            PairedDeviceUi::new("Alex's iPhone", true, false),
+            PairedDeviceUi::new("Sarah's iPhone", false, false),
+        ]);
+        sp.handle_input(KodoInput::CarPlayConnected(true), sp_t);
+        sp.set_system_telemetry(
+            "Live USB · Persistent",
+            "v1.0.0 · i.MX6Q",
+            "Online",
+            "Connected · 60 FPS",
+        );
+        renderer.reset_carplay_to_black();
+        sp.handle_input(KodoInput::GoScreen(Screen::Settings), sp_t);
+        sp.handle_input(
+            KodoInput::FocusSettingsCategory(SettingCategoryId::CarPlay),
+            sp_t,
+        );
+        sp.handle_input(KodoInput::KeyPress(HardKey::Down), sp_t); // Rail -> Pane row 0 ("Pair New Phone")
+        sp.handle_input(KodoInput::CommanderRotate(1), sp_t); // row 1 ("Alex's iPhone")
+        sp.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), sp_t); // Expand inline!
+        step_settled(&mut sp, 45, &mut sp_t);
+        // 85. Settings -> Phones Inline Expanded — Left ("Disconnect") focused w/ emerald aura & beam!
+        shot("85-settings-phones-inline-disconnect", &sp, &mut renderer)?;
+
+        // 86. Settings -> Phones Inline Expanded — Right (instant 1-push "Forget") focused in warm amber #FDE68A!
+        sp.handle_input(KodoInput::CommanderRotate(1), sp_t);
+        step_settled(&mut sp, 35, &mut sp_t);
+        shot("86-settings-phones-inline-forget-amber", &sp, &mut renderer)?;
+
+        // 87. Spatial Device Horizon mid-connect ("Connecting…" + "Cancel" + animated arcs + flowing emerald bead!)
+        let mut sp_conn = KodoEngine::new_live();
+        sp_conn.handle_input(
+            KodoInput::ClockSync {
+                hour_24: 10,
+                minute: 14,
+                date_label: StackStr::from_str_trunc("SUN · DEC 7"),
+                clock_valid: true,
+                outside_temp_f: Some(46),
+            },
+            sp_t,
+        );
+        sp_conn.set_paired_devices(&[
+            PairedDeviceUi::new("Alex's iPhone", false, false),
+            PairedDeviceUi::new("Sarah's iPhone", false, false),
+        ]);
+        step_settled(&mut sp_conn, 25, &mut sp_t);
+        sp_conn.handle_input(KodoInput::KeyPress(HardKey::Down), sp_t); // Home Stop 0 -> Spatial Device Horizon
+        sp_conn.handle_input(KodoInput::CommanderRotate(1), sp_t); // -> Sarah's Pixel 9
+        sp_conn.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), sp_t); // 1-step connect!
+        step_settled(&mut sp_conn, 42, &mut sp_t);
+        shot(
+            "87-spatial-device-horizon-connecting",
+            &sp_conn,
+            &mut renderer,
+        )?;
+
+        // 88..89: Volume HUD v2 Macro Right Crescent at realistic cruising volume (~22% linear -> ~36% tapered, 2 waves!)
+        let mut cv_t = 600.0f64;
+        let mut cvol = KodoEngine::new_live();
+        cvol.handle_input(KodoInput::CarPlayConnected(true), cv_t);
+        cvol.handle_input(KodoInput::CarPlayVideoReady(true), cv_t);
+        cvol.handle_input(KodoInput::GoScreen(Screen::CarPlay), cv_t);
+        step_settled(&mut cvol, 35, &mut cv_t);
+        renderer.upload_carplay_rgba(&day_maps_rgba);
+        cvol.handle_input(KodoInput::RightEdgeLuma(Some(236)), cv_t);
+        cvol.handle_input(
+            KodoInput::VolumeUiSync {
+                display_stream: AudioStream::Music,
+                latched_stream: AudioStream::Music,
+                level: 9,
+                music_muted: false,
+                show_overlay: true,
+                is_user_mute: false,
+            },
+            cv_t,
+        );
+        step_settled(&mut cvol, 22, &mut cv_t);
+        shot("88-vol-v2-pearl-cruising-22pct", &cvol, &mut renderer)?;
+
+        step_settled(&mut cvol, 160, &mut cv_t);
+        renderer.seed_demo_textures(false);
+        cvol.handle_input(KodoInput::RightEdgeLuma(Some(28)), cv_t);
+        cvol.handle_input(
+            KodoInput::VolumeUiSync {
+                display_stream: AudioStream::Music,
+                latched_stream: AudioStream::Music,
+                level: 9,
+                music_muted: false,
+                show_overlay: true,
+                is_user_mute: false,
+            },
+            cv_t,
+        );
+        step_settled(&mut cvol, 22, &mut cv_t);
+        shot("89-vol-v2-night-cruising-22pct", &cvol, &mut renderer)?;
+
+        // 90. Home Stop 0 + Volume HUD v2 (proves lightweight zero-VOL_VEIL curved obsidian cushion over flanking "FM Radio"!)
+        step_settled(&mut cvol, 160, &mut cv_t);
+        cvol.handle_input(
+            KodoInput::ClockSync {
+                hour_24: 10,
+                minute: 14,
+                date_label: StackStr::from_str_trunc("SUN · DEC 7"),
+                clock_valid: true,
+                outside_temp_f: Some(46),
+            },
+            cv_t,
+        );
+        cvol.set_paired_devices(&[
+            PairedDeviceUi::new("Alex's iPhone", true, false),
+            PairedDeviceUi::new("Sarah's iPhone", false, false),
+        ]);
+        cvol.handle_input(KodoInput::GoScreen(Screen::Home), cv_t);
+        step_settled(&mut cvol, 45, &mut cv_t);
+        cvol.handle_input(
+            KodoInput::VolumeUiSync {
+                display_stream: AudioStream::Music,
+                latched_stream: AudioStream::Music,
+                level: 10,
+                music_muted: false,
+                show_overlay: true,
+                is_user_mute: false,
+            },
+            cv_t,
+        );
+        step_settled(&mut cvol, 22, &mut cv_t);
+        shot("90-home-with-vol-v2-night", &cvol, &mut renderer)?;
+
+        // Benchmark 120 frames of Home + Kawase + Ribbons + MSDF for frame-time report
+        let b0 = Instant::now();
+        for _ in 0..120 {
+            t += 1.0 / 60.0;
+            engine.step(1.0 / 60.0, t);
+            renderer.render_frame(&engine, target_fbo);
+        }
+        unsafe { (renderer.gl().finish)() };
+        let avg_ms = (b0.elapsed().as_secs_f64() * 1000.0) / 120.0;
+        println!(
+            "120-frame average (macOS real GPU): {avg_ms:.3} ms/frame ({:.1} FPS equiv)",
+            1000.0 / avg_ms.max(0.001)
+        );
+
+        Ok(())
     }
-
-    let mut v_t = 400.0f64;
-    let mut vol_eng = KodoEngine::new_live();
-    vol_eng.handle_input(KodoInput::CarPlayConnected(true), v_t);
-    vol_eng.handle_input(KodoInput::CarPlayVideoReady(true), v_t);
-    vol_eng.handle_input(KodoInput::GoScreen(Screen::CarPlay), v_t);
-    step_settled(&mut vol_eng, 35, &mut v_t);
-
-    // 74. Concept #7 Daylight Pearl — Music Active (100% flat architectural #0F172A, ZERO shadow/halo/text!)
-    renderer.upload_carplay_rgba(&day_maps_rgba);
-    vol_eng.handle_input(KodoInput::RightEdgeLuma(Some(236)), v_t);
-    vol_eng.handle_input(KodoInput::ActiveAudioStreamChanged(AudioStream::Music), v_t);
-    vol_eng.handle_input(
-        KodoInput::AudioVolumeSync {
-            stream: AudioStream::Music,
-            level: 30,
-            muted: false,
-            show_overlay: false,
-        },
-        v_t,
-    );
-    vol_eng.handle_input(KodoInput::VolumeDelta(2), v_t); // 30 -> 32 (80% -> all 3 crisp acoustic waves!)
-    step_settled(&mut vol_eng, 20, &mut v_t); // settled Shown (0.33s > 280ms Ignition)
-    shot("74-drive8-vol-pearl-music", &vol_eng, &mut renderer)?;
-
-    // 75. Concept #7 Daylight Pearl — Quiescent Neutral Slate Mute (flat architectural #64748B, ZERO red!)
-    vol_eng.handle_input(KodoInput::KeyPress(HardKey::Mute), v_t);
-    step_settled(&mut vol_eng, 28, &mut v_t);
-    shot("75-drive8-vol-pearl-muted", &vol_eng, &mut renderer)?;
-
-    // 76. Concept #7 Daylight Pearl — Nav Active (flat architectural #0369A1 nav arrow & satin crescent!)
-    vol_eng.handle_input(KodoInput::KeyPress(HardKey::Mute), v_t); // unmute
-    step_settled(&mut vol_eng, 160, &mut v_t); // let retract cleanly to Hidden so Nav latches cleanly
-    vol_eng.handle_input(KodoInput::ActiveAudioStreamChanged(AudioStream::Nav), v_t);
-    vol_eng.handle_input(KodoInput::VolumeDelta(1), v_t);
-    step_settled(&mut vol_eng, 22, &mut v_t);
-    shot("76-drive8-vol-pearl-nav", &vol_eng, &mut renderer)?;
-
-    // 77. Concept #7 Daylight Pearl — Call Active (flat architectural #047857 minimalist handset!)
-    step_settled(&mut vol_eng, 160, &mut v_t);
-    vol_eng.handle_input(KodoInput::ActiveAudioStreamChanged(AudioStream::Phone), v_t);
-    vol_eng.handle_input(KodoInput::VolumeDelta(1), v_t);
-    step_settled(&mut vol_eng, 22, &mut v_t);
-    shot("77-drive8-vol-pearl-call", &vol_eng, &mut renderer)?;
-
-    // 78. Concept #7 Night Smoked — Music Active (luminous 16px halo + 8px blade + 2px white filament + jewel ember!)
-    step_settled(&mut vol_eng, 160, &mut v_t);
-    renderer.seed_demo_textures(false);
-    vol_eng.handle_input(KodoInput::RightEdgeLuma(Some(28)), v_t);
-    vol_eng.handle_input(KodoInput::ActiveAudioStreamChanged(AudioStream::Music), v_t);
-    vol_eng.handle_input(KodoInput::VolumeDelta(2), v_t);
-    step_settled(&mut vol_eng, 22, &mut v_t);
-    shot("78-drive8-vol-night-music", &vol_eng, &mut renderer)?;
-
-    // 79. Concept #7 Night Smoked — Nav Active (#7DD3FC sky luminous blade + arrow!)
-    step_settled(&mut vol_eng, 160, &mut v_t);
-    vol_eng.handle_input(KodoInput::ActiveAudioStreamChanged(AudioStream::Nav), v_t);
-    vol_eng.handle_input(KodoInput::VolumeDelta(1), v_t);
-    step_settled(&mut vol_eng, 22, &mut v_t);
-    shot("79-drive8-vol-night-nav", &vol_eng, &mut renderer)?;
-
-    // 80. Concept #7 Night Smoked — Call Active (#6EE7B7 mint luminous blade + handset!)
-    step_settled(&mut vol_eng, 160, &mut v_t);
-    vol_eng.handle_input(KodoInput::ActiveAudioStreamChanged(AudioStream::Phone), v_t);
-    vol_eng.handle_input(KodoInput::VolumeDelta(1), v_t);
-    step_settled(&mut vol_eng, 22, &mut v_t);
-    shot("80-drive8-vol-night-call", &vol_eng, &mut renderer)?;
-
-    // 81. Concept #7 Night Smoked — Quiescent Brushed Titanium Mute (#94A3B8, ZERO red!)
-    step_settled(&mut vol_eng, 160, &mut v_t);
-    vol_eng.handle_input(KodoInput::ActiveAudioStreamChanged(AudioStream::Music), v_t);
-    vol_eng.handle_input(KodoInput::KeyPress(HardKey::Mute), v_t);
-    step_settled(&mut vol_eng, 28, &mut v_t);
-    shot("81-drive8-vol-night-muted", &vol_eng, &mut renderer)?;
-
-    // 82. Concept #7 Mid-Ignition (~48% into 280 ms Kodo Crescent Ignition: crescent unfurling from ember!)
-    vol_eng.handle_input(KodoInput::KeyPress(HardKey::Mute), v_t); // unmute
-    step_settled(&mut vol_eng, 160, &mut v_t); // Hidden
-    vol_eng.handle_input(KodoInput::VolumeDelta(1), v_t); // triggers Entering(0.0)
-    step_settled(&mut vol_eng, 8, &mut v_t); // 8/60s = 133ms (~47.6% into 280ms Ignition!)
-    shot("82-drive8-vol-night-mid-ignition", &vol_eng, &mut renderer)?;
-
-    // 83. Concept #7 Mid-Eclipse-Retract (~47% into 320 ms Retract: symmetrical bow folding into ember!)
-    step_settled(&mut vol_eng, 10, &mut v_t); // finish Ignition -> Shown
-    step_settled(&mut vol_eng, 108, &mut v_t); // finish 1.80s hold -> Exiting(0.0)
-    step_settled(&mut vol_eng, 9, &mut v_t); // 9/60s = 150ms (~46.9% into 320ms Retract!)
-    shot("83-drive8-vol-night-mid-retract", &vol_eng, &mut renderer)?;
-
-    // 84. Concept #7 Late Eclipse-Retract (~69% into 320 ms: pinpoint starlight ember dissolving!)
-    step_settled(&mut vol_eng, 4, &mut v_t); // 13/60s = 217ms (~67.7% into 320ms Retract!)
-    shot("84-drive8-vol-night-late-retract", &vol_eng, &mut renderer)?;
-
-    // 85..87: Drive #8 Settings -> Phones Inline Expansion & Spatial Device Horizon Connecting State!
-    let mut sp_t = 500.0f64;
-    let mut sp = KodoEngine::new_live();
-    sp.handle_input(
-        KodoInput::ClockSync {
-            hour_24: 10,
-            minute: 14,
-            date_label: StackStr::from_str_trunc("SUN · DEC 7"),
-            clock_valid: true,
-            outside_temp_f: Some(46),
-        },
-        sp_t,
-    );
-    sp.set_paired_devices(&[
-        PairedDeviceUi::new("Alex's iPhone", true, false),
-        PairedDeviceUi::new("Sarah's iPhone", false, false),
-    ]);
-    sp.handle_input(KodoInput::CarPlayConnected(true), sp_t);
-    sp.set_system_telemetry(
-        "Live USB · Persistent",
-        "v1.0.0 · i.MX6Q",
-        "Online",
-        "Connected · 60 FPS",
-    );
-    renderer.reset_carplay_to_black();
-    sp.handle_input(KodoInput::GoScreen(Screen::Settings), sp_t);
-    sp.handle_input(
-        KodoInput::FocusSettingsCategory(SettingCategoryId::CarPlay),
-        sp_t,
-    );
-    sp.handle_input(KodoInput::KeyPress(HardKey::Down), sp_t); // Rail -> Pane row 0 ("Pair New Phone")
-    sp.handle_input(KodoInput::CommanderRotate(1), sp_t); // row 1 ("Alex's iPhone")
-    sp.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), sp_t); // Expand inline!
-    step_settled(&mut sp, 45, &mut sp_t);
-    // 85. Settings -> Phones Inline Expanded — Left ("Disconnect") focused w/ emerald aura & beam!
-    shot("85-settings-phones-inline-disconnect", &sp, &mut renderer)?;
-
-    // 86. Settings -> Phones Inline Expanded — Right (instant 1-push "Forget") focused in warm amber #FDE68A!
-    sp.handle_input(KodoInput::CommanderRotate(1), sp_t);
-    step_settled(&mut sp, 35, &mut sp_t);
-    shot("86-settings-phones-inline-forget-amber", &sp, &mut renderer)?;
-
-    // 87. Spatial Device Horizon mid-connect ("Connecting…" + "Cancel" + animated arcs + flowing emerald bead!)
-    let mut sp_conn = KodoEngine::new_live();
-    sp_conn.handle_input(
-        KodoInput::ClockSync {
-            hour_24: 10,
-            minute: 14,
-            date_label: StackStr::from_str_trunc("SUN · DEC 7"),
-            clock_valid: true,
-            outside_temp_f: Some(46),
-        },
-        sp_t,
-    );
-    sp_conn.set_paired_devices(&[
-        PairedDeviceUi::new("Alex's iPhone", false, false),
-        PairedDeviceUi::new("Sarah's iPhone", false, false),
-    ]);
-    step_settled(&mut sp_conn, 25, &mut sp_t);
-    sp_conn.handle_input(KodoInput::KeyPress(HardKey::Down), sp_t); // Home Stop 0 -> Spatial Device Horizon
-    sp_conn.handle_input(KodoInput::CommanderRotate(1), sp_t); // -> Sarah's Pixel 9
-    sp_conn.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), sp_t); // 1-step connect!
-    step_settled(&mut sp_conn, 42, &mut sp_t);
-    shot("87-spatial-device-horizon-connecting", &sp_conn, &mut renderer)?;
-
-    // 88..89: Volume HUD v2 Macro Right Crescent at realistic cruising volume (~22% linear -> ~36% tapered, 2 waves!)
-    let mut cv_t = 600.0f64;
-    let mut cvol = KodoEngine::new_live();
-    cvol.handle_input(KodoInput::CarPlayConnected(true), cv_t);
-    cvol.handle_input(KodoInput::CarPlayVideoReady(true), cv_t);
-    cvol.handle_input(KodoInput::GoScreen(Screen::CarPlay), cv_t);
-    step_settled(&mut cvol, 35, &mut cv_t);
-    renderer.upload_carplay_rgba(&day_maps_rgba);
-    cvol.handle_input(KodoInput::RightEdgeLuma(Some(236)), cv_t);
-    cvol.handle_input(KodoInput::ActiveAudioStreamChanged(AudioStream::Music), cv_t);
-    cvol.handle_input(
-        KodoInput::AudioVolumeSync {
-            stream: AudioStream::Music,
-            level: 8,
-            muted: false,
-            show_overlay: false,
-        },
-        cv_t,
-    );
-    cvol.handle_input(KodoInput::VolumeDelta(1), cv_t); // 8 -> 9/40 = 22.5% linear -> 36.3% tapered (2 waves!)
-    step_settled(&mut cvol, 22, &mut cv_t);
-    shot("88-vol-v2-pearl-cruising-22pct", &cvol, &mut renderer)?;
-
-    step_settled(&mut cvol, 160, &mut cv_t);
-    renderer.seed_demo_textures(false);
-    cvol.handle_input(KodoInput::RightEdgeLuma(Some(28)), cv_t);
-    cvol.handle_input(KodoInput::VolumeDelta(0), cv_t);
-    cvol.handle_input(
-        KodoInput::AudioVolumeSync {
-            stream: AudioStream::Music,
-            level: 8,
-            muted: false,
-            show_overlay: false,
-        },
-        cv_t,
-    );
-    cvol.handle_input(KodoInput::VolumeDelta(1), cv_t); // 9/40 = 22.5% linear -> 36.3% tapered in Night Smoked!
-    step_settled(&mut cvol, 22, &mut cv_t);
-    shot("89-vol-v2-night-cruising-22pct", &cvol, &mut renderer)?;
-
-    // 90. Home Stop 0 + Volume HUD v2 (proves lightweight zero-VOL_VEIL curved obsidian cushion over flanking "FM Radio"!)
-    step_settled(&mut cvol, 160, &mut cv_t);
-    cvol.handle_input(
-        KodoInput::ClockSync {
-            hour_24: 10,
-            minute: 14,
-            date_label: StackStr::from_str_trunc("SUN · DEC 7"),
-            clock_valid: true,
-            outside_temp_f: Some(46),
-        },
-        cv_t,
-    );
-    cvol.set_paired_devices(&[
-        PairedDeviceUi::new("Alex's iPhone", true, false),
-        PairedDeviceUi::new("Sarah's iPhone", false, false),
-    ]);
-    cvol.handle_input(KodoInput::GoScreen(Screen::Home), cv_t);
-    step_settled(&mut cvol, 45, &mut cv_t);
-    cvol.handle_input(KodoInput::VolumeDelta(1), cv_t);
-    step_settled(&mut cvol, 22, &mut cv_t);
-    shot("90-home-with-vol-v2-night", &cvol, &mut renderer)?;
-
-    // Benchmark 120 frames of Home + Kawase + Ribbons + MSDF for frame-time report
-    let b0 = Instant::now();
-    for _ in 0..120 {
-        t += 1.0 / 60.0;
-        engine.step(1.0 / 60.0, t);
-        renderer.render_frame(&engine, target_fbo);
-    }
-    unsafe { (renderer.gl().finish)() };
-    let avg_ms = (b0.elapsed().as_secs_f64() * 1000.0) / 120.0;
-    println!("120-frame average (macOS real GPU): {avg_ms:.3} ms/frame ({:.1} FPS equiv)", 1000.0 / avg_ms.max(0.001));
-
-    Ok(())
-}
 } // mod macos_preview
 
 #[cfg(target_os = "macos")]
@@ -1752,5 +2005,7 @@ fn main() -> Result<(), String> {
 
 #[cfg(not(target_os = "macos"))]
 fn main() {
-    eprintln!("kodo_preview currently uses macOS CGL offscreen host; use DRM/GBM/EGL on Linux ARMv7.");
+    eprintln!(
+        "kodo_preview currently uses macOS CGL offscreen host; use DRM/GBM/EGL on Linux ARMv7."
+    );
 }

@@ -6,5 +6,5 @@ license.workspace = true
 description = "Headless door-unlock pre-wake state machine and canonical BOOT_STAGE waterfall formatting."
 
 [dependencies]
-greenlight-hal.workspace = true
+mzd-protocol.workspace = true
 serde.workspace = true

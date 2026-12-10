@@ -58,8 +58,8 @@ pub enum CameraSignalState {
 #[derive(Debug, Clone, Copy)]
 pub struct ProjectionHeader {
     pub magic: u32,
-    pub active: u32,      // 1 = live projection streaming, 0 = disconnected/idle
-    pub frame_seq: u32,   // incremented after each complete 800x480 BGRA frame write
+    pub active: u32,    // 1 = live projection streaming, 0 = disconnected/idle
+    pub frame_seq: u32, // incremented after each complete 800x480 BGRA frame write
     pub width: u32,
     pub height: u32,
     pub fps_x10: u32,
@@ -160,7 +160,10 @@ mod tests {
 
     #[test]
     fn projection_header_camera_signal_state_offset36_and_decoding() {
-        assert_eq!(core::mem::size_of::<ProjectionHeader>(), PROJECTION_HEADER_BYTES);
+        assert_eq!(
+            core::mem::size_of::<ProjectionHeader>(),
+            PROJECTION_HEADER_BYTES
+        );
         assert_eq!(core::mem::offset_of!(ProjectionHeader, reserved) + 8, 36);
 
         let mut hdr = ProjectionHeader {
@@ -276,7 +279,10 @@ mod tests {
         assert_eq!(bad.rgb565_slot_layout(PROJECTION_SHM_TOTAL_BYTES), None);
 
         // Truncated mapping smaller than slot 1 end -> rejected cleanly (no SIGBUS!)
-        assert_eq!(hdr.rgb565_slot_layout(s1.byte_offset + s1.byte_len - 1), None);
+        assert_eq!(
+            hdr.rgb565_slot_layout(s1.byte_offset + s1.byte_len - 1),
+            None
+        );
 
         // Huge stride overflow -> rejected cleanly!
         let mut bad = hdr;
@@ -285,14 +291,14 @@ mod tests {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 pub mod linux {
     use super::*;
     use std::fs::OpenOptions;
     use std::os::unix::fs::OpenOptionsExt;
     use std::os::unix::io::AsRawFd;
     use std::path::Path;
-    use std::sync::atomic::{fence, Ordering};
+    use std::sync::atomic::{Ordering, fence};
 
     pub struct ProjectionShmReader {
         ptr: *mut u8,

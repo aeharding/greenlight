@@ -7,17 +7,17 @@
 use core::fmt::{self, Write};
 use std::f32::consts::PI;
 
-use greenlight_hal::HudManeuver;
+use greenlight_compositor::HudManeuver;
 
 use crate::state::{
+    AudioStream, KodoFrameState, MORPH_N, VOL_ARC_CX, VOL_ARC_CY, VOL_ARC_HALF_ANGLE,
+    VOL_ARC_RADIUS, VOL_ARC_STROKE_W, VOL_ICON_SIZE, VOL_ICON_X, VOL_ICON_Y, VolHudPhase,
     ease_in_cubic_01, ease_in_out_cubic_01, ease_out_cubic_01, ease_out_quart_01,
-    perceptual_volume_taper, AudioStream, KodoFrameState, VolHudPhase, MORPH_N, VOL_ARC_CX,
-    VOL_ARC_CY, VOL_ARC_HALF_ANGLE, VOL_ARC_RADIUS, VOL_ARC_STROKE_W, VOL_ICON_SIZE, VOL_ICON_X,
-    VOL_ICON_Y,
+    perceptual_volume_taper,
 };
 use crate::tokens::{
-    rgba, COLOR_SLATE_MUTE_DAY, COLOR_SLATE_MUTE_NIGHT, RGB_OBSIDIAN_CUSHION, RGB_PEARL_INK,
-    RGB_WHITE,
+    COLOR_SLATE_MUTE_DAY, COLOR_SLATE_MUTE_NIGHT, RGB_OBSIDIAN_CUSHION, RGB_PEARL_INK, RGB_WHITE,
+    rgba,
 };
 
 /// Choreographed Concept #7 Sculpted Right Crescent motion channels (exact `design-volume/index.html`
@@ -276,7 +276,13 @@ impl RibbonBatcher {
     }
 
     #[inline]
-    fn push_quad(&mut self, tl: RibbonVertex, tr: RibbonVertex, bl: RibbonVertex, br: RibbonVertex) {
+    fn push_quad(
+        &mut self,
+        tl: RibbonVertex,
+        tr: RibbonVertex,
+        bl: RibbonVertex,
+        br: RibbonVertex,
+    ) {
         if self.verts.len() + 6 <= self.verts.capacity() {
             self.verts.extend_from_slice(&[tl, bl, tr, tr, bl, br]);
         }
@@ -379,14 +385,7 @@ impl RibbonBatcher {
     }
 
     /// Elliptical Gaussian aura (`exp(-((dx/rx)^2 + (dy/ry)^2))`) in a tight bounding quad.
-    pub fn push_gaussian_aura(
-        &mut self,
-        cx: f32,
-        cy: f32,
-        rx: f32,
-        ry: f32,
-        color: [f32; 4],
-    ) {
+    pub fn push_gaussian_aura(&mut self, cx: f32, cy: f32, rx: f32, ry: f32, color: [f32; 4]) {
         if rx <= 1.0 || ry <= 1.0 || color[3] <= 0.002 {
             return;
         }
@@ -590,7 +589,8 @@ impl RibbonBatcher {
 
         self.pts_scratch.clear();
         for &(x, y, taper) in &cols {
-            self.pts_scratch.push((x, y, [mr, mg, mb, taper * mist_gain]));
+            self.pts_scratch
+                .push((x, y, [mr, mg, mb, taper * mist_gain]));
         }
         self.extrude_scratch(19.0, 0.085, false);
 
@@ -707,11 +707,8 @@ impl RibbonBatcher {
         for k in 0..3 {
             let p = (t_sec * 0.14 + (k as f32) / 3.0).rem_euclid(1.0);
             let base_rad = 68.0 + p * 168.0;
-            let life_alpha = smoothstep(0.0, 0.22, p)
-                * smoothstep(1.0, 0.38, p)
-                * 0.18
-                * weight
-                * day_boost;
+            let life_alpha =
+                smoothstep(0.0, 0.22, p) * smoothstep(1.0, 0.38, p) * 0.18 * weight * day_boost;
             if life_alpha <= 0.002 {
                 continue;
             }
@@ -725,8 +722,11 @@ impl RibbonBatcher {
                 let sin_a = ang.sin();
                 let upper_mask = smoothstep(0.18, -0.35, sin_a);
                 let a = life_alpha * upper_mask;
-                self.pts_scratch
-                    .push((400.0 + ang.cos() * rad, 206.0 + sin_a * rad, [rgb[0], rgb[1], rgb[2], a]));
+                self.pts_scratch.push((
+                    400.0 + ang.cos() * rad,
+                    206.0 + sin_a * rad,
+                    [rgb[0], rgb[1], rgb[2], a],
+                ));
             }
             self.extrude_scratch(5.2, 0.52, false);
         }
@@ -997,7 +997,8 @@ impl RibbonBatcher {
         let mist_gain = 0.10 * day_boost * vis;
         self.pts_scratch.clear();
         for &(x, y, taper) in &cols {
-            self.pts_scratch.push((x, y, [mr, mg, mb, taper * mist_gain]));
+            self.pts_scratch
+                .push((x, y, [mr, mg, mb, taper * mist_gain]));
         }
         self.extrude_scratch(17.0, 0.088, false);
 
@@ -1043,7 +1044,8 @@ impl RibbonBatcher {
             self.pts_scratch.clear();
             for i in 0..=steps {
                 let x = sx0 + (sx1 - sx0) * (i as f32 / steps as f32);
-                let in_span = smoothstep(sx0 - 6.0, sx0 + 8.0, x) * smoothstep(sx1 + 6.0, sx1 - 8.0, x);
+                let in_span =
+                    smoothstep(sx0 - 6.0, sx0 + 8.0, x) * smoothstep(sx1 + 6.0, sx1 - 8.0, x);
                 let lit = if let Some(zn) = zero_norm {
                     let zx = sx0 + (sx1 - sx0) * zn;
                     let lo = zx.min(fill_x);
@@ -1054,8 +1056,7 @@ impl RibbonBatcher {
                         smoothstep(lo - 4.0, lo + 4.0, x) * smoothstep(hi + 4.0, hi - 4.0, x)
                     }
                 } else {
-                    smoothstep(fill_x + 6.0, fill_x - 4.0, x)
-                        * smoothstep(sx0 - 4.0, sx0 + 6.0, x)
+                    smoothstep(fill_x + 6.0, fill_x - 4.0, x) * smoothstep(sx0 - 4.0, sx0 + 6.0, x)
                 };
                 let crest_env = (-((x - fill_x) / 76.0).powi(2)).exp();
                 let wave = (x * 0.032 - t_sec * 1.4 + fi * 0.65).sin()
@@ -1065,8 +1066,11 @@ impl RibbonBatcher {
                 let spread_y = fi * (1.2 + 2.4 * crest_env) * (0.35 + 0.65 * lit);
                 let ws = (1.0 - fi.abs() * 0.28) * (0.18 + 0.48 * lit);
                 let a = ws * in_span * takeover_w * vis * day_boost;
-                self.pts_scratch
-                    .push((x, row_y + wave + spread_y, [silk_rgb[0], silk_rgb[1], silk_rgb[2], a]));
+                self.pts_scratch.push((
+                    x,
+                    row_y + wave + spread_y,
+                    [silk_rgb[0], silk_rgb[1], silk_rgb[2], a],
+                ));
             }
             self.extrude_scratch(3.6, 1.50, false);
         }
@@ -1085,7 +1089,12 @@ impl RibbonBatcher {
             crest_y,
             16.0,
             0.52,
-            [silk_rgb[0], silk_rgb[1], silk_rgb[2], 0.96 * takeover_w * vis * day_boost],
+            [
+                silk_rgb[0],
+                silk_rgb[1],
+                silk_rgb[2],
+                0.96 * takeover_w * vis * day_boost,
+            ],
         );
     }
 
@@ -1108,7 +1117,8 @@ impl RibbonBatcher {
             let segs = 6usize;
             for i in 0..=segs {
                 let ang = start_a + (end_a - start_a) * (i as f32 / segs as f32);
-                self.pts_scratch.push((cx + ang.cos() * rad, cy_arc + ang.sin() * rad, c));
+                self.pts_scratch
+                    .push((cx + ang.cos() * rad, cy_arc + ang.sin() * rad, c));
             }
             self.extrude_scratch(half_w, aa, false);
         }
@@ -1650,7 +1660,12 @@ impl RibbonBatcher {
                         ex,
                         ey,
                         cap_r,
-                        [cap_rgb[0], cap_rgb[1], cap_rgb[2], live_vis * orb_a * need_anchor_disc],
+                        [
+                            cap_rgb[0],
+                            cap_rgb[1],
+                            cap_rgb[2],
+                            live_vis * orb_a * need_anchor_disc,
+                        ],
                     );
                 }
             }
@@ -1696,7 +1711,13 @@ impl RibbonBatcher {
         // Night-only soft backing shadow (EXACTLY 0.0 / skipped in Daylight Pearl!)
         if night_w > 0.02 {
             let sh_a = 0.24 * m.icon_a * night_w;
-            self.push_radial_glow(cx, cy + 1.5, 28.0 * m.icon_scale, 0.10, [0.0, 0.0, 0.0, sh_a]);
+            self.push_radial_glow(
+                cx,
+                cy + 1.5,
+                28.0 * m.icon_scale,
+                0.10,
+                [0.0, 0.0, 0.0, sh_a],
+            );
             self.push_stream_icon_pass(
                 f.vol_stream,
                 cx,
@@ -1895,8 +1916,22 @@ impl RibbonBatcher {
                     let hx = 3.4 * sc * s;
                     let hy = 4.2 * sc * s;
                     let c_col = [rgb[0], rgb[1], rgb[2], alpha * cross_master];
-                    self.push_segment_outward_caps(xcx - hx, cy - hy, xcx + hx, cy + hy, lw * sc, c_col);
-                    self.push_segment_outward_caps(xcx + hx, cy - hy, xcx - hx, cy + hy, lw * sc, c_col);
+                    self.push_segment_outward_caps(
+                        xcx - hx,
+                        cy - hy,
+                        xcx + hx,
+                        cy + hy,
+                        lw * sc,
+                        c_col,
+                    );
+                    self.push_segment_outward_caps(
+                        xcx + hx,
+                        cy - hy,
+                        xcx - hx,
+                        cy + hy,
+                        lw * sc,
+                        c_col,
+                    );
                 }
             }
         }
@@ -2137,14 +2172,7 @@ impl RibbonBatcher {
 
     /// Pure resting Bluetooth rune (`ᛒ`) without side radio arcs for the Spatial Device Horizon's
     /// `"Pair Phone"` carousel stop (exact match to `design-carplay-connect/index.html`).
-    pub fn push_bt_rune_only(
-        &mut self,
-        cx: f32,
-        cy: f32,
-        scale: f32,
-        rgb: [f32; 3],
-        alpha: f32,
-    ) {
+    pub fn push_bt_rune_only(&mut self, cx: f32, cy: f32, scale: f32, rgb: [f32; 3], alpha: f32) {
         if alpha <= 0.005 || scale <= 0.05 {
             return;
         }
@@ -2156,7 +2184,13 @@ impl RibbonBatcher {
             (cx + 8.5 * scale, cy - 7.5 * scale),
             (cx - 8.5 * scale, cy + 10.0 * scale),
         ];
-        self.push_map_polyline(&rune, 2.2 * scale, None, [rgb[0], rgb[1], rgb[2], alpha], true);
+        self.push_map_polyline(
+            &rune,
+            2.2 * scale,
+            None,
+            [rgb[0], rgb[1], rgb[2], alpha],
+            true,
+        );
     }
 
     /// Minimalist rounded phone outline glyph centered at `(cx, cy)` for the Spatial Device Horizon
@@ -2187,7 +2221,12 @@ impl RibbonBatcher {
                 cy,
                 34.0 * scale,
                 2.3 / (34.0 * scale),
-                [110.0 / 255.0, 231.0 / 255.0, 183.0 / 255.0, 0.26 * pulse * alpha],
+                [
+                    110.0 / 255.0,
+                    231.0 / 255.0,
+                    183.0 / 255.0,
+                    0.26 * pulse * alpha,
+                ],
             );
         }
 
@@ -2196,10 +2235,10 @@ impl RibbonBatcher {
         let hh = 19.0 * scale;
         let cr = 4.5 * scale;
         let corners: [(f32, f32, f32, f32); 4] = [
-            (cx + hw - cr, cy - hh + cr, -PI * 0.5, 0.0),       // top-right
-            (cx + hw - cr, cy + hh - cr, 0.0, PI * 0.5),        // bottom-right
-            (cx - hw + cr, cy + hh - cr, PI * 0.5, PI),         // bottom-left
-            (cx - hw + cr, cy - hh + cr, PI, PI * 1.5),         // top-left
+            (cx + hw - cr, cy - hh + cr, -PI * 0.5, 0.0), // top-right
+            (cx + hw - cr, cy + hh - cr, 0.0, PI * 0.5),  // bottom-right
+            (cx - hw + cr, cy + hh - cr, PI * 0.5, PI),   // bottom-left
+            (cx - hw + cr, cy - hh + cr, PI, PI * 1.5),   // top-left
         ];
         let mut pts = [(0.0f32, 0.0f32); 20];
         let mut k = 0usize;
@@ -2244,16 +2283,9 @@ impl RibbonBatcher {
             if arc_a > 0.005 {
                 let rad = (14.0 + p * 18.0) * scale;
                 let arc_col = [110.0 / 255.0, 231.0 / 255.0, 183.0 / 255.0, arc_a];
-                self.push_arc_stroke_grad(
-                    cx,
-                    cy,
-                    rad,
-                    -0.55,
-                    0.55,
-                    1.5 * scale,
-                    10,
-                    |_, _, _| arc_col,
-                );
+                self.push_arc_stroke_grad(cx, cy, rad, -0.55, 0.55, 1.5 * scale, 10, |_, _, _| {
+                    arc_col
+                });
                 self.push_arc_stroke_grad(
                     cx,
                     cy,
@@ -2418,7 +2450,8 @@ impl RibbonBatcher {
             if u1 - u0 < 0.01 {
                 continue;
             }
-            let base_a = smoothstep(0.04, 0.26, u_k) * smoothstep(1.0, 0.80, u_k) * 0.36 * vis * day_boost;
+            let base_a =
+                smoothstep(0.04, 0.26, u_k) * smoothstep(1.0, 0.80, u_k) * 0.36 * vis * day_boost;
             if base_a <= 0.004 {
                 continue;
             }
@@ -2723,9 +2756,8 @@ impl RibbonBatcher {
 
         let rot = -heading_rad;
         let (sr, cr) = rot.sin_cos();
-        let xform = |lx: f32, ly: f32| -> (f32, f32) {
-            (cx + lx * cr - ly * sr, cy + lx * sr + ly * cr)
-        };
+        let xform =
+            |lx: f32, ly: f32| -> (f32, f32) { (cx + lx * cr - ly * sr, cy + lx * sr + ly * cr) };
 
         let n_tip = xform(0.0, -14.0);
         let s_tip = xform(0.0, 14.0);
@@ -2764,8 +2796,24 @@ impl RibbonBatcher {
             let py = ux;
             let bx = tx - ux * head;
             let by = ty - uy * head;
-            batch.push_segment(tx, ty, bx + px * head * 0.72, by + py * head * 0.72, stroke, color, true);
-            batch.push_segment(tx, ty, bx - px * head * 0.72, by - py * head * 0.72, stroke, color, true);
+            batch.push_segment(
+                tx,
+                ty,
+                bx + px * head * 0.72,
+                by + py * head * 0.72,
+                stroke,
+                color,
+                true,
+            );
+            batch.push_segment(
+                tx,
+                ty,
+                bx - px * head * 0.72,
+                by - py * head * 0.72,
+                stroke,
+                color,
+                true,
+            );
         };
 
         match maneuver {
@@ -2775,7 +2823,15 @@ impl RibbonBatcher {
                     HudManeuver::KeepRight => s * 0.28,
                     _ => 0.0,
                 };
-                self.push_segment(cx, cy + s * 0.82, cx + tilt, cy - s * 0.78, stroke, color, true);
+                self.push_segment(
+                    cx,
+                    cy + s * 0.82,
+                    cx + tilt,
+                    cy - s * 0.78,
+                    stroke,
+                    color,
+                    true,
+                );
                 draw_head(self, cx + tilt, cy - s * 0.78, tilt, -s * 1.6);
             }
             HudManeuver::Left
@@ -2792,8 +2848,24 @@ impl RibbonBatcher {
                 } else {
                     cy - s * 0.24
                 };
-                self.push_segment(cx + s * 0.26, cy + s * 0.82, cx + s * 0.26, elbow_y, stroke, color, true);
-                self.push_segment(cx + s * 0.26, elbow_y, cx + dx, cy + dy, stroke, color, true);
+                self.push_segment(
+                    cx + s * 0.26,
+                    cy + s * 0.82,
+                    cx + s * 0.26,
+                    elbow_y,
+                    stroke,
+                    color,
+                    true,
+                );
+                self.push_segment(
+                    cx + s * 0.26,
+                    elbow_y,
+                    cx + dx,
+                    cy + dy,
+                    stroke,
+                    color,
+                    true,
+                );
                 draw_head(self, cx + dx, cy + dy, dx - s * 0.26, (cy + dy) - elbow_y);
             }
             HudManeuver::Right
@@ -2810,8 +2882,24 @@ impl RibbonBatcher {
                 } else {
                     cy - s * 0.24
                 };
-                self.push_segment(cx - s * 0.26, cy + s * 0.82, cx - s * 0.26, elbow_y, stroke, color, true);
-                self.push_segment(cx - s * 0.26, elbow_y, cx + dx, cy + dy, stroke, color, true);
+                self.push_segment(
+                    cx - s * 0.26,
+                    cy + s * 0.82,
+                    cx - s * 0.26,
+                    elbow_y,
+                    stroke,
+                    color,
+                    true,
+                );
+                self.push_segment(
+                    cx - s * 0.26,
+                    elbow_y,
+                    cx + dx,
+                    cy + dy,
+                    stroke,
+                    color,
+                    true,
+                );
                 draw_head(self, cx + dx, cy + dy, dx + s * 0.26, (cy + dy) - elbow_y);
             }
             HudManeuver::UTurnLeft | HudManeuver::UTurnRight => {
@@ -2822,16 +2910,33 @@ impl RibbonBatcher {
                 };
                 let rx = s * 0.42;
                 let top_y = cy - s * 0.36;
-                self.push_segment(cx + dir * rx, cy + s * 0.82, cx + dir * rx, top_y, stroke, color, true);
+                self.push_segment(
+                    cx + dir * rx,
+                    cy + s * 0.82,
+                    cx + dir * rx,
+                    top_y,
+                    stroke,
+                    color,
+                    true,
+                );
                 self.pts_scratch.clear();
                 for i in 0..=12 {
                     let a = -(i as f32 / 12.0) * PI;
-                    self.pts_scratch.push((cx + dir * a.cos() * rx, top_y + a.sin() * rx, color));
+                    self.pts_scratch
+                        .push((cx + dir * a.cos() * rx, top_y + a.sin() * rx, color));
                 }
                 let half_w = (stroke * 0.5 + 0.75).max(1.0);
                 let aa = -(0.75 / half_w).clamp(0.08, 0.35);
                 self.extrude_scratch(half_w, aa, false);
-                self.push_segment(cx - dir * rx, top_y, cx - dir * rx, cy + s * 0.48, stroke, color, true);
+                self.push_segment(
+                    cx - dir * rx,
+                    top_y,
+                    cx - dir * rx,
+                    cy + s * 0.48,
+                    stroke,
+                    color,
+                    true,
+                );
                 draw_head(self, cx - dir * rx, cy + s * 0.48, 0.0, 1.0);
             }
             HudManeuver::RoundaboutExit(_) => {
@@ -2839,13 +2944,22 @@ impl RibbonBatcher {
                 self.pts_scratch.clear();
                 for i in 0..20 {
                     let a = (i as f32 / 20.0) * PI * 2.0;
-                    self.pts_scratch.push((cx + a.cos() * r, cy + a.sin() * r, color));
+                    self.pts_scratch
+                        .push((cx + a.cos() * r, cy + a.sin() * r, color));
                 }
                 let half_w = (stroke * 0.5 + 0.75).max(1.0);
                 let aa = -(0.75 / half_w).clamp(0.08, 0.35);
                 self.extrude_scratch(half_w, aa, true);
                 self.push_segment(cx, cy + s * 0.90, cx, cy + r, stroke, color, true);
-                self.push_segment(cx + r * 0.70, cy - r * 0.70, cx + s * 0.80, cy - s * 0.80, stroke, color, true);
+                self.push_segment(
+                    cx + r * 0.70,
+                    cy - r * 0.70,
+                    cx + s * 0.80,
+                    cy - s * 0.80,
+                    stroke,
+                    color,
+                    true,
+                );
                 draw_head(self, cx + s * 0.80, cy - s * 0.80, 1.0, -1.0);
             }
             HudManeuver::Arrive => {
@@ -2854,13 +2968,22 @@ impl RibbonBatcher {
                 self.pts_scratch.clear();
                 for i in 0..24 {
                     let a = (i as f32 / 24.0) * PI * 2.0;
-                    self.pts_scratch.push((cx + a.cos() * r, cy - s * 0.14 + a.sin() * r, color));
+                    self.pts_scratch
+                        .push((cx + a.cos() * r, cy - s * 0.14 + a.sin() * r, color));
                 }
                 let half_w = (stroke * 0.5 + 0.75).max(1.0);
                 let aa = -(0.75 / half_w).clamp(0.08, 0.35);
                 self.extrude_scratch(half_w, aa, true);
                 self.push_disc(cx, cy - s * 0.14, r * 0.38, color);
-                self.push_segment(cx, cy + s * 0.42, cx, cy + s * 0.82, stroke * 0.9, color, true);
+                self.push_segment(
+                    cx,
+                    cy + s * 0.42,
+                    cx,
+                    cy + s * 0.82,
+                    stroke * 0.9,
+                    color,
+                    true,
+                );
             }
             HudManeuver::OffRoute => {
                 // Circular reroute arc with arrowhead
@@ -2868,7 +2991,8 @@ impl RibbonBatcher {
                 self.pts_scratch.clear();
                 for i in 0..=18 {
                     let a = -PI * 0.20 + (i as f32 / 18.0) * PI * 1.45;
-                    self.pts_scratch.push((cx + a.cos() * r, cy + a.sin() * r, color));
+                    self.pts_scratch
+                        .push((cx + a.cos() * r, cy + a.sin() * r, color));
                 }
                 let half_w = (stroke * 0.5 + 0.75).max(1.0);
                 let aa = -(0.75 / half_w).clamp(0.08, 0.35);
@@ -2900,13 +3024,37 @@ impl RibbonBatcher {
         self.push_radial_glow(x, y_minus, 20.0, 0.12, [0.0, 0.0, 0.0, 0.42 * alpha]);
 
         // "+"
-        self.push_segment(x - half, y_plus + 1.0, x + half, y_plus + 1.0, 3.2, shadow, true);
-        self.push_segment(x, y_plus - half + 1.0, x, y_plus + half + 1.0, 3.2, shadow, true);
+        self.push_segment(
+            x - half,
+            y_plus + 1.0,
+            x + half,
+            y_plus + 1.0,
+            3.2,
+            shadow,
+            true,
+        );
+        self.push_segment(
+            x,
+            y_plus - half + 1.0,
+            x,
+            y_plus + half + 1.0,
+            3.2,
+            shadow,
+            true,
+        );
         self.push_segment(x - half, y_plus, x + half, y_plus, 2.0, fg, true);
         self.push_segment(x, y_plus - half, x, y_plus + half, 2.0, fg, true);
 
         // "-"
-        self.push_segment(x - half, y_minus + 1.0, x + half, y_minus + 1.0, 3.2, shadow, true);
+        self.push_segment(
+            x - half,
+            y_minus + 1.0,
+            x + half,
+            y_minus + 1.0,
+            3.2,
+            shadow,
+            true,
+        );
         self.push_segment(x - half, y_minus, x + half, y_minus, 2.0, fg, true);
     }
 
@@ -2921,7 +3069,15 @@ impl RibbonBatcher {
         // Under-shadow
         self.push_segment(x, y + 1.0, x + width_px, y + 1.0, 3.4, shadow, false);
         self.push_segment(x, y - tick_h, x, y + 1.0, 3.4, shadow, false);
-        self.push_segment(x + width_px, y - tick_h, x + width_px, y + 1.0, 3.4, shadow, false);
+        self.push_segment(
+            x + width_px,
+            y - tick_h,
+            x + width_px,
+            y + 1.0,
+            3.4,
+            shadow,
+            false,
+        );
         // Foreground 2 px hairline bracket
         self.push_segment(x, y, x + width_px, y, 2.0, fg, false);
         self.push_segment(x, y - tick_h, x, y, 2.0, fg, false);

@@ -15,14 +15,15 @@ Requires Rust (edition 2024; on Homebrew macOS put `/opt/homebrew/opt/rustup/bin
 cargo test --locked --workspace
 cargo clippy --locked --workspace --all-targets -- -D warnings
 
-# Interactive desktop simulator (greenlight-hal-sim)
-cargo run -p greenlight-daemon --bin greenlightd -- --sim
+# Boot live 60 fps Kodo Obsidian inside mzd-kit's virtual CMU simulator (macOS & Linux)
+cargo build --locked -p greenlight-daemon --bin greenlightd
+mzd-vm run --gui -- ./target/debug/greenlightd --cmu
 
 # Mandatory 9/9 pure-Guest static safety, GLSL ES 1.00, DRM & privacy gate
 ./scripts/check-safety-invariants.sh --strict
 
-# Optional: smoke-test greenlightd live against mzd-kit's mzdd-sim
-cargo run -p greenlight-daemon --bin greenlightd -- --mzd-smoke /tmp/mzd-sim-run
+# Optional: headless /run/mzd/* protocol smoke test against mzd-vm or mzdd
+cargo run --locked -p greenlight-daemon --bin greenlightd -- --mzd-smoke /tmp/mzd-vm-run
 ```
 
 ---

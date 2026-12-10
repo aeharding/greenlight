@@ -5,9 +5,8 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-greenlight-hal.workspace = true
+greenlight-compositor.workspace = true
 serde.workspace = true
-serde_json.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true

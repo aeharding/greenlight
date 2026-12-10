@@ -8,19 +8,19 @@
 //!   `seek_ms`, `seek_relative_ms`, `RepeatMode::{Off, All, One}`, and deterministic shuffle.
 //! - Streaming 20 ms 48 kHz PCM pump (`pump_chunk`) -> software polite ducking -> real-time
 //!   [`SilkRmsAnalyzer`] envelope -> [`AudioOutSink`] -> automatic EOF track advance.
-//! - Strict audio-focus discipline: emits `CarCommand::Audio(AudioCommand::{RequestFocus, ReleaseFocus})`
+//! - Strict audio-focus discipline: emits `HalCommand::SetAudioFocus { stream: AudioStream::Media, active }`
 //!   ONLY for `AudioStream::Media` that USB actually owns — never killing CarPlay/Android Auto's
 //!   focus after `yield_to_projection()`, and never leaking focus on sink error or hot-unmount.
 
 use crate::metadata::TrackMetadata;
 use crate::pcm::{
-    apply_duck_db_in_place, BuiltinWavDecoder, PcmSourceFactory, ResamplingPcmStage,
-    DEFAULT_CHUNK_FRAMES, TARGET_CHANNELS, TARGET_SAMPLE_RATE_HZ,
+    BuiltinWavDecoder, DEFAULT_CHUNK_FRAMES, PcmSourceFactory, ResamplingPcmStage, TARGET_CHANNELS,
+    TARGET_SAMPLE_RATE_HZ, apply_duck_db_in_place,
 };
 use crate::rms::{RmsConfig, SilkRmsAnalyzer};
 use crate::scanner::ScannerConfig;
 use crate::sink::AudioOutSink;
-use greenlight_hal::{AudioCommand, AudioStream, CarCommand};
+use mzd_protocol::{AudioStream, HalCommand};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
@@ -245,7 +245,7 @@ pub struct PlaybackController<S: AudioOutSink, F: PcmSourceFactory = BuiltinWavD
     duck_db: u8,
     resume_after_transient: bool,
     pcm_chunk_buf: Vec<i16>,
-    hal_commands: VecDeque<CarCommand>,
+    hal_commands: VecDeque<HalCommand>,
 }
 
 impl<S: AudioOutSink> PlaybackController<S, BuiltinWavDecoder> {
@@ -316,8 +316,8 @@ impl<S: AudioOutSink, F: PcmSourceFactory> PlaybackController<S, F> {
         self.duck_db
     }
 
-    /// Drain pending `CarCommand::Audio(...)` events for the daemon / HAL router.
-    pub fn drain_hal_commands(&mut self) -> Vec<CarCommand> {
+    /// Drain pending `mzd_protocol::HalCommand` events for the daemon / HAL router.
+    pub fn drain_hal_commands(&mut self) -> Vec<HalCommand> {
         self.hal_commands.drain(..).collect()
     }
 
@@ -400,7 +400,9 @@ impl<S: AudioOutSink, F: PcmSourceFactory> PlaybackController<S, F> {
         if self.library.is_empty() {
             return Err(MediaError::EmptyLibrary);
         }
-        if self.state == PlaybackState::Playing && self.active_stage.is_some() && self.sink.is_open()
+        if self.state == PlaybackState::Playing
+            && self.active_stage.is_some()
+            && self.sink.is_open()
         {
             return Ok(());
         }
@@ -540,10 +542,7 @@ impl<S: AudioOutSink, F: PcmSourceFactory> PlaybackController<S, F> {
             let stage = ResamplingPcmStage::new(src).map_err(MediaError::Decoder)?;
             self.active_stage = Some(stage);
         }
-        let stage = self
-            .active_stage
-            .as_mut()
-            .ok_or(MediaError::EmptyLibrary)?;
+        let stage = self.active_stage.as_mut().ok_or(MediaError::EmptyLibrary)?;
         let pos = stage.seek_ms(target_ms).map_err(MediaError::Decoder)?;
         if self.sink.is_open()
             && let Err(err) = self.sink.flush()
@@ -754,7 +753,7 @@ impl<S: AudioOutSink, F: PcmSourceFactory> PlaybackController<S, F> {
         )
     }
 
-    fn push_hal_cmd(&mut self, cmd: CarCommand) {
+    fn push_hal_cmd(&mut self, cmd: HalCommand) {
         if self.hal_commands.len() >= MAX_HAL_COMMAND_QUEUE {
             self.hal_commands.pop_front();
         }
@@ -763,9 +762,10 @@ impl<S: AudioOutSink, F: PcmSourceFactory> PlaybackController<S, F> {
 
     fn ensure_media_focus(&mut self) {
         if !self.owns_media_focus() {
-            self.push_hal_cmd(CarCommand::Audio(AudioCommand::RequestFocus {
+            self.push_hal_cmd(HalCommand::SetAudioFocus {
                 stream: AudioStream::Media,
-            }));
+                active: true,
+            });
         }
         self.focus_state = if self.duck_db > 0 {
             MediaFocusState::Ducked {
@@ -778,9 +778,10 @@ impl<S: AudioOutSink, F: PcmSourceFactory> PlaybackController<S, F> {
 
     fn release_media_focus_if_owned(&mut self) {
         if self.owns_media_focus() {
-            self.push_hal_cmd(CarCommand::Audio(AudioCommand::ReleaseFocus {
+            self.push_hal_cmd(HalCommand::SetAudioFocus {
                 stream: AudioStream::Media,
-            }));
+                active: false,
+            });
             self.focus_state = MediaFocusState::Idle;
         }
     }

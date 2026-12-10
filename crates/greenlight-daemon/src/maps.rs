@@ -16,18 +16,17 @@
 
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
-use greenlight_hal::{CarCommand, HudManeuver};
+use greenlight_compositor::{HudCommand, HudManeuver};
 use greenlight_kodo::state::{KodoEngine, KodoInput, MapGuidanceUiState, StackStr};
 use greenlight_maps::{
-    build_madison_isthmus_store, cull_into_viewport, madison_isthmus_sample_route, GeoCoord,
-    GpsFix, GuidanceConfig, GuidanceEngine, GuidanceState, GuidanceUpdate, MapError, RoutePlan,
-    TileStore, TileStoreConfig, ViewportFrame, DEFAULT_ALLOWED_MAP_ROOTS,
-    MADISON_CAPITOL_COORD,
+    DEFAULT_ALLOWED_MAP_ROOTS, GeoCoord, GpsFix, GuidanceConfig, GuidanceEngine, GuidanceState,
+    GuidanceUpdate, MADISON_CAPITOL_COORD, MapError, RoutePlan, TileStore, TileStoreConfig,
+    ViewportFrame, build_madison_isthmus_store, cull_into_viewport, madison_isthmus_sample_route,
 };
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
-use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -51,7 +50,10 @@ struct LoadedPackPayload {
 /// `GREENLIGHT_MAPS_DIR` override for dev/test harnesses). Never accepts relative paths, `..`,
 /// symlinks, or internal flash (`/dev/mmcblk*`/`/dev/mtd*`) roots.
 pub fn build_map_store_config() -> TileStoreConfig {
-    let mut roots: Vec<PathBuf> = DEFAULT_ALLOWED_MAP_ROOTS.iter().map(PathBuf::from).collect();
+    let mut roots: Vec<PathBuf> = DEFAULT_ALLOWED_MAP_ROOTS
+        .iter()
+        .map(PathBuf::from)
+        .collect();
     if let Ok(extra) = std::env::var("GREENLIGHT_MAPS_DIR") {
         let p = PathBuf::from(extra.trim());
         if is_safe_extra_map_root(&p) && !roots.contains(&p) {
@@ -223,7 +225,12 @@ impl MapRuntime {
         }
     }
 
-    fn apply_loaded_pack(&mut self, payload: LoadedPackPayload, engine: &mut KodoEngine, now_s: f64) {
+    fn apply_loaded_pack(
+        &mut self,
+        payload: LoadedPackPayload,
+        engine: &mut KodoEngine,
+        now_s: f64,
+    ) {
         self.pack_gen = self.pack_gen.wrapping_add(1);
         self.last_cull_key = None;
         self.has_valid_frame = false;
@@ -319,7 +326,11 @@ impl MapRuntime {
     /// Clear active pack & active route -> honest `"No Offline Map Installed"` empty state.
     /// Bumps the loader epoch and drains `ev_rx` so any in-flight loader payload cannot reload
     /// after clear (`#24` P2-3).
-    pub fn clear_pack_and_route(&mut self, engine: &mut KodoEngine, now_s: f64) -> Option<CarCommand> {
+    pub fn clear_pack_and_route(
+        &mut self,
+        engine: &mut KodoEngine,
+        now_s: f64,
+    ) -> Option<HudCommand> {
         let epoch = self.loader_epoch.fetch_add(1, Ordering::AcqRel) + 1;
         if let Some(ref rx) = self.ev_rx {
             while rx.try_recv().is_ok() {}
@@ -433,7 +444,7 @@ impl MapRuntime {
         Ok(update)
     }
 
-    pub fn cancel_route(&mut self, engine: &mut KodoEngine, now_s: f64) -> Option<CarCommand> {
+    pub fn cancel_route(&mut self, engine: &mut KodoEngine, now_s: f64) -> Option<HudCommand> {
         self.active_route = None;
         self.route_gen = self.route_gen.wrapping_add(1);
         self.last_cull_key = None;
@@ -575,7 +586,9 @@ fn run_loader_worker(
     let mut next_rescan = Instant::now() + MAP_RESCAN_INTERVAL;
     loop {
         let wait = if !loaded {
-            next_rescan.saturating_duration_since(Instant::now()).min(Duration::from_millis(250))
+            next_rescan
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(250))
         } else {
             Duration::from_millis(500)
         };
@@ -597,48 +610,52 @@ fn run_loader_worker(
                 }
                 next_rescan = Instant::now() + MAP_RESCAN_INTERVAL;
             }
-            Ok(MapLoaderCmd::LoadExplicitPath(path, epoch)) => match TileStore::from_file(&path, &cfg) {
-                Ok(mut store) => {
-                    if loader_epoch.load(Ordering::Acquire) <= epoch {
-                        if let Some(&hi_z) = store.available_zooms().last() {
-                            let _ = store.preload_zoom(hi_z);
+            Ok(MapLoaderCmd::LoadExplicitPath(path, epoch)) => {
+                match TileStore::from_file(&path, &cfg) {
+                    Ok(mut store) => {
+                        if loader_epoch.load(Ordering::Acquire) <= epoch {
+                            if let Some(&hi_z) = store.available_zooms().last() {
+                                let _ = store.preload_zoom(hi_z);
+                            }
+                            let region = store.region_name().to_string();
+                            let center = store.pack_center();
+                            let _ = ev_tx.try_send(LoadedPackPayload {
+                                epoch,
+                                store: Some(store),
+                                region,
+                                center,
+                            });
+                            loaded = true;
                         }
-                        let region = store.region_name().to_string();
-                        let center = store.pack_center();
-                        let _ = ev_tx.try_send(LoadedPackPayload {
-                            epoch,
-                            store: Some(store),
-                            region,
-                            center,
-                        });
-                        loaded = true;
+                    }
+                    Err(e) => {
+                        gl_warn!("GREENLIGHT_MAPS_LOAD_ERR: {} ({e})", path.display());
                     }
                 }
-                Err(e) => {
-                    gl_warn!("GREENLIGHT_MAPS_LOAD_ERR: {} ({e})", path.display());
-                }
-            },
-            Ok(MapLoaderCmd::LoadBenchMadisonFixture(epoch)) => match build_madison_isthmus_store(1) {
-                Ok(mut store) => {
-                    if loader_epoch.load(Ordering::Acquire) <= epoch {
-                        if let Some(&hi_z) = store.available_zooms().last() {
-                            let _ = store.preload_zoom(hi_z);
+            }
+            Ok(MapLoaderCmd::LoadBenchMadisonFixture(epoch)) => {
+                match build_madison_isthmus_store(1) {
+                    Ok(mut store) => {
+                        if loader_epoch.load(Ordering::Acquire) <= epoch {
+                            if let Some(&hi_z) = store.available_zooms().last() {
+                                let _ = store.preload_zoom(hi_z);
+                            }
+                            let region = store.region_name().to_string();
+                            let center = store.pack_center().or(Some(MADISON_CAPITOL_COORD));
+                            let _ = ev_tx.try_send(LoadedPackPayload {
+                                epoch,
+                                store: Some(store),
+                                region,
+                                center,
+                            });
+                            loaded = true;
                         }
-                        let region = store.region_name().to_string();
-                        let center = store.pack_center().or(Some(MADISON_CAPITOL_COORD));
-                        let _ = ev_tx.try_send(LoadedPackPayload {
-                            epoch,
-                            store: Some(store),
-                            region,
-                            center,
-                        });
-                        loaded = true;
+                    }
+                    Err(e) => {
+                        gl_warn!("GREENLIGHT_MAPS_FIXTURE_ERR: {e}");
                     }
                 }
-                Err(e) => {
-                    gl_warn!("GREENLIGHT_MAPS_FIXTURE_ERR: {e}");
-                }
-            },
+            }
             Ok(MapLoaderCmd::UnloadPack(_epoch)) => {
                 loaded = false;
                 next_rescan = Instant::now() + Duration::from_secs(60);
@@ -722,13 +739,14 @@ mod tests {
         let upd = rt.start_route(route, &mut eng, 1.3).expect("route starts");
         assert_eq!(upd.state, GuidanceState::Navigating);
         assert!(upd.hud_command.is_some());
-        assert_eq!(eng.frame().map.guidance_state, MapGuidanceUiState::Navigating);
+        assert_eq!(
+            eng.frame().map.guidance_state,
+            MapGuidanceUiState::Navigating
+        );
 
         // Verify secure .glmap pack discovery from an allowed temp root
-        let dir = std::env::temp_dir().join(format!(
-            "greenlight_maps_discover_{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("greenlight_maps_discover_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let bytes = encode_pack(&build_madison_isthmus_pack(1)).unwrap();
@@ -775,10 +793,7 @@ mod tests {
             vf.vertices[0].y
         };
 
-        eng.handle_input(
-            KodoInput::MapSetOrientation(MapOrientation::NorthUp),
-            3.0,
-        );
+        eng.handle_input(KodoInput::MapSetOrientation(MapOrientation::NorthUp), 3.0);
         eng.step(1.0 / 60.0, 3.02);
         let y_north_up = {
             let vf = rt.prepare_viewport_frame(&eng).expect("north-up frame");

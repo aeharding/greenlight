@@ -1,25 +1,16 @@
 //! Exhaustive unit & integration tests for `greenlight-sync` (Issue #4, Milestones 1 & 2,
 //! including full audit remediation regressions for all 5 P0s, 7 P1s, and 8 P2s).
 
-use greenlight_hal::{
-    CameraEvent, CarEvent, DisplayCommand, InputEvent, PowerCommand, PowerEvent, ReverseSource,
-    RotaryId, ShutdownReason,
-};
 use greenlight_sync::{
-    ABSOLUTE_MAX_HOLD_MS, BatteryTelemetryMode, BootSlot, CryptoError, CurlOtaConfig,
-    CurlOtaTransport, DEFAULT_RESTORE_BRIGHTNESS, DEFAULT_WPA_CONF_PATH, Ed25519PublicKey,
-    Ed25519Signature, Ed25519SigningKey, HomeWifiProfile, LOW_VOLTAGE_HYSTERESIS_MV,
-    MAX_ATOD_STALE_TIMEOUT_MS, MAX_CURL_CONNECT_TIMEOUT_SECS, MAX_CURL_MAX_REDIRS,
-    MAX_CURL_MAX_TIME_SECS, MAX_LOW_VOLTAGE_DEBOUNCE, MAX_MANIFEST_ENVELOPE_BYTES,
-    MAX_PLAUSIBLE_BATTERY_MV, MAX_STORAGE_QUIESCE_WAIT_MS, MAX_TEARDOWN_TIMEOUT_MS,
-    MAZDA_GEN1_BOARD_ID, MIN_ATOD_STALE_TIMEOUT_MS, MIN_RESTORE_BRIGHTNESS, MockOtaTransport,
-    MockWifiPlatform, OTA_SCHEMA_V1, OtaAsset, OtaAssetKind, OtaError, OtaManifest, OtaTransport,
-    OtaVerifyPolicy, PostDriveController, PostDrivePolicy, PostDriveState, PowerHoldAction,
-    PowerHoldEvent, Sha256, Sha512, SignedOtaEnvelope, StaLease, TrustedKeyring,
-    UNCALIBRATED_MAX_HOLD_MS, WifiError, WifiOp, WifiPlatform, WifiStaController, YieldReason,
-    commit_staged_release_to_cmuboot, ensure_secure_dir, remove_wpa_config_secure,
-    stage_verified_release_in_ram, validate_https_url, verify_signed_envelope,
-    write_wpa_config_secure,
+    BootSlot, CryptoError, CurlOtaConfig, CurlOtaTransport, DEFAULT_WPA_CONF_PATH,
+    Ed25519PublicKey, Ed25519Signature, Ed25519SigningKey, HomeWifiProfile,
+    MAX_CURL_CONNECT_TIMEOUT_SECS, MAX_CURL_MAX_REDIRS, MAX_CURL_MAX_TIME_SECS,
+    MAX_MANIFEST_ENVELOPE_BYTES, MAZDA_GEN1_BOARD_ID, MockOtaTransport, MockWifiPlatform,
+    OTA_SCHEMA_V1, OtaAsset, OtaAssetKind, OtaError, OtaManifest, OtaTransport, OtaVerifyPolicy,
+    Sha256, Sha512, SignedOtaEnvelope, StaLease, TrustedKeyring, WifiError, WifiOp, WifiPlatform,
+    WifiStaController, commit_staged_release_to_cmuboot, ensure_secure_dir,
+    remove_wpa_config_secure, stage_verified_release_in_ram, validate_https_url,
+    verify_signed_envelope, write_wpa_config_secure,
 };
 use std::fs;
 use std::io::{Cursor, Write};
@@ -74,7 +65,9 @@ fn sha256_and_sha512_match_nist_vectors_and_streaming_reader() {
     );
 
     // Multi-chunk (> 64 KiB) streaming hash_reader matches hash_bytes
-    let payload: Vec<u8> = (0..150_000u32).map(|i| (i.wrapping_mul(31) & 0xff) as u8).collect();
+    let payload: Vec<u8> = (0..150_000u32)
+        .map(|i| (i.wrapping_mul(31) & 0xff) as u8)
+        .collect();
     let expected = Sha256::hash_bytes(&payload);
     let mut cursor = Cursor::new(&payload);
     let (streamed, n) = Sha256::hash_reader(&mut cursor).unwrap();
@@ -179,7 +172,8 @@ fn ed25519_p0_1_rejects_small_order_public_keys_and_r_points() {
     let mut forged_id_sig = [0u8; 64];
     forged_id_sig[..32].copy_from_slice(&identity);
     assert_eq!(
-        Ed25519PublicKey(identity).verify(b"arbitrary forged OTA", &Ed25519Signature(forged_id_sig)),
+        Ed25519PublicKey(identity)
+            .verify(b"arbitrary forged OTA", &Ed25519Signature(forged_id_sig)),
         Err(CryptoError::InvalidPublicKey)
     );
     assert_eq!(
@@ -218,550 +212,6 @@ fn ed25519_p0_1_rejects_small_order_public_keys_and_r_points() {
             Err(CryptoError::InvalidSignatureEncoding)
         );
     }
-}
-
-// ── 2. Layer-2 HAL Event Bridge (`greenlight-hal::CarEvent` -> PostDriveController) ──
-
-#[test]
-fn power_hold_consumes_layer2_hal_events_and_rejects_implausible_battery_voltage() {
-    // 1. PowerHoldEvent::from_hal_event maps vehicle-agnostic HAL events cleanly
-    assert_eq!(
-        PowerHoldEvent::from_hal_event(&CarEvent::Power(PowerEvent::AccChanged { on: false })),
-        Some(PowerHoldEvent::AccChanged { on: false })
-    );
-    assert_eq!(
-        PowerHoldEvent::from_hal_event(&CarEvent::Power(PowerEvent::BatteryVoltageMv {
-            voltage_mv: 12_450
-        })),
-        Some(PowerHoldEvent::BatteryVoltageMv { voltage_mv: 12_450 })
-    );
-    assert_eq!(
-        PowerHoldEvent::from_hal_event(&CarEvent::Power(PowerEvent::ShutdownRequested {
-            reason: ShutdownReason::LowVoltage,
-            deadline_ms: 500,
-        })),
-        Some(PowerHoldEvent::VipSafeShutdown)
-    );
-    assert_eq!(
-        PowerHoldEvent::from_hal_event(&CarEvent::Camera(CameraEvent::ReverseChanged {
-            engaged: true,
-            source: ReverseSource::Gpio,
-        })),
-        Some(PowerHoldEvent::ReverseChanged { engaged: true })
-    );
-    // Unrelated HAL events (e.g. rotary input) are ignored cleanly
-    assert_eq!(
-        PowerHoldEvent::from_hal_event(&CarEvent::Input(InputEvent::Rotary {
-            id: RotaryId::Commander,
-            delta: 1,
-        })),
-        None
-    );
-    // Implausible / pegged ADC reading (> MAX_PLAUSIBLE_BATTERY_MV) fails closed!
-    assert_eq!(
-        PowerHoldEvent::from_hal_event(&CarEvent::Power(PowerEvent::BatteryVoltageMv {
-            voltage_mv: MAX_PLAUSIBLE_BATTERY_MV + 1
-        })),
-        None
-    );
-    assert_eq!(
-        PowerHoldEvent::from_hal_event(&CarEvent::Power(PowerEvent::BatteryVoltageMv {
-            voltage_mv: 65_535
-        })),
-        None
-    );
-
-    // 2. End-to-end Layer-2 HAL event consumption through PostDriveController::on_hal_event
-    let mut ctrl = PostDriveController::new(PostDrivePolicy::default(), BatteryTelemetryMode::Calibrated);
-    assert_eq!(ctrl.telemetry_mode(), BatteryTelemetryMode::Calibrated);
-
-    let a1 = ctrl.on_hal_event(1_000, &CarEvent::Power(PowerEvent::AccChanged { on: false }));
-    assert!(a1.contains(&PowerHoldAction::QuiesceRemovableStorage { deadline_ms: 250 }));
-    ctrl.on_event(1_050, PowerHoldEvent::RemovableStorageQuiesced);
-    assert!(matches!(ctrl.state(), PostDriveState::HoldingForSync { .. }));
-
-    // Single low-voltage HAL reading increments streak to 1
-    assert!(
-        ctrl.on_hal_event(
-            2_000,
-            &CarEvent::Power(PowerEvent::BatteryVoltageMv { voltage_mv: 11_800 })
-        )
-        .is_empty()
-    );
-    // Implausible 65_535 mV reading via BOTH on_hal_event AND direct on_event MUST NOT reset
-    // low_voltage_streak or refresh last_atod_ms!
-    assert!(
-        ctrl.on_hal_event(
-            10_000,
-            &CarEvent::Power(PowerEvent::BatteryVoltageMv { voltage_mv: 65_535 })
-        )
-        .is_empty()
-    );
-    assert!(
-        ctrl.on_event(10_500, PowerHoldEvent::BatteryVoltageMv { voltage_mv: 65_535 })
-            .is_empty()
-    );
-    // Second genuine low-voltage HAL sample triggers immediate teardown (proving streak survived!)
-    let lv = ctrl.on_hal_event(
-        11_000,
-        &CarEvent::Power(PowerEvent::BatteryVoltageMv { voltage_mv: 11_820 }),
-    );
-    assert_eq!(lv, vec![PowerHoldAction::AbortAndTeardownWifiSta]);
-    assert!(matches!(
-        ctrl.state(),
-        PostDriveState::TearingDown {
-            reason: YieldReason::LowBatteryVoltage {
-                voltage_mv: 11_820,
-                cutoff_mv: 11_900,
-            },
-            ..
-        }
-    ));
-
-    // HAL ShutdownRequested immediately drops power hold from TearingDown
-    let sd = ctrl.on_hal_event(
-        11_200,
-        &CarEvent::Power(PowerEvent::ShutdownRequested {
-            reason: ShutdownReason::LowVoltage,
-            deadline_ms: 0,
-        }),
-    );
-    assert!(sd.contains(&PowerHoldAction::Power(PowerCommand::SignalPowerdownReady)));
-    assert!(matches!(
-        ctrl.state(),
-        PostDriveState::Sleeping {
-            reason: YieldReason::VipSafeShutdown
-        }
-    ));
-
-    // Verify implausible direct reading ALSO cannot refresh stale-telemetry timer!
-    let mut ctrl_stale =
-        PostDriveController::new(PostDrivePolicy::default(), BatteryTelemetryMode::Calibrated);
-    ctrl_stale.on_hal_event(0, &CarEvent::Power(PowerEvent::AccChanged { on: false }));
-    ctrl_stale.on_event(100, PowerHoldEvent::RemovableStorageQuiesced);
-    // Feed bogus 65_535 mV at t = 10_000 ms (should be ignored!)
-    assert!(
-        ctrl_stale
-            .on_event(10_000, PowerHoldEvent::BatteryVoltageMv { voltage_mv: 65_535 })
-            .is_empty()
-    );
-    // At t = 15_200 ms (> 15_000 ms since 100 ms), stale guard MUST still trigger!
-    let stale = ctrl_stale.on_event(15_200, PowerHoldEvent::Tick);
-    assert_eq!(stale, vec![PowerHoldAction::AbortAndTeardownWifiSta]);
-    assert!(matches!(
-        ctrl_stale.state(),
-        PostDriveState::TearingDown {
-            reason: YieldReason::AtodTelemetryStale { .. },
-            ..
-        }
-    ));
-}
-
-// ── 3. Bounded Post-Drive Power-Hold FSM (+ P0-5 & P1-1 Regressions) ────
-
-fn sample_calibrated_atod() -> BatteryTelemetryMode {
-    BatteryTelemetryMode::Calibrated
-}
-
-#[test]
-fn power_hold_happy_path_quiesces_storage_syncs_and_yields_cleanly_to_deep_sleep() {
-    let mut ctrl = PostDriveController::new(PostDrivePolicy::default(), sample_calibrated_atod());
-
-    let a1 = ctrl.on_event(1_000, PowerHoldEvent::AccChanged { on: false });
-    assert_eq!(
-        a1,
-        vec![
-            PowerHoldAction::Display(DisplayCommand::SetBrightness { level: 0 }),
-            PowerHoldAction::Power(PowerCommand::SetPowerHold { hold: true }),
-            PowerHoldAction::QuiesceRemovableStorage { deadline_ms: 250 },
-        ]
-    );
-    assert!(matches!(ctrl.state(), PostDriveState::QuiescingStorage { .. }));
-
-    let a2 = ctrl.on_event(1_040, PowerHoldEvent::RemovableStorageQuiesced);
-    assert_eq!(a2, vec![PowerHoldAction::StartHomeWifiSync]);
-    assert!(matches!(ctrl.state(), PostDriveState::HoldingForSync { .. }));
-
-    assert!(
-        ctrl.on_event(5_000, PowerHoldEvent::BatteryVoltageMv { voltage_mv: 12_450 })
-            .is_empty()
-    );
-
-    let a4 = ctrl.on_event(18_000, PowerHoldEvent::SyncCompleted);
-    assert_eq!(a4, vec![PowerHoldAction::AbortAndTeardownWifiSta]);
-    assert!(matches!(ctrl.state(), PostDriveState::TearingDown { .. }));
-
-    let a5 = ctrl.on_event(18_250, PowerHoldEvent::WifiTeardownComplete);
-    assert_eq!(
-        a5,
-        vec![
-            PowerHoldAction::Display(DisplayCommand::SetBrightness { level: 0 }),
-            PowerHoldAction::Power(PowerCommand::SignalPowerdownReady),
-            PowerHoldAction::Power(PowerCommand::SetPowerHold { hold: false }),
-        ]
-    );
-    assert_eq!(
-        ctrl.state(),
-        &PostDriveState::Sleeping {
-            reason: YieldReason::SyncCompleted
-        }
-    );
-}
-
-#[test]
-fn power_hold_enforces_wall_clock_ceiling_uncalibrated_cap_and_hysteresis_cutoffs() {
-    // A. Uncalibrated ATOD enforces conservative 45 s ceiling even if policy asks for 10 min!
-    let uncal_policy = PostDrivePolicy {
-        max_hold_ms: 600_000,
-        ..PostDrivePolicy::default()
-    };
-    assert_eq!(
-        uncal_policy.effective_max_hold_ms(BatteryTelemetryMode::Uncalibrated),
-        UNCALIBRATED_MAX_HOLD_MS
-    );
-    assert_eq!(
-        uncal_policy.effective_max_hold_ms(sample_calibrated_atod()),
-        ABSOLUTE_MAX_HOLD_MS
-    );
-
-    let mut ctrl = PostDriveController::new(uncal_policy, BatteryTelemetryMode::Uncalibrated);
-    ctrl.on_event(0, PowerHoldEvent::AccChanged { on: false });
-    ctrl.on_event(50, PowerHoldEvent::RemovableStorageQuiesced);
-    assert!(ctrl.on_event(44_999, PowerHoldEvent::Tick).is_empty());
-    let ceil_acts = ctrl.on_event(45_050, PowerHoldEvent::Tick);
-    assert_eq!(ceil_acts, vec![PowerHoldAction::AbortAndTeardownWifiSta]);
-    assert!(matches!(
-        ctrl.state(),
-        PostDriveState::TearingDown {
-            reason: YieldReason::WallClockCeilingReached { .. },
-            ..
-        }
-    ));
-
-    // B. P1-1 Low-voltage hysteresis (+150 mV): noise bouncing to 11_950 (< 12_050) does NOT reset streak!
-    let mut ctrl_hyst =
-        PostDriveController::new(PostDrivePolicy::default(), sample_calibrated_atod());
-    ctrl_hyst.on_event(0, PowerHoldEvent::AccChanged { on: false });
-    ctrl_hyst.on_event(50, PowerHoldEvent::RemovableStorageQuiesced);
-    assert!(
-        ctrl_hyst
-            .on_event(1_000, PowerHoldEvent::BatteryVoltageMv { voltage_mv: 11_820 })
-            .is_empty()
-    );
-    // Ripple right above 11_900 but below 11_900 + 150 = 12_050 MUST NOT clear streak
-    assert!(
-        ctrl_hyst
-            .on_event(
-                2_000,
-                PowerHoldEvent::BatteryVoltageMv {
-                    voltage_mv: 11_900 + LOW_VOLTAGE_HYSTERESIS_MV - 1
-                }
-            )
-            .is_empty()
-    );
-    // Next low sample triggers teardown immediately (streak reaches 2)!
-    let hyst_acts = ctrl_hyst.on_event(
-        3_000,
-        PowerHoldEvent::BatteryVoltageMv { voltage_mv: 11_850 },
-    );
-    assert_eq!(hyst_acts, vec![PowerHoldAction::AbortAndTeardownWifiSta]);
-    assert!(matches!(
-        ctrl_hyst.state(),
-        PostDriveState::TearingDown {
-            reason: YieldReason::LowBatteryVoltage {
-                voltage_mv: 11_850,
-                cutoff_mv: 11_900
-            },
-            ..
-        }
-    ));
-
-    // Recovery >= low + 150 mV DOES reset streak
-    let mut ctrl_lv =
-        PostDriveController::new(PostDrivePolicy::default(), sample_calibrated_atod());
-    ctrl_lv.on_event(0, PowerHoldEvent::AccChanged { on: false });
-    ctrl_lv.on_event(50, PowerHoldEvent::RemovableStorageQuiesced);
-    assert!(
-        ctrl_lv
-            .on_event(1_000, PowerHoldEvent::BatteryVoltageMv { voltage_mv: 11_800 })
-            .is_empty()
-    );
-    assert!(
-        ctrl_lv
-            .on_event(2_000, PowerHoldEvent::BatteryVoltageMv { voltage_mv: 12_100 })
-            .is_empty()
-    );
-    // Single dip after clean recovery does not trigger yet
-    assert!(
-        ctrl_lv
-            .on_event(3_000, PowerHoldEvent::BatteryVoltageMv { voltage_mv: 11_820 })
-            .is_empty()
-    );
-    let lv_acts = ctrl_lv.on_event(4_000, PowerHoldEvent::BatteryVoltageMv { voltage_mv: 11_790 });
-    assert_eq!(lv_acts, vec![PowerHoldAction::AbortAndTeardownWifiSta]);
-
-    // C. Single-sample critical voltage (<= 11.5 V) -> IMMEDIATE sleep across ALL active states!
-    // C1: QuiescingStorage
-    let mut ctrl_crit_q =
-        PostDriveController::new(PostDrivePolicy::default(), sample_calibrated_atod());
-    ctrl_crit_q.on_event(0, PowerHoldEvent::AccChanged { on: false });
-    let q_crit = ctrl_crit_q.on_event(100, PowerHoldEvent::BatteryVoltageMv { voltage_mv: 11_450 });
-    assert!(q_crit.contains(&PowerHoldAction::Power(PowerCommand::SignalPowerdownReady)));
-    assert!(q_crit.contains(&PowerHoldAction::Power(PowerCommand::SetPowerHold {
-        hold: false
-    })));
-    assert!(matches!(
-        ctrl_crit_q.state(),
-        PostDriveState::Sleeping {
-            reason: YieldReason::CriticalBatteryVoltage { .. }
-        }
-    ));
-
-    // C2: HoldingForSync
-    let mut ctrl_crit_h =
-        PostDriveController::new(PostDrivePolicy::default(), sample_calibrated_atod());
-    ctrl_crit_h.on_event(0, PowerHoldEvent::AccChanged { on: false });
-    ctrl_crit_h.on_event(50, PowerHoldEvent::RemovableStorageQuiesced);
-    let h_crit =
-        ctrl_crit_h.on_event(1_000, PowerHoldEvent::BatteryVoltageMv { voltage_mv: 11_450 });
-    assert!(h_crit.contains(&PowerHoldAction::AbortAndTeardownWifiSta));
-    assert!(h_crit.contains(&PowerHoldAction::Power(PowerCommand::SignalPowerdownReady)));
-    assert!(matches!(
-        ctrl_crit_h.state(),
-        PostDriveState::Sleeping {
-            reason: YieldReason::CriticalBatteryVoltage { .. }
-        }
-    ));
-
-    // C3: TearingDown
-    let mut ctrl_crit_t =
-        PostDriveController::new(PostDrivePolicy::default(), sample_calibrated_atod());
-    ctrl_crit_t.on_event(0, PowerHoldEvent::AccChanged { on: false });
-    ctrl_crit_t.on_event(50, PowerHoldEvent::RemovableStorageQuiesced);
-    ctrl_crit_t.on_event(2_000, PowerHoldEvent::SyncCompleted);
-    assert!(matches!(ctrl_crit_t.state(), PostDriveState::TearingDown { .. }));
-    let t_crit =
-        ctrl_crit_t.on_event(2_100, PowerHoldEvent::BatteryVoltageMv { voltage_mv: 11_400 });
-    assert!(t_crit.contains(&PowerHoldAction::Power(PowerCommand::SignalPowerdownReady)));
-    assert!(matches!(
-        ctrl_crit_t.state(),
-        PostDriveState::Sleeping {
-            reason: YieldReason::CriticalBatteryVoltage { .. }
-        }
-    ));
-
-    // D. Calibrated ATOD telemetry goes stale for 15 s -> yields cleanly!
-    let mut ctrl_stale =
-        PostDriveController::new(PostDrivePolicy::default(), sample_calibrated_atod());
-    ctrl_stale.on_event(0, PowerHoldEvent::AccChanged { on: false });
-    ctrl_stale.on_event(100, PowerHoldEvent::RemovableStorageQuiesced);
-    let stale_acts = ctrl_stale.on_event(15_200, PowerHoldEvent::Tick);
-    assert_eq!(stale_acts, vec![PowerHoldAction::AbortAndTeardownWifiSta]);
-    assert!(matches!(
-        ctrl_stale.state(),
-        PostDriveState::TearingDown {
-            reason: YieldReason::AtodTelemetryStale { .. },
-            ..
-        }
-    ));
-}
-
-#[test]
-fn power_hold_p0_5_fmvss111_backlight_restore_recovery_paths_and_clamped_policy() {
-    // 1. Policy clamping bounds (P0-5)
-    let wild = PostDrivePolicy {
-        enabled: true,
-        max_hold_ms: 999_999,
-        low_voltage_cutoff_mv: 9_000,
-        critical_voltage_mv: 8_000,
-        low_voltage_debounce: 255,
-        atod_stale_timeout_ms: 0, // Attempt to disable stale protection -> clamped to 1_000!
-        storage_quiesce_deadline_ms: 50_000,
-        storage_quiesce_wait_ms: 50_000,
-        teardown_timeout_ms: 50_000,
-        restore_brightness: 0, // Attempt to restore black screen -> clamped to >= 1200!
-    };
-    let san = wild.sanitized();
-    assert_eq!(san.max_hold_ms, ABSOLUTE_MAX_HOLD_MS);
-    assert_eq!(san.low_voltage_debounce, MAX_LOW_VOLTAGE_DEBOUNCE);
-    assert_eq!(san.atod_stale_timeout_ms, MIN_ATOD_STALE_TIMEOUT_MS);
-    assert_eq!(san.storage_quiesce_wait_ms, MAX_STORAGE_QUIESCE_WAIT_MS);
-    assert_eq!(san.teardown_timeout_ms, MAX_TEARDOWN_TIMEOUT_MS);
-    assert_eq!(san.restore_brightness, MIN_RESTORE_BRIGHTNESS);
-
-    let hi_stale = PostDrivePolicy {
-        atod_stale_timeout_ms: 999_999,
-        ..PostDrivePolicy::default()
-    }
-    .sanitized();
-    assert_eq!(hi_stale.atod_stale_timeout_ms, MAX_ATOD_STALE_TIMEOUT_MS);
-
-    // Confirm atod_stale_timeout_ms=0 is NEVER disabled in controller!
-    let mut ctrl_zero_stale = PostDriveController::new(wild, sample_calibrated_atod());
-    ctrl_zero_stale.on_event(0, PowerHoldEvent::AccChanged { on: false });
-    ctrl_zero_stale.on_event(50, PowerHoldEvent::RemovableStorageQuiesced);
-    let stale_acts = ctrl_zero_stale.on_event(1_050, PowerHoldEvent::Tick);
-    assert_eq!(stale_acts, vec![PowerHoldAction::AbortAndTeardownWifiSta]);
-    assert!(matches!(
-        ctrl_zero_stale.state(),
-        PostDriveState::TearingDown {
-            reason: YieldReason::AtodTelemetryStale { .. },
-            ..
-        }
-    ));
-
-    // 2. Overall ACC-OFF ceiling <= ABSOLUTE_MAX_HOLD_MS across quiesce + hold + teardown!
-    let max_policy = PostDrivePolicy {
-        max_hold_ms: 600_000,
-        teardown_timeout_ms: 5_000,
-        atod_stale_timeout_ms: 30_000,
-        ..PostDrivePolicy::default()
-    };
-    let mut ctrl_ceil = PostDriveController::new(max_policy, sample_calibrated_atod());
-    ctrl_ceil.on_event(10_000, PowerHoldEvent::AccChanged { on: false });
-    ctrl_ceil.on_event(10_500, PowerHoldEvent::RemovableStorageQuiesced);
-    // Keep ATOD fresh up to teardown start (10_000 + 180_000 - 5_000 = 185_000)
-    for t in (20_000..=180_000).step_by(10_000) {
-        assert!(
-            ctrl_ceil
-                .on_event(t, PowerHoldEvent::BatteryVoltageMv { voltage_mv: 12_600 })
-                .is_empty()
-        );
-    }
-    let td = ctrl_ceil.on_event(185_000, PowerHoldEvent::Tick);
-    assert_eq!(td, vec![PowerHoldAction::AbortAndTeardownWifiSta]);
-    assert!(matches!(ctrl_ceil.state(), PostDriveState::TearingDown { .. }));
-    // At exactly acc_off_started + ABSOLUTE_MAX_HOLD_MS (190_000), MUST sleep!
-    let slp = ctrl_ceil.on_event(190_000, PowerHoldEvent::Tick);
-    assert!(slp.contains(&PowerHoldAction::Power(PowerCommand::SignalPowerdownReady)));
-    assert!(matches!(ctrl_ceil.state(), PostDriveState::Sleeping { .. }));
-
-    // 3. FMVSS 111 Backlight Restore on ReverseChanged(true) + Lost AP/Storage recovery on Reverse -> ACC ON!
-    let mut ctrl_rev_acc =
-        PostDriveController::new(PostDrivePolicy::default(), sample_calibrated_atod());
-    ctrl_rev_acc.on_event(0, PowerHoldEvent::AccChanged { on: false });
-    ctrl_rev_acc.on_event(50, PowerHoldEvent::RemovableStorageQuiesced);
-    assert!(ctrl_rev_acc.is_display_darkened());
-    assert!(ctrl_rev_acc.is_wifi_ap_displaced());
-    assert!(ctrl_rev_acc.is_storage_quiesced());
-
-    // Shift into Reverse mid-sync -> MUST immediately restore LVDS brightness (FMVSS 111!)
-    let rev_acts = ctrl_rev_acc.on_event(2_000, PowerHoldEvent::ReverseChanged { engaged: true });
-    assert_eq!(
-        rev_acts[0],
-        PowerHoldAction::Display(DisplayCommand::SetBrightness {
-            level: DEFAULT_RESTORE_BRIGHTNESS
-        })
-    );
-    assert!(rev_acts.contains(&PowerHoldAction::AbortAndTeardownWifiSta));
-    assert!(rev_acts.contains(&PowerHoldAction::Power(PowerCommand::SetPowerHold {
-        hold: true
-    })));
-    assert_eq!(ctrl_rev_acc.state(), &PostDriveState::Driving);
-    assert!(!ctrl_rev_acc.is_display_darkened());
-    // AP & storage remain tracked for recovery when ACC returns ON!
-    assert!(ctrl_rev_acc.is_wifi_ap_displaced());
-    assert!(ctrl_rev_acc.is_storage_quiesced());
-
-    // Now driver turns ACC ON (already in Driving state!) -> MUST emit RestoreCarPlayAp + ResumeRemovableStorage!
-    let acc_after_rev = ctrl_rev_acc.on_event(2_500, PowerHoldEvent::AccChanged { on: true });
-    assert!(acc_after_rev.contains(&PowerHoldAction::RestoreCarPlayAp));
-    assert!(acc_after_rev.contains(&PowerHoldAction::ResumeRemovableStorage));
-    assert!(!ctrl_rev_acc.is_wifi_ap_displaced());
-    assert!(!ctrl_rev_acc.is_storage_quiesced());
-
-    // 4. Sleeping -> ACC ON MUST restore CarPlay AP, LVDS backlight, AND removable storage!
-    let mut ctrl_sleep_acc =
-        PostDriveController::new(PostDrivePolicy::default(), sample_calibrated_atod());
-    ctrl_sleep_acc.on_event(0, PowerHoldEvent::AccChanged { on: false });
-    ctrl_sleep_acc.on_event(50, PowerHoldEvent::RemovableStorageQuiesced);
-    ctrl_sleep_acc.on_event(5_000, PowerHoldEvent::SyncCompleted);
-    ctrl_sleep_acc.on_event(5_200, PowerHoldEvent::WifiTeardownComplete);
-    assert!(matches!(ctrl_sleep_acc.state(), PostDriveState::Sleeping { .. }));
-
-    let wake_acts = ctrl_sleep_acc.on_event(6_000, PowerHoldEvent::AccChanged { on: true });
-    assert!(wake_acts.contains(&PowerHoldAction::RestoreCarPlayAp));
-    assert!(wake_acts.contains(&PowerHoldAction::Display(DisplayCommand::SetBrightness {
-        level: DEFAULT_RESTORE_BRIGHTNESS
-    })));
-    assert!(wake_acts.contains(&PowerHoldAction::ResumeRemovableStorage));
-    assert!(wake_acts.contains(&PowerHoldAction::Power(PowerCommand::SignalNormalMode)));
-    assert_eq!(ctrl_sleep_acc.state(), &PostDriveState::Driving);
-
-    // 5. QuiescingStorage -> ReverseChanged(true) restores LVDS brightness immediately!
-    let mut ctrl_q_rev =
-        PostDriveController::new(PostDrivePolicy::default(), sample_calibrated_atod());
-    ctrl_q_rev.on_event(0, PowerHoldEvent::AccChanged { on: false });
-    let q_rev_acts = ctrl_q_rev.on_event(100, PowerHoldEvent::ReverseChanged { engaged: true });
-    assert_eq!(
-        q_rev_acts[0],
-        PowerHoldAction::Display(DisplayCommand::SetBrightness {
-            level: DEFAULT_RESTORE_BRIGHTNESS
-        })
-    );
-    assert_eq!(ctrl_q_rev.state(), &PostDriveState::Driving);
-}
-
-#[test]
-fn power_hold_instant_yield_on_vip_safe_shutdown_and_fmvss111_reverse_inhibit() {
-    let mut ctrl = PostDriveController::new(PostDrivePolicy::default(), sample_calibrated_atod());
-    ctrl.on_event(0, PowerHoldEvent::AccChanged { on: false });
-    ctrl.on_event(40, PowerHoldEvent::RemovableStorageQuiesced);
-    let acts = ctrl.on_event(5_000, PowerHoldEvent::VipSafeShutdown);
-    assert_eq!(
-        acts,
-        vec![
-            PowerHoldAction::AbortAndTeardownWifiSta,
-            PowerHoldAction::Display(DisplayCommand::SetBrightness { level: 0 }),
-            PowerHoldAction::Power(PowerCommand::SignalPowerdownReady),
-            PowerHoldAction::Power(PowerCommand::SetPowerHold { hold: false }),
-        ]
-    );
-    assert_eq!(
-        ctrl.state(),
-        &PostDriveState::Sleeping {
-            reason: YieldReason::VipSafeShutdown
-        }
-    );
-
-    // FMVSS 111 Reverse Guard: Reverse engaged MUST inhibit ACC-OFF sleep AND SafeShutdown!
-    let mut ctrl_rev =
-        PostDriveController::new(PostDrivePolicy::default(), sample_calibrated_atod());
-    ctrl_rev.on_event(0, PowerHoldEvent::ReverseChanged { engaged: true });
-    assert!(ctrl_rev.on_event(100, PowerHoldEvent::AccChanged { on: false }).is_empty());
-    assert_eq!(ctrl_rev.state(), &PostDriveState::Driving);
-    assert!(ctrl_rev.on_event(200, PowerHoldEvent::VipSafeShutdown).is_empty());
-    assert_eq!(ctrl_rev.state(), &PostDriveState::Driving);
-
-    let after_rev = ctrl_rev.on_event(300, PowerHoldEvent::ReverseChanged { engaged: false });
-    assert!(after_rev.contains(&PowerHoldAction::Power(PowerCommand::SignalPowerdownReady)));
-    assert_eq!(
-        ctrl_rev.state(),
-        &PostDriveState::Sleeping {
-            reason: YieldReason::VipSafeShutdown
-        }
-    );
-
-    // ACC ON returns mid-sync -> aborts STA, restores CarPlay AP, LVDS brightness & removable storage!
-    let mut ctrl_acc =
-        PostDriveController::new(PostDrivePolicy::default(), sample_calibrated_atod());
-    ctrl_acc.on_event(0, PowerHoldEvent::AccChanged { on: false });
-    ctrl_acc.on_event(50, PowerHoldEvent::RemovableStorageQuiesced);
-    let ret = ctrl_acc.on_event(3_000, PowerHoldEvent::AccChanged { on: true });
-    assert_eq!(
-        ret,
-        vec![
-            PowerHoldAction::AbortAndTeardownWifiSta,
-            PowerHoldAction::RestoreCarPlayAp,
-            PowerHoldAction::Power(PowerCommand::SetPowerHold { hold: true }),
-            PowerHoldAction::Power(PowerCommand::SignalNormalMode),
-            PowerHoldAction::Display(DisplayCommand::SetBrightness {
-                level: DEFAULT_RESTORE_BRIGHTNESS
-            }),
-            PowerHoldAction::ResumeRemovableStorage,
-        ]
-    );
-    assert_eq!(ctrl_acc.state(), &PostDriveState::Driving);
 }
 
 // ── 4. WL1285Q Sequential AP -> STA Wi-Fi, Firewall & PSK Hygiene (P0-2/P0-3/P1-2) ──
@@ -946,7 +396,12 @@ fn wifi_p0_2_secure_wpa_file_zeroize_symlink_defense_and_controller_drop() {
     symlink(&victim, &conf_path).unwrap();
     write_wpa_config_secure(&conf_path, secret).unwrap();
     assert_eq!(fs::read_to_string(&victim).unwrap(), "DO_NOT_OVERWRITE");
-    assert!(!fs::symlink_metadata(&conf_path).unwrap().file_type().is_symlink());
+    assert!(
+        !fs::symlink_metadata(&conf_path)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
     remove_wpa_config_secure(&conf_path).unwrap();
 
     // 4. Symlink directory -> ensure_secure_dir MUST fail closed!
@@ -962,11 +417,17 @@ fn wifi_p0_2_secure_wpa_file_zeroize_symlink_defense_and_controller_drop() {
     }
     impl WifiPlatform for SharedMock {
         fn stop_ap_services(&mut self, iface: &str) -> Result<(), WifiError> {
-            self.ops.lock().unwrap().push(WifiOp::StopApServices(iface.into()));
+            self.ops
+                .lock()
+                .unwrap()
+                .push(WifiOp::StopApServices(iface.into()));
             Ok(())
         }
         fn switch_to_managed_mode(&mut self, iface: &str) -> Result<(), WifiError> {
-            self.ops.lock().unwrap().push(WifiOp::SwitchToManaged(iface.into()));
+            self.ops
+                .lock()
+                .unwrap()
+                .push(WifiOp::SwitchToManaged(iface.into()));
             Ok(())
         }
         fn apply_sta_firewall_and_drop_ipv6_ra(&mut self, iface: &str) -> Result<(), WifiError> {
@@ -995,11 +456,17 @@ fn wifi_p0_2_secure_wpa_file_zeroize_symlink_defense_and_controller_drop() {
             Ok(())
         }
         fn wait_sta_associated(&mut self, iface: &str, _: Duration) -> Result<(), WifiError> {
-            self.ops.lock().unwrap().push(WifiOp::WaitAssociated(iface.into()));
+            self.ops
+                .lock()
+                .unwrap()
+                .push(WifiOp::WaitAssociated(iface.into()));
             Ok(())
         }
         fn acquire_dhcp_v4(&mut self, iface: &str, _: Duration) -> Result<StaLease, WifiError> {
-            self.ops.lock().unwrap().push(WifiOp::AcquireDhcpV4(iface.into()));
+            self.ops
+                .lock()
+                .unwrap()
+                .push(WifiOp::AcquireDhcpV4(iface.into()));
             Ok(StaLease {
                 iface: iface.into(),
                 ipv4_addr: "192.168.1.99".into(),
@@ -1007,7 +474,10 @@ fn wifi_p0_2_secure_wpa_file_zeroize_symlink_defense_and_controller_drop() {
             })
         }
         fn stop_sta_services(&mut self, iface: &str) -> Result<(), WifiError> {
-            self.ops.lock().unwrap().push(WifiOp::StopStaServices(iface.into()));
+            self.ops
+                .lock()
+                .unwrap()
+                .push(WifiOp::StopStaServices(iface.into()));
             Ok(())
         }
         fn remove_wpa_config(&mut self, path: &Path) -> Result<(), WifiError> {
@@ -1018,15 +488,24 @@ fn wifi_p0_2_secure_wpa_file_zeroize_symlink_defense_and_controller_drop() {
             Ok(())
         }
         fn clear_sta_firewall(&mut self, iface: &str) -> Result<(), WifiError> {
-            self.ops.lock().unwrap().push(WifiOp::ClearFirewall(iface.into()));
+            self.ops
+                .lock()
+                .unwrap()
+                .push(WifiOp::ClearFirewall(iface.into()));
             Ok(())
         }
         fn link_down(&mut self, iface: &str) -> Result<(), WifiError> {
-            self.ops.lock().unwrap().push(WifiOp::LinkDown(iface.into()));
+            self.ops
+                .lock()
+                .unwrap()
+                .push(WifiOp::LinkDown(iface.into()));
             Ok(())
         }
         fn restore_ap_mode(&mut self, iface: &str) -> Result<(), WifiError> {
-            self.ops.lock().unwrap().push(WifiOp::RestoreApMode(iface.into()));
+            self.ops
+                .lock()
+                .unwrap()
+                .push(WifiOp::RestoreApMode(iface.into()));
             Ok(())
         }
     }
@@ -1041,7 +520,10 @@ fn wifi_p0_2_secure_wpa_file_zeroize_symlink_defense_and_controller_drop() {
     }
     let ops = ops_log.lock().unwrap();
     assert!(ops.contains(&WifiOp::StopStaServices("wlan0".into())));
-    assert!(ops.iter().any(|op| matches!(op, WifiOp::RemoveWpaConfig(_))));
+    assert!(
+        ops.iter()
+            .any(|op| matches!(op, WifiOp::RemoveWpaConfig(_)))
+    );
     assert!(ops.contains(&WifiOp::LinkDown("wlan0".into())));
     assert!(ops.contains(&WifiOp::ClearFirewall("wlan0".into())));
 }
@@ -1056,7 +538,9 @@ fn signed_ota_streams_in_ram_commits_ab_slot_and_resets_boot_state() {
 
     // Make kernel > 128 KiB to exercise multi-chunk 64 KiB streaming in both stage & commit!
     let kexec_bytes = b"SIGNED-OC-KEXEC-V2".repeat(64);
-    let kernel_bytes: Vec<u8> = (0..140_000u32).map(|i| (i.wrapping_mul(17) & 0xff) as u8).collect();
+    let kernel_bytes: Vec<u8> = (0..140_000u32)
+        .map(|i| (i.wrapping_mul(17) & 0xff) as u8)
+        .collect();
     let dtb_bytes = b"SIGNED-IMX6Q-DTB-V2".repeat(32);
     let initramfs_bytes = b"SIGNED-INITRAMFS-V2".repeat(96);
     let fm_db_bytes = b"{\"stations\":[\"WORT 89.9\"]}".to_vec();
@@ -1114,21 +598,25 @@ fn signed_ota_streams_in_ram_commits_ab_slot_and_resets_boot_state() {
     transport
         .responses
         .insert("https://ota.example.com/v2/manifest.json".into(), env_json);
-    transport
-        .responses
-        .insert("https://ota.example.com/v2/oc_kexec.ko".into(), kexec_bytes.clone());
-    transport
-        .responses
-        .insert("https://ota.example.com/v2/zImage".into(), kernel_bytes.clone());
+    transport.responses.insert(
+        "https://ota.example.com/v2/oc_kexec.ko".into(),
+        kexec_bytes.clone(),
+    );
+    transport.responses.insert(
+        "https://ota.example.com/v2/zImage".into(),
+        kernel_bytes.clone(),
+    );
     transport
         .responses
         .insert("https://ota.example.com/v2/cmu.dtb".into(), dtb_bytes);
-    transport
-        .responses
-        .insert("https://ota.example.com/v2/initramfs.cpio.gz".into(), initramfs_bytes);
-    transport
-        .responses
-        .insert("https://ota.example.com/v2/fm-stations.json".into(), fm_db_bytes);
+    transport.responses.insert(
+        "https://ota.example.com/v2/initramfs.cpio.gz".into(),
+        initramfs_bytes,
+    );
+    transport.responses.insert(
+        "https://ota.example.com/v2/fm-stations.json".into(),
+        fm_db_bytes,
+    );
 
     let ram_stage = TempDir::new("ram-stage");
     let cmuboot = TempDir::new("cmuboot-sd");
@@ -1157,7 +645,10 @@ fn signed_ota_streams_in_ram_commits_ab_slot_and_resets_boot_state() {
     )
     .unwrap();
     assert_eq!(staged.assets.len(), 5);
-    assert_eq!(fs::metadata(ram_stage.path()).unwrap().mode() & 0o777, 0o700);
+    assert_eq!(
+        fs::metadata(ram_stage.path()).unwrap().mode() & 0o777,
+        0o700
+    );
     for a in &staged.assets {
         assert_eq!(fs::metadata(&a.staged_path).unwrap().mode() & 0o777, 0o600);
     }
@@ -1166,7 +657,10 @@ fn signed_ota_streams_in_ram_commits_ab_slot_and_resets_boot_state() {
     let committed =
         commit_staged_release_to_cmuboot(&staged, cmuboot.path(), BootSlot::SlotA).unwrap();
     assert_eq!(committed.target_slot, BootSlot::SlotB);
-    assert!(!stale_state.exists(), "commit must reset stale cmu-boot.state");
+    assert!(
+        !stale_state.exists(),
+        "commit must reset stale cmu-boot.state"
+    );
     let toml = fs::read_to_string(&committed.manifest_path).unwrap();
     assert!(toml.contains("schema = 1"));
     assert!(toml.contains("kexec_module = \"boot-b/oc_kexec_greenlight-v2.ko\""));
@@ -1193,7 +687,8 @@ fn signed_ota_streams_in_ram_commits_ab_slot_and_resets_boot_state() {
     good_root_staged.manifest.cmdline =
         Some("console=ttymxc1,115200 root=/dev/sda3 ro rdinit=/init".into());
     assert!(
-        commit_staged_release_to_cmuboot(&good_root_staged, cmuboot.path(), BootSlot::SlotA).is_ok()
+        commit_staged_release_to_cmuboot(&good_root_staged, cmuboot.path(), BootSlot::SlotA)
+            .is_ok()
     );
 
     // P0-4: Direct commit with injected newline in release_id MUST fail closed even if verify was bypassed!
@@ -1205,9 +700,10 @@ fn signed_ota_streams_in_ram_commits_ab_slot_and_resets_boot_state() {
     ));
 
     // Tampered asset download -> RAII drop-guard wipes RAM staging dir!
-    transport
-        .responses
-        .insert("https://ota.example.com/v2/zImage".into(), vec![0x00u8; kernel_bytes.len()]);
+    transport.responses.insert(
+        "https://ota.example.com/v2/zImage".into(),
+        vec![0x00u8; kernel_bytes.len()],
+    );
     let bad_stage = TempDir::new("bad-stage");
     let err = stage_verified_release_in_ram(
         "https://ota.example.com/v2/manifest.json",
@@ -1218,7 +714,10 @@ fn signed_ota_streams_in_ram_commits_ab_slot_and_resets_boot_state() {
     )
     .unwrap_err();
     assert!(matches!(err, OtaError::HashMismatch { .. }));
-    assert!(!bad_stage.path().exists(), "failed OTA must clean up RAM stage dir");
+    assert!(
+        !bad_stage.path().exists(),
+        "failed OTA must clean up RAM stage dir"
+    );
 }
 
 #[test]
@@ -1255,7 +754,12 @@ fn signed_ota_p0_4_p1_3_p1_4_rejects_toml_injection_unverified_clock_duplicates_
     assert!(verify_signed_envelope(&env_ok, &keyring, &policy).is_ok());
 
     // P0-4: Reject newline / CR / NUL control chars in release_id, board, and cmdline!
-    for bad_rel in ["rel-1\ndefer_on_reverse = false", "rel\r1", "rel\0null", "   "] {
+    for bad_rel in [
+        "rel-1\ndefer_on_reverse = false",
+        "rel\r1",
+        "rel\0null",
+        "   ",
+    ] {
         let mut m = base.clone();
         m.release_id = bad_rel.into();
         let env = SignedOtaEnvelope::sign("rel", &sk, &m).unwrap();
@@ -1374,7 +878,10 @@ fn signed_ota_p0_4_p1_3_p1_4_rejects_toml_injection_unverified_clock_duplicates_
     p_rb.current_version_code = 5;
     assert!(matches!(
         verify_signed_envelope(&env_ok, &keyring, &p_rb),
-        Err(OtaError::RollbackRejected { incoming: 5, current: 5 })
+        Err(OtaError::RollbackRejected {
+            incoming: 5,
+            current: 5
+        })
     ));
 
     let mut p_exp = policy.clone();
@@ -1459,10 +966,18 @@ fn cli_seed_file_stdin_atomic_out_verify_clock_and_atod_calibrate_flags() {
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
-    child.stdin.as_mut().unwrap().write_all(seed.as_bytes()).unwrap();
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(seed.as_bytes())
+        .unwrap();
     let stdin_out = child.wait_with_output().unwrap();
     assert!(stdin_out.status.success());
-    assert_eq!(String::from_utf8_lossy(&stdin_out.stdout).trim(), expected_pk);
+    assert_eq!(
+        String::from_utf8_lossy(&stdin_out.stdout).trim(),
+        expected_pk
+    );
 
     // sign-manifest (with --seed-file + atomic --out) + verify-manifest
     let manifest_path = dir.path().join("manifest.json");
@@ -1483,7 +998,11 @@ fn cli_seed_file_stdin_atomic_out_verify_clock_and_atod_calibrate_flags() {
             sha256: Sha256::hash_bytes(&[1u8; 32]).to_hex(),
         }],
     };
-    fs::write(&manifest_path, serde_json::to_string_pretty(&manifest).unwrap()).unwrap();
+    fs::write(
+        &manifest_path,
+        serde_json::to_string_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
 
     let sign_out = Command::new(bin)
         .args([
@@ -1554,14 +1073,9 @@ fn cli_seed_file_stdin_atomic_out_verify_clock_and_atod_calibrate_flags() {
     assert!(String::from_utf8_lossy(&ver_out.stdout).contains("VERIFY_OK"));
 
     // Layer-2 CLI cleanly points legacy `atod-calibrate` callers to Layer-1 `greenlight-mazda-atod`
-    let moved_out = Command::new(bin)
-        .args(["atod-calibrate"])
-        .output()
-        .unwrap();
+    let moved_out = Command::new(bin).args(["atod-calibrate"]).output().unwrap();
     assert!(!moved_out.status.success());
-    assert!(
-        String::from_utf8_lossy(&moved_out.stderr).contains("greenlight-mazda-atod")
-    );
+    assert!(String::from_utf8_lossy(&moved_out.stderr).contains("greenlight-mazda-atod"));
 }
 
 // ── 7. Production Hardened Linux HTTPS CurlOtaTransport (Issue #4, Milestone 3) ──
@@ -1575,7 +1089,11 @@ fn write_exec_script(path: &Path, body: &str) {
 fn curl_ota_transport_enforces_hardened_flags_streaming_cap_and_fail_closed_validation() {
     let dir = TempDir::new("curl-ota");
     let ca_bundle = dir.path().join("ca-certificates.crt");
-    fs::write(&ca_bundle, "-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----\n").unwrap();
+    fs::write(
+        &ca_bundle,
+        "-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----\n",
+    )
+    .unwrap();
 
     // 1. Verify exact hardened argv vector + timeout/redir clamping + `--` before URL
     let cfg = CurlOtaConfig::new(&ca_bundle)
@@ -1605,7 +1123,10 @@ fn curl_ota_transport_enforces_hardened_flags_streaming_cap_and_fail_closed_vali
     assert_flag_val("--proto", "=https");
     assert_flag_val("--proto-redir", "=https");
     assert_flag_val("--max-filesize", "65536");
-    assert_flag_val("--connect-timeout", &MAX_CURL_CONNECT_TIMEOUT_SECS.to_string());
+    assert_flag_val(
+        "--connect-timeout",
+        &MAX_CURL_CONNECT_TIMEOUT_SECS.to_string(),
+    );
     assert_flag_val("--max-time", &MAX_CURL_MAX_TIME_SECS.to_string());
     assert_flag_val("--max-redirs", &MAX_CURL_MAX_REDIRS.to_string());
     assert_flag_val("--interface", "wlan0");
@@ -1618,7 +1139,10 @@ fn curl_ota_transport_enforces_hardened_flags_streaming_cap_and_fail_closed_vali
     assert!(!no_redir_args.contains(&"--location".to_string()));
     assert!(no_redir_args.contains(&"--proto-redir".to_string()));
     // `--max-filesize` never passes `0` (older libcurl treats 0 as unlimited)
-    let mf_idx = no_redir_args.iter().position(|a| a == "--max-filesize").unwrap();
+    let mf_idx = no_redir_args
+        .iter()
+        .position(|a| a == "--max-filesize")
+        .unwrap();
     assert_eq!(no_redir_args[mf_idx + 1], "1");
 
     // 2. Fail-closed pre-spawn rejections: non-HTTPS URL, missing/empty/relative/symlink CA, bad iface
@@ -1731,7 +1255,10 @@ fn curl_ota_transport_enforces_hardened_flags_streaming_cap_and_fail_closed_vali
     .unwrap();
     assert_eq!(staged.assets.len(), 1);
     assert_eq!(staged.total_bytes, asset_bytes.len() as u64);
-    assert_eq!(fs::read(&staged.assets[0].staged_path).unwrap(), asset_bytes);
+    assert_eq!(
+        fs::read(&staged.assets[0].staged_path).unwrap(),
+        asset_bytes
+    );
 
     let recorded_argv = fs::read_to_string(&argv_log).unwrap();
     let lines: Vec<&str> = recorded_argv.lines().collect();
@@ -1739,7 +1266,10 @@ fn curl_ota_transport_enforces_hardened_flags_streaming_cap_and_fail_closed_vali
     assert!(lines.contains(&"--tlsv1.2"));
     assert!(lines.contains(&"=https"));
     assert_eq!(lines[lines.len() - 2], "--");
-    assert_eq!(lines[lines.len() - 1], "https://ota.example.com/v3/test-region.mvt");
+    assert_eq!(
+        lines[lines.len() - 1],
+        "https://ota.example.com/v3/test-region.mvt"
+    );
 
     // 4. Mid-stream chunked oversize abort: 256 KiB stream against 32 KiB limit -> BudgetExceeded!
     let mut sink = Vec::new();
@@ -1756,7 +1286,10 @@ fn curl_ota_transport_enforces_hardened_flags_streaming_cap_and_fail_closed_vali
     let err63 = transport
         .fetch_bytes("https://ota.example.com/v3/filesize63.bin", 4_096)
         .unwrap_err();
-    assert!(matches!(err63, OtaError::BudgetExceeded { limit: 4_096, .. }));
+    assert!(matches!(
+        err63,
+        OtaError::BudgetExceeded { limit: 4_096, .. }
+    ));
 
     // 6. TLS verification failure (exit 60) -> Transport with stderr detail
     let err60 = transport
@@ -1777,7 +1310,11 @@ fn curl_ota_transport_enforces_hardened_flags_streaming_cap_and_fail_closed_vali
     match loud_err {
         OtaError::Transport(msg) => {
             assert!(msg.contains("22"));
-            assert!(msg.len() <= 4_200, "stderr capture must be bounded, got {} bytes", msg.len());
+            assert!(
+                msg.len() <= 4_200,
+                "stderr capture must be bounded, got {} bytes",
+                msg.len()
+            );
         }
         other => panic!("expected Transport error, got {other:?}"),
     }

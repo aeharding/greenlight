@@ -14,7 +14,7 @@
 //!   axes from fighting `Wheel`/`Dial` detents, handles Touch ↔ Knob focus handoff, and
 //!   emits clean neutral release reports (`K 0 0 0 0 0 0`) on Reverse / screen switch / disconnect.
 
-use greenlight_hal::CarKey;
+use mzd_protocol::CarKey;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
@@ -109,45 +109,80 @@ impl CommanderKnobProfile {
             Self::AppleSpecDial => (0xFF, 0x01, 0x37),
         };
         [
-            0x05, 0x01, // Usage Page (Generic Desktop)
-            0x09, 0x08, // Usage (Multi-axis Controller)
-            0xA1, 0x01, // Collection (Application)
+            0x05,
+            0x01, // Usage Page (Generic Desktop)
+            0x09,
+            0x08, // Usage (Multi-axis Controller)
+            0xA1,
+            0x01, // Collection (Application)
             // Byte 0, bit 0: Primary Select / Commander Push
-            0x05, 0x09, //   Usage Page (Button)
-            0x09, 0x01, //   Usage (Button 1)
-            0x15, 0x00, //   Logical Minimum (0)
-            0x25, 0x01, //   Logical Maximum (1)
-            0x75, 0x01, //   Report Size (1)
-            0x95, 0x01, //   Report Count (1)
-            0x81, 0x02, //   Input (Data, Variable, Absolute)
+            0x05,
+            0x09, //   Usage Page (Button)
+            0x09,
+            0x01, //   Usage (Button 1)
+            0x15,
+            0x00, //   Logical Minimum (0)
+            0x25,
+            0x01, //   Logical Maximum (1)
+            0x75,
+            0x01, //   Report Size (1)
+            0x95,
+            0x01, //   Report Count (1)
+            0x81,
+            0x02, //   Input (Data, Variable, Absolute)
             // Byte 0, bits 1..2: Consumer AC Home (0x0223) & AC Back (0x0224)
-            0x05, 0x0C, //   Usage Page (Consumer)
-            0x0A, 0x23, 0x02, // Usage (AC Home)
-            0x0A, 0x24, 0x02, // Usage (AC Back)
-            0x95, 0x02, //   Report Count (2)
-            0x81, 0x02, //   Input (Data, Variable, Absolute)
+            0x05,
+            0x0C, //   Usage Page (Consumer)
+            0x0A,
+            0x23,
+            0x02, // Usage (AC Home)
+            0x0A,
+            0x24,
+            0x02, // Usage (AC Back)
+            0x95,
+            0x02, //   Report Count (2)
+            0x81,
+            0x02, //   Input (Data, Variable, Absolute)
             // Byte 0, bits 3..7: 5-bit constant padding to byte boundary
-            0x95, 0x05, //   Report Count (5)
-            0x81, 0x01, //   Input (Constant)
+            0x95,
+            0x05, //   Report Count (5)
+            0x81,
+            0x01, //   Input (Constant)
             // Bytes 1..2: 4-way Commander nudge (X, Y)
-            0x05, 0x01, //   Usage Page (Generic Desktop)
-            0x09, 0x01, //   Usage (Pointer)
-            0xA1, 0x00, //   Collection (Physical)
-            0x09, 0x30, //     Usage (X)
-            0x09, 0x31, //     Usage (Y)
-            0x15, dpad_min, // Logical Minimum
-            0x25, dpad_max, // Logical Maximum
-            0x75, 0x08, //     Report Size (8)
-            0x95, 0x02, //     Report Count (2)
-            0x81, 0x02, //     Input (Data, Variable, Absolute)
+            0x05,
+            0x01, //   Usage Page (Generic Desktop)
+            0x09,
+            0x01, //   Usage (Pointer)
+            0xA1,
+            0x00, //   Collection (Physical)
+            0x09,
+            0x30, //     Usage (X)
+            0x09,
+            0x31, //     Usage (Y)
+            0x15,
+            dpad_min, // Logical Minimum
+            0x25,
+            dpad_max, // Logical Maximum
+            0x75,
+            0x08, //     Report Size (8)
+            0x95,
+            0x02, //     Report Count (2)
+            0x81,
+            0x02, //     Input (Data, Variable, Absolute)
             0xC0, //         End Collection (Physical)
             // Byte 3: Rotary encoder detent (Relative)
-            0x09, rotary_usage, // Usage (Wheel 0x38 or Dial 0x37)
-            0x15, 0x81, //   Logical Minimum (-127)
-            0x25, 0x7F, //   Logical Maximum (127)
-            0x75, 0x08, //   Report Size (8)
-            0x95, 0x01, //   Report Count (1)
-            0x81, 0x06, //   Input (Data, Variable, Relative)
+            0x09,
+            rotary_usage, // Usage (Wheel 0x38 or Dial 0x37)
+            0x15,
+            0x81, //   Logical Minimum (-127)
+            0x25,
+            0x7F, //   Logical Maximum (127)
+            0x75,
+            0x08, //   Report Size (8)
+            0x95,
+            0x01, //   Report Count (1)
+            0x81,
+            0x06, //   Input (Data, Variable, Relative)
             0xC0, //       End Collection (Application)
         ]
     }
@@ -173,13 +208,19 @@ impl fmt::Display for HidDescriptorError {
                 write!(f, "truncated USB HID item at offset {offset}")
             }
             Self::UnbalancedCollection { open_depth } => {
-                write!(f, "unbalanced USB HID Collection depth ({open_depth} still open)")
+                write!(
+                    f,
+                    "unbalanced USB HID Collection depth ({open_depth} still open)"
+                )
             }
             Self::UnexpectedEndCollection { offset } => {
                 write!(f, "unexpected End Collection at offset {offset}")
             }
             Self::NotByteAligned { total_input_bits } => {
-                write!(f, "HID input report size ({total_input_bits} bits) is not byte-aligned")
+                write!(
+                    f,
+                    "HID input report size ({total_input_bits} bits) is not byte-aligned"
+                )
             }
             Self::ZeroInputBits => f.write_str("HID descriptor declares 0 input bits"),
             Self::UnsupportedItem { offset, tag } => write!(
@@ -238,12 +279,8 @@ pub fn validate_hid_descriptor_byte_aligned(desc: &[u8]) -> Result<usize, HidDes
             0 => 0,
             1 => usize::from(desc[off + 1]),
             2 => usize::from(u16::from_le_bytes([desc[off + 1], desc[off + 2]])),
-            4 => u32::from_le_bytes([
-                desc[off + 1],
-                desc[off + 2],
-                desc[off + 3],
-                desc[off + 4],
-            ]) as usize,
+            4 => u32::from_le_bytes([desc[off + 1], desc[off + 2], desc[off + 3], desc[off + 4]])
+                as usize,
             _ => unreachable!(),
         };
 
@@ -257,8 +294,8 @@ pub fn validate_hid_descriptor_byte_aligned(desc: &[u8]) -> Result<usize, HidDes
             }
             (0, 0x08) => {
                 // Input item
-                total_input_bits = total_input_bits
-                    .saturating_add(report_size.saturating_mul(report_count));
+                total_input_bits =
+                    total_input_bits.saturating_add(report_size.saturating_mul(report_count));
             }
             (1, 0x07) => report_size = val,  // Report Size
             (1, 0x09) => report_count = val, // Report Count
@@ -430,11 +467,7 @@ impl MixedInputFocusTracker {
     }
 
     pub fn has_held_commander_state(&self) -> bool {
-        self.select_held
-            || self.home_held
-            || self.back_held
-            || self.dpad_x != 0
-            || self.dpad_y != 0
+        self.select_held || self.home_held || self.back_held || self.dpad_x != 0 || self.dpad_y != 0
     }
 
     /// Updates the knob's active iOS input mode from AirPlay `/command hidSetInputMode`.

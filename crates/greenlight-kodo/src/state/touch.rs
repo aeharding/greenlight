@@ -11,32 +11,32 @@
 //! - FMVSS 111 safety rule: touch NEVER dismisses Reverse while hardware reverse is engaged.
 
 use super::data::{
-    preset_center_x, settings_cat_index_at_x, SettingRowId, FM_PRESETS, HOME_ITEMS,
-    HOME_STOP_CARPLAY, HOME_STOP_MAPS,
+    FM_PRESETS, HOME_ITEMS, HOME_STOP_CARPLAY, HOME_STOP_MAPS, SettingRowId, preset_center_x,
+    settings_cat_index_at_x,
 };
 use super::settings::settings_row_screen_y;
 use super::springs::rubber_band;
 use super::{
-    ease_out_cubic_01, inverse_perceptual_volume_taper, AudioSource, AudioStream, ConfirmKind,
-    FmMode, KodoAction, KodoEngine, LifecycleOpState, Screen, SettingKind, SettingsRowAction,
-    SettingsZone, StandbyMode, TouchEventKind, UninstallHoldSource, VolHudPhase, SET_ROW_PITCH,
-    SET_ROW_TOP, SET_VISIBLE_ROWS, STANDBY_ROW_PITCH, STANDBY_ROW_TOP, VOL_TOUCH_Y_BOT,
-    VOL_TOUCH_Y_TOP,
+    AudioSource, AudioStream, ConfirmKind, FmMode, KodoAction, KodoEngine, LifecycleOpState,
+    SET_ROW_PITCH, SET_ROW_TOP, SET_VISIBLE_ROWS, STANDBY_ROW_PITCH, STANDBY_ROW_TOP, Screen,
+    SettingKind, SettingsRowAction, SettingsZone, StandbyMode, TouchEventKind, UninstallHoldSource,
+    VOL_TOUCH_Y_BOT, VOL_TOUCH_Y_TOP, VolHudPhase, ease_out_cubic_01,
+    inverse_perceptual_volume_taper,
 };
 use crate::layout::{
-    audio_wave_x_to_frac, device_dot_index_at, home_bead_index_at_x, phone_inline_action_band,
-    slider_expand_x_to_norm, slider_expanded_hit_rect, slider_rest_x_to_norm,
-    usb_track_index_at_x, AUDIO_BOTTOM_SHELF_TOP_Y, DEV_HORIZON_LEFT_MAX_X,
-    DEV_HORIZON_RIGHT_MIN_X, FM_FREQ_MIN, FM_FREQ_SPAN, HIT_AUDIO_WAVE, HIT_CARPLAY_OEM_RETURN,
-    HIT_CONFIRM_LEFT, HIT_DEV_HORIZON_CENTER, HIT_FM_TAB, HIT_HOME_BEADS, HIT_HOME_CARPLAY_STATUS,
-    HIT_HOME_DOWN_BUMP, HIT_HORIZON_BREADCRUMB, HIT_MAPS_CARPLAY_STATUS, HIT_MAPS_COMPASS,
-    HIT_MAPS_RECENTER, HIT_MAPS_ZOOM_MINUS, HIT_MAPS_ZOOM_PLUS, HIT_MID_CALL_TIMER,
-    HIT_OVERLAY_ACTION_BAND, HIT_PAIRING_HORIZON_CTA, HIT_SETTINGS_RAIL, HIT_STANDBY_DEVICE_LIST,
-    HIT_STANDBY_FAULT_CTA, HIT_STANDBY_PAIRING_CTA, HIT_SUB_CARPLAY_STATUS, HIT_TOP_BACK,
-    HIT_TOP_BACK_FM, HIT_TOP_BACK_MAPS, HIT_UNINSTALL_HOLD_DRIFT_GUARD,
-    HIT_UNINSTALL_HOLD_START_LEFT, HIT_UNINSTALL_HOLD_START_RIGHT, HIT_USB_TAB, HIT_VOL_CRESCENT,
-    HOME_TAP_LEFT_MAX_X, HOME_TAP_RIGHT_MIN_X, PHONE_INLINE_DISMISS_BELOW_DY, SETTINGS_PANE_TOP_Y,
-    SETTINGS_ROW_HALF_HIT_H, SLIDER_REST_HIT_X0, SLIDER_REST_HIT_X1,
+    AUDIO_BOTTOM_SHELF_TOP_Y, DEV_HORIZON_LEFT_MAX_X, DEV_HORIZON_RIGHT_MIN_X, FM_FREQ_MIN,
+    FM_FREQ_SPAN, HIT_AUDIO_WAVE, HIT_CARPLAY_OEM_RETURN, HIT_CONFIRM_LEFT, HIT_DEV_HORIZON_CENTER,
+    HIT_FM_TAB, HIT_HOME_BEADS, HIT_HOME_CARPLAY_STATUS, HIT_HOME_DOWN_BUMP,
+    HIT_HORIZON_BREADCRUMB, HIT_MAPS_CARPLAY_STATUS, HIT_MAPS_COMPASS, HIT_MAPS_RECENTER,
+    HIT_MAPS_ZOOM_MINUS, HIT_MAPS_ZOOM_PLUS, HIT_MID_CALL_TIMER, HIT_OVERLAY_ACTION_BAND,
+    HIT_PAIRING_HORIZON_CTA, HIT_SETTINGS_RAIL, HIT_STANDBY_DEVICE_LIST, HIT_STANDBY_FAULT_CTA,
+    HIT_STANDBY_PAIRING_CTA, HIT_SUB_CARPLAY_STATUS, HIT_TOP_BACK, HIT_TOP_BACK_FM,
+    HIT_TOP_BACK_MAPS, HIT_UNINSTALL_HOLD_DRIFT_GUARD, HIT_UNINSTALL_HOLD_START_LEFT,
+    HIT_UNINSTALL_HOLD_START_RIGHT, HIT_USB_TAB, HIT_VOL_CRESCENT, HOME_TAP_LEFT_MAX_X,
+    HOME_TAP_RIGHT_MIN_X, PHONE_INLINE_DISMISS_BELOW_DY, SETTINGS_PANE_TOP_Y,
+    SETTINGS_ROW_HALF_HIT_H, SLIDER_REST_HIT_X0, SLIDER_REST_HIT_X1, audio_wave_x_to_frac,
+    device_dot_index_at, home_bead_index_at_x, phone_inline_action_band, slider_expand_x_to_norm,
+    slider_expanded_hit_rect, slider_rest_x_to_norm, usb_track_index_at_x,
 };
 use crate::tokens::SCREEN_CENTER_X;
 
@@ -398,8 +398,16 @@ impl KodoEngine {
         self.map_dragging = false;
 
         let idle_ms = (now_s - d.last_t) * 1000.0;
-        let rel_vx = if is_cancel || idle_ms > 90.0 { 0.0 } else { d.vx };
-        let rel_vy = if is_cancel || idle_ms > 90.0 { 0.0 } else { d.vy };
+        let rel_vx = if is_cancel || idle_ms > 90.0 {
+            0.0
+        } else {
+            d.vx
+        };
+        let rel_vy = if is_cancel || idle_ms > 90.0 {
+            0.0
+        } else {
+            d.vy
+        };
 
         match d.mode {
             DragMode::Vol => return,
@@ -442,8 +450,8 @@ impl KodoEngine {
                 let max_top = row_len.saturating_sub(SET_VISIBLE_ROWS);
                 let vel_y = (-rel_vy).clamp(-2200.0, 2200.0);
                 let proj_y = self.springs.set_scroll_y.v + vel_y * 0.24;
-                let snapped_top = ((proj_y / SET_ROW_PITCH).round() as isize)
-                    .clamp(0, max_top as isize) as usize;
+                let snapped_top =
+                    ((proj_y / SET_ROW_PITCH).round() as isize).clamp(0, max_top as isize) as usize;
                 self.set_scroll_idx = snapped_top;
                 self.springs.set_scroll_y.target = (snapped_top as f32) * SET_ROW_PITCH;
                 self.springs.set_scroll_y.vel = vel_y * 0.65;
@@ -549,7 +557,8 @@ impl KodoEngine {
                         if HIT_STANDBY_DEVICE_LIST.contains(x, y) {
                             let row_count = self.paired_devices.len() + 1;
                             let scroll_top = self.standby_row_idx.saturating_sub(3);
-                            let vis_i = ((y - STANDBY_ROW_TOP) / STANDBY_ROW_PITCH).round() as isize;
+                            let vis_i =
+                                ((y - STANDBY_ROW_TOP) / STANDBY_ROW_PITCH).round() as isize;
                             if (0..4).contains(&vis_i) {
                                 let idx = scroll_top + (vis_i as usize);
                                 if idx < row_count {
@@ -720,7 +729,8 @@ impl KodoEngine {
                         .iter()
                         .position(|r| r.id == SettingRowId::CarPlayPairedDevice(exp_dev))
                     {
-                        let exp_e = ease_out_cubic_01(self.springs.phone_expand_s.v.clamp(0.0, 1.0));
+                        let exp_e =
+                            ease_out_cubic_01(self.springs.phone_expand_s.v.clamp(0.0, 1.0));
                         let exp_y = settings_row_screen_y(
                             rows,
                             exp_row_i,
@@ -788,9 +798,7 @@ impl KodoEngine {
                                 let new_idx = (idx + 1) % options.len();
                                 self.set_setting_cycle(cat_i, row_i, new_idx);
                             }
-                            SettingKind::Slider {
-                                min, max, step, ..
-                            } => {
+                            SettingKind::Slider { min, max, step, .. } => {
                                 self.set_zone = SettingsZone::Adjust;
                                 if (SLIDER_REST_HIT_X0..=SLIDER_REST_HIT_X1).contains(&x) {
                                     let norm = slider_rest_x_to_norm(x);
@@ -907,10 +915,7 @@ impl KodoEngine {
         let Some(row) = cat.rows.get(row_idx) else {
             return;
         };
-        if let SettingKind::Slider {
-            min, max, step, ..
-        } = row.kind
-        {
+        if let SettingKind::Slider { min, max, step, .. } = row.kind {
             let norm = slider_expand_x_to_norm(x);
             let raw = (min as f32) + norm * ((max - min) as f32);
             let snapped = ((raw / (step as f32)).round() as i32 * step).clamp(min, max);
@@ -919,22 +924,22 @@ impl KodoEngine {
     }
 
     fn apply_vol_touch_y(&mut self, y: f32) {
+        // Pure UI touch-drag projection on the right crescent (0..=40): emits `KodoAction::SetVolume`
+        // directly to Layer 1 (`mzdd`), which owns stream clamping/floors and echoes back `EvtVolumeUi`.
         let was_hidden = self.vol_phase == VolHudPhase::Hidden;
         let prev_hud_stream = self.current_vol_hud_stream();
         let s = self.latched_vol_stream.unwrap_or(self.active_audio_stream);
         let stream_changed = !was_hidden && prev_hud_stream != s;
-        self.latched_vol_stream = Some(s);
         self.vol_hud_stream = Some(s);
-        let min_vol: u8 = if s == AudioStream::Music { 0 } else { 4 };
-        // Macro Right Crescent vertical span: bottom tip y=436 -> 0.0, top tip y=44 -> 1.0,
-        // inverted through the perceptual audio taper so finger position matches visual fill 1:1.
-        let vis_norm = ((VOL_TOUCH_Y_BOT - y) / (VOL_TOUCH_Y_BOT - VOL_TOUCH_Y_TOP)).clamp(0.0, 1.0);
+        let vis_norm =
+            ((VOL_TOUCH_Y_BOT - y) / (VOL_TOUCH_Y_BOT - VOL_TOUCH_Y_TOP)).clamp(0.0, 1.0);
         let norm = inverse_perceptual_volume_taper(vis_norm);
-        let v = ((norm * 40.0).round() as u8).clamp(min_vol, 40);
+        let v = (norm * 40.0).round().clamp(0.0, 40.0) as u8;
         let prev_v = self.stream_volume(s);
         let prev_norm = self.current_vol_remembered_norm(s);
         let prev_muted = self.music_muted;
-        let prev_stream_muted = s == AudioStream::Music && (self.music_muted || self.vol_music == 0);
+        let prev_stream_muted =
+            s == AudioStream::Music && (self.music_muted || self.vol_music == 0);
         self.set_stream_volume(s, v);
         if s == AudioStream::Music && v > 0 && self.music_muted {
             self.music_muted = false;
@@ -951,7 +956,9 @@ impl KodoEngine {
         });
         if was_hidden || stream_changed {
             self.springs.vol_norm.snap(prev_norm);
-            self.springs.vol_mute_s.snap(if prev_stream_muted { 1.0 } else { 0.0 });
+            self.springs
+                .vol_mute_s
+                .snap(if prev_stream_muted { 1.0 } else { 0.0 });
         }
         self.springs.vol_norm.target = target_norm;
         self.springs.vol_mute_s.target = if now_muted { 1.0 } else { 0.0 };

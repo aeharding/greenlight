@@ -2,11 +2,11 @@
 //! `greenlightd` — Greenlight OS Pure Layer-2 Infotainment Guest for `mzd-kit` (`PROTOCOL_V1.md`).
 //!
 //! Modes:
-//! - `--cmu` (Linux/CMU): 60 FPS Vivante GC2000 Kodo Obsidian GLES2 compositor consuming
-//!   `/run/mzd/state.shm` (`< 50 ns`), `/run/mzd/input.sock` (16 B binary), `/run/mzd/hal.sock`
-//!   (binary C-ABI + TLV), and zero-copy DMABUF `/run/mzd/camera.sock` + `/run/mzd/video.sock`.
-//! - `--mzd-smoke [run_dir]`: Headless `/run/mzd/*` protocol smoke test against `mzdd-sim`/`mzdd`.
-//! - `--sim` (host): Desktop simulator self-test verifying Open Car HAL + Reverse override.
+//! - `--cmu [--exit-on-shutdown]`: 60 FPS Kodo Obsidian GLES2/GL compositor via
+//!   `mzd-display::GlDisplay` (runs identically on Mazda Connect Gen-1 hardware AND locally inside
+//!   `mzd-vm --gui` / `mzd-vm screenshot`), consuming `/run/mzd/state.shm`, `/run/mzd/input.sock`,
+//!   `/run/mzd/hal.sock`, and zero-copy DMABUF `/run/mzd/camera.sock` + `/run/mzd/video.sock`.
+//! - `--mzd-smoke [run_dir]`: Headless `/run/mzd/*` protocol smoke test against `mzd-vm` / `mzdd`.
 
 #[allow(unused_macros)]
 macro_rules! gl_log {
@@ -22,69 +22,16 @@ macro_rules! gl_warn {
     };
 }
 
-use greenlight_daemon::mzd_adapter;
-#[cfg(target_os = "linux")]
-use greenlight_daemon::{carplay_hid, guest_storage, log_ts, subsystems};
+use greenlight_daemon::{carplay_hid, guest_storage, log_ts, mzd_adapter, subsystems};
+use std::path::PathBuf;
 
-#[cfg(target_os = "linux")]
 mod display;
-#[cfg(target_os = "linux")]
 mod input;
 mod kodo_host;
 mod maps;
 mod media;
 mod pairing;
-#[cfg(target_os = "linux")]
 mod supervisor;
-
-#[cfg(not(target_arch = "arm"))]
-use greenlight_compositor::{ActiveSurface, CompositorState};
-#[cfg(not(target_arch = "arm"))]
-use greenlight_hal::{CarCommand, CarHal, PowerCommand, ProjectionKind};
-#[cfg(not(target_arch = "arm"))]
-use greenlight_hal_sim::SimHal;
-use std::path::PathBuf;
-
-#[cfg(not(target_arch = "arm"))]
-fn run_sim_selftest() {
-    let mut hal = SimHal::new();
-    let mut comp = CompositorState::new();
-    let caps = hal.capabilities();
-    println!(
-        "greenlightd[sim]: board={} display={}x{} camera={} hud={}",
-        caps.board_id,
-        caps.display_width,
-        caps.display_height,
-        caps.has_backup_camera,
-        caps.has_hud
-    );
-    hal.send_command(CarCommand::Power(PowerCommand::SetPowerHold { hold: true }))
-        .unwrap();
-    hal.send_command(CarCommand::Power(PowerCommand::SignalNormalMode))
-        .unwrap();
-
-    comp.set_projection_connected(ProjectionKind::CarPlay, true);
-    assert_eq!(
-        comp.active_surface(),
-        ActiveSurface::Projection(ProjectionKind::CarPlay)
-    );
-
-    hal.set_reverse(true);
-    while let Some(ev) = hal.poll_event().unwrap() {
-        comp.on_hal_event(&ev);
-    }
-    assert_eq!(comp.active_surface(), ActiveSurface::BackupCamera);
-
-    hal.set_reverse(false);
-    while let Some(ev) = hal.poll_event().unwrap() {
-        comp.on_hal_event(&ev);
-    }
-    assert_eq!(
-        comp.active_surface(),
-        ActiveSurface::Projection(ProjectionKind::CarPlay)
-    );
-    println!("GREENLIGHT_SIM_OK");
-}
 
 fn main() {
     std::panic::set_hook(Box::new(|info| {
@@ -110,19 +57,10 @@ fn main() {
         return;
     }
     if args.iter().any(|a| a == "--cmu") {
-        #[cfg(target_os = "linux")]
-        supervisor::run_cmu_supervisor();
-        #[cfg(not(target_os = "linux"))]
-        eprintln!("--cmu is only supported on Linux CMU targets");
+        let exit_on_shutdown = args.iter().any(|a| a == "--exit-on-shutdown");
+        supervisor::run_cmu_supervisor(exit_on_shutdown);
         return;
     }
-    #[cfg(not(target_arch = "arm"))]
-    run_sim_selftest();
-    #[cfg(target_arch = "arm")]
-    {
-        eprintln!(
-            "greenlightd: --sim is only supported on host/desktop builds; pass --cmu or --mzd-smoke"
-        );
-        std::process::exit(2);
-    }
+    eprintln!("Usage: greenlightd --cmu [--exit-on-shutdown] | --mzd-smoke [run_dir]");
+    std::process::exit(2);
 }

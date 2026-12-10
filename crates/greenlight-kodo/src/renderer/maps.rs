@@ -4,13 +4,13 @@ use core::fmt::Write;
 
 use greenlight_maps::{FeatureLayer, GeometryKind, ViewportFrame};
 
-use super::{day_mix, KodoRenderer, MAX_TEXT_GLYPHS};
+use super::{KodoRenderer, MAX_TEXT_GLYPHS, day_mix};
 use crate::layout::{
     MAPS_COMPASS_X, MAPS_COMPASS_Y, MAPS_RECENTER_X, MAPS_RECENTER_Y, MAPS_ZOOM_MINUS_Y,
     MAPS_ZOOM_PLUS_Y, MAPS_ZOOM_X,
 };
 use crate::msdf::{FontWeight, TextAlign};
-use crate::state::{format_map_distance_imperial, KodoFrameState, MapGuidanceUiState};
+use crate::state::{KodoFrameState, MapGuidanceUiState, format_map_distance_imperial};
 use crate::{SCREEN_H, SCREEN_W};
 
 /// Guaranteed per-frame MSDF glyph headroom reserved for TBT guidance, scale bar, ETA, Top Bar,
@@ -219,19 +219,20 @@ impl KodoRenderer {
                         self.ribbons.push_filled_polygon(pts, park_col);
                     }
                     (FeatureLayer::Road, GeometryKind::Polyline) => {
-                        let w = (prim.width_px * 0.55).clamp(
-                            day_mix(1.6, 1.8, d),
-                            day_mix(2.2, 2.5, d),
-                        );
+                        let w = (prim.width_px * 0.55)
+                            .clamp(day_mix(1.6, 1.8, d), day_mix(2.2, 2.5, d));
                         self.ribbons.push_map_polyline(pts, w, None, road_col, true);
                     }
                     (FeatureLayer::Arterial, GeometryKind::Polyline) => {
-                        let w = (prim.width_px * 0.80).clamp(
-                            day_mix(3.2, 3.5, d),
-                            day_mix(4.4, 4.6, d),
+                        let w = (prim.width_px * 0.80)
+                            .clamp(day_mix(3.2, 3.5, d), day_mix(4.4, 4.6, d));
+                        self.ribbons.push_map_polyline(
+                            pts,
+                            w + 2.0,
+                            None,
+                            arterial_casing_col,
+                            true,
                         );
-                        self.ribbons
-                            .push_map_polyline(pts, w + 2.0, None, arterial_casing_col, true);
                         self.ribbons
                             .push_map_polyline(pts, w, None, arterial_core_col, true);
                     }
@@ -465,7 +466,7 @@ impl KodoRenderer {
                         96.0,
                         104.0,
                         36.0,
-                        greenlight_hal::HudManeuver::Arrive,
+                        greenlight_compositor::HudManeuver::Arrive,
                         [0.204, 0.827, 0.600, alpha],
                     );
                     self.text.push_text(
@@ -711,13 +712,8 @@ impl KodoRenderer {
         if m.recenter_w > 0.01 {
             let rw = (m.recenter_w * maps_vis).clamp(0.0, 1.0);
             self.ribbons.push_recenter_reticle(400.0, 240.0, rw);
-            self.ribbons.push_gaussian_aura(
-                400.0,
-                448.0,
-                84.0,
-                24.0,
-                [0.0, 0.0, 0.0, 0.62 * rw],
-            );
+            self.ribbons
+                .push_gaussian_aura(400.0, 448.0, 84.0, 24.0, [0.0, 0.0, 0.0, 0.62 * rw]);
             self.text.push_text(
                 "Recenter",
                 MAPS_RECENTER_X + 1.2,

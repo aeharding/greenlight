@@ -12,12 +12,12 @@
 //! Encodes cleanly into a compact multi-zoom (z14 + z15) CRC32-verified `.glmap` pack.
 
 use crate::format::{
-    encode_pack, FeatureLayer, GeometryKind, MapError, MapPack, VectorFeature, VectorTile,
+    FeatureLayer, GeometryKind, MapError, MapPack, VectorFeature, VectorTile, encode_pack,
 };
-use crate::geo::{geo_to_fractional_tile, geo_to_tile, GeoCoord, TileId, TILE_EXTENT};
+use crate::geo::{GeoCoord, TILE_EXTENT, TileId, geo_to_fractional_tile, geo_to_tile};
 use crate::guidance::{RoutePlan, RouteStep};
-use crate::store::{TileStore, DEFAULT_MAX_CACHED_TILES};
-use greenlight_hal::HudManeuver;
+use crate::store::{DEFAULT_MAX_CACHED_TILES, TileStore};
+use greenlight_compositor::HudManeuver;
 use std::collections::BTreeMap;
 
 /// Wisconsin State Capitol dome center coordinate (Madison, WI).
@@ -314,22 +314,38 @@ fn clip_polygon_to_tile(pts: &[(f64, f64)]) -> Option<Vec<(u16, u16)>> {
             match edge {
                 0 => {
                     let denom = b.0 - a.0;
-                    let t = if denom.abs() > 1e-12 { (0.0 - a.0) / denom } else { 0.0 };
+                    let t = if denom.abs() > 1e-12 {
+                        (0.0 - a.0) / denom
+                    } else {
+                        0.0
+                    };
                     (0.0, a.1 + t * (b.1 - a.1))
                 }
                 1 => {
                     let denom = b.0 - a.0;
-                    let t = if denom.abs() > 1e-12 { (ext - a.0) / denom } else { 0.0 };
+                    let t = if denom.abs() > 1e-12 {
+                        (ext - a.0) / denom
+                    } else {
+                        0.0
+                    };
                     (ext, a.1 + t * (b.1 - a.1))
                 }
                 2 => {
                     let denom = b.1 - a.1;
-                    let t = if denom.abs() > 1e-12 { (0.0 - a.1) / denom } else { 0.0 };
+                    let t = if denom.abs() > 1e-12 {
+                        (0.0 - a.1) / denom
+                    } else {
+                        0.0
+                    };
                     (a.0 + t * (b.0 - a.0), 0.0)
                 }
                 _ => {
                     let denom = b.1 - a.1;
-                    let t = if denom.abs() > 1e-12 { (ext - a.1) / denom } else { 0.0 };
+                    let t = if denom.abs() > 1e-12 {
+                        (ext - a.1) / denom
+                    } else {
+                        0.0
+                    };
                     (a.0 + t * (b.0 - a.0), ext)
                 }
             }
@@ -480,7 +496,11 @@ pub fn build_madison_isthmus_pack(pack_version: u64) -> MapPack {
 
         for ty in min_y..=max_y {
             for tx in min_x..=max_x {
-                let tile_id = TileId { z: zoom, x: tx, y: ty };
+                let tile_id = TileId {
+                    z: zoom,
+                    x: tx,
+                    y: ty,
+                };
                 let mut features = Vec::new();
 
                 for spec in MADISON_FEATURES {
@@ -590,7 +610,13 @@ pub fn build_madison_isthmus_pack(pack_version: u64) -> MapPack {
                 }
 
                 if !features.is_empty() {
-                    tiles.insert(tile_id, VectorTile { id: tile_id, features });
+                    tiles.insert(
+                        tile_id,
+                        VectorTile {
+                            id: tile_id,
+                            features,
+                        },
+                    );
                 }
             }
         }
@@ -664,6 +690,11 @@ pub fn madison_isthmus_sample_route() -> RoutePlan {
         },
     ];
 
-    RoutePlan::new("madison-isthmus-demo", "Wisconsin State Capitol", polyline, steps)
-        .expect("static Madison Isthmus route fixture is always valid")
+    RoutePlan::new(
+        "madison-isthmus-demo",
+        "Wisconsin State Capitol",
+        polyline,
+        steps,
+    )
+    .expect("static Madison Isthmus route fixture is always valid")
 }

@@ -1,21 +1,20 @@
 //! Capability-gated Settings layout, OEM EQ/HUD/BCM hydration, row mutators, and theme policy.
 
-use greenlight_hal::{VehicleSettingKey, VehicleSettingValue};
+use mzd_protocol::{VehicleSettingKey, VehicleSettingValue};
 
 use super::data::{
-    audio_eq_param_slot, settings_cat_x, tone_palette, vehicle_setting_cycle_to_value,
-    vehicle_setting_key_slot, AUDIO_EQ_UI_ORDER, AUDIO_ROW_NAV_DUCKING, AUDIO_ROW_STARTUP_VOL_CAP,
+    AUDIO_EQ_UI_ORDER, AUDIO_ROW_NAV_DUCKING, AUDIO_ROW_STARTUP_VOL_CAP,
     CARPLAY_ROW_COMMANDER_HOME, CARPLAY_ROW_PAIR_NEW, CARPLAY_STANDBY_PALETTE, CAT_AUDIO,
     CAT_CARPLAY, CAT_SYSTEM, HOME_ITEMS, KodoVehicleState, SETTINGS_CATS,
     SYSTEM_ROW_CLEAR_PAIRINGS, SYSTEM_ROW_REBOOT_STOCK, SettingCategoryId, SettingRowId, StackStr,
-    TonePalette, USB_AUDIO_PALETTE, VEHICLE_BCM_UI_ORDER,
+    TonePalette, USB_AUDIO_PALETTE, VEHICLE_BCM_UI_ORDER, audio_eq_param_slot, settings_cat_x,
+    tone_palette, vehicle_setting_cycle_to_value, vehicle_setting_key_slot,
 };
 use super::{
-    AudioSource, CarPlayLinkStatus, ConfirmKind, KodoAction, KodoEngine, KodoSettingValue,
-    LifecycleOpKind, RowText, Screen, SettingCategory, SettingKind,
-    SettingRow, SettingsRowAction, SettingsZone, StandbyMode, UsbKeyKind, HOME_STOP_FM,
-    HOME_STOP_MAPS, HOME_STOP_SETTINGS, SET_ROW_PITCH, SET_ROW_TOP, SET_VISIBLE_ROWS,
-    STANDBY_RECONNECT_HINT_SECS,
+    AudioSource, CarPlayLinkStatus, ConfirmKind, HOME_STOP_FM, HOME_STOP_MAPS, HOME_STOP_SETTINGS,
+    KodoAction, KodoEngine, KodoSettingValue, LifecycleOpKind, RowText, SET_ROW_PITCH, SET_ROW_TOP,
+    SET_VISIBLE_ROWS, STANDBY_RECONNECT_HINT_SECS, Screen, SettingCategory, SettingKind,
+    SettingRow, SettingsRowAction, SettingsZone, StandbyMode, UsbKeyKind,
 };
 
 /// Computes the visual screen Y coordinate for `row_idx` inside the active Settings pane,
@@ -125,8 +124,8 @@ impl KodoEngine {
         if wants_vehicle {
             let mut vehicle_rows = core::mem::take(&mut self.vehicle_rows_scratch);
             vehicle_rows.clear();
-            let bcm_has_hud_brightness =
-                next.bcm_verified[vehicle_setting_key_slot(VehicleSettingKey::HudBrightness)];
+            let bcm_has_hud_brightness = vehicle_setting_key_slot(VehicleSettingKey::HudBrightness)
+                .is_some_and(|s| next.bcm_verified[s]);
             let mut inserted_hud_pct = false;
             for &key in &VEHICLE_BCM_UI_ORDER {
                 if key == VehicleSettingKey::HudBrightness
@@ -136,7 +135,7 @@ impl KodoEngine {
                     vehicle_rows.push(next.build_hud_brightness_percent_row());
                     inserted_hud_pct = true;
                 }
-                if next.bcm_verified[vehicle_setting_key_slot(key)] {
+                if vehicle_setting_key_slot(key).is_some_and(|s| next.bcm_verified[s]) {
                     vehicle_rows.push(next.build_vehicle_setting_row(key));
                 }
             }
@@ -373,7 +372,10 @@ impl KodoEngine {
         };
         let on_sys = self.set_cat_idx == sys_idx;
         let prev_row_id = if on_sys {
-            self.settings[sys_idx].rows.get(self.set_row_idx).map(|r| r.id)
+            self.settings[sys_idx]
+                .rows
+                .get(self.set_row_idx)
+                .map(|r| r.id)
         } else {
             None
         };
@@ -474,8 +476,7 @@ impl KodoEngine {
                 .iter()
                 .position(|r| r.id == SettingRowId::CarPlayPairedDevice(exp_dev))
         {
-            let exp_y_unscrolled =
-                settings_row_screen_y(rows, exp_row_i, Some(exp_dev), 1.0, 0.0);
+            let exp_y_unscrolled = settings_row_screen_y(rows, exp_row_i, Some(exp_dev), 1.0, 0.0);
             let bottom_y = exp_y_unscrolled + 84.0 - target_y;
             if bottom_y > 446.0 {
                 target_y += bottom_y - 446.0;
@@ -539,10 +540,7 @@ impl KodoEngine {
                 .and_then(|c| c.rows.get_mut(row_idx))
         };
         if let Some(SettingRow {
-            kind:
-                SettingKind::Slider {
-                    val, min, max, ..
-                },
+            kind: SettingKind::Slider { val, min, max, .. },
             ..
         }) = target_row
         {
@@ -557,7 +555,10 @@ impl KodoEngine {
             id,
             kind: SettingKind::Toggle { on },
             ..
-        }) = self.settings.get_mut(cat_idx).and_then(|c| c.rows.get_mut(row_idx))
+        }) = self
+            .settings
+            .get_mut(cat_idx)
+            .and_then(|c| c.rows.get_mut(row_idx))
             && *on != new_on
         {
             *on = new_on;
@@ -593,12 +594,12 @@ impl KodoEngine {
         let mut clamped = new_val;
         if let Some(SettingRow {
             id,
-            kind:
-                SettingKind::Slider {
-                    val, min, max, ..
-                },
+            kind: SettingKind::Slider { val, min, max, .. },
             ..
-        }) = self.settings.get_mut(cat_idx).and_then(|c| c.rows.get_mut(row_idx))
+        }) = self
+            .settings
+            .get_mut(cat_idx)
+            .and_then(|c| c.rows.get_mut(row_idx))
         {
             clamped = new_val.clamp(*min, *max);
             if *val != clamped {
@@ -646,7 +647,10 @@ impl KodoEngine {
             id,
             kind: SettingKind::Cycle { options, idx },
             ..
-        }) = self.settings.get_mut(cat_idx).and_then(|c| c.rows.get_mut(row_idx))
+        }) = self
+            .settings
+            .get_mut(cat_idx)
+            .and_then(|c| c.rows.get_mut(row_idx))
             && new_idx < options.len()
             && *idx != new_idx
         {

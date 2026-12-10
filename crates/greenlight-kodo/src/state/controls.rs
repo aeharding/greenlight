@@ -1,9 +1,9 @@
 //! Commander rotary knob, hard-key routing, and audio stream volume controls.
 
 use super::{
-    AudioSource, AudioStream, FmMode, HardKey, KodoAction, KodoEngine, MapGuidanceUiState, Screen,
-    SettingKind, SettingsRowAction, SettingsZone, StandbyMode, VolHudPhase, FM_PRESETS, HOME_ITEMS,
-    HOME_STOP_CARPLAY, HOME_STOP_FM, HOME_STOP_MAPS, HOME_STOP_SETTINGS, PAIRING_WINDOW_SECS,
+    AudioSource, AudioStream, FM_PRESETS, FmMode, HOME_ITEMS, HOME_STOP_CARPLAY, HOME_STOP_FM,
+    HOME_STOP_MAPS, HOME_STOP_SETTINGS, HardKey, KodoAction, KodoEngine, MapGuidanceUiState,
+    PAIRING_WINDOW_SECS, Screen, SettingKind, SettingsRowAction, SettingsZone, StandbyMode,
 };
 
 impl KodoEngine {
@@ -555,60 +555,6 @@ impl KodoEngine {
                     self.go_screen(Screen::Fm);
                 }
             }
-            HardKey::Mute => {
-                if !self.awake {
-                    return;
-                }
-                // Drive #10 continuous latch + Stock Mazda Music-only Mute:
-                // 1. Only Music can be muted/unmuted (never Nav or Phone).
-                // 2. Music can be muted/unmuted at ANY point (even while Nav/Phone is latched).
-                // 3. When the Volume HUD is ALREADY open & latched on Nav/Phone, keep the slider
-                //    continuously locked on Nav/Phone (resetting its hold timer and never jumping
-                //    to Music!) while updating `music_muted` honestly (subtle muted-speaker badge).
-                // 4. When opened from Hidden, show Music mute honestly WITHOUT latching Music so a
-                //    volume turn right after Mute still latches any active Nav/Phone stream!
-                let was_hidden = self.vol_phase == VolHudPhase::Hidden;
-                let prev_muted = self.music_muted || self.vol_music == 0;
-                self.music_muted = !self.music_muted;
-                if self.vol_music > 0 {
-                    self.vol_remembered_music = self.vol_music;
-                } else if !self.music_muted && self.vol_remembered_music > 0 {
-                    // If external hardware reported level=0 while muted, unmuting restores the
-                    // remembered listening level instead of staying stuck muted at 0!
-                    self.vol_music = self.vol_remembered_music;
-                }
-                let locked_non_music = !was_hidden
-                    && matches!(
-                        self.latched_vol_stream,
-                        Some(AudioStream::Nav | AudioStream::Phone)
-                    );
-                if locked_non_music {
-                    self.wake_vol_hud(0, false);
-                } else {
-                    let prev_hud_stream = self.current_vol_hud_stream();
-                    let stream_changed = !was_hidden && prev_hud_stream != AudioStream::Music;
-                    self.vol_hud_stream = Some(AudioStream::Music);
-                    let target_norm = self.current_vol_remembered_norm(AudioStream::Music);
-                    let now_muted = self.music_muted || self.vol_music == 0;
-                    self.vol_hud_display = Some(super::VolHudDisplaySnapshot {
-                        level: if now_muted { 0 } else { self.vol_music },
-                        remembered_norm: target_norm,
-                        muted: now_muted,
-                    });
-                    if was_hidden || stream_changed {
-                        self.springs.vol_norm.snap(target_norm);
-                        self.springs.vol_mute_s.snap(if prev_muted { 1.0 } else { 0.0 });
-                    }
-                    self.springs.vol_norm.target = target_norm;
-                    self.springs.vol_mute_s.target = if now_muted { 1.0 } else { 0.0 };
-                    self.wake_vol_hud(if self.music_muted { -1 } else { 1 }, now_muted);
-                }
-                self.push_action(KodoAction::SetVolume {
-                    stream: AudioStream::Music,
-                    level: self.vol_music,
-                    muted: self.music_muted,
-                });
-            }
             HardKey::Down => {
                 if !self.awake {
                     self.set_awake(true);
@@ -728,51 +674,6 @@ impl KodoEngine {
                 }
             }
         }
-    }
-
-    pub(super) fn adjust_volume(&mut self, delta: i32) {
-        if !self.awake {
-            return;
-        }
-        let was_hidden = self.vol_phase == VolHudPhase::Hidden;
-        let prev_hud_stream = self.current_vol_hud_stream();
-        if self.latched_vol_stream.is_none() || was_hidden {
-            self.latched_vol_stream = Some(self.active_audio_stream);
-        }
-        let s = self.latched_vol_stream.unwrap_or(self.active_audio_stream);
-        let stream_changed = !was_hidden && prev_hud_stream != s;
-        self.vol_hud_stream = Some(s);
-        let prev_muted = s == AudioStream::Music && (self.music_muted || self.vol_music == 0);
-        let prev_norm = self.current_vol_remembered_norm(s);
-        if s == AudioStream::Music && self.music_muted && delta > 0 {
-            self.music_muted = false;
-        }
-        let min_vol: i32 = if s == AudioStream::Music { 0 } else { 4 };
-        let cur = self.stream_volume(s) as i32;
-        let next = (cur + delta).clamp(min_vol, 40) as u8;
-        self.set_stream_volume(s, next);
-        if s == AudioStream::Music && (next > 0 || !self.music_muted) {
-            self.vol_remembered_music = next;
-        }
-        let target_norm = self.current_vol_remembered_norm(s);
-        let now_muted = s == AudioStream::Music && (self.music_muted || self.vol_music == 0);
-        self.vol_hud_display = Some(super::VolHudDisplaySnapshot {
-            level: if now_muted { 0 } else { next },
-            remembered_norm: target_norm,
-            muted: now_muted,
-        });
-        if was_hidden || stream_changed {
-            self.springs.vol_norm.snap(prev_norm);
-            self.springs.vol_mute_s.snap(if prev_muted { 1.0 } else { 0.0 });
-        }
-        self.springs.vol_norm.target = target_norm;
-        self.springs.vol_mute_s.target = if now_muted { 1.0 } else { 0.0 };
-        self.wake_vol_hud(if delta >= 0 { 1 } else { -1 }, now_muted);
-        self.push_action(KodoAction::SetVolume {
-            stream: s,
-            level: next,
-            muted: s == AudioStream::Music && self.music_muted,
-        });
     }
 
     pub(crate) fn stream_volume(&self, stream: AudioStream) -> u8 {

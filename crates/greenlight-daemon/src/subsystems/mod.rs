@@ -18,9 +18,8 @@ use greenlight_carplay::{
     ModeTransferType, NativeDestination, NightModeOverride, NightModeSync, NmeaSentenceMask,
     OemIconSet, ResourceConstraint, RouteAction, encode_nmea_bundle,
 };
-use greenlight_hal::{CarKey, VehicleEvent};
 use greenlight_kodo::state::{HardKey, KodoEngine, KodoInput, Screen, StackStr};
-use mzd_protocol::{AudioStream as MzdAudioStream, HalCommand, HudGuidanceSource};
+use mzd_protocol::{AudioStream as MzdAudioStream, CarKey, HalCommand, HudGuidanceSource};
 use std::collections::VecDeque;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -194,11 +193,7 @@ impl GuestSubsystems {
     }
 
     pub fn on_night_mode_changed(&mut self, night_mode: bool) {
-        let ev = VehicleEvent::IlluminationChanged {
-            night_mode,
-            dimmer_level: 0,
-        };
-        if let Some(cmd) = self.night_sync.on_vehicle_event(&ev) {
+        if let Some(cmd) = self.night_sync.on_illumination_changed(night_mode) {
             self.push_continuity(cmd);
         }
     }
@@ -829,7 +824,6 @@ pub const fn car_key_to_hard_key(key: CarKey) -> Option<HardKey> {
         CarKey::CommanderDown => Some(HardKey::Down),
         CarKey::CommanderLeft => Some(HardKey::Left),
         CarKey::CommanderRight => Some(HardKey::Right),
-        CarKey::SwcMute => Some(HardKey::Mute),
         _ => None,
     }
 }

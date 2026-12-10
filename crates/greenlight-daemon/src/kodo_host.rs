@@ -2,10 +2,8 @@
 //! Greenlight OS Kodo Obsidian v1.3 GLES2 Host (`greenlightd`).
 //!
 //! Bridges `greenlight-daemon` (`/run/mzd/*` binary protocol + zero-copy DMABUF via
-//! `mzd-dmabuf-egl`) with `greenlight-kodo` (`DrmEglSurface`, `EglDmabufImporter`,
-//! `KodoRenderer`, `KodoEngine`).
-
-#![cfg_attr(not(target_os = "linux"), allow(dead_code))]
+//! `mzd-dmabuf-egl` + display surface via `mzd-display::GlDisplay`) with `greenlight-kodo`
+//! (`KodoRenderer`, `KodoEngine`).
 
 use greenlight_compositor::ui::{ActiveView, HomeTile, SettingsTab};
 use greenlight_kodo::state::{
@@ -212,56 +210,59 @@ pub fn kodo_frame_to_active_view(engine: &KodoEngine, rev_hw: bool) -> ActiveVie
 }
 
 // ============================================================================
-// Linux ARMv7 Hardware GLES2 Host (`DrmEglSurface` + `mzd-dmabuf-egl` + `KodoRenderer`)
+// Cross-Platform Kodo GLES2 / GL Host (`mzd_display::GlDisplay` + `mzd-dmabuf-egl` + `KodoRenderer`)
 // ============================================================================
 
-#[cfg(target_os = "linux")]
 pub mod linux_gles {
     use super::*;
     use greenlight_kodo::msdf::MsdfAtlas;
-    use greenlight_kodo::platform::drm_egl::{DrmEglSurface, EglDmabufImporter};
-    use greenlight_kodo::platform::{GlSurface, SwapTelemetry};
     use greenlight_kodo::renderer::KodoRenderer;
     use greenlight_kodo::renderer::gl::{GLuint, Gl};
-    use mzd_dmabuf_egl::{DmabufGeometry, DmabufSlotRing};
+    use mzd_display::{DisplayBackendKind, GlDisplay, SwapTelemetry};
+    use mzd_dmabuf_egl::{DmabufGeometry, DmabufSlotRing, EglDmabufImporter};
     use mzd_protocol::{DmabufPresent, DmabufRegV2};
     use std::os::fd::OwnedFd;
+    #[cfg(target_os = "linux")]
     use std::path::Path;
+    #[cfg(target_os = "linux")]
     use std::thread;
 
+    #[cfg(target_os = "linux")]
     const ETNAVIV_RENDER_NODE: &str = "/dev/dri/renderD128";
 
-    /// Self-contained Linux ARMv7 Kodo Obsidian v1.3 GLES2 + DRM/GBM/EGL compositor host.
+    /// Self-contained Kodo Obsidian v1.3 GLES2/GL compositor host backed by `mzd-display::GlDisplay`.
     ///
-    /// Threading contract: create, render, swap, and drop on the single UI compositor thread
-    /// so Mesa `etnaviv` EGL context thread-locality is never violated.
+    /// Runs identically on:
+    /// - Mazda Connect Gen-1 hardware (`imx-drm` + GBM + Vivante GC2000 `etnaviv` GLES 2.0)
+    /// - `mzd-vm` on macOS (offscreen CGL `800×480` FBO -> `$MZD_SIM_DISPLAY_SHM`)
+    /// - `mzd-vm` on Linux (surfaceless EGL, zero X11 -> `$MZD_SIM_DISPLAY_SHM`)
     ///
     /// Drop order (enforced by field order + explicit `Drop`):
-    /// 1. `renderer` deletes GL programs/FBOs/VBOs/textures while EGL context is current.
+    /// 1. `renderer` deletes GL programs/FBOs/VBOs/textures while context is current.
     /// 2. `dmabuf_importer` & `camera_dmabuf_importer` destroy cached `EGLImageKHR` handles
-    ///    BEFORE `dmabuf_ring` / `camera_dmabuf_ring` close their `OwnedFd`s.
-    /// 3. `surface` restores CRTC, destroys EGL surface/context, and releases `Arc<EglDisplayOwner>`.
+    ///    strictly BEFORE `display` calls `eglTerminate` AND BEFORE `dmabuf_ring` /
+    ///    `camera_dmabuf_ring` close their `OwnedFd`s.
+    /// 3. `display` (`mzd_display::GlDisplay`) tears down EGL/GBM/DRM or CGL/FBO cleanly.
     pub struct KodoGlesHost {
         renderer: KodoRenderer,
         dmabuf_importer: Option<EglDmabufImporter>,
         camera_dmabuf_importer: Option<EglDmabufImporter>,
-        surface: DrmEglSurface,
+        display: GlDisplay,
         tex_carplay_ext: GLuint,
         tex_reverse_ext: GLuint,
         dmabuf_ring: DmabufSlotRing,
         camera_dmabuf_ring: DmabufSlotRing,
         camera_dmabuf_consec_bind_errs: u8,
-        reverse_preempted: bool,
         profile_init: bool,
         profile_frames_logged: u8,
         frames_swapped: u32,
     }
 
     impl KodoGlesHost {
-        /// Attempt to open Vivante GC2000 `etnaviv` + `imx-drm` kmsro GLES2 display.
+        /// Open the active GLES2/GL display surface via `mzd_display::GlDisplay::open()`.
         ///
-        /// Returns `Err(...)` if `GREENLIGHT_UI=cpu`, `/dev/dri/renderD128` never appears
-        /// within 500 ms, or Mesa EGL/GLES2 libraries are not present (triggering CPU fallback).
+        /// Returns `Err(...)` if `GREENLIGHT_UI=cpu`, if real Mazda Linux has no `renderD128`
+        /// within 500 ms (outside `mzd-vm`), or if `GlDisplay::open()` fails (triggering CPU fallback).
         pub fn try_open() -> Result<Self, String> {
             let profile = std::env::var_os("GREENLIGHT_KODO_PROFILE_INIT").is_some();
             let t_open = Instant::now();
@@ -272,38 +273,42 @@ pub mod linux_gles {
                 return Err("GREENLIGHT_UI=cpu requested".to_string());
             }
 
-            // If etnaviv probe defers briefly behind `&pd_pu`, wait up to 500 ms for renderD128.
-            let wait_t0 = Instant::now();
-            while !Path::new(ETNAVIV_RENDER_NODE).exists()
-                && wait_t0.elapsed() < Duration::from_millis(500)
-            {
-                thread::sleep(Duration::from_millis(5));
-            }
-            if !Path::new(ETNAVIV_RENDER_NODE).exists() {
-                return Err(format!(
-                    "{ETNAVIV_RENDER_NODE} not present after {} ms (etnaviv unavailable)",
-                    wait_t0.elapsed().as_millis()
-                ));
-            }
-            let wait_ms = wait_t0.elapsed().as_secs_f64() * 1000.0;
+            let wait_ms: f64 = {
+                #[cfg(target_os = "linux")]
+                {
+                    let in_sim_shm = std::env::var_os(mzd_protocol::ENV_SIM_DISPLAY_SHM)
+                        .is_some_and(|v| !v.is_empty());
+                    if !in_sim_shm {
+                        // On real i.MX6Q hardware, wait up to 500 ms if `etnaviv` defers behind `&pd_pu`.
+                        let wait_t0 = Instant::now();
+                        while !Path::new(ETNAVIV_RENDER_NODE).exists()
+                            && wait_t0.elapsed() < Duration::from_millis(500)
+                        {
+                            thread::sleep(Duration::from_millis(5));
+                        }
+                        if !Path::new(ETNAVIV_RENDER_NODE).exists() {
+                            return Err(format!(
+                                "{ETNAVIV_RENDER_NODE} not present after {} ms (etnaviv unavailable)",
+                                wait_t0.elapsed().as_millis()
+                            ));
+                        }
+                        wait_t0.elapsed().as_secs_f64() * 1000.0
+                    } else {
+                        0.0
+                    }
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    0.0
+                }
+            };
 
             let t_surf = Instant::now();
-            let surface = match std::env::var(mzd_protocol::ENV_DRM_DEVICE) {
-                Ok(dev) if dev.trim().starts_with("/dev/dri/card") && !dev.contains("..") => {
-                    let trimmed = dev.trim();
-                    DrmEglSurface::open_path(trimmed).or_else(|e| {
-                        gl_warn!(
-                            "MZD_DRM_DEVICE_FALLBACK: open_path({trimmed}) failed ({e}); scanning /dev/dri/card*"
-                        );
-                        DrmEglSurface::open()
-                    })?
-                }
-                _ => DrmEglSurface::open()?,
-            };
+            let display = GlDisplay::open().map_err(|e| e.to_string())?;
             let surf_ms = t_surf.elapsed().as_secs_f64() * 1000.0;
 
             let t_gl = Instant::now();
-            let gl = Gl::load_with(|name| surface.get_proc_address(name))?;
+            let gl = Gl::load_with(|name| display.get_proc_address(name))?;
             let gl_ms = t_gl.elapsed().as_secs_f64() * 1000.0;
 
             let t_ren = Instant::now();
@@ -318,27 +323,45 @@ pub mod linux_gles {
             }
 
             let t_imp = Instant::now();
-            let dmabuf_importer = match surface.create_dmabuf_importer() {
-                Ok(imp) => Some(imp),
-                Err(e) => {
-                    gl_warn!("GREENLIGHT_KODO_DMABUF_INIT_WARN: {e} (falling back to SHM CarPlay)");
-                    None
-                }
-            };
-            // Separate importer for Reverse Camera RG16 DMABUFs so CarPlay disconnect/reconfig
-            // imp.clear() NEVER evicts live FMVSS 111 Reverse Camera EGLImages (and vice versa).
-            let camera_dmabuf_importer = if dmabuf_importer.is_some() {
-                match surface.create_dmabuf_importer() {
-                    Ok(imp) => Some(imp),
-                    Err(e) => {
-                        gl_warn!(
-                            "GREENLIGHT_KODO_CAM_DMABUF_INIT_WARN: {e} (falling back to SHM Camera)"
-                        );
-                        None
+            let (dmabuf_importer, camera_dmabuf_importer) = {
+                #[cfg(target_os = "linux")]
+                {
+                    if display.backend() == DisplayBackendKind::DrmKms
+                        && let Some(egl_dpy) = display.egl_display()
+                    {
+                        let main_imp = match unsafe { EglDmabufImporter::for_display(egl_dpy) } {
+                            Ok(imp) => Some(imp),
+                            Err(e) => {
+                                gl_warn!(
+                                    "GREENLIGHT_KODO_DMABUF_INIT_WARN: {e} (falling back to SHM CarPlay)"
+                                );
+                                None
+                            }
+                        };
+                        // Separate importer for Reverse Camera RG16 DMABUFs so CarPlay disconnect/reconfig
+                        // imp.clear() NEVER evicts live FMVSS 111 Reverse Camera EGLImages (and vice versa).
+                        let cam_imp = if main_imp.is_some() {
+                            match unsafe { EglDmabufImporter::for_display(egl_dpy) } {
+                                Ok(imp) => Some(imp),
+                                Err(e) => {
+                                    gl_warn!(
+                                        "GREENLIGHT_KODO_CAM_DMABUF_INIT_WARN: {e} (falling back to SHM Camera)"
+                                    );
+                                    None
+                                }
+                            }
+                        } else {
+                            None
+                        };
+                        (main_imp, cam_imp)
+                    } else {
+                        (None, None)
                     }
                 }
-            } else {
-                None
+                #[cfg(not(target_os = "linux"))]
+                {
+                    (None, None)
+                }
             };
             let imp_ms = t_imp.elapsed().as_secs_f64() * 1000.0;
 
@@ -350,15 +373,16 @@ pub mod linux_gles {
             }
 
             gl_log!(
-                "GREENLIGHT_DRM_READY: {} {}x{}@60Hz (kodo-gles2: {})",
-                surface.card_path(),
-                surface.width(),
-                surface.height(),
-                surface.renderer_info()
+                "GREENLIGHT_DRM_READY: {} {}x{}@60Hz (kodo-gles2/{:?}: {})",
+                display.device_path().display(),
+                display.width(),
+                display.height(),
+                display.backend(),
+                display.renderer_info()
             );
             gl_log!(
                 "GREENLIGHT_KODO_GLES2_READY: {} | oes_ext={} | bgra_ext={} | dmabuf_importer={} | cam_dmabuf={}",
-                surface.renderer_info(),
+                display.renderer_info(),
                 renderer.gl().has_external_oes,
                 renderer.gl().has_bgra_ext,
                 dmabuf_importer.is_some(),
@@ -369,17 +393,31 @@ pub mod linux_gles {
                 renderer,
                 dmabuf_importer,
                 camera_dmabuf_importer,
-                surface,
+                display,
                 tex_carplay_ext,
                 tex_reverse_ext,
                 dmabuf_ring: DmabufSlotRing::new(),
                 camera_dmabuf_ring: DmabufSlotRing::new(),
                 camera_dmabuf_consec_bind_errs: 0,
-                reverse_preempted: false,
                 profile_init: profile,
                 profile_frames_logged: 0,
                 frames_swapped: 0,
             })
+        }
+
+        /// True when backed by real Linux DRM/KMS hardware (`imx-drm` LVDS); false in `mzd-vm`.
+        pub fn is_drm_kms(&self) -> bool {
+            self.display.backend() == DisplayBackendKind::DrmKms
+        }
+
+        /// Relinquish DRM master cleanly on `EvtYieldDrmMaster` while preserving EGL/GL context & shaders.
+        pub fn drop_master(&mut self) -> Result<(), String> {
+            self.display.drop_master().map_err(|e| e.to_string())
+        }
+
+        /// Reclaim DRM master cleanly after `CmdClaimDrmMaster` succeeds.
+        pub fn reclaim_master(&mut self) -> Result<(), String> {
+            self.display.reclaim_master().map_err(|e| e.to_string())
         }
 
         /// Pre-compile ONLY the single-pass Reverse blit shader when cold-booting or respawning
@@ -668,8 +706,9 @@ pub mod linux_gles {
             self.renderer.reset_reverse_to_black();
         }
 
-        /// Render one Kodo Obsidian v1.3 frame and swap on hardware LVDS VSYNC, releasing BOTH
-        /// CarPlay (`ipc`) and Reverse Camera (`cam_ipc`) superseded DMABUFs strictly AFTER VSYNC!
+        /// Render one Kodo Obsidian v1.3 frame and swap on VSync (or readback into `display.shm`
+        /// under `mzd-vm`), releasing BOTH CarPlay (`ipc`) and Reverse Camera (`cam_ipc`)
+        /// superseded DMABUFs strictly AFTER swap!
         pub fn render_and_swap_with_camera(
             &mut self,
             engine: &KodoEngine,
@@ -678,20 +717,14 @@ pub mod linux_gles {
             cam_ipc: Option<&PacedDmabufClient>,
             map_frame: Option<&greenlight_maps::ViewportFrame>,
         ) -> Result<SwapTelemetry, String> {
-            if rev_hw {
-                if !self.reverse_preempted {
-                    // FMVSS 111: 1-ioctl safety disable of any lingering IPU1 hardware overlay plane.
-                    let _ = self.surface.preempt_for_reverse();
-                    self.reverse_preempted = true;
-                }
-            } else {
-                self.reverse_preempted = false;
-            }
-
             let t_ren = Instant::now();
-            self.renderer.render_frame_with_map(engine, 0, map_frame);
+            self.renderer.render_frame_with_map(
+                engine,
+                self.display.default_framebuffer(),
+                map_frame,
+            );
             let t_swap = Instant::now();
-            let telem = self.surface.swap_buffers()?;
+            let telem = self.display.swap_buffers().map_err(|e| e.to_string())?;
             if self.profile_init && self.profile_frames_logged < 3 {
                 let ren_ms = t_swap.duration_since(t_ren).as_secs_f64() * 1000.0;
                 let swap_ms = t_swap.elapsed().as_secs_f64() * 1000.0;

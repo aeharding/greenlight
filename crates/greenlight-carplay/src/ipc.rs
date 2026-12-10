@@ -5,7 +5,7 @@
 //! 2. `SetNightMode(bool)` synchronization from Mazda VIP `0x00e0` headlights (`#1`).
 //! 3. Brushed-silver Mazda OEM Return Icon provider metadata, loader, and strict PNG header/IHDR
 //!    CRC-32 validator (`120` / `180` / `256` px).
-//! 4. CarPlay Turn-by-Turn route guidance -> `greenlight_hal::HudCommand` / `HudManeuver` mapper
+//! 4. CarPlay Turn-by-Turn route guidance -> `greenlight_compositor::HudCommand` / `HudManeuver` mapper
 //!    for Mazda's pop-up windshield HUD (`car.hud`).
 //! 5. Active phone-call state + monotonic start timestamp -> `MM:SS` duration feed for Kodo's
 //!    centered `(400, 34)` top-bar mid-call timer.
@@ -13,7 +13,7 @@
 use crate::hid::HidInputMode;
 use crate::location::{GnssFix, NmeaSentenceMask};
 use crate::modes::{CarPlayHidAction, ModeChangeRequest, ModeStateSnapshot};
-use greenlight_hal::{HudCommand, HudManeuver, VehicleEvent};
+use greenlight_compositor::{HudCommand, HudManeuver};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::fs::File;
@@ -64,9 +64,18 @@ pub const MAX_NAV_GAIN_DB: f32 = 12.0;
 pub enum ContinuityIpcError {
     Io(io::Error),
     Json(serde_json::Error),
-    UnsupportedVersion { expected: u16, actual: u16 },
-    MessageTooLarge { max: usize, actual: usize },
-    InvalidField { field: &'static str, reason: &'static str },
+    UnsupportedVersion {
+        expected: u16,
+        actual: u16,
+    },
+    MessageTooLarge {
+        max: usize,
+        actual: usize,
+    },
+    InvalidField {
+        field: &'static str,
+        reason: &'static str,
+    },
     EmptyMessage,
 }
 
@@ -76,10 +85,16 @@ impl fmt::Display for ContinuityIpcError {
             Self::Io(e) => write!(f, "continuity IPC I/O error: {e}"),
             Self::Json(e) => write!(f, "continuity IPC JSON error: {e}"),
             Self::UnsupportedVersion { expected, actual } => {
-                write!(f, "unsupported continuity IPC version {actual} (expected {expected})")
+                write!(
+                    f,
+                    "unsupported continuity IPC version {actual} (expected {expected})"
+                )
             }
             Self::MessageTooLarge { max, actual } => {
-                write!(f, "continuity IPC message too large ({actual} bytes > max {max})")
+                write!(
+                    f,
+                    "continuity IPC message too large ({actual} bytes > max {max})"
+                )
             }
             Self::InvalidField { field, reason } => {
                 write!(f, "invalid continuity IPC field '{field}': {reason}")
@@ -190,8 +205,7 @@ impl ContinuityEnvelope {
                     }
                 }
                 ContinuityCommand::SetOemIcons { label, icons } => {
-                    if label.len() > MAX_OEM_ICON_LABEL_BYTES
-                        || label.chars().any(char::is_control)
+                    if label.len() > MAX_OEM_ICON_LABEL_BYTES || label.chars().any(char::is_control)
                     {
                         return Err(ContinuityIpcError::InvalidField {
                             field: "label",
@@ -232,9 +246,7 @@ impl ContinuityEnvelope {
                     controller_id,
                 } => {
                     if let Some(mac) = bt_mac
-                        && (mac.is_empty()
-                            || mac.len() > 32
-                            || mac.chars().any(char::is_control))
+                        && (mac.is_empty() || mac.len() > 32 || mac.chars().any(char::is_control))
                     {
                         return Err(ContinuityIpcError::InvalidField {
                             field: "bt_mac",
@@ -242,9 +254,7 @@ impl ContinuityEnvelope {
                         });
                     }
                     if let Some(cid) = controller_id
-                        && (cid.is_empty()
-                            || cid.len() > 128
-                            || cid.chars().any(char::is_control))
+                        && (cid.is_empty() || cid.len() > 128 || cid.chars().any(char::is_control))
                     {
                         return Err(ContinuityIpcError::InvalidField {
                             field: "controller_id",
@@ -374,10 +384,7 @@ pub enum ContinuityEvent {
     /// Acknowledgement that CarPlay applied `SetNightMode`.
     NightModeAck { enabled: bool },
     /// iPhone sent AirPlay `/command hidSetInputMode` for a HID device UUID (Issue #12).
-    HidSetInputMode {
-        uuid: String,
-        mode: HidInputMode,
-    },
+    HidSetInputMode { uuid: String, mode: HidInputMode },
     /// iPhone sent AirPlay `/command disableBluetooth` after Wi-Fi CarPlay + iAP2 came online (Issue #11).
     DisableBluetooth { device_id: String },
     /// Spoken CarPlay `AltAudio` stream liveness edge (true ONLY while a spoken prompt is playing).
@@ -604,12 +611,9 @@ impl NightModeSync {
         self.last_sent_to_carplay = None;
     }
 
-    /// Consumes a `greenlight_hal::VehicleEvent`; emits `SetNightMode` only when effective mode changes.
-    pub fn on_vehicle_event(&mut self, ev: &VehicleEvent) -> Option<ContinuityCommand> {
-        let VehicleEvent::IlluminationChanged { night_mode, .. } = ev else {
-            return None;
-        };
-        self.car_night_mode = *night_mode;
+    /// Consumes a vehicle illumination change; emits `SetNightMode` only when effective mode changes.
+    pub fn on_illumination_changed(&mut self, night_mode: bool) -> Option<ContinuityCommand> {
+        self.car_night_mode = night_mode;
         self.maybe_emit()
     }
 
@@ -658,13 +662,19 @@ pub struct PngInfo {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OemIconError {
     TooShort(usize),
-    FileTooLarge { max: usize, actual: usize },
+    FileTooLarge {
+        max: usize,
+        actual: usize,
+    },
     NotRegularFile(String),
     InvalidSignature,
     MissingIhdr,
     InvalidIhdrLength(u32),
     InvalidIhdrField(&'static str),
-    InvalidIhdrCrc { expected: u32, actual: u32 },
+    InvalidIhdrCrc {
+        expected: u32,
+        actual: u32,
+    },
     InvalidChunkCrc {
         chunk: [u8; 4],
         expected: u32,
@@ -679,9 +689,15 @@ pub enum OemIconError {
         bit_depth: u8,
         interlace: u8,
     },
-    NonSquare { width: u32, height: u32 },
+    NonSquare {
+        width: u32,
+        height: u32,
+    },
     UnsupportedSize(u32),
-    DimensionMismatch { expected: u16, actual: u32 },
+    DimensionMismatch {
+        expected: u16,
+        actual: u32,
+    },
     Io(String),
 }
 
@@ -698,7 +714,10 @@ impl fmt::Display for OemIconError {
             Self::InvalidIhdrLength(n) => write!(f, "invalid IHDR length {n} (expected 13)"),
             Self::InvalidIhdrField(field) => write!(f, "invalid PNG IHDR field: {field}"),
             Self::InvalidIhdrCrc { expected, actual } => {
-                write!(f, "IHDR CRC-32 mismatch: expected {expected:#010x}, got {actual:#010x}")
+                write!(
+                    f,
+                    "IHDR CRC-32 mismatch: expected {expected:#010x}, got {actual:#010x}"
+                )
             }
             Self::InvalidChunkCrc {
                 chunk,
@@ -725,10 +744,16 @@ impl fmt::Display for OemIconError {
                 write!(f, "CarPlay OEM icon must be square, got {width}x{height}")
             }
             Self::UnsupportedSize(px) => {
-                write!(f, "unsupported CarPlay OEM icon size {px}px (expected 120, 180, or 256)")
+                write!(
+                    f,
+                    "unsupported CarPlay OEM icon size {px}px (expected 120, 180, or 256)"
+                )
             }
             Self::DimensionMismatch { expected, actual } => {
-                write!(f, "OEM icon dimension mismatch: expected {expected}px, got {actual}px")
+                write!(
+                    f,
+                    "OEM icon dimension mismatch: expected {expected}px, got {actual}px"
+                )
             }
             Self::Io(msg) => write!(f, "OEM icon I/O error: {msg}"),
         }
@@ -827,9 +852,15 @@ pub fn validate_png_header(bytes: &[u8]) -> Result<PngInfo, OemIconError> {
     let mut saw_non_empty_idat = false;
     let mut saw_iend = false;
     while off + 12 <= bytes.len() {
-        let clen_u32 = u32::from_be_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]]);
+        let clen_u32 =
+            u32::from_be_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]]);
         let clen = clen_u32 as usize;
-        let ctype: [u8; 4] = [bytes[off + 4], bytes[off + 5], bytes[off + 6], bytes[off + 7]];
+        let ctype: [u8; 4] = [
+            bytes[off + 4],
+            bytes[off + 5],
+            bytes[off + 6],
+            bytes[off + 7],
+        ];
         let crc_start = off
             .checked_add(8)
             .and_then(|v| v.checked_add(clen))
@@ -936,7 +967,10 @@ impl OemIconAsset {
                 height: info.height,
             });
         }
-        if !OEM_ICON_SIZES_PX.iter().any(|&s| u32::from(s) == info.width) {
+        if !OEM_ICON_SIZES_PX
+            .iter()
+            .any(|&s| u32::from(s) == info.width)
+        {
             return Err(OemIconError::UnsupportedSize(info.width));
         }
         if let Some(exp) = expected_size_px
@@ -1191,7 +1225,7 @@ pub struct CarPlayRouteGuidance {
 }
 
 impl CarPlayRouteGuidance {
-    /// Converts CarPlay turn-by-turn metadata into a Mazda pop-up HUD `greenlight_hal::HudCommand`.
+    /// Converts CarPlay turn-by-turn metadata into a Mazda pop-up HUD `HudCommand`.
     pub fn to_hud_command(&self) -> HudCommand {
         match self.route_state {
             CarPlayRouteState::NotSet
@@ -1370,9 +1404,10 @@ impl CallTimerTracker {
                 } else if state.call_uuid.is_some() {
                     self.call_uuid = state.call_uuid.clone();
                 }
-                if let Some(clean_name) =
-                    sanitize_bounded_text(state.display_name.as_deref(), MAX_CALL_DISPLAY_NAME_CHARS)
-                {
+                if let Some(clean_name) = sanitize_bounded_text(
+                    state.display_name.as_deref(),
+                    MAX_CALL_DISPLAY_NAME_CHARS,
+                ) {
                     self.display_name = Some(clean_name);
                 }
             }
@@ -1385,9 +1420,10 @@ impl CallTimerTracker {
                 } else if state.call_uuid.is_some() {
                     self.call_uuid = state.call_uuid.clone();
                 }
-                if let Some(clean_name) =
-                    sanitize_bounded_text(state.display_name.as_deref(), MAX_CALL_DISPLAY_NAME_CHARS)
-                {
+                if let Some(clean_name) = sanitize_bounded_text(
+                    state.display_name.as_deref(),
+                    MAX_CALL_DISPLAY_NAME_CHARS,
+                ) {
                     self.display_name = Some(clean_name);
                 }
                 if let Some(explicit_start) = state.started_mono_ms {

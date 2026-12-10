@@ -1,14 +1,14 @@
-use greenlight_hal::{CarCommand, HudCommand, HudManeuver, ResourceOwner, WakeReason};
+use greenlight_compositor::{HudCommand, HudManeuver, ResourceOwner, WakeReason};
 use greenlight_maps::{
+    FeatureLayer, GeoCoord, GeometryKind, GpsFix, GuidanceConfig, GuidanceEngine, GuidanceState,
+    MADISON_CAPITOL_COORD, MAX_TILES_PER_PACK, MAX_VISIBLE_TILES_PER_FRAME, MapError, MapPack,
+    NavWakeKind, OtaSwapPolicy, RoutePlan, RouteStep, TILE_EXTENT, TileId, TileStore,
+    TileStoreConfig, VectorFeature, VectorTile, ViewportCamera, ViewportFrame,
     build_madison_isthmus_pack, build_madison_isthmus_store, crc32_ieee, cull_into_viewport,
     decode_pack, encode_pack, enumerate_visible_tiles, fractional_tile_to_geo,
     geo_to_fractional_tile, geo_to_tile, geo_to_tile_local_u16, haversine_distance_m,
     initial_bearing_deg, madison_isthmus_sample_route, project_point_to_segment_m,
-    read_pack_file_secure, signed_angle_delta_deg, tile_local_to_geo, FeatureLayer, GeoCoord,
-    GeometryKind, GpsFix, GuidanceConfig, GuidanceEngine, GuidanceState, MapError, MapPack,
-    NavWakeKind, OtaSwapPolicy, RoutePlan, RouteStep, TileId, TileStore, TileStoreConfig,
-    VectorFeature, VectorTile, ViewportCamera, ViewportFrame, MADISON_CAPITOL_COORD,
-    MAX_TILES_PER_PACK, MAX_VISIBLE_TILES_PER_FRAME, TILE_EXTENT,
+    read_pack_file_secure, signed_angle_delta_deg, tile_local_to_geo,
 };
 use std::collections::BTreeMap;
 use std::fs;
@@ -95,9 +95,16 @@ fn test_glmap_binary_roundtrip_crc32_and_corrupt_pack_rejection() {
     assert_eq!(crc32_ieee(b"123456789"), 0xCBF4_3926);
 
     let pack = build_madison_isthmus_pack(7);
-    assert!(pack.tiles.len() >= 10, "expected multi-zoom Madison tile grid");
+    assert!(
+        pack.tiles.len() >= 10,
+        "expected multi-zoom Madison tile grid"
+    );
     let encoded = encode_pack(&pack).expect("encode madison pack");
-    assert!(encoded.len() < 32 * 1024, "expected compact pack (< 32 KiB), got {}", encoded.len());
+    assert!(
+        encoded.len() < 32 * 1024,
+        "expected compact pack (< 32 KiB), got {}",
+        encoded.len()
+    );
 
     let decoded = decode_pack(&encoded).expect("decode madison pack");
     assert_eq!(decoded, pack);
@@ -105,7 +112,10 @@ fn test_glmap_binary_roundtrip_crc32_and_corrupt_pack_rejection() {
     // 1) Flipped bit in body -> PackCrcMismatch
     let mut bad_crc = encoded.clone();
     bad_crc[12] ^= 0x01;
-    assert!(matches!(decode_pack(&bad_crc), Err(MapError::PackCrcMismatch { .. })));
+    assert!(matches!(
+        decode_pack(&bad_crc),
+        Err(MapError::PackCrcMismatch { .. })
+    ));
 
     // 2) Flipped bit in tile payload WITH recomputed outer pack CRC -> TileCrcMismatch
     let mut bad_tile_crc = encoded.clone();
@@ -148,7 +158,10 @@ fn test_glmap_binary_roundtrip_crc32_and_corrupt_pack_rejection() {
     let huge_tiles = (MAX_TILES_PER_PACK as u32) + 1;
     bomb[24..28].copy_from_slice(&huge_tiles.to_le_bytes());
     patch_pack_crc(&mut bomb);
-    assert_eq!(decode_pack(&bomb), Err(MapError::LimitExceeded("MAX_TILES_PER_PACK")));
+    assert_eq!(
+        decode_pack(&bomb),
+        Err(MapError::LimitExceeded("MAX_TILES_PER_PACK"))
+    );
 
     // 9) Out-of-extent vertex rejected at feature construction
     assert!(matches!(
@@ -254,7 +267,12 @@ fn test_secure_tile_store_symlinks_fifo_lru_and_atomic_ota_hotswap() {
     let mut bad_ota = v2_bytes.clone();
     bad_ota[15] ^= 0xFF;
     assert!(matches!(
-        store.apply_ota_pack_bytes(bad_ota, OtaSwapPolicy { require_strictly_newer: true }),
+        store.apply_ota_pack_bytes(
+            bad_ota,
+            OtaSwapPolicy {
+                require_strictly_newer: true
+            }
+        ),
         Err(MapError::PackCrcMismatch { .. })
     ));
     assert_eq!(store.pack_version(), 1);
@@ -262,12 +280,22 @@ fn test_secure_tile_store_symlinks_fifo_lru_and_atomic_ota_hotswap() {
 
     // Valid OTA v2 upgrade succeeds atomically
     let swapped_ver = store
-        .apply_ota_pack_file(&v2_path, &cfg, OtaSwapPolicy { require_strictly_newer: true })
+        .apply_ota_pack_file(
+            &v2_path,
+            &cfg,
+            OtaSwapPolicy {
+                require_strictly_newer: true,
+            },
+        )
         .expect("atomic OTA v2 upgrade");
     assert_eq!(swapped_ver, 2);
     assert_eq!(store.pack_version(), 2);
     assert_eq!(store.ota_swaps_applied(), 1);
-    assert_eq!(store.cached_tile_count(), 0, "stale v1 cache cleared on swap");
+    assert_eq!(
+        store.cached_tile_count(),
+        0,
+        "stale v1 cache cleared on swap"
+    );
 
     // Rollback attempt back to v1 strictly rejected!
     assert_eq!(
@@ -310,7 +338,11 @@ fn test_madison_isthmus_60fps_800x480_culling_and_zero_alloc_hot_loop() {
         cull_into_viewport(&mut store, &cam, Some(&route.polyline), &mut frame).unwrap();
 
         // Zero heap reallocations guaranteed on every single frame!
-        assert_eq!(frame.capacities(), initial_caps, "allocation occurred on frame {tick}");
+        assert_eq!(
+            frame.capacities(),
+            initial_caps,
+            "allocation occurred on frame {tick}"
+        );
         assert!(frame.stats.tiles_hit > 0);
         assert!(frame.stats.features_emitted > 0);
 
@@ -342,7 +374,12 @@ fn test_madison_isthmus_60fps_800x480_culling_and_zero_alloc_hot_loop() {
             assert!((20.0..=460.0).contains(&a.y));
             for b in &frame.labels[i + 1..] {
                 let d = (a.x - b.x).hypot(a.y - b.y);
-                assert!(d >= 47.9, "labels overlapped: '{}' & '{}' dist={d}", a.as_str(), b.as_str());
+                assert!(
+                    d >= 47.9,
+                    "labels overlapped: '{}' & '{}' dist={d}",
+                    a.as_str(),
+                    b.as_str()
+                );
             }
         }
     }
@@ -370,15 +407,17 @@ fn test_madison_isthmus_60fps_800x480_culling_and_zero_alloc_hot_loop() {
         empty_tile,
         VectorTile {
             id: empty_tile,
-            features: vec![VectorFeature::new(
-                FeatureLayer::Road,
-                GeometryKind::Polyline,
-                10,
-                3,
-                vec![(100, 100), (200, 200)],
-                None,
-            )
-            .unwrap()],
+            features: vec![
+                VectorFeature::new(
+                    FeatureLayer::Road,
+                    GeometryKind::Polyline,
+                    10,
+                    3,
+                    vec![(100, 100), (200, 200)],
+                    None,
+                )
+                .unwrap(),
+            ],
         },
     );
     let far_bytes = encode_pack(&MapPack {
@@ -409,17 +448,19 @@ fn test_turn_by_turn_madison_route_hud_wake_for_nav_off_route_and_arrival() {
     let route = madison_isthmus_sample_route();
     let mut engine = GuidanceEngine::new(GuidanceConfig::default());
 
-    let start = engine.start_route(route.clone()).expect("start madison route");
+    let start = engine
+        .start_route(route.clone())
+        .expect("start madison route");
     assert_eq!(start.state, GuidanceState::Navigating);
     assert_eq!(start.current_step_index, 0);
     assert!(matches!(
         start.hud_command,
-        Some(CarCommand::Hud(HudCommand::SetNavGuidance {
+        Some(HudCommand::SetNavGuidance {
             active: true,
             maneuver: HudManeuver::Left,
             speed_limit_kph: Some(70),
             ..
-        }))
+        })
     ));
 
     // Reject invalid NaN GPS fix cleanly
@@ -438,7 +479,11 @@ fn test_turn_by_turn_madison_route_hud_wake_for_nav_off_route_and_arrival() {
     let mut wake_thresholds_seen = Vec::new();
     for seg in 0..3 {
         for sub in 0..25 {
-            let pt = lerp_coord(route.polyline[seg], route.polyline[seg + 1], f64::from(sub) / 25.0);
+            let pt = lerp_coord(
+                route.polyline[seg],
+                route.polyline[seg + 1],
+                f64::from(sub) / 25.0,
+            );
             ts += 500;
             let upd = engine
                 .on_gps_fix(GpsFix::new(pt, 15.0, 350.0, 3.0, ts).unwrap())
@@ -483,10 +528,10 @@ fn test_turn_by_turn_madison_route_hud_wake_for_nav_off_route_and_arrival() {
             assert_eq!(upd.state, GuidanceState::OffRoute);
             assert!(matches!(
                 upd.hud_command,
-                Some(CarCommand::Hud(HudCommand::SetNavGuidance {
+                Some(HudCommand::SetNavGuidance {
                     maneuver: HudManeuver::OffRoute,
                     ..
-                }))
+                })
             ));
             assert_eq!(
                 upd.wake_trigger.as_ref().map(|w| w.kind),
@@ -503,10 +548,10 @@ fn test_turn_by_turn_madison_route_hud_wake_for_nav_off_route_and_arrival() {
     assert_eq!(recovered.state, GuidanceState::Navigating);
     assert!(matches!(
         recovered.hud_command,
-        Some(CarCommand::Hud(HudCommand::SetNavGuidance {
+        Some(HudCommand::SetNavGuidance {
             maneuver: HudManeuver::Left,
             ..
-        }))
+        })
     ));
 
     // Continue through E Washington Ave -> N Pinckney St -> Arrive at Capitol Square!
@@ -519,7 +564,7 @@ fn test_turn_by_turn_madison_route_hud_wake_for_nav_off_route_and_arrival() {
     assert_eq!(engine.state(), GuidanceState::Arrived);
 
     // Dismissing arrival emits ClearHud because Native owned HUD
-    assert_eq!(engine.cancel_route(), Some(CarCommand::Hud(HudCommand::ClearHud)));
+    assert_eq!(engine.cancel_route(), Some(HudCommand::ClearHud));
     assert_eq!(engine.state(), GuidanceState::Idle);
     // Repeated cancel does NOT spam ClearHud
     assert_eq!(engine.cancel_route(), None);
@@ -659,12 +704,19 @@ fn test_audit_regressions_p0_1_openat_p1_1_zoomed_out_center_tile_p1_2_nan_geoco
         );
         // Verify uniqueness (no duplicate tiles in Chebyshev ring enumeration)
         let unique: std::collections::BTreeSet<TileId> = tile_list.iter().copied().collect();
-        assert_eq!(unique.len(), tile_list.len(), "Chebyshev ring produced duplicate tiles");
+        assert_eq!(
+            unique.len(),
+            tile_list.len(),
+            "Chebyshev ring produced duplicate tiles"
+        );
         assert!(tile_list.len() <= MAX_VISIBLE_TILES_PER_FRAME);
 
         cull_into_viewport(&mut store, &cam, None, &mut frame).unwrap();
         assert_eq!(frame.stats.tile_zoom_used, 14);
-        assert!(frame.stats.tiles_hit > 0, "zoom {zoom} must hit Madison tiles");
+        assert!(
+            frame.stats.tiles_hit > 0,
+            "zoom {zoom} must hit Madison tiles"
+        );
         assert!(
             frame.stats.features_emitted > 0,
             "zoom {zoom} must render features around Capitol Square"
@@ -679,7 +731,8 @@ fn test_audit_regressions_p0_1_openat_p1_1_zoomed_out_center_tile_p1_2_nan_geoco
     let (fx, fy) = geo_to_fractional_tile(nan_coord, 15);
     assert!(fx.is_finite() && fy.is_finite());
     assert!(haversine_distance_m(nan_coord, MADISON_CAPITOL_COORD).is_finite());
-    let bad_proj = project_point_to_segment_m(nan_coord, MADISON_CAPITOL_COORD, MADISON_CAPITOL_COORD);
+    let bad_proj =
+        project_point_to_segment_m(nan_coord, MADISON_CAPITOL_COORD, MADISON_CAPITOL_COORD);
     assert!(bad_proj.distance_m.is_finite());
 
     let nan_cam = ViewportCamera {
@@ -783,6 +836,12 @@ fn test_madison_tile_clipped_polygons_have_zero_folded_corners_or_self_intersect
             }
         }
     }
-    assert!(polygon_count >= 10, "expected clipped lake/park polygons across tiles");
-    assert!(polyline_count >= 20, "expected clipped road/arterial polylines across tiles");
+    assert!(
+        polygon_count >= 10,
+        "expected clipped lake/park polygons across tiles"
+    );
+    assert!(
+        polyline_count >= 20,
+        "expected clipped road/arterial polylines across tiles"
+    );
 }

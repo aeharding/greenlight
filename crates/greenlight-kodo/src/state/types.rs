@@ -1,10 +1,11 @@
 //! Public data types, inputs, actions, and frame snapshot structures for the Kodo state engine.
 
-use greenlight_hal::{AudioEqParam, HudManeuver, VehicleSettingKey, VehicleSettingValue};
+use greenlight_compositor::HudManeuver;
+use mzd_protocol::{AudioEqParam, VehicleSettingKey, VehicleSettingValue};
 
 use super::data::{
-    settings_cat_x, KodoVehicleState, SettingCategoryId, SettingRowId, SliderFormat, StackStr,
-    SETTINGS_CATS,
+    KodoVehicleState, SETTINGS_CATS, SettingCategoryId, SettingRowId, SliderFormat, StackStr,
+    settings_cat_x,
 };
 use super::pose::{pose_to_mvp_800x480, project_plane_point_800x480};
 
@@ -639,7 +640,6 @@ pub enum HardKey {
     Home,
     Nav,
     Music,
-    Mute,
     Up,
     Down,
     Left,
@@ -661,7 +661,6 @@ pub enum KodoInput {
     KeyPress(HardKey),
     /// Key release edge (used for true 2.0 s continuous Commander push-hold on Uninstall, #55).
     KeyRelease(HardKey),
-    VolumeDelta(i8),
     Touch {
         kind: TouchEventKind,
         x: f32,
@@ -679,7 +678,10 @@ pub enum KodoInput {
     CameraSignalChanged(bool),
     /// Drive #3: Hardware ADV7182 backup camera signal lock + warm-up state for crisp 150 ms fade-in
     /// and clean warm-up error suppression (`<= 1.5 s` while OEM camera powers up).
-    ReverseCameraSignal { locked: bool, warming_up: bool },
+    ReverseCameraSignal {
+        locked: bool,
+        warming_up: bool,
+    },
     CarPlayConnected(bool),
     /// Issue #28: Live connected or active CarPlay iPhone name (never hardcoded `"iPhone 17"`).
     CarPlayDeviceName(StackStr<32>),
@@ -715,13 +717,6 @@ pub enum KodoInput {
     /// Issue #10 authoritative CarPlay active call duration in seconds (`None` = no active call),
     /// driving Kodo's centered `(400, 34)` top-bar mid-call timer.
     CallTimerSync(Option<u32>),
-    /// Issue #9 authoritative `AudioDspRouter` volume/mute sync for Kodo's bottom volume overlay.
-    AudioVolumeSync {
-        stream: AudioStream,
-        level: u8,
-        muted: bool,
-        show_overlay: bool,
-    },
     /// Fork C semantic deglitched volume UI sync from `mzdd` (`EvtVolumeUi`):
     /// carries BOTH `display_stream` AND `latched_stream` plus `music_muted`, `show_overlay`,
     /// and `is_user_mute` so Nav-latched + Music-mute never jumps the slider or unmutes Music.
@@ -781,7 +776,7 @@ pub enum KodoInput {
     RightEdgeLuma(Option<u8>),
 }
 
-/// Zero-allocation `Copy` payload mirroring `greenlight_hal::VehicleSettingValue` for [`KodoAction`].
+/// Zero-allocation `Copy` payload mirroring `mzd_protocol::VehicleSettingValue` for [`KodoAction`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KodoSettingValue {
     Bool(bool),
@@ -810,33 +805,53 @@ pub struct LiveRdsOverlay {
 /// Semantic actions emitted to `greenlight-daemon` / `greenlight-hal` / CarPlay provider.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum KodoAction {
-    FocusCarPlay { deep_link_maps: bool },
+    FocusCarPlay {
+        deep_link_maps: bool,
+    },
     ReturnFromCarPlay,
     SetFmFrequencyKhz(u32),
     SetAudioSource(AudioSource),
     UsbSetPlaying(bool),
     UsbSelectTrack(usize),
-    SetVolume { stream: AudioStream, level: u8, muted: bool },
+    SetVolume {
+        stream: AudioStream,
+        level: u8,
+        muted: bool,
+    },
     SetDayMode(bool),
     SetNightTrim(i8),
-    SettingChanged { cat_idx: usize, row_idx: usize, value: i32 },
+    SettingChanged {
+        cat_idx: usize,
+        row_idx: usize,
+        value: i32,
+    },
     /// Issue #28: Begin bounded 120 s BlueZ Discoverable + Pairable window.
     StartBtPairing,
     /// Issue #28: Immediately turn BlueZ Discoverable + Pairable OFF (WL1285Q coex #11).
     /// `expired == true` indicates the 120 s timed window elapsed naturally.
-    CancelBtPairing { expired: bool },
+    CancelBtPairing {
+        expired: bool,
+    },
     /// Issue #28: Request connection to paired phone index `idx` (auto-disconnecting any active other phone).
     ConnectPairedDevice(usize),
     /// Drive #8: Disconnect active session for paired phone `index` (verified by `name`) without
     /// removing its Bluetooth bond or shrinking persistent vaults (`clear_bt_last: false`).
-    DisconnectPairedDevice { index: usize, name: StackStr<32> },
+    DisconnectPairedDevice {
+        index: usize,
+        name: StackStr<32>,
+    },
     /// Drive #5: Cancel an in-flight Bluetooth/CarPlay connection attempt from the paired list.
     CancelBtConnect,
     /// Drive #8: Instant 1-push removal of paired phone `index` (with target `name` guard so async
     /// same-frame list reorders fail closed and never delete the wrong phone).
-    ForgetPairedDevice { index: usize, name: StackStr<32> },
+    ForgetPairedDevice {
+        index: usize,
+        name: StackStr<32>,
+    },
     /// Issue #28: Driver accepted or rejected 6-digit Bluetooth SSP confirmation.
-    RespondSspConfirm { accepted: bool },
+    RespondSspConfirm {
+        accepted: bool,
+    },
     /// Issue #28: Driver tapped `"Retry CarPlay"` on Mode 3 fault screen.
     RetryCarPlay,
     /// Issue #29: Driver confirmed 2-step `"Reboot to Stock Mazda"` (`greenlight-boot skip-once` + reboot).
@@ -844,14 +859,19 @@ pub enum KodoAction {
     /// Issue #29: Driver confirmed 2-step `"Clear All Pairings"` (wipe BlueZ + HomeKit vaults).
     RequestClearPairings,
     /// Issue #31 Track 3: Driver adjusted a verified `VBS_AM` amplifier / Bose EQ control.
-    SetAudioEq { param: AudioEqParam, value: i8 },
+    SetAudioEq {
+        param: AudioEqParam,
+        value: i8,
+    },
     /// Issue #31 Track 3: Driver adjusted a verified OEM BCM or ADD HUD vehicle setting.
     SetVehicleSetting {
         key: VehicleSettingKey,
         value: KodoSettingValue,
     },
     /// Issue #31 Track 3: Driver adjusted verified ADD HUD brightness (`0..=100%`).
-    SetHudBrightness { percent: u8 },
+    SetHudBrightness {
+        percent: u8,
+    },
     /// Issue #55: Driver completed 4-layer safety-gated 2.0 s Hold-to-Uninstall confirmation.
     RequestUninstall,
     /// Issue #55: Driver confirmed verified Ed25519 USB Key Update / Reinstall.
@@ -939,7 +959,9 @@ impl UsbTrack {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingKind {
-    Toggle { on: bool },
+    Toggle {
+        on: bool,
+    },
     Slider {
         val: i32,
         step: i32,
@@ -948,9 +970,17 @@ pub enum SettingKind {
         unit: &'static str,
         format: SliderFormat,
     },
-    Cycle { options: &'static [&'static str], idx: usize },
-    Action { hint: RowText, action: SettingsRowAction },
-    Info { val: RowText },
+    Cycle {
+        options: &'static [&'static str],
+        idx: usize,
+    },
+    Action {
+        hint: RowText,
+        action: SettingsRowAction,
+    },
+    Info {
+        val: RowText,
+    },
 }
 
 #[derive(Debug, Clone, Copy)]

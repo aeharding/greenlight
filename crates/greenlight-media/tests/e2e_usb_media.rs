@@ -1,13 +1,13 @@
-use greenlight_hal::{AudioCommand, AudioStream, CarCommand};
 use greenlight_media::{
-    apply_duck_db_in_place, is_forbidden_internal_device, is_safe_removable_usb_mount,
-    open_file_nofollow_regular, parse_metadata_from_reader, parse_proc_mounts,
-    sanitize_tag_string, scan_mount_root, AlsaConfig, AlsaPipeSink, AudioFormat, AudioOutSink,
-    BuiltinWavDecoder, MediaError, MediaFocusState, MockAudioSink, OpenRejectReason,
-    PlaybackController, PlaybackState, PcmSource, PcmSourceFactory, PumpOutcome, RepeatMode,
-    ResamplingPcmStage, RmsConfig, ScannerConfig, SilkRmsAnalyzer, StaticPcmSource, TrackMetadata,
-    UsbMountWatcher, WavPcmSource, MAX_TAG_STRING_BYTES, TARGET_CHANNELS, TARGET_SAMPLE_RATE_HZ,
+    AlsaConfig, AlsaPipeSink, AudioFormat, AudioOutSink, BuiltinWavDecoder, MAX_TAG_STRING_BYTES,
+    MediaError, MediaFocusState, MockAudioSink, OpenRejectReason, PcmSource, PcmSourceFactory,
+    PlaybackController, PlaybackState, PumpOutcome, RepeatMode, ResamplingPcmStage, RmsConfig,
+    ScannerConfig, SilkRmsAnalyzer, StaticPcmSource, TARGET_CHANNELS, TARGET_SAMPLE_RATE_HZ,
+    TrackMetadata, UsbMountWatcher, WavPcmSource, apply_duck_db_in_place,
+    is_forbidden_internal_device, is_safe_removable_usb_mount, open_file_nofollow_regular,
+    parse_metadata_from_reader, parse_proc_mounts, sanitize_tag_string, scan_mount_root,
 };
+use mzd_protocol::{AudioStream, HalCommand};
 use std::fs;
 use std::io::{self, Cursor};
 use std::path::{Path, PathBuf};
@@ -357,7 +357,12 @@ fn test_scanner_symlinks_dotfiles_fifo_bounds_and_sorting() {
         48_000,
         2,
         &build_sine_samples(48_000, 2, 100, 0.5),
-        &[(b"INAM", "Zeta Drive"), (b"IART", "Mazda"), (b"IPRD", "Night"), (b"ITRK", "2")],
+        &[
+            (b"INAM", "Zeta Drive"),
+            (b"IART", "Mazda"),
+            (b"IPRD", "Night"),
+            (b"ITRK", "2"),
+        ],
     );
     let flac_bytes = build_flac_fixture(
         96_000,
@@ -365,7 +370,13 @@ fn test_scanner_symlinks_dotfiles_fifo_bounds_and_sorting() {
         24,
         96_000 * 10,
         0,
-        &["TITLE=Alpha Dawn", "ARTIST=Kodo", "ALBUM=Night", "TRACKNUMBER=1/8", "DATE=2026"],
+        &[
+            "TITLE=Alpha Dawn",
+            "ARTIST=Kodo",
+            "ALBUM=Night",
+            "TRACKNUMBER=1/8",
+            "DATE=2026",
+        ],
     );
 
     fs::write(usb_root.join("AlbumB/02_zeta.wav"), &wav_bytes).unwrap();
@@ -375,7 +386,11 @@ fn test_scanner_symlinks_dotfiles_fifo_bounds_and_sorting() {
     // macOS AppleDouble & OS junk must be ignored completely
     fs::write(usb_root.join("._01_alpha.flac"), &flac_bytes).unwrap();
     fs::write(usb_root.join(".Spotlight-V100/hidden.wav"), &wav_bytes).unwrap();
-    fs::write(usb_root.join("System Volume Information/junk.wav"), &wav_bytes).unwrap();
+    fs::write(
+        usb_root.join("System Volume Information/junk.wav"),
+        &wav_bytes,
+    )
+    .unwrap();
     // Deep track beyond max_depth = 2
     fs::write(usb_root.join("deep/a/b/c/too_deep.wav"), &wav_bytes).unwrap();
     // External file targeted by symlink escape
@@ -396,11 +411,15 @@ fn test_scanner_symlinks_dotfiles_fifo_bounds_and_sorting() {
 
         // Direct open_file_nofollow_regular checks
         assert_eq!(
-            open_file_nofollow_regular(&usb_root.join("escape.wav"), None, 1024 * 1024).unwrap().unwrap_err(),
+            open_file_nofollow_regular(&usb_root.join("escape.wav"), None, 1024 * 1024)
+                .unwrap()
+                .unwrap_err(),
             OpenRejectReason::Symlink
         );
         assert_eq!(
-            open_file_nofollow_regular(&fifo_path, None, 1024 * 1024).unwrap().unwrap_err(),
+            open_file_nofollow_regular(&fifo_path, None, 1024 * 1024)
+                .unwrap()
+                .unwrap_err(),
             OpenRejectReason::NonRegular
         );
 
@@ -447,7 +466,10 @@ fn test_scanner_symlinks_dotfiles_fifo_bounds_and_sorting() {
 
     // Verify BuiltinWavDecoder::with_config returns Unsupported cleanly for FLAC metadata tracks
     let dec = BuiltinWavDecoder::with_config(ScannerConfig::for_test_root(&usb_root));
-    let flac_err = dec.open(&report.tracks[0]).err().expect("FLAC decode should be Unsupported");
+    let flac_err = dec
+        .open(&report.tracks[0])
+        .err()
+        .expect("FLAC decode should be Unsupported");
     assert_eq!(flac_err.kind(), io::ErrorKind::Unsupported);
 
     // Verify BuiltinWavDecoder also blocks BOTH leaf symlinks and intermediate-dir symlinks (P0-4)
@@ -455,7 +477,10 @@ fn test_scanner_symlinks_dotfiles_fifo_bounds_and_sorting() {
     {
         let mut sym_track = report.tracks[1].clone();
         sym_track.path = usb_root.join("escape.wav");
-        let sym_err = dec.open(&sym_track).err().expect("leaf symlink WAV must fail");
+        let sym_err = dec
+            .open(&sym_track)
+            .err()
+            .expect("leaf symlink WAV must fail");
         assert_eq!(sym_err.kind(), io::ErrorKind::PermissionDenied);
 
         let mut inter_track = report.tracks[1].clone();
@@ -480,7 +505,9 @@ fn test_scanner_symlinks_dotfiles_fifo_bounds_and_sorting() {
     let empty_wav = usb_root.join("zero.wav");
     fs::write(&empty_wav, b"").unwrap();
     assert_eq!(
-        open_file_nofollow_regular(&empty_wav, None, 1024 * 1024).unwrap().unwrap_err(),
+        open_file_nofollow_regular(&empty_wav, None, 1024 * 1024)
+            .unwrap()
+            .unwrap_err(),
         OpenRejectReason::Empty
     );
     let report_with_empty = scan_mount_root(&usb_root, &cfg).unwrap();
@@ -513,8 +540,12 @@ fn test_wav_metadata_riff_info_and_sanitization() {
         ],
     );
     let mut cur = Cursor::new(wav.as_slice());
-    let meta = parse_metadata_from_reader(&mut cur, Path::new("/mnt/usb/03_song.wav"), wav.len() as u64)
-        .expect("parse wav");
+    let meta = parse_metadata_from_reader(
+        &mut cur,
+        Path::new("/mnt/usb/03_song.wav"),
+        wav.len() as u64,
+    )
+    .expect("parse wav");
 
     assert!(meta.title.len() <= MAX_TAG_STRING_BYTES);
     assert!(!meta.title.chars().any(char::is_control));
@@ -531,8 +562,12 @@ fn test_wav_metadata_riff_info_and_sanitization() {
     // Fallback to filename stem when LIST/INFO is absent
     let plain = build_wav_pcm16_with_info(48_000, 2, &[0; 192], &[]);
     let mut cur2 = Cursor::new(plain.as_slice());
-    let meta2 = parse_metadata_from_reader(&mut cur2, Path::new("/mnt/usb/Highway_Cruise.WAV"), plain.len() as u64)
-        .expect("parse plain wav");
+    let meta2 = parse_metadata_from_reader(
+        &mut cur2,
+        Path::new("/mnt/usb/Highway_Cruise.WAV"),
+        plain.len() as u64,
+    )
+    .expect("parse plain wav");
     assert_eq!(meta2.title, "Highway_Cruise");
     assert_eq!(meta2.artist, "Unknown Artist");
     assert_eq!(meta2.album, "Unknown Album");
@@ -561,8 +596,12 @@ fn test_flac_metadata_skips_oversized_picture_block() {
     );
 
     let mut cur = Cursor::new(flac.as_slice());
-    let meta = parse_metadata_from_reader(&mut cur, Path::new("/mnt/usb/nocturne.flac"), flac.len() as u64)
-        .expect("parse flac");
+    let meta = parse_metadata_from_reader(
+        &mut cur,
+        Path::new("/mnt/usb/nocturne.flac"),
+        flac.len() as u64,
+    )
+    .expect("parse flac");
 
     assert_eq!(meta.title, "Skyactiv Nocturne");
     assert_eq!(meta.artist, "Ginzan Quartet");
@@ -613,8 +652,12 @@ fn test_mp3_id3v23_utf16_id3v24_utf8_v22_xing_and_id3v1() {
     mp3_v23.extend_from_slice(&build_mpeg1_l3_frame_44k_128k_with_xing(Some(3_828)));
 
     let mut cur = Cursor::new(mp3_v23.as_slice());
-    let m23 = parse_metadata_from_reader(&mut cur, Path::new("/mnt/usb/run.mp3"), mp3_v23.len() as u64)
-        .expect("parse id3v2.3 mp3");
+    let m23 = parse_metadata_from_reader(
+        &mut cur,
+        Path::new("/mnt/usb/run.mp3"),
+        mp3_v23.len() as u64,
+    )
+    .expect("parse id3v2.3 mp3");
     assert_eq!(m23.title, "Midnight Run");
     assert_eq!(m23.artist, "Tokyo Drift");
     assert_eq!(m23.sample_rate_hz, 44_100);
@@ -646,8 +689,12 @@ fn test_mp3_id3v23_utf16_id3v24_utf8_v22_xing_and_id3v1() {
     mp3_v24.extend_from_slice(&build_mpeg1_l3_frame_44k_128k_with_xing(None));
 
     let mut cur24 = Cursor::new(mp3_v24.as_slice());
-    let m24 = parse_metadata_from_reader(&mut cur24, Path::new("/mnt/usb/v24.mp3"), mp3_v24.len() as u64)
-        .expect("parse id3v2.4");
+    let m24 = parse_metadata_from_reader(
+        &mut cur24,
+        Path::new("/mnt/usb/v24.mp3"),
+        mp3_v24.len() as u64,
+    )
+    .expect("parse id3v2.4");
     assert_eq!(m24.title, "Soul·Red");
     assert_eq!(m24.year, Some(2024));
     assert_eq!(m24.format_badge, "128 KBPS · MP3");
@@ -666,8 +713,9 @@ fn test_mp3_id3v23_utf16_id3v24_utf8_v22_xing_and_id3v1() {
     mp3_v1.extend_from_slice(&id3v1);
 
     let mut cur1 = Cursor::new(mp3_v1.as_slice());
-    let m1 = parse_metadata_from_reader(&mut cur1, Path::new("/mnt/usb/v1.mp3"), mp3_v1.len() as u64)
-        .expect("parse id3v1");
+    let m1 =
+        parse_metadata_from_reader(&mut cur1, Path::new("/mnt/usb/v1.mp3"), mp3_v1.len() as u64)
+            .expect("parse id3v1");
     assert_eq!(m1.title, "Old School");
     assert_eq!(m1.artist, "Analog FM");
     assert_eq!(m1.album, "Tape One");
@@ -676,7 +724,12 @@ fn test_mp3_id3v23_utf16_id3v24_utf8_v22_xing_and_id3v1() {
     assert_eq!(m1.duration_ms, 1_000); // 16000 bytes @ 128 kbps = 1000 ms
 
     // 4) Adversarial / malformed inputs must never panic
-    for bad in [&[][..], b"RIFF", b"fLaC\xFF\xFF\xFF", b"ID3\x04\x00\x00\xFF\xFF\xFF\xFF"] {
+    for bad in [
+        &[][..],
+        b"RIFF",
+        b"fLaC\xFF\xFF\xFF",
+        b"ID3\x04\x00\x00\xFF\xFF\xFF\xFF",
+    ] {
         let mut c = Cursor::new(bad);
         let _ = parse_metadata_from_reader(&mut c, Path::new("/mnt/usb/a.wav"), bad.len() as u64);
         let _ = parse_metadata_from_reader(&mut c, Path::new("/mnt/usb/a.flac"), bad.len() as u64);
@@ -731,7 +784,10 @@ fn test_wav_encodings_resampling_seek_and_software_ducking() {
         total_48k_frames += frames;
     }
     // 1.000 s @ 48 kHz must yield ~48,000 frames (within +-2 frames for linear endpoint)
-    assert!((47_998..=48_002).contains(&total_48k_frames), "got {total_48k_frames}");
+    assert!(
+        (47_998..=48_002).contains(&total_48k_frames),
+        "got {total_48k_frames}"
+    );
 
     // Seek to 500 ms and confirm remaining half is ~24,000 frames
     let pos = stage.seek_ms(500).unwrap();
@@ -744,7 +800,10 @@ fn test_wav_encodings_resampling_seek_and_software_ducking() {
         }
         second_half += frames;
     }
-    assert!((23_998..=24_002).contains(&second_half), "got {second_half}");
+    assert!(
+        (23_998..=24_002).contains(&second_half),
+        "got {second_half}"
+    );
 
     // 4) Software polite-ducking Q15 accuracy & i16::MIN safety
     let mut pcm = [i16::MIN, 20_000, -20_000, 32_767];
@@ -797,7 +856,10 @@ fn test_silk_rms_analyzer_and_alsa_device_validation() {
         assert!(AlsaPipeSink::new(AlsaConfig::new(ok)).is_ok());
     }
     for bad in ["", "-D", "--help", "hw:0,0;id", "hw:0,0\n", &"a".repeat(65)] {
-        assert!(AlsaConfig::validate_device(bad).is_err(), "should reject {bad}");
+        assert!(
+            AlsaConfig::validate_device(bad).is_err(),
+            "should reject {bad}"
+        );
         assert!(AlsaPipeSink::new(AlsaConfig::new(bad)).is_err());
     }
 }
@@ -850,7 +912,11 @@ fn test_playback_controller_full_automotive_lifecycle() {
         48_000,
         2,
         &build_sine_samples(48_000, 2, 100, 0.7),
-        &[(b"INAM", "Port B Track"), (b"IPRD", "Album B"), (b"ITRK", "1")],
+        &[
+            (b"INAM", "Port B Track"),
+            (b"IPRD", "Album B"),
+            (b"ITRK", "1"),
+        ],
     );
     fs::write(usb_a.join("01.wav"), &wav_a1).unwrap();
     fs::write(usb_a.join("02.wav"), &wav_a2).unwrap();
@@ -875,13 +941,20 @@ fn test_playback_controller_full_automotive_lifecycle() {
     assert_eq!(ctrl.sink().channels(), TARGET_CHANNELS);
     assert_eq!(
         ctrl.drain_hal_commands(),
-        vec![CarCommand::Audio(AudioCommand::RequestFocus { stream: AudioStream::Media })]
+        vec![HalCommand::SetAudioFocus {
+            stream: AudioStream::Media,
+            active: true,
+        }]
     );
 
     // Pump 2 chunks -> live RMS rises > 0 and frames hit sink
     let out1 = ctrl.pump_chunk().unwrap();
     let rms_full = match out1 {
-        PumpOutcome::Rendered { frames_written, rms_level, .. } => {
+        PumpOutcome::Rendered {
+            frames_written,
+            rms_level,
+            ..
+        } => {
             assert_eq!(frames_written, 960);
             assert!(rms_level > 0.1 && rms_level <= 1.0);
             rms_level
@@ -898,7 +971,11 @@ fn test_playback_controller_full_automotive_lifecycle() {
     assert!(ctrl.drain_hal_commands().is_empty());
     ctrl.pump_chunk().unwrap();
     let peak_ducked = ctrl.sink().peak_abs_sample();
-    assert!(peak_ducked < peak_full / 4, "expected ducked peak < {}/4, got {peak_ducked}", peak_full);
+    assert!(
+        peak_ducked < peak_full / 4,
+        "expected ducked peak < {}/4, got {peak_ducked}",
+        peak_full
+    );
     assert!(rms_full > 0.0);
     ctrl.set_polite_duck_db(0);
     assert_eq!(ctrl.focus_state(), MediaFocusState::Owned);
@@ -910,7 +987,10 @@ fn test_playback_controller_full_automotive_lifecycle() {
     assert!(!ctrl.sink().is_open());
     assert_eq!(
         ctrl.drain_hal_commands(),
-        vec![CarCommand::Audio(AudioCommand::ReleaseFocus { stream: AudioStream::Media })]
+        vec![HalCommand::SetAudioFocus {
+            stream: AudioStream::Media,
+            active: false,
+        }]
     );
 
     ctrl.on_transient_focus_regained().unwrap();
@@ -919,7 +999,10 @@ fn test_playback_controller_full_automotive_lifecycle() {
     assert!(ctrl.sink().is_open());
     assert_eq!(
         ctrl.drain_hal_commands(),
-        vec![CarCommand::Audio(AudioCommand::RequestFocus { stream: AudioStream::Media })]
+        vec![HalCommand::SetAudioFocus {
+            stream: AudioStream::Media,
+            active: true,
+        }]
     );
 
     // 4. Yield to CarPlay / Android Auto -> closes sink, zeros RMS, NEVER emits ReleaseFocus!
@@ -928,7 +1011,10 @@ fn test_playback_controller_full_automotive_lifecycle() {
     assert_eq!(ctrl.focus_state(), MediaFocusState::YieldedToProjection);
     assert!(!ctrl.sink().is_open());
     assert_eq!(ctrl.snapshot().rms_level, None);
-    assert!(ctrl.drain_hal_commands().is_empty(), "must NOT kill CarPlay/AA focus!");
+    assert!(
+        ctrl.drain_hal_commands().is_empty(),
+        "must NOT kill CarPlay/AA focus!"
+    );
     // Calling stop() while yielded must ALSO not emit ReleaseFocus!
     ctrl.stop();
     assert!(ctrl.drain_hal_commands().is_empty());
@@ -950,7 +1036,10 @@ fn test_playback_controller_full_automotive_lifecycle() {
     assert_eq!(ctrl.snapshot().rms_level, None);
     assert_eq!(
         ctrl.drain_hal_commands(),
-        vec![CarCommand::Audio(AudioCommand::ReleaseFocus { stream: AudioStream::Media })]
+        vec![HalCommand::SetAudioFocus {
+            stream: AudioStream::Media,
+            active: false,
+        }]
     );
 }
 
@@ -1020,7 +1109,12 @@ fn test_transport_smart_prev_repeat_shuffle_eof_and_sink_fault_recovery() {
     ctrl.drain_hal_commands();
     ctrl.seek_ms(5_000).unwrap();
     let eof_one = ctrl.pump_chunk().unwrap();
-    assert_eq!(eof_one, PumpOutcome::TrackEnded { advanced_to: Some(3) });
+    assert_eq!(
+        eof_one,
+        PumpOutcome::TrackEnded {
+            advanced_to: Some(3)
+        }
+    );
     assert_eq!(ctrl.state(), PlaybackState::Playing);
 
     ctrl.set_repeat(RepeatMode::Off);
@@ -1030,11 +1124,15 @@ fn test_transport_smart_prev_repeat_shuffle_eof_and_sink_fault_recovery() {
     assert_eq!(ctrl.state(), PlaybackState::Stopped);
     assert_eq!(
         ctrl.drain_hal_commands(),
-        vec![CarCommand::Audio(AudioCommand::ReleaseFocus { stream: AudioStream::Media })]
+        vec![HalCommand::SetAudioFocus {
+            stream: AudioStream::Media,
+            active: false,
+        }]
     );
 
     // Sink open failure must NOT leak audio focus
-    ctrl.sink_mut().inject_next_open_error(io::ErrorKind::PermissionDenied);
+    ctrl.sink_mut()
+        .inject_next_open_error(io::ErrorKind::PermissionDenied);
     assert!(matches!(ctrl.play(), Err(MediaError::Sink(_))));
     assert_eq!(ctrl.state(), PlaybackState::Stopped);
     assert_eq!(ctrl.focus_state(), MediaFocusState::Idle);
@@ -1044,38 +1142,58 @@ fn test_transport_smart_prev_repeat_shuffle_eof_and_sink_fault_recovery() {
     ctrl.play().unwrap();
     assert_eq!(
         ctrl.drain_hal_commands(),
-        vec![CarCommand::Audio(AudioCommand::RequestFocus { stream: AudioStream::Media })]
+        vec![HalCommand::SetAudioFocus {
+            stream: AudioStream::Media,
+            active: true,
+        }]
     );
-    ctrl.sink_mut().inject_next_write_error(io::ErrorKind::BrokenPipe);
+    ctrl.sink_mut()
+        .inject_next_write_error(io::ErrorKind::BrokenPipe);
     assert!(matches!(ctrl.pump_chunk(), Err(MediaError::Sink(_))));
     assert_eq!(ctrl.state(), PlaybackState::Stopped);
     assert_eq!(ctrl.focus_state(), MediaFocusState::Idle);
     assert_eq!(
         ctrl.drain_hal_commands(),
-        vec![CarCommand::Audio(AudioCommand::ReleaseFocus { stream: AudioStream::Media })]
+        vec![HalCommand::SetAudioFocus {
+            stream: AudioStream::Media,
+            active: false,
+        }]
     );
 
     // Clean recovery after transient ALSA fault
     ctrl.play().unwrap();
-    assert!(matches!(ctrl.pump_chunk().unwrap(), PumpOutcome::Rendered { .. }));
+    assert!(matches!(
+        ctrl.pump_chunk().unwrap(),
+        PumpOutcome::Rendered { .. }
+    ));
 
     // P0-1 regression: seek_ms() and >3s smart prev_track() keep sink open and keep rendering;
     // flush errors propagate fail-closed and release focus without leaking!
     assert_eq!(ctrl.seek_ms(4_100).unwrap(), 4_100);
     assert!(ctrl.sink().is_open());
-    assert!(matches!(ctrl.pump_chunk().unwrap(), PumpOutcome::Rendered { .. }));
+    assert!(matches!(
+        ctrl.pump_chunk().unwrap(),
+        PumpOutcome::Rendered { .. }
+    ));
     assert_eq!(ctrl.prev_track().unwrap(), Some(3)); // restarted >3s track cleanly
     assert!(ctrl.sink().is_open());
-    assert!(matches!(ctrl.pump_chunk().unwrap(), PumpOutcome::Rendered { .. }));
+    assert!(matches!(
+        ctrl.pump_chunk().unwrap(),
+        PumpOutcome::Rendered { .. }
+    ));
 
     ctrl.drain_hal_commands();
-    ctrl.sink_mut().inject_next_flush_error(io::ErrorKind::BrokenPipe);
+    ctrl.sink_mut()
+        .inject_next_flush_error(io::ErrorKind::BrokenPipe);
     assert!(matches!(ctrl.seek_ms(1_000), Err(MediaError::Sink(_))));
     assert_eq!(ctrl.state(), PlaybackState::Stopped);
     assert_eq!(ctrl.focus_state(), MediaFocusState::Idle);
     assert_eq!(
         ctrl.drain_hal_commands(),
-        vec![CarCommand::Audio(AudioCommand::ReleaseFocus { stream: AudioStream::Media })]
+        vec![HalCommand::SetAudioFocus {
+            stream: AudioStream::Media,
+            active: false,
+        }]
     );
 }
 
@@ -1141,7 +1259,9 @@ fn test_audit_regressions_p0_2_armv7_overflow_p0_3_shadow_mounts_p1_3_p2_1_p2_2(
     for i in 0..300 {
         many_lines.push_str(&format!("tmpfs /tmp/m{i} tmpfs rw 0 0\n"));
     }
-    let trunc_err = watcher.reconcile_proc_mounts_strict(&many_lines).unwrap_err();
+    let trunc_err = watcher
+        .reconcile_proc_mounts_strict(&many_lines)
+        .unwrap_err();
     assert_eq!(trunc_err.kind(), io::ErrorKind::InvalidData);
 
     // 3) P1-3: AlsaConfig timing guarantees buffer_time_us >= 2 * period_time_us

@@ -5,7 +5,7 @@
 //! unconditional FMVSS 111 Reverse camera priority, and deterministic short/long press
 //! routing for Mazda Commander hardware buttons.
 
-use greenlight_hal::CarKey;
+use mzd_protocol::CarKey;
 use serde::{Deserialize, Serialize};
 
 /// Default long-press threshold for the Mazda Commander `Home` button (~600 ms, Issue #2).
@@ -1187,11 +1187,7 @@ impl ButtonRouter {
                 self.home_long_fired = false;
             }
             return match key {
-                CarKey::Home
-                | CarKey::Music
-                | CarKey::Nav
-                | CarKey::Favorites
-                | CarKey::Back => {
+                CarKey::Home | CarKey::Music | CarKey::Nav | CarKey::Favorites | CarKey::Back => {
                     if pressed {
                         RouteAction::BlockedByReverse
                     } else {

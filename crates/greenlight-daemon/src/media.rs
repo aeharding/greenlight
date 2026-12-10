@@ -13,7 +13,6 @@
 
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
-use greenlight_hal::CarCommand;
 use greenlight_kodo::state::{UsbDriveState, UsbTrack};
 use greenlight_media::metadata::{AudioFormat, TrackMetadata};
 use greenlight_media::pcm::PcmSourceFactory;
@@ -27,6 +26,7 @@ use greenlight_media::scanner::UsbMountWatcher;
 #[cfg(any(target_os = "linux", test))]
 use greenlight_media::scanner::scan_mount_root;
 use greenlight_media::sink::{AlsaConfig, AlsaPipeSink, AudioOutSink};
+use mzd_protocol::HalCommand;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -297,7 +297,7 @@ struct SharedPlayerState {
     progress_bits: AtomicU32,
     rms_bits: AtomicU32,
     duck_db: AtomicU8,
-    hal_outbox: Mutex<VecDeque<CarCommand>>,
+    hal_outbox: Mutex<VecDeque<HalCommand>>,
 }
 
 impl SharedPlayerState {
@@ -497,8 +497,8 @@ impl UsbAudioPlayer {
         )
     }
 
-    /// Drain pending `CarCommand::Audio(...)` focus commands emitted by `PlaybackController`.
-    pub fn drain_hal_commands(&self) -> Vec<CarCommand> {
+    /// Drain pending `mzd_protocol::HalCommand` focus commands emitted by `PlaybackController`.
+    pub fn drain_hal_commands(&self) -> Vec<HalCommand> {
         self.shared
             .hal_outbox
             .try_lock()
@@ -669,10 +669,10 @@ fn run_media_worker<S: AudioOutSink, F: PcmSourceFactory>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use greenlight_hal::{AudioCommand, AudioStream};
     use greenlight_media::pcm::{PcmSource, StaticPcmSource};
     use greenlight_media::rms::RmsConfig;
     use greenlight_media::sink::MockAudioSink;
+    use mzd_protocol::{AudioStream, HalCommand};
     use std::io;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::AtomicU64;
@@ -778,11 +778,10 @@ mod tests {
 
         // Drain initial RequestFocus(Media) command
         let initial_cmds = player.drain_hal_commands();
-        assert!(
-            initial_cmds.contains(&CarCommand::Audio(AudioCommand::RequestFocus {
-                stream: AudioStream::Media
-            }))
-        );
+        assert!(initial_cmds.contains(&HalCommand::SetAudioFocus {
+            stream: AudioStream::Media,
+            active: true,
+        }));
 
         // Switch tracks via production play_index() and apply software polite ducking
         player.play_index(1);
@@ -797,9 +796,10 @@ mod tests {
         thread::sleep(Duration::from_millis(20));
         let post_yield_cmds = player.drain_hal_commands();
         assert!(
-            !post_yield_cmds.contains(&CarCommand::Audio(AudioCommand::ReleaseFocus {
-                stream: AudioStream::Media
-            })),
+            !post_yield_cmds.contains(&HalCommand::SetAudioFocus {
+                stream: AudioStream::Media,
+                active: false,
+            }),
             "yield_to_projection must never kill CarPlay focus: {post_yield_cmds:?}"
         );
     }

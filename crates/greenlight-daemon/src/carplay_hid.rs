@@ -7,8 +7,8 @@
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
 use greenlight_carplay::DEFAULT_CPRXD_HID_SOCK;
-use greenlight_hal::CarKey;
 use greenlight_recorder::{FlightEmitter, FlightEvent};
+use mzd_protocol::CarKey;
 use std::os::unix::fs::FileTypeExt;
 use std::os::unix::net::UnixDatagram;
 use std::path::{Path, PathBuf};

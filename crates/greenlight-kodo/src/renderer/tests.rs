@@ -1,7 +1,8 @@
 //! Unit tests for the Kodo GLES2 renderer, shaders, cartography, and MSDF glyph budget.
 
-use super::maps::{map_label_fits_glyph_budget, MAP_HUD_TEXT_GLYPH_RESERVE};
+use super::maps::{MAP_HUD_TEXT_GLYPH_RESERVE, map_label_fits_glyph_budget};
 use super::*;
+use crate::state::AudioStream;
 
 #[test]
 fn ortho_800x480_maps_corners_and_center() {
@@ -102,7 +103,7 @@ fn stack_str_handles_utf8_truncation_safely() {
 
 #[test]
 fn map_cartography_ear_clipping_polylines_and_maneuvers_zero_alloc() {
-    use greenlight_hal::HudManeuver;
+    use greenlight_compositor::HudManeuver;
     let mut batch = RibbonBatcher::new(MAX_RIBBON_VERTS);
     // Concave L-shaped lake polygon (must ear-clip cleanly into exactly 4 triangles = 12 verts)
     let concave_lake = [
@@ -132,7 +133,12 @@ fn map_cartography_ear_clipping_polylines_and_maneuvers_zero_alloc() {
     assert_eq!(batch.vertices().len(), 18); // +2 triangles = +6 verts
 
     // Arterial + glowing route polyline
-    let road = [(50.0, 400.0), (240.0, 320.0), (420.0, 210.0), (700.0, 140.0)];
+    let road = [
+        (50.0, 400.0),
+        (240.0, 320.0),
+        (420.0, 210.0),
+        (700.0, 140.0),
+    ];
     batch.push_map_polyline(&road, 4.0, None, [0.278, 0.337, 0.420, 1.0], true);
     batch.push_map_polyline(&road, 11.5, Some(0.52), [0.145, 0.388, 0.922, 0.35], false);
     batch.push_vehicle_chevron(400.0, 326.0, 0.4, 1.0);
@@ -218,8 +224,14 @@ fn map_label_glyph_budget_preserves_hud_headroom_and_prevents_partial_halo() {
         assert!(added_glyphs > 0);
         labels_emitted += 1;
     }
-    assert!(labels_emitted >= 8, "should still admit primary labels cleanly");
-    assert!(labels_emitted < 32, "dense 32-label burst must hit reserve guard");
+    assert!(
+        labels_emitted >= 8,
+        "should still admit primary labels cleanly"
+    );
+    assert!(
+        labels_emitted < 32,
+        "dense 32-label burst must hit reserve guard"
+    );
 
     let total_used_after_maps = (prior_vbo_verts + batch.vertices().len()) / 6;
     assert!(
@@ -361,7 +373,16 @@ fn issue_43_worst_case_shared_vbo_crossfade_maps_and_confirm_zero_alloc() {
     vol_f.vol_pearl_w = 1.0;
     ribbons.push_volume_crescent(&vol_f, &vol_m);
     ribbons.push_volume_stream_icon(&vol_f, &vol_m);
-    ribbons.push_tapered_h_beam(400.0, 388.0, 140.0, 1.0, 3.0, 1.0, [0.38, 0.65, 0.98, 0.9], 32);
+    ribbons.push_tapered_h_beam(
+        400.0,
+        388.0,
+        140.0,
+        1.0,
+        3.0,
+        1.0,
+        [0.38, 0.65, 0.98, 0.9],
+        32,
+    );
 
     assert!(ribbons.vertices().len() <= MAX_RIBBON_VERTS);
     assert_eq!(
@@ -382,9 +403,27 @@ fn issue_43_worst_case_shared_vbo_crossfade_maps_and_confirm_zero_alloc() {
         }
         let before = text.vertices().len();
         for &(ox, oy) in &[(-1.2, -1.0), (1.2, -1.0), (-1.2, 1.3), (1.3, 1.3)] {
-            text.push_truncated(&label, 220.0, 200.0 + ox, 200.0 + oy, FontWeight::Regular, 18.0, TextAlign::Center, shadow);
+            text.push_truncated(
+                &label,
+                220.0,
+                200.0 + ox,
+                200.0 + oy,
+                FontWeight::Regular,
+                18.0,
+                TextAlign::Center,
+                shadow,
+            );
         }
-        text.push_truncated(&label, 220.0, 200.0, 200.0, FontWeight::Regular, 18.0, TextAlign::Center, fg);
+        text.push_truncated(
+            &label,
+            220.0,
+            200.0,
+            200.0,
+            FontWeight::Regular,
+            18.0,
+            TextAlign::Center,
+            fg,
+        );
         assert_eq!((text.vertices().len() - before) / 6 % 5, 0);
     }
     let used_after_maps = (prior_verts + text.vertices().len()) / 6;
@@ -401,7 +440,15 @@ fn issue_43_worst_case_shared_vbo_crossfade_maps_and_confirm_zero_alloc() {
         "S Blair St",
         "Muted",
     ] {
-        text.push_text(s, 400.0, 240.0, FontWeight::Medium, 24.0, TextAlign::Center, fg);
+        text.push_text(
+            s,
+            400.0,
+            240.0,
+            FontWeight::Medium,
+            24.0,
+            TextAlign::Center,
+            fg,
+        );
     }
     assert!((prior_verts + text.vertices().len()) / 6 <= MAX_TEXT_GLYPHS);
     assert_eq!(
@@ -523,8 +570,8 @@ fn drive3_reverse_renderer_fade_scrim_and_warmup_suppression() {
 
 mod mock_gl {
     use core::ffi::{c_char, c_void};
-    use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
     use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
     use crate::renderer::gl::*;
 
@@ -808,13 +855,7 @@ mod mock_gl {
     unsafe extern "C" fn mock_uniform_1i(_: GLint, _: GLint) {}
     unsafe extern "C" fn mock_uniform_2f(_: GLint, _: GLfloat, _: GLfloat) {}
     unsafe extern "C" fn mock_uniform_3f(_: GLint, _: GLfloat, _: GLfloat, _: GLfloat) {}
-    unsafe extern "C" fn mock_uniform_4f(
-        _: GLint,
-        _: GLfloat,
-        _: GLfloat,
-        _: GLfloat,
-        _: GLfloat,
-    ) {
+    unsafe extern "C" fn mock_uniform_4f(_: GLint, _: GLfloat, _: GLfloat, _: GLfloat, _: GLfloat) {
     }
     unsafe extern "C" fn mock_uniform_matrix_4fv(
         _: GLint,
@@ -974,7 +1015,10 @@ fn drive4_home_fast_scroll_zero_per_frame_vbo_orphaning() {
          (got {buf_data_calls} calls / {buf_data_bytes} bytes in 120 frames)"
     );
     assert_eq!(buf_data_bytes, 0);
-    assert!(sub_data_calls >= 240, "expected steady glBufferSubData uploads");
+    assert!(
+        sub_data_calls >= 240,
+        "expected steady glBufferSubData uploads"
+    );
 }
 
 #[test]
@@ -1048,8 +1092,16 @@ fn drive4_home_mid_scroll_vertex_and_fillrate_budget() {
     // Settings row focus Gaussian aura must not rasterize invisible sub-1-LSB outer tails beyond 2.15 sigma.
     batch.clear();
     batch.push_gaussian_aura(400.0, 200.0, 320.0, 38.0, [0.5, 0.7, 0.9, 0.14]);
-    let min_y = batch.vertices().iter().map(|v| v.y).fold(f32::INFINITY, f32::min);
-    let max_y = batch.vertices().iter().map(|v| v.y).fold(f32::NEG_INFINITY, f32::max);
+    let min_y = batch
+        .vertices()
+        .iter()
+        .map(|v| v.y)
+        .fold(f32::INFINITY, f32::min);
+    let max_y = batch
+        .vertices()
+        .iter()
+        .map(|v| v.y)
+        .fold(f32::NEG_INFINITY, f32::max);
     let aura_h = max_y - min_y;
     assert!(
         aura_h <= 168.0,
@@ -1261,8 +1313,14 @@ fn drive4_bgra_ext_upload_zero_swizzle_and_fallback() {
         assert_eq!(mock_gl::LAST_TEX_W.load(Ordering::SeqCst), 1);
         assert_eq!(mock_gl::LAST_TEX_H.load(Ordering::SeqCst), 1);
         renderer.upload_reverse_bgra_words(&bgra_frame);
-        assert_eq!(mock_gl::LAST_TEX_W.load(Ordering::SeqCst), SCREEN_W as usize);
-        assert_eq!(mock_gl::LAST_TEX_H.load(Ordering::SeqCst), SCREEN_H as usize);
+        assert_eq!(
+            mock_gl::LAST_TEX_W.load(Ordering::SeqCst),
+            SCREEN_W as usize
+        );
+        assert_eq!(
+            mock_gl::LAST_TEX_H.load(Ordering::SeqCst),
+            SCREEN_H as usize
+        );
     }
 
     // 2. Desktop OpenGL 2.1 (macOS CGL): internalformat = GL_RGBA, format = GL_BGRA_EXT!
@@ -1303,8 +1361,14 @@ fn drive4_bgra_ext_upload_zero_swizzle_and_fallback() {
             mock_gl::LAST_TEX_INTERNAL_FMT.load(Ordering::SeqCst),
             GL_RGBA as usize
         );
-        assert_eq!(mock_gl::LAST_TEX_FMT.load(Ordering::SeqCst), GL_RGBA as usize);
-        assert_eq!(&renderer.rgba_fallback_scratch[0..4], &[0x11, 0x22, 0x33, 0xFF]);
+        assert_eq!(
+            mock_gl::LAST_TEX_FMT.load(Ordering::SeqCst),
+            GL_RGBA as usize
+        );
+        assert_eq!(
+            &renderer.rgba_fallback_scratch[0..4],
+            &[0x11, 0x22, 0x33, 0xFF]
+        );
     }
 }
 
@@ -1327,7 +1391,10 @@ fn drive4_vbo_ring_grows_lazily_on_dense_maps_burst_without_overflow() {
         ring.begin_frame();
         let (vbo0, first0, take0) = ring.reserve_slice(&gl, 3_200, size_of::<RibbonVertex>());
         let (vbo1, first1, take1) = ring.reserve_slice(&gl, 400, size_of::<RibbonVertex>());
-        assert_ne!(vbo0, vbo1, "per-flush VBO ring must never alias within one frame");
+        assert_ne!(
+            vbo0, vbo1,
+            "per-flush VBO ring must never alias within one frame"
+        );
         assert_eq!((first0, take0), (0, 3_200));
         assert_eq!((first1, take1), (0, 400));
     }
@@ -1356,7 +1423,10 @@ fn drive4_vbo_ring_grows_lazily_on_dense_maps_burst_without_overflow() {
         assert_eq!((first1, take1), (0, 12_000));
         assert_eq!(ring.frame_verts(), 13_000);
     }
-    assert_eq!(mock_gl::BUFFER_DATA_CALLS.load(Ordering::SeqCst), VBO_RING_LEN);
+    assert_eq!(
+        mock_gl::BUFFER_DATA_CALLS.load(Ordering::SeqCst),
+        VBO_RING_LEN
+    );
 
     mock_gl::reset_counters();
     for _ in 0..30 {
@@ -1496,7 +1566,10 @@ fn drive5_tex_reverse_ping_pongs_across_consecutive_uploads_and_draws() {
     assert_ne!(up0, 0);
     renderer.render_frame(&engine, 0);
     let drawn0 = mock_gl::bound_tex_2d(3); // uReverseTex is bound on GL_TEXTURE3
-    assert_eq!(drawn0, up0, "render_frame must sample the freshly uploaded Reverse texture");
+    assert_eq!(
+        drawn0, up0,
+        "render_frame must sample the freshly uploaded Reverse texture"
+    );
 
     // Frame 1 upload MUST target the INACTIVE ping-pong texture (never the BO GC2000 just sampled!)
     renderer.upload_reverse_bgra_words(&bgra_frame);
@@ -1573,7 +1646,10 @@ fn drive5_upload_reverse_rgb565_720x480_ping_pong_and_bounds() {
         mock_gl::LAST_TEX_INTERNAL_FMT.load(Ordering::SeqCst),
         GL_RGB as usize
     );
-    assert_eq!(mock_gl::LAST_TEX_FMT.load(Ordering::SeqCst), GL_RGB as usize);
+    assert_eq!(
+        mock_gl::LAST_TEX_FMT.load(Ordering::SeqCst),
+        GL_RGB as usize
+    );
     assert_eq!(
         mock_gl::LAST_TEX_TYPE.load(Ordering::SeqCst),
         GL_UNSIGNED_SHORT_5_6_5 as usize
@@ -1584,7 +1660,10 @@ fn drive5_upload_reverse_rgb565_720x480_ping_pong_and_bounds() {
 
     renderer.upload_reverse_rgb565(720, 480, &rgb565_720);
     let tex1 = mock_gl::LAST_UPLOAD_TEX_ID.load(Ordering::SeqCst);
-    assert_ne!(tex0, tex1, "RGB565 uploads must ping-pong across both tex_reverse slots");
+    assert_ne!(
+        tex0, tex1,
+        "RGB565 uploads must ping-pong across both tex_reverse slots"
+    );
     assert_eq!(mock_gl::TEX_IMAGE_CALLS.load(Ordering::SeqCst), 2);
     assert_eq!(mock_gl::TEX_SUB_IMAGE_CALLS.load(Ordering::SeqCst), 0);
 
@@ -1607,7 +1686,10 @@ fn drive5_upload_reverse_rgb565_720x480_ping_pong_and_bounds() {
     let bgra_800 = vec![0xFF00_88CCu32; (SCREEN_W * SCREEN_H) as usize];
     renderer.upload_reverse_bgra_words(&bgra_800);
     assert_eq!(mock_gl::LAST_UNPACK_ALIGN.load(Ordering::SeqCst), 4);
-    assert_eq!(mock_gl::LAST_TEX_W.load(Ordering::SeqCst), SCREEN_W as usize);
+    assert_eq!(
+        mock_gl::LAST_TEX_W.load(Ordering::SeqCst),
+        SCREEN_W as usize
+    );
 }
 
 #[test]
@@ -1654,7 +1736,10 @@ fn drive8_reverse_single_pass_entry_settled_exit_and_failsafe() {
     engine.step(dt, now);
     renderer.render_frame(&engine, 0);
     let entry_f0 = renderer.last_stats();
-    assert!(entry_f0.kawase_ran, "frame 0 of Reverse entry must snapshot outgoing blur once");
+    assert!(
+        entry_f0.kawase_ran,
+        "frame 0 of Reverse entry must snapshot outgoing blur once"
+    );
     assert_eq!(entry_f0.fullscreen_passes, 1);
     assert_eq!(entry_f0.fullscreen_blended_passes, 0);
 
@@ -1663,7 +1748,10 @@ fn drive8_reverse_single_pass_entry_settled_exit_and_failsafe() {
         engine.step(dt, now);
         renderer.render_frame(&engine, 0);
         let st = renderer.last_stats();
-        assert!(!st.kawase_ran, "frames 1..N of Reverse entry MUST NOT re-run Kawase");
+        assert!(
+            !st.kawase_ran,
+            "frames 1..N of Reverse entry MUST NOT re-run Kawase"
+        );
         assert_eq!(st.fullscreen_passes, 1);
         assert_eq!(st.fullscreen_blended_passes, 0);
         assert_eq!(st.draw_calls, 1);
@@ -1706,7 +1794,7 @@ fn drive8_reverse_single_pass_entry_settled_exit_and_failsafe() {
 
 #[test]
 fn drive8_device_action_overlay_cancel_and_confirm_renderer_parity() {
-    use crate::state::{HardKey, KodoInput, PairedDeviceUi, SettingCategoryId, Screen};
+    use crate::state::{HardKey, KodoInput, PairedDeviceUi, Screen, SettingCategoryId};
 
     let _guard = mock_gl::LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut renderer = KodoRenderer::new(
@@ -1767,7 +1855,10 @@ fn drive8_device_action_overlay_cancel_and_confirm_renderer_parity() {
 
     // 3. Settings -> Phones inline expansion (Disconnect left <-> warm-amber Forget right, 0 modals!)
     engine.handle_input(KodoInput::GoScreen(Screen::Settings), now);
-    engine.handle_input(KodoInput::FocusSettingsCategory(SettingCategoryId::CarPlay), now);
+    engine.handle_input(
+        KodoInput::FocusSettingsCategory(SettingCategoryId::CarPlay),
+        now,
+    );
     engine.handle_input(KodoInput::KeyPress(HardKey::Down), now); // Rail -> Pane row 0 (Pair New Phone)
     engine.handle_input(KodoInput::CommanderRotate(1), now); // row 1 (Alex's iPhone)
     engine.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), now); // Expand inline!
@@ -1791,7 +1882,9 @@ fn drive8_device_action_overlay_cancel_and_confirm_renderer_parity() {
     renderer.render_frame(&engine, 0);
     let exp_right_stats = renderer.last_stats();
     assert!(exp_right_stats.ribbon_verts > 0 && exp_right_stats.text_verts > 100);
-    assert!(exp_right_stats.fullscreen_passes <= 1 && exp_right_stats.fullscreen_blended_passes == 0);
+    assert!(
+        exp_right_stats.fullscreen_passes <= 1 && exp_right_stats.fullscreen_blended_passes == 0
+    );
 }
 
 /// PERMANENT HARD GATE (Drive #8 — Alexander's 60.0 FPS Vivante GC2000 Fill-Rate Contract):
@@ -1806,9 +1899,7 @@ fn drive8_device_action_overlay_cancel_and_confirm_renderer_parity() {
 ///    unblur, native dissolve, retained Home->CarPlay, and ACC-OFF exhale!).
 #[test]
 fn gc2000_fillrate_pass_budget_hard_gate_all_views_and_transitions() {
-    use crate::state::{
-        AudioSource, HardKey, KodoInput, PairedDeviceUi, ReverseExitPhase, Screen,
-    };
+    use crate::state::{AudioSource, HardKey, KodoInput, PairedDeviceUi, ReverseExitPhase, Screen};
 
     let _guard = mock_gl::LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut renderer = KodoRenderer::new(
@@ -1890,7 +1981,10 @@ fn gc2000_fillrate_pass_budget_hard_gate_all_views_and_transitions() {
         now += dt as f64;
         engine.step(dt, now);
         renderer.render_frame(&engine, 0);
-        assert_frame_budget("transition:Home_to_SpatialDeviceHorizon", renderer.last_stats());
+        assert_frame_budget(
+            "transition:Home_to_SpatialDeviceHorizon",
+            renderer.last_stats(),
+        );
     }
     engine.handle_input(KodoInput::CommanderRotate(2), now); // -> Pair Phone stop
     engine.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), now); // Bloom In-Place Pairing
@@ -1898,7 +1992,10 @@ fn gc2000_fillrate_pass_budget_hard_gate_all_views_and_transitions() {
         now += dt as f64;
         engine.step(dt, now);
         renderer.render_frame(&engine, 0);
-        assert_frame_budget("transition:DeviceHorizon_to_InPlacePairing", renderer.last_stats());
+        assert_frame_budget(
+            "transition:DeviceHorizon_to_InPlacePairing",
+            renderer.last_stats(),
+        );
     }
     engine.handle_input(KodoInput::KeyPress(HardKey::Up), now); // Exit Pairing
     engine.handle_input(KodoInput::KeyPress(HardKey::Up), now); // Up-Bump to Home
@@ -1906,7 +2003,10 @@ fn gc2000_fillrate_pass_budget_hard_gate_all_views_and_transitions() {
         now += dt as f64;
         engine.step(dt, now);
         renderer.render_frame(&engine, 0);
-        assert_frame_budget("transition:SpatialDeviceHorizon_to_Home", renderer.last_stats());
+        assert_frame_budget(
+            "transition:SpatialDeviceHorizon_to_Home",
+            renderer.last_stats(),
+        );
     }
     // Settings -> Phones inline expansion pass-budget check
     engine.handle_input(KodoInput::GoScreen(Screen::Settings), now);
@@ -1921,7 +2021,10 @@ fn gc2000_fillrate_pass_budget_hard_gate_all_views_and_transitions() {
         now += dt as f64;
         engine.step(dt, now);
         renderer.render_frame(&engine, 0);
-        assert_frame_budget("transition:SettingsPhones_InlineExpand", renderer.last_stats());
+        assert_frame_budget(
+            "transition:SettingsPhones_InlineExpand",
+            renderer.last_stats(),
+        );
     }
     engine.handle_input(KodoInput::KeyPress(HardKey::Back), now); // Collapse inline
     engine.handle_input(KodoInput::GoScreen(Screen::Home), now);
@@ -2015,7 +2118,10 @@ fn gc2000_fillrate_pass_budget_hard_gate_all_views_and_transitions() {
             rev_exit_cp_kawase += 1;
         }
     }
-    assert_eq!(engine.frame().reverse_exit_phase, ReverseExitPhase::HoldingCarPlay);
+    assert_eq!(
+        engine.frame().reverse_exit_phase,
+        ReverseExitPhase::HoldingCarPlay
+    );
     // Phase 2: HoldingCarPlay (serene still blurred Reverse awaiting fresh CarPlay IDR)
     for _ in 0..24 {
         now += dt as f64;
@@ -2036,7 +2142,10 @@ fn gc2000_fillrate_pass_budget_hard_gate_all_views_and_transitions() {
         assert_frame_budget("transition:Reverse_Exit_UnblurringCarPlay", st);
         assert!(!st.kawase_ran, "UnblurringCarPlay MUST run 0 Kawase passes");
     }
-    assert_eq!(rev_exit_cp_kawase, 1, "Reverse->CarPlay MUST run exactly 1 Kawase snapshot");
+    assert_eq!(
+        rev_exit_cp_kawase, 1,
+        "Reverse->CarPlay MUST run exactly 1 Kawase snapshot"
+    );
     assert_eq!(engine.frame().reverse_exit_phase, ReverseExitPhase::Idle);
 
     // ── E. CARPLAY -> HOME (+ LIVE NV12 FRAMES + MID-TRANSITION DETACH) ──
@@ -2073,7 +2182,10 @@ fn gc2000_fillrate_pass_budget_hard_gate_all_views_and_transitions() {
         cp_to_home_kawase <= 1,
         "CarPlay->Home MUST run <= 1 Kawase snapshot even with arriving NV12 frames, ran {cp_to_home_kawase}"
     );
-    assert!(renderer.has_live_carplay_surface(), "Home must retain blurred CarPlay bokeh");
+    assert!(
+        renderer.has_live_carplay_surface(),
+        "Home must retain blurred CarPlay bokeh"
+    );
     renderer.render_frame(&engine, 0);
     assert_frame_budget("settled:Home_RetainedCarPlayBlur", renderer.last_stats());
 
@@ -2215,7 +2327,10 @@ fn gc2000_fillrate_pass_budget_hard_gate_all_views_and_transitions() {
         let st = renderer.last_stats();
         assert_frame_budget("transition:Reverse_Exit_to_Home", st);
         if phase == ReverseExitPhase::DissolvingToNative {
-            assert!(!st.kawase_ran, "DissolvingToNative MUST run 0 Kawase passes");
+            assert!(
+                !st.kawase_ran,
+                "DissolvingToNative MUST run 0 Kawase passes"
+            );
         }
         if phase != ReverseExitPhase::Idle && st.kawase_ran {
             rev_exit_home_kawase += 1;
@@ -2253,7 +2368,17 @@ fn gc2000_fillrate_pass_budget_hard_gate_all_views_and_transitions() {
     }
     // Bright Daylight Maps right-edge luma -> Pearl; trigger Volume Ignition -> Shown -> Retract
     engine.handle_input(KodoInput::RightEdgeLuma(Some(236)), now);
-    engine.handle_input(KodoInput::VolumeDelta(2), now);
+    engine.handle_input(
+        KodoInput::VolumeUiSync {
+            display_stream: AudioStream::Music,
+            latched_stream: AudioStream::Music,
+            level: 26,
+            music_muted: false,
+            show_overlay: true,
+            is_user_mute: false,
+        },
+        now,
+    );
     mock_gl::SCISSOR_CALLS.store(0, std::sync::atomic::Ordering::SeqCst);
     for _ in 0..24 {
         now += dt as f64;
@@ -2295,7 +2420,17 @@ fn gc2000_fillrate_pass_budget_hard_gate_all_views_and_transitions() {
         renderer.render_frame(&engine, 0);
     }
     engine.handle_input(KodoInput::RightEdgeLuma(Some(42)), now);
-    engine.handle_input(KodoInput::VolumeDelta(-1), now);
+    engine.handle_input(
+        KodoInput::VolumeUiSync {
+            display_stream: AudioStream::Music,
+            latched_stream: AudioStream::Music,
+            level: 25,
+            music_muted: false,
+            show_overlay: true,
+            is_user_mute: false,
+        },
+        now,
+    );
     for _ in 0..20 {
         now += dt as f64;
         engine.step(dt, now);
@@ -2327,7 +2462,17 @@ fn gc2000_fillrate_pass_budget_hard_gate_all_views_and_transitions() {
         engine.step(dt, now);
         renderer.render_frame(&engine, 0);
     }
-    engine.handle_input(KodoInput::VolumeDelta(2), now);
+    engine.handle_input(
+        KodoInput::VolumeUiSync {
+            display_stream: AudioStream::Music,
+            latched_stream: AudioStream::Music,
+            level: 26,
+            music_muted: false,
+            show_overlay: true,
+            is_user_mute: false,
+        },
+        now,
+    );
     for _ in 0..24 {
         now += dt as f64;
         engine.step(dt, now);
@@ -2338,7 +2483,10 @@ fn gc2000_fillrate_pass_budget_hard_gate_all_views_and_transitions() {
             !st.vol_veil_ran,
             "Home + Volume HUD MUST skip 130k-px VOL_VEIL_FRAG (uses lightweight native cushion -> 60.0 fps!)"
         );
-        assert!(!st.kawase_ran, "Home + Volume HUD MUST NOT run 4-pass Kawase");
+        assert!(
+            !st.kawase_ran,
+            "Home + Volume HUD MUST NOT run 4-pass Kawase"
+        );
         assert!(
             st.blended_ribbon_px <= 125_000,
             "Home + Volume HUD blended ribbon fillrate exceeded 60 fps GC2000 budget: {} px",
@@ -2389,7 +2537,17 @@ fn gc2000_fillrate_pass_budget_hard_gate_all_views_and_transitions() {
         );
     }
     // Settings + Volume HUD simultaneously: MUST skip VOL_VEIL_FRAG and stay inside 60 fps budget!
-    engine.handle_input(KodoInput::VolumeDelta(-1), now);
+    engine.handle_input(
+        KodoInput::VolumeUiSync {
+            display_stream: AudioStream::Music,
+            latched_stream: AudioStream::Music,
+            level: 23,
+            music_muted: false,
+            show_overlay: true,
+            is_user_mute: false,
+        },
+        now,
+    );
     for _ in 0..20 {
         now += dt as f64;
         engine.step(dt, now);
@@ -2509,7 +2667,17 @@ fn gc2000_fillrate_pass_budget_hard_gate_all_views_and_transitions() {
         renderer.render_frame(&engine, 0);
     }
     // Open Volume HUD on bright Daylight Pearl CarPlay (`vol_pearl_w == 1.0`), then jump straight to Home!
-    engine.handle_input(KodoInput::VolumeDelta(3), now);
+    engine.handle_input(
+        KodoInput::VolumeUiSync {
+            display_stream: AudioStream::Music,
+            latched_stream: AudioStream::Music,
+            level: 27,
+            music_muted: false,
+            show_overlay: true,
+            is_user_mute: false,
+        },
+        now,
+    );
     for _ in 0..5 {
         now += dt as f64;
         engine.step(dt, now);
@@ -2548,7 +2716,17 @@ fn gc2000_fillrate_pass_budget_hard_gate_all_views_and_transitions() {
         now += dt as f64;
         engine.step(dt, now);
     }
-    engine.handle_input(KodoInput::VolumeDelta(2), now);
+    engine.handle_input(
+        KodoInput::VolumeUiSync {
+            display_stream: AudioStream::Music,
+            latched_stream: AudioStream::Music,
+            level: 26,
+            music_muted: false,
+            show_overlay: true,
+            is_user_mute: false,
+        },
+        now,
+    );
     for _ in 0..24 {
         now += dt as f64;
         engine.step(dt, now);
@@ -2676,10 +2854,10 @@ fn drive7_retained_carplay_blur_exhale_and_issue60_zero_alloc() {
 
 #[test]
 fn drive8_volume_v2_macro_crescent_geometry_taper_and_zero_dashes() {
-    use crate::renderer::geometry::{concept7_motion, RibbonBatcher};
+    use crate::renderer::geometry::{RibbonBatcher, concept7_motion};
     use crate::state::{
-        perceptual_volume_taper, AudioStream, KodoFrameState, VolHudPhase, VOL_ARC_CX, VOL_ARC_CY,
-        VOL_ARC_HALF_ANGLE, VOL_ARC_RADIUS,
+        AudioStream, KodoFrameState, VOL_ARC_CX, VOL_ARC_CY, VOL_ARC_HALF_ANGLE, VOL_ARC_RADIUS,
+        VolHudPhase, perceptual_volume_taper,
     };
 
     let m = concept7_motion(VolHudPhase::Shown, 1.0, 1.0);
@@ -2703,7 +2881,10 @@ fn drive8_volume_v2_macro_crescent_geometry_taper_and_zero_dashes() {
 
     // Macro crescent spans y ≈ 44..436 (±10px half-stroke -> y_min ~ 34, y_max ~ 446)
     let min_y = p_verts.iter().map(|v| v.y).fold(f32::INFINITY, f32::min);
-    let max_y = p_verts.iter().map(|v| v.y).fold(f32::NEG_INFINITY, f32::max);
+    let max_y = p_verts
+        .iter()
+        .map(|v| v.y)
+        .fold(f32::NEG_INFINITY, f32::max);
     assert!(
         min_y < 40.0 && max_y > 440.0,
         "Macro 20px right crescent must span full y=44..436 (got y={min_y:.1}..{max_y:.1})"
@@ -2727,7 +2908,8 @@ fn drive8_volume_v2_macro_crescent_geometry_taper_and_zero_dashes() {
 
     // Verify tapered active tip height at 22% linear sits at ~36% up the 392px crescent
     let vis_22 = perceptual_volume_taper(0.22);
-    let expected_ang = (std::f32::consts::PI - VOL_ARC_HALF_ANGLE) + vis_22 * (2.0 * VOL_ARC_HALF_ANGLE);
+    let expected_ang =
+        (std::f32::consts::PI - VOL_ARC_HALF_ANGLE) + vis_22 * (2.0 * VOL_ARC_HALF_ANGLE);
     let expected_tip_y = VOL_ARC_CY + expected_ang.sin() * VOL_ARC_RADIUS;
     assert!(
         expected_tip_y < 305.0 && expected_tip_y > 280.0,
@@ -2741,9 +2923,15 @@ fn drive8_volume_v2_macro_crescent_geometry_taper_and_zero_dashes() {
     icon.push_volume_stream_icon(&f, &m);
     let i_verts = icon.vertices();
     let ix_min = i_verts.iter().map(|v| v.x).fold(f32::INFINITY, f32::min);
-    let ix_max = i_verts.iter().map(|v| v.x).fold(f32::NEG_INFINITY, f32::max);
+    let ix_max = i_verts
+        .iter()
+        .map(|v| v.x)
+        .fold(f32::NEG_INFINITY, f32::max);
     let iy_min = i_verts.iter().map(|v| v.y).fold(f32::INFINITY, f32::min);
-    let iy_max = i_verts.iter().map(|v| v.y).fold(f32::NEG_INFINITY, f32::max);
+    let iy_max = i_verts
+        .iter()
+        .map(|v| v.y)
+        .fold(f32::NEG_INFINITY, f32::max);
     assert!(
         ix_min > 635.0 && ix_max < 720.0,
         "56px floating icon at (674, 240) must stay cleanly clear of arc (x={ix_min:.1}..{ix_max:.1})"
@@ -2757,7 +2945,7 @@ fn drive8_volume_v2_macro_crescent_geometry_taper_and_zero_dashes() {
 
 #[test]
 fn drive10_cold_boot_reveal_gates_warm_next_deferred_and_nav_music_muted_badge() {
-    use crate::renderer::geometry::{concept7_motion, RibbonBatcher};
+    use crate::renderer::geometry::{RibbonBatcher, concept7_motion};
     use crate::state::{AudioStream, KodoFrameState, KodoInput, Screen, VolHudPhase};
 
     let _guard = mock_gl::LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -2845,7 +3033,17 @@ fn drive10_cold_boot_reveal_gates_warm_next_deferred_and_nav_music_muted_badge()
     );
 
     // 4. Opening Volume HUD or starting a screen transition immediately pauses deferred warming
-    engine.handle_input(KodoInput::VolumeDelta(1), now);
+    engine.handle_input(
+        KodoInput::VolumeUiSync {
+            display_stream: AudioStream::Music,
+            latched_stream: AudioStream::Music,
+            level: 25,
+            music_muted: false,
+            show_overlay: true,
+            is_user_mute: false,
+        },
+        now,
+    );
     now += dt as f64;
     engine.step(dt, now);
     renderer.render_frame(&engine, 0);
@@ -2891,10 +3089,22 @@ fn drive10_cold_boot_reveal_gates_warm_next_deferred_and_nav_music_muted_badge()
         muted_verts.len() > unmuted_count,
         "Nav HUD with music_muted=true must emit secondary muted-speaker badge"
     );
-    let max_x = muted_verts.iter().map(|v| v.x).fold(f32::NEG_INFINITY, f32::max);
-    let max_y = muted_verts.iter().map(|v| v.y).fold(f32::NEG_INFINITY, f32::max);
-    assert!(max_x < 720.0, "Nav + Music-muted badge must stay clear of crescent (max_x={max_x:.1})");
-    assert!(max_y > 285.0 && max_y < 310.0, "Music-muted badge must sit cleanly below Nav arrow (max_y={max_y:.1})");
+    let max_x = muted_verts
+        .iter()
+        .map(|v| v.x)
+        .fold(f32::NEG_INFINITY, f32::max);
+    let max_y = muted_verts
+        .iter()
+        .map(|v| v.y)
+        .fold(f32::NEG_INFINITY, f32::max);
+    assert!(
+        max_x < 720.0,
+        "Nav + Music-muted badge must stay clear of crescent (max_x={max_x:.1})"
+    );
+    assert!(
+        max_y > 285.0 && max_y < 310.0,
+        "Music-muted badge must sit cleanly below Nav arrow (max_y={max_y:.1})"
+    );
 }
 
 #[test]
@@ -2926,7 +3136,10 @@ fn settled_home_with_valid_bokeh_skips_bg_carplay_dmabuf_bind_and_resumes_instan
         engine.step(dt, now);
     }
     renderer.render_frame(&engine, 0);
-    assert!(renderer.last_stats().kawase_ran, "first Home frame captures fresh bokeh");
+    assert!(
+        renderer.last_stats().kawase_ran,
+        "first Home frame captures fresh bokeh"
+    );
     assert!(
         renderer.should_skip_bg_carplay_bind(),
         "settled Home with valid bokeh must allow skipping redundant bg DMABUF binds"
@@ -2939,7 +3152,17 @@ fn settled_home_with_valid_bokeh_skips_bg_carplay_dmabuf_bind_and_resumes_instan
     renderer.render_frame(&engine, 0);
     assert!(renderer.should_skip_bg_carplay_bind());
 
-    engine.handle_input(KodoInput::VolumeDelta(1), now);
+    engine.handle_input(
+        KodoInput::VolumeUiSync {
+            display_stream: AudioStream::Music,
+            latched_stream: AudioStream::Music,
+            level: 25,
+            music_muted: false,
+            show_overlay: true,
+            is_user_mute: false,
+        },
+        now,
+    );
     now += dt as f64;
     engine.step(dt, now);
     renderer.render_frame(&engine, 0);

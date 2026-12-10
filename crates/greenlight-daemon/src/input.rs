@@ -6,9 +6,10 @@
 //! UDP bench control compatibility with zero Layer-1 hardware access.
 
 use greenlight_carplay::{CommanderHomeMapping, FavoritesMapping, NightModeOverride};
+use greenlight_compositor::AutoScreenOffTimeout;
 use greenlight_compositor::ui::{ActiveView, HomeTile, SettingsTab};
-use greenlight_hal::{AutoScreenOffTimeout, CarKey};
 use greenlight_recorder::{FlightEmitter, FlightEvent};
+use mzd_protocol::CarKey;
 use std::collections::VecDeque;
 use std::io::ErrorKind;
 use std::net::UdpSocket;

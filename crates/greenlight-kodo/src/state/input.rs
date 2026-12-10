@@ -1,10 +1,10 @@
 //! Zero-alloc hardware Commander, Touch, Audio, Maps, and Vehicle HAL input dispatch.
 
 use super::{
-    AudioStream, ConfirmKind, GeoCoord, HardKey, KodoAction, KodoEngine, KodoInput,
+    AudioStream, CARPLAY_UNBLUR_SECS, ConfirmKind, GeoCoord, HardKey, KodoAction, KodoEngine,
+    KodoInput, MAP_ZOOM_DEFAULT_DRIVING, MAP_ZOOM_DEFAULT_OVERVIEW, MAP_ZOOM_MAX, MAP_ZOOM_MIN,
     MapOrientation, ReverseExitPhase, Screen, SettingsZone, StackStr, StandbyMode,
-    UninstallHoldSource, VolHudDisplaySnapshot, VolHudPhase, CARPLAY_UNBLUR_SECS,
-    MAP_ZOOM_DEFAULT_DRIVING, MAP_ZOOM_DEFAULT_OVERVIEW, MAP_ZOOM_MAX, MAP_ZOOM_MIN,
+    UninstallHoldSource, VolHudDisplaySnapshot, VolHudPhase,
 };
 
 impl KodoEngine {
@@ -17,7 +17,6 @@ impl KodoEngine {
                 input,
                 KodoInput::CommanderRotate(_)
                     | KodoInput::KeyPress(_)
-                    | KodoInput::VolumeDelta(_)
                     | KodoInput::Touch { .. }
                     | KodoInput::GoScreen(_)
                     | KodoInput::SspConfirmRequest { .. }
@@ -36,7 +35,6 @@ impl KodoEngine {
                     self.abort_uninstall_hold(false);
                 }
             }
-            KodoInput::VolumeDelta(delta) => self.adjust_volume(delta as i32),
             KodoInput::Touch { kind, x, y } => self.handle_touch(kind, x, y, now_s),
             KodoInput::ReverseChanged { engaged } => self.handle_reverse_changed(engaged),
             KodoInput::IlluminationChanged { day_mode } => {
@@ -101,8 +99,13 @@ impl KodoEngine {
                 }
             }
             KodoInput::ExternalAudioRms(rms) => {
-                self.external_audio_rms =
-                    rms.map(|v| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 });
+                self.external_audio_rms = rms.map(|v| {
+                    if v.is_finite() {
+                        v.clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    }
+                });
             }
             KodoInput::ClockSync {
                 hour_24,
@@ -145,14 +148,6 @@ impl KodoEngine {
                 if secs.is_none() {
                     self.call_elapsed_s = None;
                 }
-            }
-            KodoInput::AudioVolumeSync {
-                stream,
-                level,
-                muted,
-                show_overlay,
-            } => {
-                self.apply_audio_volume_sync(stream, level, muted, show_overlay);
             }
             KodoInput::VolumeUiSync {
                 display_stream,
@@ -305,115 +300,6 @@ impl KodoEngine {
         self.sync_frame_immediate();
     }
 
-    fn apply_audio_volume_sync(
-        &mut self,
-        stream: AudioStream,
-        level: u8,
-        muted: bool,
-        show_overlay: bool,
-    ) {
-        // Trust authoritative hardware/daemon volume sync (`0..=40`) without imposing a
-        // synthetic min-4 floor: local `AudioDspRouter` already enforces floor 4 for
-        // internal prompts, while external Bose/TAU amps genuinely report low steps `0..6`.
-        let clamped = level.min(40);
-        let prev_music_vol = self.vol_music;
-        let prev_music_muted = self.music_muted;
-        let prev_hud_stream = self.current_vol_hud_stream();
-        let prev_level = if stream == AudioStream::Music && self.music_muted && self.vol_music == 0
-        {
-            self.vol_remembered_music
-        } else {
-            self.stream_volume(stream)
-        };
-        let prev_muted =
-            stream == AudioStream::Music && (self.music_muted || self.vol_music == 0);
-        let was_hidden = self.vol_phase == VolHudPhase::Hidden;
-        let is_music_mute_toggle = stream == AudioStream::Music && muted != prev_music_muted;
-        let is_music_mute_only = is_music_mute_toggle
-            && (muted || clamped == prev_music_vol || clamped == self.vol_remembered_music);
-        match stream {
-            AudioStream::Music => {
-                self.vol_music = clamped;
-                self.music_muted = muted;
-                if clamped > 0 || !muted {
-                    self.vol_remembered_music = clamped;
-                }
-            }
-            AudioStream::Nav => self.vol_nav = clamped,
-            AudioStream::Phone => self.vol_phone = clamped,
-        }
-        let target_norm = self.current_vol_remembered_norm(stream);
-        let now_muted = stream == AudioStream::Music && (self.music_muted || self.vol_music == 0);
-        if show_overlay {
-            let locked_stream = if !was_hidden {
-                self.latched_vol_stream
-            } else {
-                None
-            };
-            if let Some(locked) = locked_stream
-                && locked != stream
-            {
-                // Drive #10 continuous slider latch: while the Volume HUD is open and
-                // latched on `Nav`/`Phone` (or any stream), NEVER switch `vol_hud_stream`
-                // or `latched_vol_stream` to a different stream! If this is a Music-only
-                // Mute toggle (`0x01aa` / `SwcMute`), we already updated `self.music_muted`
-                // above (rendered as a subtle muted-speaker badge under the Nav/Phone icon)
-                // and reset the hold timer so the continuous Nav/Phone lock holds cleanly!
-                if is_music_mute_toggle {
-                    self.wake_vol_hud(0, false);
-                }
-            } else {
-                let stream_changed = !was_hidden && prev_hud_stream != stream;
-                self.vol_hud_stream = Some(stream);
-                if !is_music_mute_only {
-                    self.latched_vol_stream = Some(stream);
-                }
-                self.vol_hud_display = Some(VolHudDisplaySnapshot {
-                    level: if now_muted { 0 } else { clamped },
-                    remembered_norm: target_norm,
-                    muted: now_muted,
-                });
-                if was_hidden || stream_changed {
-                    // Ignite right at the live angle (ZERO fake 0 -> N sweep!).
-                    let start_norm = if stream_changed
-                        || is_music_mute_only
-                        || (clamped as i32 - prev_level as i32).abs() > 3
-                    {
-                        target_norm
-                    } else {
-                        (prev_level.min(40) as f32) / 40.0
-                    };
-                    self.springs.vol_norm.snap(start_norm);
-                    self.springs
-                        .vol_mute_s
-                        .snap(if prev_muted { 1.0 } else { 0.0 });
-                }
-                let dir = if now_muted != prev_muted {
-                    if now_muted { -1 } else { 1 }
-                } else if clamped >= prev_level {
-                    1
-                } else {
-                    -1
-                };
-                self.springs.vol_norm.target = target_norm;
-                self.springs.vol_mute_s.target = if now_muted { 1.0 } else { 0.0 };
-                self.wake_vol_hud(dir, now_muted);
-            }
-        } else if was_hidden {
-            // Silent sync while Hidden (e.g. boot settle / idle stream switch): snap
-            // springs cleanly to the updated background cache with ZERO popup!
-            // When `!was_hidden`, the silent sync updated ONLY the hidden per-stream
-            // cache above and leaves the open/retracting slider 100% untouched.
-            let cur_stream = self.current_vol_hud_stream();
-            if cur_stream == stream {
-                self.springs.vol_norm.snap(target_norm);
-                self.springs
-                    .vol_mute_s
-                    .snap(if now_muted { 1.0 } else { 0.0 });
-            }
-        }
-    }
-
     /// Apply a semantic, L1-deglitched `VolumeUiEvent` from `mzdd` (`EvtVolumeUi`, Fork C).
     ///
     /// Honors BOTH `display_stream` and `latched_stream` explicitly:
@@ -442,8 +328,8 @@ impl KodoEngine {
             } else {
                 self.stream_volume(display_stream)
             };
-        let prev_muted = display_stream == AudioStream::Music
-            && (prev_music_muted || self.vol_music == 0);
+        let prev_muted =
+            display_stream == AudioStream::Music && (prev_music_muted || self.vol_music == 0);
         let was_hidden = self.vol_phase == VolHudPhase::Hidden;
 
         self.music_muted = music_muted;

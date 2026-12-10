@@ -1,13 +1,19 @@
-//! Greenlight OS Compositor Surface State Machine & Shared Display Types
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Greenlight OS Compositor Surface State Machine & Shared Guest Display Types.
 //!
 //! Enforces the safety invariant: whenever `reverse_engaged` is true,
 //! `ActiveSurface::BackupCamera` unconditionally overrides every projection
 //! or UI surface.
 
+pub mod guest_types;
 pub mod projection_shm;
 pub mod ui;
 
-use greenlight_hal::{CameraEvent, CarEvent, ProjectionKind};
+pub use guest_types::{
+    AppCategory, AppDescriptor, AppRegistry, AutoScreenOffTimeout, HudCommand, HudManeuver,
+    ProjectionKind, ResourceOwner, WakeReason,
+};
+use mzd_protocol::HalEvent;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActiveSurface {
@@ -89,15 +95,12 @@ impl CompositorState {
         }
     }
 
-    pub fn on_hal_event(&mut self, event: &CarEvent) {
+    pub fn on_hal_event(&mut self, event: &HalEvent) {
         match event {
-            CarEvent::Camera(CameraEvent::ReverseChanged { engaged, .. }) => {
+            HalEvent::Reverse { engaged, .. } => {
                 self.reverse_engaged = *engaged;
             }
-            CarEvent::Vehicle(greenlight_hal::VehicleEvent::IlluminationChanged {
-                night_mode,
-                ..
-            }) => {
+            HalEvent::Display { night_mode, .. } | HalEvent::Vehicle { night_mode, .. } => {
                 self.night_mode = *night_mode;
             }
             _ => {}
@@ -108,7 +111,7 @@ impl CompositorState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use greenlight_hal::ReverseSource;
+    use mzd_protocol::ReverseSource;
 
     #[test]
     fn backup_camera_always_overrides_projection() {
@@ -119,19 +122,19 @@ mod tests {
             ActiveSurface::Projection(ProjectionKind::CarPlay)
         );
 
-        comp.on_hal_event(&CarEvent::Camera(CameraEvent::ReverseChanged {
+        comp.on_hal_event(&HalEvent::Reverse {
             engaged: true,
             source: ReverseSource::Gpio,
-        }));
+        });
         assert_eq!(comp.active_surface(), ActiveSurface::BackupCamera);
 
         comp.switch_to(ActiveSurface::Projection(ProjectionKind::AndroidAuto));
         assert_eq!(comp.active_surface(), ActiveSurface::BackupCamera);
 
-        comp.on_hal_event(&CarEvent::Camera(CameraEvent::ReverseChanged {
+        comp.on_hal_event(&HalEvent::Reverse {
             engaged: false,
             source: ReverseSource::Gpio,
-        }));
+        });
         assert_eq!(
             comp.active_surface(),
             ActiveSurface::Projection(ProjectionKind::AndroidAuto)

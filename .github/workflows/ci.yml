@@ -18,6 +18,7 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   RUST_TOOLCHAIN_VERSION: "1.100.1"
+  MZD_KIT_REF: "bf7f04b76729272646f5843dc764393de0f5e67fae53813befe41953b7454af5"
 
 jobs:
   safety-gate:
@@ -53,11 +54,24 @@ jobs:
     name: Rust Workspace Tests, Clippy & Desktop Simulator (Linux)
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: greenlight
     steps:
-      - name: Checkout
+      - name: Checkout Greenlight
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          path: greenlight
           persist-credentials: false
+
+      - name: Checkout Pinned mzd-kit SDK (@ bf7f04b until crates.io 0.4.0 publish)
+        working-directory: .
+        run: |
+          git init --object-format=sha256 mzd-kit
+          git -C mzd-kit remote add origin https://github.com/aeharding/mzd-kit.git
+          git -C mzd-kit fetch --depth=1 origin "${MZD_KIT_REF}"
+          git -C mzd-kit checkout --detach FETCH_HEAD
+          test "$(git -C mzd-kit rev-parse HEAD)" = "${MZD_KIT_REF}"
 
       - name: Install Pinned Rust Toolchain + Clippy
         uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
@@ -67,6 +81,8 @@ jobs:
 
       - name: Cache Cargo Build Artifacts
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: greenlight -> target
 
       - name: Run Full Workspace Test Suite (All Features)
         run: cargo test --locked --workspace --all-features
@@ -74,21 +90,31 @@ jobs:
       - name: Enforce Zero Clippy Warnings Across All Features & Targets
         run: cargo clippy --locked --workspace --all-features --all-targets -- -D warnings
 
-      - name: Run Desktop Simulator Self-Test (greenlightd --sim)
-        run: |
-          SIM_OUT="$(cargo run --locked -p greenlight-daemon --bin greenlightd -- --sim)"
-          printf '%s\n' "$SIM_OUT"
-          printf '%s\n' "$SIM_OUT" | grep -Fq "GREENLIGHT_SIM_OK"
+      - name: Run /run/mzd/* Loopback Integration Suite (mzd_v1_loopback)
+        run: cargo test --locked -p greenlight-daemon --test mzd_v1_loopback
 
   rust-armv7-cross:
     name: ARMv7 Cross-Compile & Clippy (i.MX6Q Target)
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: greenlight
     steps:
-      - name: Checkout
+      - name: Checkout Greenlight
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          path: greenlight
           persist-credentials: false
+
+      - name: Checkout Pinned mzd-kit SDK (@ bf7f04b until crates.io 0.4.0 publish)
+        working-directory: .
+        run: |
+          git init --object-format=sha256 mzd-kit
+          git -C mzd-kit remote add origin https://github.com/aeharding/mzd-kit.git
+          git -C mzd-kit fetch --depth=1 origin "${MZD_KIT_REF}"
+          git -C mzd-kit checkout --detach FETCH_HEAD
+          test "$(git -C mzd-kit rev-parse HEAD)" = "${MZD_KIT_REF}"
 
       - name: Install Pinned Rust Toolchain + ARMv7 Target + Clippy
         uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
@@ -101,6 +127,7 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: armv7-cross
+          workspaces: greenlight -> target
 
       - name: Install ARMv7 Cross-Linker & C Library
         run: |

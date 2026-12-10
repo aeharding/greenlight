@@ -25,10 +25,16 @@
 //!      per-ignition-off budget (`<= 90 s`, max 2 attempts, with cooldown) that ONLY resets
 //!      when ACC/IGN actually turns ON — preventing infinite ajar-door battery drain loops.
 
-use greenlight_hal::{
-    CameraEvent, CarEvent, IgnitionState, PowerCommand, PowerEvent, ShutdownReason,
-};
+use mzd_protocol::{HalEvent, IgnitionState, ShutdownReason};
 use serde::{Deserialize, Serialize};
+
+/// Normalized power command emitted by [`PreWakeController`] (deferred pending `mzd-kit#10`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PowerCommand {
+    SetPowerHold { hold: bool },
+    SignalNormalMode,
+    SignalPowerdownReady,
+}
 
 /// Hard safety ceiling (90 s) on unattended headless pre-wake (per wake & cumulative per off-cycle).
 pub const MAX_PREWAKE_TIMEOUT_MS: u64 = 90_000;
@@ -144,7 +150,7 @@ pub fn is_plausible_battery_mv(mv: u16) -> bool {
     (MIN_PLAUSIBLE_BATTERY_MV..=MAX_PLAUSIBLE_BATTERY_MV).contains(&mv)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PreWakeState {
     /// System idle/asleep prior to wake trigger.
     ColdSleep,
@@ -178,12 +184,12 @@ pub enum BacklightReason {
     PowerdownDark,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PreWakeEvent {
     /// BCM CAN door-unlock / key-fob / door-ajar wake signal while ACC/IGN is still OFF.
     CanDoorUnlockWake { battery_mv: Option<u16> },
-    /// Direct Open Car HAL event (`PowerEvent` / `CameraEvent`).
-    Hal(CarEvent),
+    /// Direct `mzd-protocol` HAL event (`Power` / `Reverse` / `DoorUnlockWake` / `ShutdownRequested`).
+    Hal(HalEvent),
     /// Updated 12V vehicle battery telemetry in millivolts.
     BatteryVoltageMv(u16),
     /// Notification that Wireless CarPlay has reached stream-ready / first IDR decoded.
@@ -342,28 +348,31 @@ impl PreWakeController {
             PreWakeEvent::Tick => {
                 self.handle_tick(now_ms, &mut actions);
             }
-            PreWakeEvent::Hal(car_ev) => match car_ev {
-                CarEvent::Camera(CameraEvent::ReverseChanged { engaged, .. }) => {
+            PreWakeEvent::Hal(hal_ev) => match hal_ev {
+                HalEvent::Reverse { engaged, .. } => {
                     self.handle_reverse(now_ms, engaged, &mut actions);
                 }
-                CarEvent::Power(PowerEvent::AccChanged { on }) => {
-                    self.acc_on = on;
-                    self.handle_power_state_change(now_ms, &mut actions);
+                HalEvent::Power {
+                    acc_on,
+                    ignition,
+                    battery_mv,
+                    ..
+                } => {
+                    if let Some(mv) = battery_mv {
+                        self.record_battery_sample(mv, now_ms);
+                        self.evaluate_active_prewake_voltage(now_ms, &mut actions);
+                    }
+                    let power_changed = self.acc_on != acc_on || self.ignition != ignition;
+                    self.acc_on = acc_on;
+                    self.ignition = ignition;
+                    if power_changed {
+                        self.handle_power_state_change(now_ms, &mut actions);
+                    }
                 }
-                CarEvent::Power(PowerEvent::IgnitionChanged { state }) => {
-                    self.ignition = state;
-                    self.handle_power_state_change(now_ms, &mut actions);
-                }
-                CarEvent::Power(PowerEvent::ShutdownRequested { reason, .. }) => {
+                HalEvent::ShutdownRequested { reason, .. } => {
                     self.handle_shutdown_request(now_ms, reason, &mut actions);
                 }
-                CarEvent::Power(PowerEvent::BatteryVoltageMv { voltage_mv }) => {
-                    // Saturate >u16::MAX to u16::MAX (CAN SNA) so overflow never wraps into a valid 12V reading!
-                    let mv = u16::try_from(voltage_mv).unwrap_or(u16::MAX);
-                    self.record_battery_sample(mv, now_ms);
-                    self.evaluate_active_prewake_voltage(now_ms, &mut actions);
-                }
-                CarEvent::Power(PowerEvent::DoorUnlockWake) => {
+                HalEvent::DoorUnlockWake => {
                     self.handle_door_unlock(now_ms, &mut actions);
                 }
                 _ => {}
@@ -814,7 +823,32 @@ impl PreWakeController {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use greenlight_hal::ReverseSource;
+    use mzd_protocol::{PowerPhase, ReverseSource};
+
+    fn power_ev(acc_on: bool, battery_mv: Option<u16>) -> PreWakeEvent {
+        PreWakeEvent::Hal(HalEvent::Power {
+            acc_on,
+            ignition: if acc_on {
+                IgnitionState::Acc
+            } else {
+                IgnitionState::Off
+            },
+            battery_mv,
+            prewake_active: false,
+            stealth_dark: false,
+            quiescing: false,
+            power_hold_active: false,
+            battery_fresh: battery_mv.is_some(),
+            power_phase: PowerPhase::Running,
+        })
+    }
+
+    fn rev_ev(engaged: bool) -> PreWakeEvent {
+        PreWakeEvent::Hal(HalEvent::Reverse {
+            engaged,
+            source: ReverseSource::Gpio,
+        })
+    }
 
     #[test]
     fn door_unlock_prewake_keeps_backlight_zero_until_acc_on() {
@@ -855,10 +889,7 @@ mod tests {
         assert!(ctrl.is_carplay_ready());
 
         // Driver pushes Start button (ACC ON) at t=8000ms -> smooth reveal with CarPlay ready!
-        let reveal_acts = ctrl.handle_event(
-            8_000,
-            PreWakeEvent::Hal(CarEvent::Power(PowerEvent::AccChanged { on: true })),
-        );
+        let reveal_acts = ctrl.handle_event(8_000, power_ev(true, None));
         assert!(matches!(
             ctrl.state(),
             PreWakeState::Revealing {
@@ -882,7 +913,7 @@ mod tests {
 
     #[test]
     fn p0_4_cumulative_budget_prevents_infinite_drain_loop_and_fails_closed_on_missing_or_sna_voltage()
-    {
+     {
         // Try setting 5-minute timeout & 0 mV floor -> MUST clamp to 90s and 11_500 mV!
         let cfg = PreWakeConfig {
             prewake_timeout_ms: 300_000,
@@ -894,10 +925,8 @@ mod tests {
 
         // Missing battery telemetry (None) -> FAILS CLOSED!
         let mut ctrl = PreWakeController::new(cfg);
-        let missing_acts = ctrl.handle_event(
-            1_000,
-            PreWakeEvent::CanDoorUnlockWake { battery_mv: None },
-        );
+        let missing_acts =
+            ctrl.handle_event(1_000, PreWakeEvent::CanDoorUnlockWake { battery_mv: None });
         assert_eq!(
             ctrl.state(),
             PreWakeState::PoweringDown {
@@ -924,10 +953,8 @@ mod tests {
         // Stale voltage (> battery_ttl_ms old) -> FAILS CLOSED!
         let mut ctrl2 = PreWakeController::new(PreWakeConfig::default());
         ctrl2.handle_event(1_000, PreWakeEvent::BatteryVoltageMv(14_200));
-        let stale_acts = ctrl2.handle_event(
-            20_000,
-            PreWakeEvent::CanDoorUnlockWake { battery_mv: None },
-        );
+        let stale_acts =
+            ctrl2.handle_event(20_000, PreWakeEvent::CanDoorUnlockWake { battery_mv: None });
         assert_eq!(
             ctrl2.state(),
             PreWakeState::PoweringDown {
@@ -1082,10 +1109,10 @@ mod tests {
         // Thermal shutdown triggers during pre-wake!
         ctrl.handle_event(
             2_000,
-            PreWakeEvent::Hal(CarEvent::Power(PowerEvent::ShutdownRequested {
+            PreWakeEvent::Hal(HalEvent::ShutdownRequested {
                 reason: ShutdownReason::Thermal,
                 deadline_ms: 500,
-            })),
+            }),
         );
         assert_eq!(
             ctrl.state(),
@@ -1095,40 +1122,23 @@ mod tests {
         );
 
         // FMVSS 111: Reverse still wakes camera immediately at 0 ms even during Thermal shutdown!
-        let rev_on = ctrl.handle_event(
-            2_100,
-            PreWakeEvent::Hal(CarEvent::Camera(CameraEvent::ReverseChanged {
-                engaged: true,
-                source: ReverseSource::Gpio,
-            })),
-        );
+        let rev_on = ctrl.handle_event(2_100, rev_ev(true));
         assert_eq!(ctrl.state(), PreWakeState::ReverseOverride);
         assert!(rev_on.contains(&PreWakeAction::EnterReverseCameraImmediate));
 
         // Even if ACC turns ON during Reverse, Thermal shutdown is NOT lost!
-        ctrl.handle_event(
-            2_200,
-            PreWakeEvent::Hal(CarEvent::Power(PowerEvent::AccChanged { on: true })),
-        );
+        ctrl.handle_event(2_200, power_ev(true, None));
         assert_eq!(ctrl.state(), PreWakeState::ReverseOverride);
 
         // When Reverse disengages, Thermal shutdown resumes immediately instead of pre-waking!
-        let rev_off = ctrl.handle_event(
-            2_500,
-            PreWakeEvent::Hal(CarEvent::Camera(CameraEvent::ReverseChanged {
-                engaged: false,
-                source: ReverseSource::Gpio,
-            })),
-        );
+        let rev_off = ctrl.handle_event(2_500, rev_ev(false));
         assert_eq!(
             ctrl.state(),
             PreWakeState::PoweringDown {
                 reason: ShutdownReason::Thermal
             }
         );
-        assert!(rev_off.contains(&PreWakeAction::HalPower(
-            PowerCommand::SignalPowerdownReady
-        )));
+        assert!(rev_off.contains(&PreWakeAction::HalPower(PowerCommand::SignalPowerdownReady)));
     }
 
     #[test]
@@ -1143,13 +1153,7 @@ mod tests {
         assert_eq!(ctrl.current_backlight(), 0);
 
         // Reverse engages while still in headless pre-wake!
-        let rev_on = ctrl.handle_event(
-            2_000,
-            PreWakeEvent::Hal(CarEvent::Camera(CameraEvent::ReverseChanged {
-                engaged: true,
-                source: ReverseSource::Gpio,
-            })),
-        );
+        let rev_on = ctrl.handle_event(2_000, rev_ev(true));
         assert_eq!(ctrl.state(), PreWakeState::ReverseOverride);
         assert!(ctrl.current_backlight() >= MIN_REVERSE_BRIGHTNESS);
         assert!(rev_on.contains(&PreWakeAction::EnterReverseCameraImmediate));
@@ -1165,22 +1169,16 @@ mod tests {
 
         let shut_acts = ctrl.handle_event(
             999_100,
-            PreWakeEvent::Hal(CarEvent::Power(PowerEvent::ShutdownRequested {
+            PreWakeEvent::Hal(HalEvent::ShutdownRequested {
                 reason: ShutdownReason::AccOff,
                 deadline_ms: 500,
-            })),
+            }),
         );
         assert!(shut_acts.is_empty());
         assert_eq!(ctrl.state(), PreWakeState::ReverseOverride);
 
         // Once Reverse disengages (and ACC is still OFF), deferred powerdown executes cleanly!
-        let rev_off = ctrl.handle_event(
-            999_500,
-            PreWakeEvent::Hal(CarEvent::Camera(CameraEvent::ReverseChanged {
-                engaged: false,
-                source: ReverseSource::Gpio,
-            })),
-        );
+        let rev_off = ctrl.handle_event(999_500, rev_ev(false));
         assert_eq!(
             ctrl.state(),
             PreWakeState::PoweringDown {
@@ -1188,9 +1186,7 @@ mod tests {
             }
         );
         assert!(rev_off.contains(&PreWakeAction::ExitReverseCamera));
-        assert!(rev_off.contains(&PreWakeAction::HalPower(
-            PowerCommand::SignalPowerdownReady
-        )));
+        assert!(rev_off.contains(&PreWakeAction::HalPower(PowerCommand::SignalPowerdownReady)));
     }
 
     #[test]
@@ -1202,23 +1198,11 @@ mod tests {
                 battery_mv: Some(12_300),
             },
         );
-        ctrl.handle_event(
-            2_000,
-            PreWakeEvent::Hal(CarEvent::Camera(CameraEvent::ReverseChanged {
-                engaged: true,
-                source: ReverseSource::Gpio,
-            })),
-        );
+        ctrl.handle_event(2_000, rev_ev(true));
         assert!(ctrl.current_backlight() >= MIN_REVERSE_BRIGHTNESS);
 
         // Reverse disengages at t=4s (well before 46s deadline, voltage fresh) -> dark again!
-        let acts = ctrl.handle_event(
-            4_000,
-            PreWakeEvent::Hal(CarEvent::Camera(CameraEvent::ReverseChanged {
-                engaged: false,
-                source: ReverseSource::Gpio,
-            })),
-        );
+        let acts = ctrl.handle_event(4_000, rev_ev(false));
         assert!(matches!(ctrl.state(), PreWakeState::HeadlessPreWake { .. }));
         assert_eq!(ctrl.current_backlight(), 0);
         assert!(acts.contains(&PreWakeAction::SetBacklight {
@@ -1246,10 +1230,7 @@ mod tests {
         );
         assert_eq!(ctrl.state(), PreWakeState::ColdSleep);
 
-        let acc_acts = ctrl.handle_event(
-            2_000,
-            PreWakeEvent::Hal(CarEvent::Power(PowerEvent::AccChanged { on: true })),
-        );
+        let acc_acts = ctrl.handle_event(2_000, power_ev(true, None));
         assert!(matches!(ctrl.state(), PreWakeState::Revealing { .. }));
         assert!(acc_acts.contains(&PreWakeAction::StartVpuPrewarm));
         assert!(acc_acts.contains(&PreWakeAction::StartRadioStack));
@@ -1260,17 +1241,9 @@ mod tests {
         let mut ctrl = PreWakeController::new(PreWakeConfig::default());
         assert!(ctrl.is_audio_muted());
 
-        // Overflow attack: 65_536 + 12_400 = 77_936 mV must NOT truncate to plausible 12_400 mV!
-        ctrl.handle_event(
-            1_000,
-            PreWakeEvent::Hal(CarEvent::Power(PowerEvent::BatteryVoltageMv {
-                voltage_mv: 65_536 + 12_400,
-            })),
-        );
-        ctrl.handle_event(
-            1_100,
-            PreWakeEvent::Hal(CarEvent::Power(PowerEvent::DoorUnlockWake)),
-        );
+        // Implausible CAN SNA (0xFFFF = 65_535 mV) must fail closed!
+        ctrl.handle_event(1_000, power_ev(false, Some(u16::MAX)));
+        ctrl.handle_event(1_100, PreWakeEvent::Hal(HalEvent::DoorUnlockWake));
         assert_eq!(
             ctrl.state(),
             PreWakeState::PoweringDown {
@@ -1279,19 +1252,14 @@ mod tests {
         );
         assert!(ctrl.is_audio_muted());
 
-        // Calibrated HAL BatteryVoltageMv + HAL DoorUnlockWake -> stealth dark + stealth audio muted!
+        // Calibrated HAL battery telemetry + HAL DoorUnlockWake -> stealth dark + stealth audio muted!
         let mut ctrl2 = PreWakeController::new(PreWakeConfig::default());
-        ctrl2.handle_event(
-            1_000,
-            PreWakeEvent::Hal(CarEvent::Power(PowerEvent::BatteryVoltageMv {
-                voltage_mv: 12_400,
-            })),
-        );
-        let acts = ctrl2.handle_event(
-            1_100,
-            PreWakeEvent::Hal(CarEvent::Power(PowerEvent::DoorUnlockWake)),
-        );
-        assert!(matches!(ctrl2.state(), PreWakeState::HeadlessPreWake { .. }));
+        ctrl2.handle_event(1_000, power_ev(false, Some(12_400)));
+        let acts = ctrl2.handle_event(1_100, PreWakeEvent::Hal(HalEvent::DoorUnlockWake));
+        assert!(matches!(
+            ctrl2.state(),
+            PreWakeState::HeadlessPreWake { .. }
+        ));
         assert_eq!(ctrl2.current_backlight(), 0);
         assert!(ctrl2.is_audio_muted());
         assert!(acts.contains(&PreWakeAction::SetStealthAudioMute { muted: true }));
@@ -1306,27 +1274,14 @@ mod tests {
         );
         assert!(ctrl2.is_audio_muted());
         assert!(stale_acts.contains(&PreWakeAction::StopPreWakeServices));
-        assert!(stale_acts.contains(&PreWakeAction::HalPower(
-            PowerCommand::SignalPowerdownReady
-        )));
+        assert!(stale_acts.contains(&PreWakeAction::HalPower(PowerCommand::SignalPowerdownReady)));
 
         // Fresh pre-wake followed by ACC ON lifts stealth audio mute cleanly!
         let mut ctrl3 = PreWakeController::new(PreWakeConfig::default());
-        ctrl3.handle_event(
-            1_000,
-            PreWakeEvent::Hal(CarEvent::Power(PowerEvent::BatteryVoltageMv {
-                voltage_mv: 12_500,
-            })),
-        );
-        ctrl3.handle_event(
-            1_050,
-            PreWakeEvent::Hal(CarEvent::Power(PowerEvent::DoorUnlockWake)),
-        );
+        ctrl3.handle_event(1_000, power_ev(false, Some(12_500)));
+        ctrl3.handle_event(1_050, PreWakeEvent::Hal(HalEvent::DoorUnlockWake));
         assert!(ctrl3.is_audio_muted());
-        let acc_acts = ctrl3.handle_event(
-            3_000,
-            PreWakeEvent::Hal(CarEvent::Power(PowerEvent::AccChanged { on: true })),
-        );
+        let acc_acts = ctrl3.handle_event(3_000, power_ev(true, None));
         assert!(!ctrl3.is_audio_muted());
         assert!(acc_acts.contains(&PreWakeAction::SetStealthAudioMute { muted: false }));
     }

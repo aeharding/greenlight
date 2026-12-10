@@ -9,28 +9,23 @@
 //! Under Fork A/C:
 //! - `mzdd` strictly owns `/run/mzd/healthy` (created upon `CmdGuestReady`, unlinked on drop).
 //!   Guests NEVER write into `/run/mzd/`.
-//! - Guests declare `HalCommand::GuestReady { caps: GUEST_CAP_REVERSE_RENDER }` to own 60 fps
-//!   optical Reverse rendering and confirm every presented Reverse frame via `CmdReversePresented`.
+//! - Guests declare `HalCommand::GuestReady { caps: GUEST_CAP_REVERSE_RENDER }` on DRM/KMS to
+//!   explicitly opt out of `mzdd` Reverse DRM takeover (zero DRM interference, even across Guest
+//!   restarts/crashes, while `mzdd` still delivers `REVERSE_ACTIVE`, `EvtReverse`, and `camera.sock`
+//!   DMABUFs); headless/`mzd-vm` sessions send `caps: 0` (safe-by-default cooperative DRM yield).
 //! - Zero `Instant - Duration` subtractions (100% safe at `CLOCK_MONOTONIC == 0.000 s` on cold boot).
 
-#![cfg_attr(not(target_os = "linux"), allow(dead_code))]
-
 use crate::guest_storage::GuestStorage;
-use greenlight_hal::{
-    AudioEqParam as GlEqParam, AudioStream as GlAudioStream, CarKey as GlCarKey,
-    VehicleSettingKey as GlVehicleSettingKey, VehicleSettingValue as GlVehicleSettingValue,
-};
 use greenlight_kodo::state::{
-    AudioStream as KodoAudioStream, InterlockBlockReason, KodoInput, KodoVehicleState,
-    LifecycleOpState, StorageMode as KodoStorageMode, SystemLifecycleUiState,
+    AUDIO_EQ_UI_ORDER, AudioStream as KodoAudioStream, InterlockBlockReason, KodoInput,
+    KodoVehicleState, LifecycleOpState, StorageMode as KodoStorageMode, SystemLifecycleUiState,
+    VEHICLE_BCM_UI_ORDER, audio_eq_param_slot, vehicle_setting_key_slot,
 };
 use mzd_protocol::{
-    AckStatus, AudioEqParam as MzdEqParam, AudioStream as MzdAudioStream, CapabilitySupport,
-    CarKey as MzdCarKey, GUEST_CAP_REVERSE_RENDER, GuestStorageBacking, HAL_SOCK_FILE,
-    HEALTHY_FILE, HalClient, HalCommand, HalFrame, HalHello, INPUT_SOCK_FILE, InputClient,
-    InterlockBlock, MzdInputEvent, STATE_SHM_FILE, StateShmReader, StateSnapshot,
-    VehicleSettingKey as MzdVehicleSettingKey, VehicleSettingValue as MzdVehicleSettingValue,
-    VolumeEventOrigin, VolumeUiEvent,
+    AckStatus, AudioStream as MzdAudioStream, CapabilitySupport, GuestStorageBacking,
+    HAL_SOCK_FILE, HEALTHY_FILE, HalClient, HalCommand, HalFrame, HalHello, INPUT_SOCK_FILE,
+    InputClient, InterlockBlock, MzdInputEvent, STATE_SHM_FILE, StateShmReader, StateSnapshot,
+    VehicleSettingKey as MzdVehicleSettingKey, VolumeEventOrigin, VolumeUiEvent,
 };
 use std::collections::VecDeque;
 use std::os::unix::io::RawFd;
@@ -278,12 +273,6 @@ impl MzdGuestClient {
         false
     }
 
-    /// Confirm one Reverse camera frame was presented (`CmdReversePresented`, fire-and-forget),
-    /// feeding `mzdd`'s `<= 250 ms` (`500 ms` post-`ClaimDrmMaster`) FMVSS 111 Reverse watchdog.
-    pub fn send_reverse_presented(&mut self) -> bool {
-        self.send_cmd(HalCommand::ReversePresented).is_some()
-    }
-
     /// Emit 1 Hz `CmdGuestHeartbeat` liveness pulse (zero `Instant - Duration`!).
     pub fn tick_heartbeat(&mut self) {
         if self.hal.is_none() {
@@ -333,30 +322,6 @@ impl MzdGuestClient {
     }
 }
 
-/// Convert a binary `mzd_protocol::CarKey` (0..=17) into `greenlight_hal::CarKey`.
-pub const fn mzd_key_to_hal(key: MzdCarKey) -> GlCarKey {
-    match key {
-        MzdCarKey::Nav => GlCarKey::Nav,
-        MzdCarKey::Home => GlCarKey::Home,
-        MzdCarKey::Music => GlCarKey::Music,
-        MzdCarKey::Back => GlCarKey::Back,
-        MzdCarKey::Favorites => GlCarKey::Favorites,
-        MzdCarKey::CommanderPush => GlCarKey::CommanderPush,
-        MzdCarKey::CommanderUp => GlCarKey::CommanderUp,
-        MzdCarKey::CommanderDown => GlCarKey::CommanderDown,
-        MzdCarKey::CommanderLeft => GlCarKey::CommanderLeft,
-        MzdCarKey::CommanderRight => GlCarKey::CommanderRight,
-        MzdCarKey::SwcVolUp => GlCarKey::SwcVolumeUp,
-        MzdCarKey::SwcVolDown => GlCarKey::SwcVolumeDown,
-        MzdCarKey::SwcMute => GlCarKey::SwcMute,
-        MzdCarKey::SwcTrackNext => GlCarKey::SwcTrackNext,
-        MzdCarKey::SwcTrackPrev => GlCarKey::SwcTrackPrev,
-        MzdCarKey::SwcVoice => GlCarKey::SwcVoice,
-        MzdCarKey::SwcCallAnswer => GlCarKey::SwcCallAnswer,
-        MzdCarKey::SwcCallHangup => GlCarKey::SwcCallHangup,
-    }
-}
-
 /// Map `mzd_protocol::AudioStream` onto Kodo's 3-stream visual indicator (`Music`/`Nav`/`Phone`).
 pub const fn mzd_stream_to_kodo(stream: MzdAudioStream) -> KodoAudioStream {
     match stream {
@@ -375,106 +340,13 @@ pub const fn kodo_stream_to_mzd(stream: KodoAudioStream) -> MzdAudioStream {
     }
 }
 
-/// Map `greenlight_hal::AudioStream` onto `mzd_protocol::AudioStream`.
-pub const fn hal_stream_to_mzd(stream: GlAudioStream) -> MzdAudioStream {
-    match stream {
-        GlAudioStream::Media => MzdAudioStream::Media,
-        GlAudioStream::Navigation => MzdAudioStream::Nav,
-        GlAudioStream::Voice => MzdAudioStream::Voice,
-        GlAudioStream::Telephony => MzdAudioStream::Call,
-        GlAudioStream::Chime => MzdAudioStream::Chime,
-    }
-}
-
-/// Map `greenlight_hal::AudioEqParam` onto `mzd_protocol::AudioEqParam`.
-pub const fn gl_eq_to_mzd(param: GlEqParam) -> MzdEqParam {
-    match param {
-        GlEqParam::Bass => MzdEqParam::Bass,
-        GlEqParam::Treble => MzdEqParam::Treble,
-        GlEqParam::Fade => MzdEqParam::Fade,
-        GlEqParam::Balance => MzdEqParam::Balance,
-        GlEqParam::SpeedVolume => MzdEqParam::SpeedVolume,
-        GlEqParam::Centerpoint => MzdEqParam::Centerpoint,
-        GlEqParam::AudioPilot => MzdEqParam::Audiopilot,
-    }
-}
-
-/// Map `mzd_protocol::AudioEqParam` onto `greenlight_hal::AudioEqParam`.
-pub const fn mzd_eq_to_gl(param: MzdEqParam) -> GlEqParam {
-    match param {
-        MzdEqParam::Bass => GlEqParam::Bass,
-        MzdEqParam::Treble => GlEqParam::Treble,
-        MzdEqParam::Fade => GlEqParam::Fade,
-        MzdEqParam::Balance => GlEqParam::Balance,
-        MzdEqParam::SpeedVolume => GlEqParam::SpeedVolume,
-        MzdEqParam::Centerpoint => GlEqParam::Centerpoint,
-        MzdEqParam::Audiopilot => GlEqParam::AudioPilot,
-    }
-}
-
-/// Map `greenlight_hal::VehicleSettingKey` onto typed `u16` `mzd_protocol::VehicleSettingKey`.
-pub const fn gl_vehicle_key_to_mzd(key: GlVehicleSettingKey) -> MzdVehicleSettingKey {
-    match key {
-        GlVehicleSettingKey::WalkAwayLock => MzdVehicleSettingKey::WalkAwayLock,
-        GlVehicleSettingKey::ThreeBlinkTurnSignal => MzdVehicleSettingKey::ThreeBlinkTurnSignal,
-        GlVehicleSettingKey::AutoHeadlightSensitivity => {
-            MzdVehicleSettingKey::AutoHeadlightSensitivity
-        }
-        GlVehicleSettingKey::HudHeight => MzdVehicleSettingKey::HudHeight,
-        GlVehicleSettingKey::InteriorLightTimeoutSec => {
-            MzdVehicleSettingKey::InteriorLightTimeoutSec
-        }
-        GlVehicleSettingKey::AutoRelockTimeSec => MzdVehicleSettingKey::AutoRelockTimeSec,
-        GlVehicleSettingKey::RainSensingWipers => MzdVehicleSettingKey::RainSensingWipers,
-        GlVehicleSettingKey::DoorLockMode => MzdVehicleSettingKey::DoorLockMode,
-        GlVehicleSettingKey::HudBrightness => MzdVehicleSettingKey::HudBrightness,
-        GlVehicleSettingKey::HudTilt => MzdVehicleSettingKey::HudTilt,
-    }
-}
-
-/// Map typed `mzd_protocol::VehicleSettingKey` onto `greenlight_hal::VehicleSettingKey`.
-pub const fn mzd_vehicle_key_to_gl(key: MzdVehicleSettingKey) -> Option<GlVehicleSettingKey> {
-    match key {
-        MzdVehicleSettingKey::Custom => None,
-        MzdVehicleSettingKey::WalkAwayLock => Some(GlVehicleSettingKey::WalkAwayLock),
-        MzdVehicleSettingKey::ThreeBlinkTurnSignal => {
-            Some(GlVehicleSettingKey::ThreeBlinkTurnSignal)
-        }
-        MzdVehicleSettingKey::AutoHeadlightSensitivity => {
-            Some(GlVehicleSettingKey::AutoHeadlightSensitivity)
-        }
-        MzdVehicleSettingKey::HudHeight => Some(GlVehicleSettingKey::HudHeight),
-        MzdVehicleSettingKey::InteriorLightTimeoutSec => {
-            Some(GlVehicleSettingKey::InteriorLightTimeoutSec)
-        }
-        MzdVehicleSettingKey::AutoRelockTimeSec => Some(GlVehicleSettingKey::AutoRelockTimeSec),
-        MzdVehicleSettingKey::RainSensingWipers => Some(GlVehicleSettingKey::RainSensingWipers),
-        MzdVehicleSettingKey::DoorLockMode => Some(GlVehicleSettingKey::DoorLockMode),
-        MzdVehicleSettingKey::HudBrightness => Some(GlVehicleSettingKey::HudBrightness),
-        MzdVehicleSettingKey::HudTilt => Some(GlVehicleSettingKey::HudTilt),
-    }
-}
-
-/// Convert `mzd_protocol::VehicleSettingValue` onto `greenlight_hal::VehicleSettingValue`.
-pub const fn mzd_setting_val_to_gl(val: MzdVehicleSettingValue) -> GlVehicleSettingValue {
-    match val {
-        MzdVehicleSettingValue::Bool(b) => GlVehicleSettingValue::Bool(b),
-        MzdVehicleSettingValue::Int(i) => GlVehicleSettingValue::Int(i),
-    }
-}
-
-/// Scale hardware volume (`0..=max_volume`) onto Kodo's `0..=40` volume bar.
-pub const fn mzd_vol_to_kodo(level: u8, max_volume: u8, is_prompt_or_call: bool) -> u8 {
+/// Scale authoritative Layer-1 hardware volume (`0..=max_volume`) onto Kodo's `0..=40` volume bar
+/// without imposing any synthetic Guest-side floor clamp (Layer 1 owns stream floors).
+pub const fn mzd_vol_to_kodo(level: u8, max_volume: u8) -> u8 {
     let max_v = if max_volume == 0 { 63 } else { max_volume };
     let clamped = if level > max_v { max_v } else { level };
     let scaled = ((clamped as u32 * 40 + (max_v as u32 / 2)) / max_v as u32) as u8;
-    if is_prompt_or_call && scaled < 4 {
-        4
-    } else if scaled > 40 {
-        40
-    } else {
-        scaled
-    }
+    if scaled > 40 { 40 } else { scaled }
 }
 
 /// Scale Kodo's `0..=40` touch-drag volume bar onto hardware volume (`0..=max_volume`).
@@ -487,13 +359,12 @@ pub const fn kodo_vol_to_mzd(level: u8, max_volume: u8) -> u8 {
 
 /// Convert an authoritative, deglitched `mzdd` [`VolumeUiEvent`] into [`KodoInput::VolumeUiSync`].
 pub const fn mzd_volume_ui_to_kodo_input(ui: VolumeUiEvent) -> KodoInput {
-    let is_prompt = !matches!(ui.display_stream, MzdAudioStream::Media);
     KodoInput::VolumeUiSync {
         display_stream: mzd_stream_to_kodo(ui.display_stream),
         latched_stream: mzd_stream_to_kodo(ui.latched_stream),
-        level: mzd_vol_to_kodo(ui.level, ui.max_level, is_prompt),
+        level: mzd_vol_to_kodo(ui.level, ui.max_level),
         music_muted: ui.music_muted,
-        show_overlay: ui.show_overlay,
+        show_overlay: ui.user_initiated,
         is_user_mute: matches!(ui.event_origin, VolumeEventOrigin::UserMute),
     }
 }
@@ -514,23 +385,13 @@ pub fn mzd_hello_to_kodo_vehicle_state(
 
     for desc in &hello.audio_eq {
         if desc.support == CapabilitySupport::Verified && desc.live_tx {
-            let gl_p = mzd_eq_to_gl(desc.param);
-            st.eq_verified[greenlight_kodo::state::audio_eq_param_slot(gl_p)] = true;
+            st.eq_verified[audio_eq_param_slot(desc.param)] = true;
         }
     }
     if hello.verified_eq_mask != 0 {
-        for &mzd_p in &[
-            MzdEqParam::Bass,
-            MzdEqParam::Treble,
-            MzdEqParam::Fade,
-            MzdEqParam::Balance,
-            MzdEqParam::SpeedVolume,
-            MzdEqParam::Centerpoint,
-            MzdEqParam::Audiopilot,
-        ] {
+        for &mzd_p in &AUDIO_EQ_UI_ORDER {
             if (hello.verified_eq_mask & mzd_p.mask_bit()) != 0 {
-                let gl_p = mzd_eq_to_gl(mzd_p);
-                st.eq_verified[greenlight_kodo::state::audio_eq_param_slot(gl_p)] = true;
+                st.eq_verified[audio_eq_param_slot(mzd_p)] = true;
             }
         }
     }
@@ -542,16 +403,17 @@ pub fn mzd_hello_to_kodo_vehicle_state(
             } else {
                 MzdVehicleSettingKey::from_key_str(&desc.key)
             };
-            if let Some(gl_k) = mzd_vehicle_key_to_gl(resolved) {
-                st.bcm_verified[greenlight_kodo::state::vehicle_setting_key_slot(gl_k)] = true;
+            if let Some(slot) = vehicle_setting_key_slot(resolved) {
+                st.bcm_verified[slot] = true;
             }
         }
     }
     if hello.verified_bcm_mask != 0 {
-        for &gl_k in &GlVehicleSettingKey::ALL {
-            let mzd_k = gl_vehicle_key_to_mzd(gl_k);
-            if (hello.verified_bcm_mask & mzd_k.mask_bit()) != 0 {
-                st.bcm_verified[greenlight_kodo::state::vehicle_setting_key_slot(gl_k)] = true;
+        for &key in &VEHICLE_BCM_UI_ORDER {
+            if (hello.verified_bcm_mask & key.mask_bit()) != 0
+                && let Some(slot) = vehicle_setting_key_slot(key)
+            {
+                st.bcm_verified[slot] = true;
             }
         }
     }
@@ -604,7 +466,10 @@ pub fn mzd_lifecycle_to_kodo_ui(
     }
 }
 
-/// Headless `/run/mzd/*` smoke check (exercises live `mzdd-sim` or `mzdd` without needing DRM).
+/// Headless `/run/mzd/*` smoke check (exercises live `mzd-vm` or `mzdd` without opening DRM).
+///
+/// Sends `caps = 0` (safe-by-default cooperative Reverse failover) so running a headless smoke
+/// probe on live hardware never leaves `CAP_REVERSE_RENDER` opt-out latched after exit.
 pub fn run_mzd_smoke(run_dir: &Path) -> Result<(), String> {
     let mut client = MzdGuestClient::new(run_dir);
     if !client.connect_with_wait(Duration::from_secs(3)) {
@@ -613,9 +478,8 @@ pub fn run_mzd_smoke(run_dir: &Path) -> Result<(), String> {
             run_dir.display()
         ));
     }
-    let _ = client.claim_drm_master_if_failover(Duration::from_millis(200));
-    if !client.signal_guest_ready(GUEST_CAP_REVERSE_RENDER) {
-        return Err("failed to send CmdGuestReady(GUEST_CAP_REVERSE_RENDER)".into());
+    if !client.signal_guest_ready(0) {
+        return Err("failed to send CmdGuestReady(0)".into());
     }
 
     let mut frames = Vec::new();
@@ -668,7 +532,8 @@ pub fn run_mzd_smoke(run_dir: &Path) -> Result<(), String> {
 mod tests {
     use super::*;
     use mzd_protocol::{
-        HalAck, HalEvent, HalServer, InputKind, InputServer, MzdFlags, RotaryId, StateShmWriter,
+        GUEST_CAP_REVERSE_RENDER, HalAck, HalEvent, HalServer, InputKind, InputServer, MzdFlags,
+        RotaryId, StateShmWriter,
     };
     use std::fs;
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -703,7 +568,6 @@ mod tests {
             let deadline = Instant::now() + Duration::from_secs(2);
             let mut hal_conn = None;
             let mut saw_ready_caps = None;
-            let mut saw_rev_presented = false;
             while Instant::now() < deadline {
                 let _ = inp_srv.accept_ready();
                 if hal_conn.is_none()
@@ -755,12 +619,9 @@ mod tests {
                                     level: 20,
                                     max_level: 63,
                                     music_muted: true,
-                                    show_overlay: true,
+                                    user_initiated: true,
                                     event_origin: VolumeEventOrigin::UserMute,
                                 }));
-                            }
-                            HalCommand::ReversePresented => {
-                                saw_rev_presented = true;
                                 break;
                             }
                             _ => {}
@@ -771,7 +632,7 @@ mod tests {
                 }
                 thread::sleep(Duration::from_millis(2));
             }
-            (saw_ready_caps, saw_rev_presented)
+            saw_ready_caps
         });
 
         let mut client = MzdGuestClient::new(&dir);
@@ -821,27 +682,23 @@ mod tests {
             KodoInput::VolumeUiSync {
                 display_stream: KodoAudioStream::Music,
                 latched_stream: KodoAudioStream::Nav,
-                level: mzd_vol_to_kodo(20, 63, false),
+                level: mzd_vol_to_kodo(20, 63),
                 music_muted: true,
                 show_overlay: true,
                 is_user_mute: true,
             }
         );
 
-        assert!(client.send_reverse_presented());
-
-        let (saw_caps, saw_rev) = srv_thread.join().unwrap();
+        let saw_caps = srv_thread.join().unwrap();
         assert_eq!(saw_caps, Some(GUEST_CAP_REVERSE_RENDER));
-        assert!(saw_rev);
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn typed_vehicle_setting_key_roundtrip_is_complete() {
-        for &gl_k in &GlVehicleSettingKey::ALL {
-            let mzd_k = gl_vehicle_key_to_mzd(gl_k);
+        for &mzd_k in &VEHICLE_BCM_UI_ORDER {
             assert_ne!(mzd_k, MzdVehicleSettingKey::Custom);
-            assert_eq!(mzd_vehicle_key_to_gl(mzd_k), Some(gl_k));
+            assert!(vehicle_setting_key_slot(mzd_k).is_some());
             assert_eq!(MzdVehicleSettingKey::from_key_str(mzd_k.as_str()), mzd_k);
         }
     }

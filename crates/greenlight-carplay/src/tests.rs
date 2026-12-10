@@ -4,7 +4,8 @@ use crate::hid::*;
 use crate::ipc::*;
 use crate::location::*;
 use crate::modes::*;
-use greenlight_hal::{CarKey, HudCommand, HudManeuver, VehicleEvent};
+use greenlight_compositor::{HudCommand, HudManeuver};
+use mzd_protocol::CarKey;
 
 /// Builds a 45-byte IHDR+IEND stub with ZERO IDAT chunks (must be rejected by strict validator).
 fn make_ihdr_iend_stub(width: u32, height: u32) -> Vec<u8> {
@@ -186,9 +187,11 @@ fn modes_siri_speech_borrow_and_turn_by_turn_mutual_exclusion() {
     let nat_tbt = arb.set_turn_by_turn(Some(Entity::Accessory));
     assert_eq!(arb.turn_by_turn_owner(), Some(Entity::Accessory));
     assert!(nat_tbt.contains(&ModeEffect::ClearHudGuidance));
-    assert!(nat_tbt
-        .iter()
-        .any(|e| matches!(e, ModeEffect::SendModeChange(_))));
+    assert!(
+        nat_tbt
+            .iter()
+            .any(|e| matches!(e, ModeEffect::SendModeChange(_)))
+    );
 }
 
 #[test]
@@ -228,7 +231,10 @@ fn button_router_full_issue_2_routing_table() {
         RouteAction::None
     );
     let short_act = router.handle_button(CarKey::Home, false, 1_180, &arb);
-    assert_eq!(short_act, RouteAction::CarPlayHid(CarPlayHidAction::AcHomePulse));
+    assert_eq!(
+        short_act,
+        RouteAction::CarPlayHid(CarPlayHidAction::AcHomePulse)
+    );
     assert_eq!(
         CarPlayHidAction::AcHomePulse.hid_usage(),
         (HID_CONSUMER_PAGE, HID_USAGE_AC_HOME)
@@ -480,20 +486,11 @@ fn night_mode_sync_from_vip_0x00e0_and_overrides() {
     );
 
     // Duplicate headlight event does NOT spam RTSP
-    assert_eq!(
-        sync.on_vehicle_event(&VehicleEvent::IlluminationChanged {
-            night_mode: true,
-            dimmer_level: 80,
-        }),
-        None
-    );
+    assert_eq!(sync.on_illumination_changed(true), None);
 
     // Daylight transition emits SetNightMode(false)
     assert_eq!(
-        sync.on_vehicle_event(&VehicleEvent::IlluminationChanged {
-            night_mode: false,
-            dimmer_level: 255,
-        }),
+        sync.on_illumination_changed(false),
         Some(ContinuityCommand::SetNightMode { enabled: false })
     );
 
@@ -502,13 +499,7 @@ fn night_mode_sync_from_vip_0x00e0_and_overrides() {
         sync.set_override(NightModeOverride::ForceNight),
         Some(ContinuityCommand::SetNightMode { enabled: true })
     );
-    assert_eq!(
-        sync.on_vehicle_event(&VehicleEvent::IlluminationChanged {
-            night_mode: false,
-            dimmer_level: 255,
-        }),
-        None
-    );
+    assert_eq!(sync.on_illumination_changed(false), None);
 }
 
 #[test]
@@ -562,7 +553,10 @@ fn oem_return_icon_png_validation_and_loader() {
         Err(OemIconError::UnsupportedSize(64))
     );
     let truncated = p120[..35].to_vec();
-    assert_eq!(validate_png_header(&truncated), Err(OemIconError::TooShort(35)));
+    assert_eq!(
+        validate_png_header(&truncated),
+        Err(OemIconError::TooShort(35))
+    );
 }
 
 #[test]
@@ -774,7 +768,9 @@ fn nmea_0183_checksums_formatting_and_minute_carry() {
     assert!(verify_nmea_sentence(&gga), "bad GGA: {gga}");
     assert!(verify_nmea_sentence(&rmc), "bad RMC: {rmc}");
     assert!(verify_nmea_sentence(&vtg), "bad VTG: {vtg}");
-    assert!(gga.starts_with("$GPGGA,183045.50,4304.3860,N,08924.0720,W,1,09,0.8,266.0,M,-34.2,M,,*"));
+    assert!(
+        gga.starts_with("$GPGGA,183045.50,4304.3860,N,08924.0720,W,1,09,0.8,266.0,M,-34.2,M,,*")
+    );
     assert!(rmc.contains(",A,4304.3860,N,08924.0720,W,30.00,270.50,051226,,,A*"));
     assert!(vtg.starts_with("$GPVTG,270.50,T,,M,30.00,N,55.56,K,A*"));
 
@@ -783,7 +779,10 @@ fn nmea_0183_checksums_formatting_and_minute_carry() {
     carry_fix.latitude_deg = 43.9999999;
     let carry_gga = encode_gpgga(&carry_fix);
     assert!(verify_nmea_sentence(&carry_gga));
-    assert!(carry_gga.contains(",4400.0000,N,"), "minute carry failed: {carry_gga}");
+    assert!(
+        carry_gga.contains(",4400.0000,N,"),
+        "minute carry failed: {carry_gga}"
+    );
 }
 
 #[test]
@@ -893,17 +892,22 @@ fn modes_remote_change_and_idempotent_borrows_and_swc_routing() {
     assert!(fx.contains(&ModeEffect::PauseNativeAudio));
 
     // Duplicate borrow with same reason updates in place without duplicating borrow entries
-    arb.borrow_resource(ResourceKind::Screen, Entity::Controller, BorrowReason::Speech);
+    arb.borrow_resource(
+        ResourceKind::Screen,
+        Entity::Controller,
+        BorrowReason::Speech,
+    );
     assert_eq!(arb.active_borrows(ResourceKind::Screen).len(), 1);
 
     // Stale unborrow of an inactive reason is a safe no-op
-    assert!(arb
-        .unborrow_resource(
+    assert!(
+        arb.unborrow_resource(
             ResourceKind::Screen,
             Entity::Controller,
             BorrowReason::NavPrompt,
         )
-        .is_empty());
+        .is_empty()
+    );
 
     // Alternate button configs: ShortExitsToGreenlight + NativeFavorites + SWC media/telephony
     let mut router = ButtonRouter::new(ButtonRouterConfig {
@@ -1027,7 +1031,10 @@ fn hid_descriptors_byte_alignment_and_mixed_touch_knob_focus_issue_12() {
 
     // PrimaryInputDevice & HidInputMode wire code roundtrips
     assert_eq!(PrimaryInputDevice::default(), PrimaryInputDevice::Knob);
-    assert_eq!(PrimaryInputDevice::from_u8(3), Some(PrimaryInputDevice::Knob));
+    assert_eq!(
+        PrimaryInputDevice::from_u8(3),
+        Some(PrimaryInputDevice::Knob)
+    );
     assert_eq!(HidInputMode::from_u8(2), Some(HidInputMode::Scrolling));
 
     // MixedInputFocusTracker: full +-127 deflection, held button preservation, stale D-pad clear on rotate, neutral reset
@@ -1062,7 +1069,9 @@ fn hid_descriptors_byte_alignment_and_mixed_touch_knob_focus_issue_12() {
     assert_eq!(tracker.knob_input_mode(), HidInputMode::Scrolling);
 
     // Resetting held state (e.g. Reverse / screen switch) emits neutral K 0 0 0 0 0 0 once
-    let reset = tracker.reset_held_state().expect("must release held Select");
+    let reset = tracker
+        .reset_held_state()
+        .expect("must release held Select");
     assert!(reset.is_neutral());
     assert_eq!(reset.to_legacy_udp_line(), "K 0 0 0 0 0 0");
     assert_eq!(tracker.reset_held_state(), None);
@@ -1173,20 +1182,22 @@ fn p0_1_fmvss111_reverse_cannot_be_cancelled_or_hijacked_by_remote_or_borrow_api
     assert_eq!(arb.screen_owner(), Entity::Accessory);
 
     // 3. Direct borrow/unborrow API calls targeting ReverseCamera are rejected even when !reverse
-    assert!(arb
-        .borrow_resource(
+    assert!(
+        arb.borrow_resource(
             ResourceKind::Screen,
             Entity::Controller,
             BorrowReason::ReverseCamera
         )
-        .is_empty());
-    assert!(arb
-        .unborrow_resource(
+        .is_empty()
+    );
+    assert!(
+        arb.unborrow_resource(
             ResourceKind::Screen,
             Entity::Accessory,
             BorrowReason::ReverseCamera
         )
-        .is_empty());
+        .is_empty()
+    );
     assert!(arb.is_reverse_active());
 
     // 4. Keying borrows by (entity, reason) prevents cross-entity overwrite/removal
@@ -1237,7 +1248,8 @@ fn p1_2_and_p1_3_modes_no_echo_stop_native_audio_during_borrow_and_orphan_home_k
     };
     let fx = arb.apply_remote_mode_change(&remote);
     assert!(
-        !fx.iter().any(|e| matches!(e, ModeEffect::SendModeChange(_))),
+        !fx.iter()
+            .any(|e| matches!(e, ModeEffect::SendModeChange(_))),
         "remote mode change echoed SendModeChange: {fx:?}"
     );
 
@@ -1408,8 +1420,8 @@ fn p0_3_strict_png_validation_and_real_mazda_kodo_assets() {
     ));
 
     // 5. Real brushed-silver Mazda OEM return icons in crates/greenlight-kodo/assets/ MUST PASS!
-    let kodo_assets = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../greenlight-kodo/assets");
+    let kodo_assets =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../greenlight-kodo/assets");
     let real_set = OemIconSet::load_from_dir(&kodo_assets)
         .expect("real brushed-silver Mazda OEM PNGs must pass strict validation");
     assert_eq!(real_set.get(120).unwrap().width_px, 120);
@@ -1439,7 +1451,10 @@ fn p0_4_and_p1_6_nmea_nan_inf_heading_wrap_and_mask_roundtrip() {
         encode_gphdt(&bad_fix),
     ] {
         assert!(verify_nmea_sentence(&s), "invalid checksum: {s}");
-        assert!(!s.contains("NaN") && !s.contains("inf"), "non-finite emitted: {s}");
+        assert!(
+            !s.contains("NaN") && !s.contains("inf"),
+            "non-finite emitted: {s}"
+        );
     }
     // Non-finite coords MUST downgrade fix quality to Invalid (0 / V / N)
     assert!(encode_gpgga(&bad_fix).contains(",0,00,99.9,"));
@@ -1452,14 +1467,26 @@ fn p0_4_and_p1_6_nmea_nan_inf_heading_wrap_and_mask_roundtrip() {
         let rmc = encode_gprmc(&fix);
         let vtg = encode_gpvtg(&fix);
         let hdt = encode_gphdt(&fix);
-        assert!(!rmc.contains("360.00"), "RMC emitted 360.00 for h={h}: {rmc}");
-        assert!(!vtg.contains("360.00"), "VTG emitted 360.00 for h={h}: {vtg}");
+        assert!(
+            !rmc.contains("360.00"),
+            "RMC emitted 360.00 for h={h}: {rmc}"
+        );
+        assert!(
+            !vtg.contains("360.00"),
+            "VTG emitted 360.00 for h={h}: {vtg}"
+        );
         assert!(!hdt.contains("360.0"), "HDT emitted 360.0 for h={h}: {hdt}");
-        assert!(hdt.starts_with("$GPHDT,0.0,T*"), "unexpected HDT for h={h}: {hdt}");
+        assert!(
+            hdt.starts_with("$GPHDT,0.0,T*"),
+            "unexpected HDT for h={h}: {hdt}"
+        );
     }
 
     // P1-6: NmeaSentenceMask::default() == iap2_standard() and gpvtg does NOT map onto param 7
-    assert_eq!(NmeaSentenceMask::default(), NmeaSentenceMask::iap2_standard());
+    assert_eq!(
+        NmeaSentenceMask::default(),
+        NmeaSentenceMask::iap2_standard()
+    );
     let vtg_only = NmeaSentenceMask {
         gpgga: true,
         gprmc: true,
@@ -1468,7 +1495,10 @@ fn p0_4_and_p1_6_nmea_nan_inf_heading_wrap_and_mask_roundtrip() {
     };
     let encoded = encode_iap2_start_location(vtg_only);
     let decoded = decode_iap2_start_location(&encoded).unwrap();
-    assert!(!decoded.gphdt, "gpvtg must not alias onto iAP2 param 7 (GPHDT)");
+    assert!(
+        !decoded.gphdt,
+        "gpvtg must not alias onto iAP2 param 7 (GPHDT)"
+    );
 
     // P2-6: Embedded NUL rejected by iAP2 encoder; '$'/'*' in body rejected by verify_nmea_sentence
     assert_eq!(
@@ -1547,7 +1577,15 @@ fn p1_5_and_p1_8_call_timer_hygiene_and_hid_touch_and_opposite_dpad_reset() {
 fn bench_gps_opt_in_fails_closed_for_incar_safety() {
     assert_eq!(BENCH_GPS_ENV_VAR, "GREENLIGHT_BENCH_GPS");
     // Fail-closed: unset, empty, "0", "true", "yes", " 1 " must ALL stay disabled!
-    for val in [None, Some(""), Some("0"), Some("false"), Some("true"), Some("yes"), Some(" 1 ")] {
+    for val in [
+        None,
+        Some(""),
+        Some("0"),
+        Some("false"),
+        Some("true"),
+        Some("yes"),
+        Some(" 1 "),
+    ] {
         assert!(
             !bench_gps_enabled_from(val),
             "bench_gps_enabled_from({val:?}) must fail closed"
@@ -1639,7 +1677,8 @@ fn drive7_alt_audio_state_and_set_nav_gain_wire_contract() {
     );
 
     // Control characters / empty bt_mac fail closed
-    let bad_mac = r#"{"v":1,"ts_ms":1,"cmd":{"type":"disconnect_session","clear_bt_last":true,"bt_mac":""}}"#;
+    let bad_mac =
+        r#"{"v":1,"ts_ms":1,"cmd":{"type":"disconnect_session","clear_bt_last":true,"bt_mac":""}}"#;
     assert!(matches!(
         ContinuityEnvelope::from_ndjson_line(bad_mac),
         Err(ContinuityIpcError::InvalidField {
@@ -1690,7 +1729,12 @@ fn cprxd_v1_fork_b_ipc_roundtrip_and_validation() {
         ),
         (
             r#"{"v":1,"ts_ms":1200,"event":{"type":"radio_priority","wifi_priority":true}}"#,
-            ContinuityEnvelope::event(1200, ContinuityEvent::RadioPriority { wifi_priority: true }),
+            ContinuityEnvelope::event(
+                1200,
+                ContinuityEvent::RadioPriority {
+                    wifi_priority: true,
+                },
+            ),
         ),
         (
             r#"{"v":1,"ts_ms":1300,"event":{"type":"diag_dump","uptime_ms":1300,"errors":0,"audio_trims":1,"coex_watchdogs":0,"sessions_connected":1,"ring_bytes":128,"truncated":false,"lines":["BOOT_STAGE stage=mdns_announced ts_us=50000 detail=_airplay._tcp"]}}"#,

@@ -91,10 +91,10 @@ fi
 
 # [3/9] Strict Layer-2 isolation (zero direct Mazda Gen-1 hardware paths or crates)
 echo "[3/9] Strict Layer-2 isolation (zero embedded Mazda hardware HAL / SPI / GPIO / UART / /dev/mem)"
-if [[ -d "${ROOT_DIR}/board" || -d "${ROOT_DIR}/crates/greenlight-hal-mazda-gen1" || -d "${ROOT_DIR}/crates/greenlight-boot" || -d "${ROOT_DIR}/crates/greenlight-persist" ]]; then
-  fail "Duplicated Layer-1 directory still present in pure Guest repository"
+if [[ -d "${ROOT_DIR}/board" || -d "${ROOT_DIR}/crates/greenlight-hal" || -d "${ROOT_DIR}/crates/greenlight-hal-sim" || -d "${ROOT_DIR}/crates/greenlight-hal-mazda-gen1" || -d "${ROOT_DIR}/crates/greenlight-boot" || -d "${ROOT_DIR}/crates/greenlight-persist" || -e "${ROOT_DIR}/crates/greenlight-kodo/src/hal_bridge.rs" || -e "${ROOT_DIR}/crates/greenlight-kodo/src/platform/drm_egl.rs" ]]; then
+  fail "Duplicated Layer-1 / legacy HAL / DRM boilerplate directory or file still present in pure Guest repository"
 else
-  pass "Zero duplicated Layer-1 board/boot/hal/persist directories present"
+  pass "Zero duplicated Layer-1 board/boot/hal/persist/drm_egl directories or legacy shims present"
 fi
 HW_HITS=$(grep -rnE '(/dev/spidev|/sys/class/gpio|/dev/ttymxc|/dev/mem|/dev/mtd[0-9]|mmcblk0boot1)' "${PROD_RS[@]}" 2>/dev/null \
   | grep -vE '^[[:space:]]*[^:]+:[0-9]+:[[:space:]]*(//|/\*|\*)' || true)
@@ -138,8 +138,8 @@ else
   pass "Vivante GC2000 GLSL ES 1.00 shader hygiene verified in greenlight-kodo"
 fi
 
-# [7/9] mzd-guest.toml, mzd-kit.lock & crates.io SDK parity verification
-echo "[7/9] mzd-guest.toml, mzd-kit.lock & crates.io mzd-protocol/mzd-dmabuf-egl parity check"
+# [7/9] mzd-guest.toml, mzd-kit.lock & upstream SDK crate parity verification
+echo "[7/9] mzd-guest.toml, mzd-kit.lock & upstream mzd-protocol/mzd-dmabuf-egl/mzd-display parity check"
 if [[ -f "${ROOT_DIR}/mzd-guest.toml" && -f "${ROOT_DIR}/mzd-kit.lock" ]] \
   && grep -q 'id = "greenlight"' "${ROOT_DIR}/mzd-guest.toml" \
   && grep -q 'protocol_version = 1' "${ROOT_DIR}/mzd-guest.toml" \
@@ -149,25 +149,58 @@ else
   fail "Missing or malformed mzd-guest.toml / mzd-kit.lock"
 fi
 
-if [[ -e "${ROOT_DIR}/vendor/mzd-protocol" || -e "${ROOT_DIR}/crates/greenlight-daemon/src/video_ipc.rs" ]]; then
-  fail "Duplicated Layer-1 SDK file present (must consume crates.io mzd-protocol & mzd-dmabuf-egl)"
+if grep -Eq '^[[:space:]]*\[permissions\]' "${ROOT_DIR}/mzd-guest.toml"; then
+  fail "Legacy [permissions] section present in mzd-guest.toml (removed by mzd-kit#29)"
 else
-  LOCKED_KIT_VER=$(sed -n 's/^kit_version = "\([^"]*\)"$/\1/p' "${ROOT_DIR}/mzd-kit.lock" | head -n 1)
-  for sdk_crate in mzd-protocol mzd-dmabuf-egl; do
-    if [[ -n "${LOCKED_KIT_VER}" ]] \
-      && grep -Eq "^${sdk_crate}[[:space:]]*=[[:space:]]*\"${LOCKED_KIT_VER}\"" "${ROOT_DIR}/Cargo.toml" \
-      && awk -v pkg="${sdk_crate}" -v ver="${LOCKED_KIT_VER}" '
-        /^\[\[package\]\]/ { ok_name = 0; ok_ver = 0; ok_src = 0 }
-        $0 == "name = \"" pkg "\"" { ok_name = 1 }
-        $0 == "version = \"" ver "\"" { ok_ver = 1 }
-        /^source = "registry\+https:\/\/github\.com\/rust-lang\/crates\.io-index"$/ { ok_src = 1 }
-        ok_name && ok_ver && ok_src { found = 1 }
-        END { exit(found ? 0 : 1) }
-      ' "${ROOT_DIR}/Cargo.lock"; then
-      pass "${sdk_crate} ${LOCKED_KIT_VER} resolved cleanly from crates.io (matches mzd-kit.lock)"
-    else
-      fail "${sdk_crate} crates.io version parity mismatch with mzd-kit.lock (expected ${LOCKED_KIT_VER:-<missing>})"
+  pass "mzd-guest.toml omits removed [permissions] sandbox section (mzd-kit#29)"
+fi
+
+if [[ -e "${ROOT_DIR}/vendor/mzd-protocol" || -e "${ROOT_DIR}/crates/greenlight-daemon/src/video_ipc.rs" ]]; then
+  fail "Duplicated Layer-1 SDK file present (must consume upstream mzd-protocol, mzd-dmabuf-egl & mzd-display)"
+else
+  SDK_REF_VER=""
+  SDK_REF_MODE=""
+  CI_MZD_KIT_REF=$(sed -n 's/^[[:space:]]*MZD_KIT_REF:[[:space:]]*"\([0-9a-f]\{64\}\)"$/\1/p' "${ROOT_DIR}/.github/workflows/ci.yml" 2>/dev/null | head -n 1)
+  for sdk_crate in mzd-protocol mzd-dmabuf-egl mzd-display; do
+    LOCK_INFO=$(awk -v pkg="${sdk_crate}" '
+      function flush() {
+        if (name == pkg && ver != "") {
+          print ver "\t" (src == "" ? "path" : src)
+          found = 1
+          exit 0
+        }
+      }
+      /^\[\[package\]\]/ { flush(); name = ""; ver = ""; src = "" }
+      /^name = "/ { name = $0; sub(/^name = "/, "", name); sub(/"$/, "", name) }
+      /^version = "/ { ver = $0; sub(/^version = "/, "", ver); sub(/"$/, "", ver) }
+      /^source = "/ { src = $0; sub(/^source = "/, "", src); sub(/"$/, "", src) }
+      END { if (!found) flush() }
+    ' "${ROOT_DIR}/Cargo.lock")
+    CRATE_VER=$(printf '%s' "${LOCK_INFO}" | awk -F'\t' '{print $1}')
+    CRATE_SRC=$(printf '%s' "${LOCK_INFO}" | awk -F'\t' '{print $2}')
+    if [[ -z "${CRATE_VER}" ]]; then
+      fail "${sdk_crate} missing from Cargo.lock"
+      continue
     fi
+    if grep -Eq "^${sdk_crate}[[:space:]]*=[[:space:]]*\"${CRATE_VER}\"" "${ROOT_DIR}/Cargo.toml" \
+      && [[ "${CRATE_SRC}" == "registry+https://github.com/rust-lang/crates.io-index" ]]; then
+      CUR_MODE="crates.io"
+    elif grep -Eq "^${sdk_crate}[[:space:]]*=[[:space:]]*\{[[:space:]]*path[[:space:]]*=[[:space:]]*\"\.\./mzd-kit/sdk/crates/${sdk_crate}\"[[:space:]]*\}" "${ROOT_DIR}/Cargo.toml" \
+      && [[ "${CRATE_SRC}" == "path" ]] \
+      && [[ -n "${CI_MZD_KIT_REF}" ]]; then
+      CUR_MODE="sibling-pinned:${CI_MZD_KIT_REF:0:12}"
+    else
+      fail "${sdk_crate} (${CRATE_VER}) must pin crates.io or canonical ../mzd-kit/sdk/crates/${sdk_crate} with 64-hex MZD_KIT_REF in ci.yml"
+      continue
+    fi
+    if [[ -z "${SDK_REF_VER}" ]]; then
+      SDK_REF_VER="${CRATE_VER}"
+      SDK_REF_MODE="${CUR_MODE}"
+    elif [[ "${CRATE_VER}" != "${SDK_REF_VER}" || "${CUR_MODE}" != "${SDK_REF_MODE}" ]]; then
+      fail "${sdk_crate} (${CRATE_VER}, ${CUR_MODE}) drifted from sibling mzd-kit SDK crates (${SDK_REF_VER}, ${SDK_REF_MODE})"
+      continue
+    fi
+    pass "${sdk_crate} ${CRATE_VER} verified (${CUR_MODE})"
   done
 fi
 

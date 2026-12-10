@@ -126,12 +126,20 @@ fn springs_critically_damped_and_fast_settle() {
         step_spring(&mut s, dt);
         max_v = max_v.max(s.v);
     }
-    assert!(s.v > 0.95, "screen spring should reach >95% by 500ms: v={}", s.v);
+    assert!(
+        s.v > 0.95,
+        "screen spring should reach >95% by 500ms: v={}",
+        s.v
+    );
     for _ in 0..15 {
         step_spring(&mut s, dt);
         max_v = max_v.max(s.v);
     }
-    assert!(s.v > 0.99, "screen spring should reach >99% by 750ms: v={}", s.v);
+    assert!(
+        s.v > 0.99,
+        "screen spring should reach >99% by 750ms: v={}",
+        s.v
+    );
     assert!(
         max_v < 1.01,
         "critically-damped spring should not bounce: max_v={}",
@@ -190,12 +198,32 @@ fn audio_rms_external_and_synthetic_fallback() {
     assert!((eng.frame().audio_rms - 0.42).abs() < 1e-6);
 
     // Music muted silences audio_rms even with external feed
-    eng.handle_input(KodoInput::KeyPress(HardKey::Mute), 2.55);
+    eng.handle_input(
+        KodoInput::VolumeUiSync {
+            display_stream: AudioStream::Music,
+            latched_stream: AudioStream::Music,
+            level: 24,
+            music_muted: true,
+            show_overlay: true,
+            is_user_mute: true,
+        },
+        2.55,
+    );
     eng.step(1.0 / 60.0, 2.57);
     assert_eq!(eng.frame().audio_rms, 0.0);
 
     // Unmute restores external RMS
-    eng.handle_input(KodoInput::KeyPress(HardKey::Mute), 2.58);
+    eng.handle_input(
+        KodoInput::VolumeUiSync {
+            display_stream: AudioStream::Music,
+            latched_stream: AudioStream::Music,
+            level: 24,
+            music_muted: false,
+            show_overlay: true,
+            is_user_mute: true,
+        },
+        2.58,
+    );
     eng.step(1.0 / 60.0, 2.60);
     assert!((eng.frame().audio_rms - 0.42).abs() < 1e-6);
 }
@@ -252,7 +280,13 @@ fn pose3d_mat4_agrees_with_proj_plane_3d_under_1e_3_px() {
     eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), 2.04); // enter Settings
     step_frames(&mut eng, 5, 1.0 / 60.0, 2.04);
     let f = eng.frame().clone();
-    poses.extend_from_slice(&[f.pose_cp, f.pose_home, f.pose_set_rail, f.pose_set_pane, f.pose_fm]);
+    poses.extend_from_slice(&[
+        f.pose_cp,
+        f.pose_home,
+        f.pose_set_rail,
+        f.pose_set_pane,
+        f.pose_fm,
+    ]);
 
     for pose in &poses {
         let m = pose.to_mvp_800x480();
@@ -290,7 +324,12 @@ fn pose3d_mat4_agrees_with_proj_plane_3d_under_1e_3_px() {
 
 #[test]
 fn hinge_lines_y266_and_y126_remain_pinned_under_pitch() {
-    for &(hinge_y, rx) in &[(266.0_f32, -0.26_f32), (266.0, 0.31), (126.0, 0.47), (126.0, -0.18)] {
+    for &(hinge_y, rx) in &[
+        (266.0_f32, -0.26_f32),
+        (266.0, 0.31),
+        (126.0, 0.47),
+        (126.0, -0.18),
+    ] {
         let pose = hinge_pose_x(hinge_y, 0.0, 0.0, 0.0, rx, 0.0, 0.0);
         for &x in &[0.0_f32, 200.0, 400.0, 600.0, 800.0] {
             let p = pose
@@ -422,14 +461,18 @@ fn hard_keys_nav_home_back_music_and_clock_temp_omission() {
     // Back from Home steps to CarPlay (Z=1 -> Z=0)
     eng.handle_input(KodoInput::KeyPress(HardKey::Back), 2.05);
     assert_eq!(eng.frame().screen, Screen::CarPlay);
-    assert!(eng
-        .drain_actions()
-        .any(|a| a == KodoAction::FocusCarPlay { deep_link_maps: false }));
+    assert!(eng.drain_actions().any(|a| a
+        == KodoAction::FocusCarPlay {
+            deep_link_maps: false
+        }));
 
     // Home toggles CarPlay <-> Home
     eng.handle_input(KodoInput::KeyPress(HardKey::Home), 2.10);
     assert_eq!(eng.frame().screen, Screen::Home);
-    assert!(eng.drain_actions().any(|a| a == KodoAction::ReturnFromCarPlay));
+    assert!(
+        eng.drain_actions()
+            .any(|a| a == KodoAction::ReturnFromCarPlay)
+    );
 
     eng.handle_input(KodoInput::KeyPress(HardKey::Home), 2.15);
     assert_eq!(eng.frame().screen, Screen::CarPlay);
@@ -443,9 +486,10 @@ fn hard_keys_nav_home_back_music_and_clock_temp_omission() {
     // Nav jumps to CarPlay with deep_link_maps: true
     eng.handle_input(KodoInput::KeyPress(HardKey::Nav), 2.25);
     assert_eq!(eng.frame().screen, Screen::CarPlay);
-    assert!(eng
-        .drain_actions()
-        .any(|a| a == KodoAction::FocusCarPlay { deep_link_maps: true }));
+    assert!(eng.drain_actions().any(|a| a
+        == KodoAction::FocusCarPlay {
+            deep_link_maps: true
+        }));
 }
 
 #[test]
@@ -458,9 +502,10 @@ fn non_hijacking_carplay_auto_launch_v1_3() {
 
     eng.handle_input(KodoInput::CarPlayConnected(true), 2.0);
     assert_eq!(eng.frame().screen, Screen::CarPlay);
-    assert!(eng
-        .drain_actions()
-        .any(|a| a == KodoAction::FocusCarPlay { deep_link_maps: false }));
+    assert!(eng.drain_actions().any(|a| a
+        == KodoAction::FocusCarPlay {
+            deep_link_maps: false
+        }));
 
     // Case 2: User navigated to FM Radio before CarPlay connects -> NO hijack, triggers cp_wave = -0.18 shimmer!
     let mut eng2 = wake_engine();
@@ -542,145 +587,60 @@ fn reverse_fmvss_111_0ms_preemption_and_touch_lockout() {
 }
 
 // ============================================================================
-// 6. OPPORTUNISTIC VOLUME LATCH & MUSIC-ONLY MUTE
+// 6. NORMALIZED VOLUME UI RENDERING (`EvtVolumeUi` -> `KodoInput::VolumeUiSync`)
 // ============================================================================
 
 #[test]
-fn volume_opportunistic_latch_sticky_min4_and_music_only_mute() {
+fn volume_ui_sync_renders_normalized_stream_latch_and_music_muted_badge() {
     let mut eng = wake_engine();
 
-    // Nav prompt starts -> VolumeDelta latches Nav
-    eng.handle_input(KodoInput::ActiveAudioStreamChanged(AudioStream::Nav), 2.0);
-    eng.handle_input(KodoInput::VolumeDelta(-2), 2.05);
+    // 1. Silent sync (`show_overlay: false`) updates cache without waking HUD
+    eng.handle_input(
+        KodoInput::VolumeUiSync {
+            display_stream: AudioStream::Music,
+            latched_stream: AudioStream::Music,
+            level: 16,
+            music_muted: false,
+            show_overlay: false,
+            is_user_mute: false,
+        },
+        2.0,
+    );
+    assert_eq!(eng.frame().vol_phase, VolHudPhase::Hidden);
+
+    // 2. User-initiated Nav EvtVolumeUi wakes HUD on Nav
+    eng.handle_input(
+        KodoInput::VolumeUiSync {
+            display_stream: AudioStream::Nav,
+            latched_stream: AudioStream::Nav,
+            level: 26,
+            music_muted: false,
+            show_overlay: true,
+            is_user_mute: false,
+        },
+        2.05,
+    );
+    let t = step_frames(&mut eng, 25, 1.0 / 60.0, 2.05);
+    assert_eq!(eng.frame().vol_phase, VolHudPhase::Shown);
     assert_eq!(eng.frame().vol_stream, AudioStream::Nav);
     assert_eq!(eng.frame().vol_level, 26);
-
-    // Nav finishes mid-turn (HAL switches back to Music), while vol_timer > 0 it stays STICKY on Nav!
-    eng.handle_input(KodoInput::ActiveAudioStreamChanged(AudioStream::Music), 2.2);
-    eng.handle_input(KodoInput::VolumeDelta(-50), 2.25);
-    assert_eq!(eng.frame().vol_stream, AudioStream::Nav);
-    assert_eq!(eng.frame().vol_level, 4); // Minimum 4 for Nav!
-
-    // Let volume overlay fully dismiss (> 2.5s) -> unlatches!
-    let t = step_frames(&mut eng, 180, 1.0 / 60.0, 2.25);
-    assert!(eng.frame().vol_alpha < 0.05);
-
-    // Now Phone call starts -> VolumeDelta latches Phone with min 4
-    eng.handle_input(KodoInput::ActiveAudioStreamChanged(AudioStream::Phone), t);
-    eng.handle_input(KodoInput::VolumeDelta(-100), t + 0.02);
-    assert_eq!(eng.frame().vol_stream, AudioStream::Phone);
-    assert_eq!(eng.frame().vol_level, 4); // Minimum 4 for Phone!
-
-    // Mute button ALWAYS mutes Music ONLY — NEVER Phone or Nav — and Drive #10 continuous latch
-    // keeps the open Phone slider locked on Phone (updating `music_muted` honestly without jumping
-    // the visible slider to Music)!
-    let _ = eng.drain_actions().count();
-    eng.handle_input(KodoInput::KeyPress(HardKey::Mute), t + 0.10);
-    assert_eq!(eng.frame().vol_stream, AudioStream::Phone);
-    assert!(!eng.frame().vol_muted);
-    assert!(eng.frame().music_muted);
-    assert_eq!(eng.frame().vol_level, 4);
-    assert_eq!(eng.latched_vol_stream(), Some(AudioStream::Phone));
-    let mute_acts: Vec<_> = eng.drain_actions().collect();
-    assert_eq!(
-        mute_acts,
-        vec![KodoAction::SetVolume {
-            stream: AudioStream::Music,
-            level: 24,
-            muted: true,
-        }]
-    );
-
-    // Turning volume right after Mute MUST continue modifying the latched Phone stream (NOT Music)
-    // and MUST NOT unmute Music!
-    eng.handle_input(KodoInput::VolumeDelta(2), t + 0.14);
-    assert_eq!(eng.frame().vol_stream, AudioStream::Phone);
-    assert!(!eng.frame().vol_muted);
-    assert!(eng.frame().music_muted);
-    assert_eq!(eng.frame().vol_level, 6); // 4 + 2 on Phone!
-    assert_eq!(
-        eng.drain_actions().collect::<Vec<_>>(),
-        vec![KodoAction::SetVolume {
-            stream: AudioStream::Phone,
-            level: 6,
-            muted: false,
-        }]
-    );
-
-    // Hardware AudioVolumeSync for a Music mute-only update (e.g. 0x01aa while Phone is latched)
-    // updates `music_muted` honestly while keeping the open Phone slider continuously locked!
-    eng.handle_input(
-        KodoInput::AudioVolumeSync {
-            stream: AudioStream::Music,
-            level: 24,
-            muted: false,
-            show_overlay: true,
-        },
-        t + 0.18,
-    );
-    assert_eq!(eng.frame().vol_stream, AudioStream::Phone);
-    assert!(!eng.frame().vol_muted);
     assert!(!eng.frame().music_muted);
-    assert_eq!(eng.frame().vol_level, 6);
+
+    // 3. Music-only UserMute while latched on Nav keeps slider locked on Nav & shows muted badge
     eng.handle_input(
-        KodoInput::AudioVolumeSync {
-            stream: AudioStream::Music,
-            level: 0,
-            muted: true,
+        KodoInput::VolumeUiSync {
+            display_stream: AudioStream::Music,
+            latched_stream: AudioStream::Nav,
+            level: 16,
+            music_muted: true,
             show_overlay: true,
+            is_user_mute: true,
         },
-        t + 0.20,
+        t,
     );
-    assert_eq!(eng.frame().vol_stream, AudioStream::Phone);
+    assert_eq!(eng.frame().vol_stream, AudioStream::Nav);
     assert!(!eng.frame().vol_muted);
     assert!(eng.frame().music_muted);
-    assert_eq!(eng.frame().vol_level, 6);
-    let _ = eng.drain_actions().count();
-    eng.handle_input(KodoInput::VolumeDelta(-2), t + 0.22);
-    assert_eq!(eng.frame().vol_stream, AudioStream::Phone);
-    assert!(!eng.frame().vol_muted);
-    assert!(eng.frame().music_muted);
-    assert_eq!(eng.frame().vol_level, 4); // Back to Phone floor 4; Music STILL muted!
-    assert_eq!(
-        eng.drain_actions().collect::<Vec<_>>(),
-        vec![KodoAction::SetVolume {
-            stream: AudioStream::Phone,
-            level: 4,
-            muted: false,
-        }]
-    );
-
-    // After overlay dismisses, Phone stream is STILL unmuted at level 4
-    let t2 = step_frames(&mut eng, 180, 1.0 / 60.0, t + 0.22);
-    assert_eq!(eng.frame().vol_stream, AudioStream::Phone);
-    assert!(!eng.frame().vol_muted);
-    assert_eq!(eng.frame().vol_level, 4);
-    assert!(eng.frame().active_call_secs.is_some());
-
-    // Pressing Mute from hidden HUD during active Phone call does NOT latch Music either:
-    // turning volume immediately after latches active Phone stream!
-    eng.handle_input(KodoInput::KeyPress(HardKey::Mute), t2); // unmutes Music (was muted above)
-    assert_eq!(eng.frame().vol_stream, AudioStream::Music);
-    assert!(!eng.frame().vol_muted);
-    eng.handle_input(KodoInput::KeyPress(HardKey::Mute), t2 + 0.02); // re-mutes Music
-    assert_eq!(eng.frame().vol_stream, AudioStream::Music);
-    assert!(eng.frame().vol_muted);
-    eng.handle_input(KodoInput::VolumeDelta(1), t2 + 0.04);
-    assert_eq!(eng.frame().vol_stream, AudioStream::Phone);
-    assert_eq!(eng.frame().vol_level, 5);
-
-    let t3 = step_frames(&mut eng, 180, 1.0 / 60.0, t2 + 0.04);
-    // Turning Music volume UP unmutes Music cleanly once back on Music
-    eng.handle_input(KodoInput::ActiveAudioStreamChanged(AudioStream::Music), t3);
-    eng.handle_input(KodoInput::AudioVolumeSync {
-        stream: AudioStream::Music,
-        level: 24,
-        muted: true,
-        show_overlay: false,
-    }, t3 + 0.01);
-    eng.handle_input(KodoInput::VolumeDelta(2), t3 + 0.02);
-    assert_eq!(eng.frame().vol_stream, AudioStream::Music);
-    assert!(!eng.frame().vol_muted);
     assert_eq!(eng.frame().vol_level, 26);
 }
 
@@ -883,7 +843,10 @@ fn touch_parity_1tap_cycle_back_chevron_carplay_jump_beads_sliders_and_fm() {
         2.45,
     );
     assert!(eng.frame().effective_day_mode);
-    assert!(eng.drain_actions().any(|a| a == KodoAction::SetDayMode(true)));
+    assert!(
+        eng.drain_actions()
+            .any(|a| a == KodoAction::SetDayMode(true))
+    );
 
     // Direct horizontal drag on Night Trim slider (row 1, y = 252) without tapping first!
     eng.handle_input(
@@ -911,7 +874,10 @@ fn touch_parity_1tap_cycle_back_chevron_carplay_jump_beads_sliders_and_fm() {
         2.58,
     );
     assert_eq!(eng.frame().set_zone, SettingsZone::Adjust);
-    assert!(eng.drain_actions().any(|a| a == KodoAction::SetNightTrim(2)));
+    assert!(
+        eng.drain_actions()
+            .any(|a| a == KodoAction::SetNightTrim(2))
+    );
 
     // Top-left '<' back chevron (36, 34) exits straight to Home
     eng.handle_input(
@@ -995,7 +961,17 @@ fn zero_reallocation_in_step_and_handle_input_hot_loop() {
         t += 1.0 / 60.0;
         match i % 10 {
             0 => eng.handle_input(KodoInput::CommanderRotate(1), t),
-            1 => eng.handle_input(KodoInput::VolumeDelta(1), t),
+            1 => eng.handle_input(
+                KodoInput::VolumeUiSync {
+                    display_stream: AudioStream::Music,
+                    latched_stream: AudioStream::Music,
+                    level: ((i / 10) % 40) as u8,
+                    music_muted: false,
+                    show_overlay: true,
+                    is_user_mute: false,
+                },
+                t,
+            ),
             2 => eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t),
             3 => eng.handle_input(KodoInput::KeyPress(HardKey::Back), t),
             4 => eng.handle_input(
@@ -1024,7 +1000,17 @@ fn zero_reallocation_in_step_and_handle_input_hot_loop() {
             ),
             7 => eng.handle_input(KodoInput::ReverseChanged { engaged: true }, t),
             8 => eng.handle_input(KodoInput::ReverseChanged { engaged: false }, t),
-            _ => eng.handle_input(KodoInput::KeyPress(HardKey::Mute), t),
+            _ => eng.handle_input(
+                KodoInput::VolumeUiSync {
+                    display_stream: AudioStream::Music,
+                    latched_stream: AudioStream::Music,
+                    level: 20,
+                    music_muted: (i / 10) % 2 == 0,
+                    show_overlay: true,
+                    is_user_mute: true,
+                },
+                t,
+            ),
         }
         eng.step(1.0 / 60.0, t);
         if i % 40 == 0 {
@@ -1120,14 +1106,23 @@ fn settings_vertical_touch_drag_rubber_band_and_inertial_flick() {
 fn volume_touch_drag_usb_scrub_wrap_and_tone_presets() {
     let mut eng = wake_engine();
 
-    // Open Volume overlay via VolumeDelta so vol_alpha rises above 0.35
-    eng.handle_input(KodoInput::ActiveAudioStreamChanged(AudioStream::Nav), 2.0);
-    eng.handle_input(KodoInput::VolumeDelta(1), 2.0);
+    // Open Volume overlay via VolumeUiSync so vol_alpha rises above 0.35
+    eng.handle_input(
+        KodoInput::VolumeUiSync {
+            display_stream: AudioStream::Nav,
+            latched_stream: AudioStream::Nav,
+            level: 29,
+            music_muted: false,
+            show_overlay: true,
+            is_user_mute: false,
+        },
+        2.0,
+    );
     let t = step_frames(&mut eng, 25, 1.0 / 60.0, 2.0);
     assert!(eng.frame().vol_alpha > 0.35);
 
     // Touch drag along Macro Right Crescent (x >= 680, y=436 bottom -> y=44 top) adjusts
-    // latched Nav stream with inverse perceptual taper and enforces min 4
+    // latched Nav stream with inverse perceptual taper across 0..=40 (Layer 1 owns floor policy)
     eng.handle_input(
         KodoInput::Touch {
             kind: TouchEventKind::Down,
@@ -1137,7 +1132,7 @@ fn volume_touch_drag_usb_scrub_wrap_and_tone_presets() {
         t,
     );
     assert_eq!(eng.frame().vol_stream, AudioStream::Nav);
-    assert_eq!(eng.frame().vol_level, 4);
+    assert_eq!(eng.frame().vol_level, 0);
     // Mid-drag at 36% visual height (~y=295) must invert v^0.68 back to ~22% linear (~9/40)!
     eng.handle_input(
         KodoInput::Touch {
@@ -1214,7 +1209,10 @@ fn volume_touch_drag_usb_scrub_wrap_and_tone_presets() {
     let _ = eng.drain_actions().count();
     step_frames(&mut eng, 70, 1.0 / 60.0, t + 0.12);
     assert_eq!(eng.frame().usb_idx, 1);
-    assert!(eng.drain_actions().any(|a| a == KodoAction::UsbSelectTrack(1)));
+    assert!(
+        eng.drain_actions()
+            .any(|a| a == KodoAction::UsbSelectTrack(1))
+    );
 
     // TonePreset::Takumi converges col_a toward Takumi crimson
     eng.handle_input(KodoInput::SetTone(TonePreset::Takumi), t + 2.0);
@@ -1268,7 +1266,10 @@ fn mid_call_top_center_timer_tap_on_z2_jumps_to_carplay() {
     assert_eq!(eng.frame().screen, Screen::Settings);
 
     // Start active Phone call -> active_call_secs becomes Some
-    eng.handle_input(KodoInput::ActiveAudioStreamChanged(AudioStream::Phone), 2.10);
+    eng.handle_input(
+        KodoInput::ActiveAudioStreamChanged(AudioStream::Phone),
+        2.10,
+    );
     assert_eq!(eng.frame().active_call_secs, Some(0));
 
     // Tapping inside top-center 140x64 zone (330..=470, 0..=64) on Settings jumps straight to CarPlay
@@ -1345,16 +1346,18 @@ fn hard_key_music_fm_usb_toggle_and_home_z2_stop_mapping() {
     eng.handle_input(KodoInput::KeyPress(HardKey::Music), 2.05);
     assert_eq!(eng.frame().screen, Screen::Fm);
     assert_eq!(eng.frame().audio_source, AudioSource::Usb);
-    assert!(eng
-        .drain_actions()
-        .any(|a| a == KodoAction::SetAudioSource(AudioSource::Usb)));
+    assert!(
+        eng.drain_actions()
+            .any(|a| a == KodoAction::SetAudioSource(AudioSource::Usb))
+    );
 
     eng.handle_input(KodoInput::KeyPress(HardKey::Music), 2.10);
     assert_eq!(eng.frame().screen, Screen::Fm);
     assert_eq!(eng.frame().audio_source, AudioSource::Fm);
-    assert!(eng
-        .drain_actions()
-        .any(|a| a == KodoAction::SetAudioSource(AudioSource::Fm)));
+    assert!(
+        eng.drain_actions()
+            .any(|a| a == KodoAction::SetAudioSource(AudioSource::Fm))
+    );
 
     // Home from Fm (Z=2) keeps matching Home stop (home_idx = 1)
     eng.handle_input(KodoInput::KeyPress(HardKey::Home), 2.15);
@@ -1434,7 +1437,10 @@ fn fmvss_111_inhibits_sleep_and_commander_steering_during_hw_reverse() {
     // 2. WakeSleep { awake: false } MUST be inhibited while hw_reverse_engaged (zero RequestDeepSleep!)
     eng.handle_input(KodoInput::WakeSleep { awake: false }, t);
     t = step_frames(&mut eng, 180, 1.0 / 60.0, t);
-    assert!(eng.frame().awake, "must stay awake while hw Reverse is active");
+    assert!(
+        eng.frame().awake,
+        "must stay awake while hw Reverse is active"
+    );
     assert_eq!(eng.frame().rev_w, 1.0);
     assert!(
         !eng.drain_actions()
@@ -1449,9 +1455,16 @@ fn fmvss_111_inhibits_sleep_and_commander_steering_during_hw_reverse() {
         eng.frame().rev_w > 0.99,
         "Reverse exit starts smooth 220 ms crossfade from live alpha"
     );
-    assert!(!eng.frame().awake, "deferred sleep should begin once hw Reverse disengages");
+    assert!(
+        !eng.frame().awake,
+        "deferred sleep should begin once hw Reverse disengages"
+    );
     t = step_frames(&mut eng, 16, 1.0 / 60.0, t);
-    assert_eq!(eng.frame().rev_w, 0.0, "Reverse exit crossfade must complete within 220 ms");
+    assert_eq!(
+        eng.frame().rev_w,
+        0.0,
+        "Reverse exit crossfade must complete within 220 ms"
+    );
     t = step_frames(&mut eng, 20, 1.0 / 60.0, t);
     assert!(
         eng.drain_actions()
@@ -1525,7 +1538,10 @@ fn issue_28_standby_modes_120s_expiry_ssp_confirm_and_0ms_reverse_preemption() {
     let _ = eng.drain_actions().count();
 
     // Cold live boot: 0 paired phones, honest NoDevicesPaired, clock_valid=false, no steering/cam lock
-    assert_eq!(eng.frame().carplay_status, CarPlayLinkStatus::NoDevicesPaired);
+    assert_eq!(
+        eng.frame().carplay_status,
+        CarPlayLinkStatus::NoDevicesPaired
+    );
     assert!(!eng.frame().clock_valid);
     assert!(!eng.frame().has_live_steering);
     assert!(!eng.frame().camera_signal_live);
@@ -1555,7 +1571,10 @@ fn issue_28_standby_modes_120s_expiry_ssp_confirm_and_0ms_reverse_preemption() {
             device_name: StackStr::from_str_trunc("Sarah's iPhone"),
         })
     );
-    assert!(eng.frame().confirm_focus_right, "SSP must default focus to Pair");
+    assert!(
+        eng.frame().confirm_focus_right,
+        "SSP must default focus to Pair"
+    );
 
     // FMVSS 111: Hardware Reverse preempts SSP overlay in 0 ms!
     eng.handle_input(KodoInput::ReverseChanged { engaged: true }, t + 0.2);
@@ -1570,9 +1589,10 @@ fn issue_28_standby_modes_120s_expiry_ssp_confirm_and_0ms_reverse_preemption() {
     assert!(eng.frame().pairing_horizon_open);
     assert!(eng.frame().confirm_active.is_some());
     eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.4);
-    assert!(eng
-        .drain_actions()
-        .any(|a| a == KodoAction::RespondSspConfirm { accepted: true }));
+    assert!(
+        eng.drain_actions()
+            .any(|a| a == KodoAction::RespondSspConfirm { accepted: true })
+    );
     assert!(eng.frame().confirm_active.is_none());
 
     // 120 s timed discoverability auto-expires to CancelBtPairing (WL1285Q coex #11!)
@@ -1581,9 +1601,10 @@ fn issue_28_standby_modes_120s_expiry_ssp_confirm_and_0ms_reverse_preemption() {
     t = step_frames(&mut eng, 20, 1.0 / 60.0, t + 0.5);
     assert!(!eng.frame().pairing_active);
     assert!(eng.frame().pairing_expired);
-    assert!(eng
-        .drain_actions()
-        .any(|a| a == KodoAction::CancelBtPairing { expired: true }));
+    assert!(
+        eng.drain_actions()
+            .any(|a| a == KodoAction::CancelBtPairing { expired: true })
+    );
 
     // Exit Pairing Horizon -> Home Stop 0 with 2 paired phones transitions Connecting -> WaitingForPhone after 15 s
     eng.handle_input(KodoInput::KeyPress(HardKey::Back), t);
@@ -1597,16 +1618,20 @@ fn issue_28_standby_modes_120s_expiry_ssp_confirm_and_0ms_reverse_preemption() {
     assert_eq!(eng.frame().carplay_device_name, "Alex's iPhone");
     // Step 16 seconds (960 frames @ 60Hz)
     t = step_frames(&mut eng, 960, 1.0 / 60.0, t);
-    assert_eq!(eng.frame().carplay_status, CarPlayLinkStatus::WaitingForPhone);
+    assert_eq!(
+        eng.frame().carplay_status,
+        CarPlayLinkStatus::WaitingForPhone
+    );
 
     // Pushing Home Stop 0 when disconnected IMMEDIATELY connects the primary phone directly (NEVER opens submenu!)
     let _ = eng.drain_actions().count();
     eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t);
     assert!(!eng.frame().device_horizon_open);
     assert!(eng.paired_devices()[0].connecting);
-    assert!(eng
-        .drain_actions()
-        .any(|a| a == KodoAction::ConnectPairedDevice(0)));
+    assert!(
+        eng.drain_actions()
+            .any(|a| a == KodoAction::ConnectPairedDevice(0))
+    );
 
     // CarPlay connecting after explicit Push seamlessly transitions straight into CarPlay!
     eng.handle_input(KodoInput::CarPlayConnected(true), t + 0.1);
@@ -1640,7 +1665,10 @@ fn issue_29_reboot_and_clear_pairings_confirm_default_to_cancel_for_safety() {
     eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), 2.20); // open confirm
 
     assert_eq!(eng.frame().confirm_active, Some(ConfirmKind::RebootToStock));
-    assert!(!eng.frame().confirm_focus_right, "Reboot MUST default focus to Cancel!");
+    assert!(
+        !eng.frame().confirm_focus_right,
+        "Reboot MUST default focus to Cancel!"
+    );
 
     // Immediate Push cancels safely (zero reboot emitted!)
     let _ = eng.drain_actions().count();
@@ -1653,15 +1681,19 @@ fn issue_29_reboot_and_clear_pairings_confirm_default_to_cancel_for_safety() {
     eng.handle_input(KodoInput::CommanderRotate(1), 2.35);
     assert!(eng.frame().confirm_focus_right);
     eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), 2.40);
-    assert!(eng
-        .drain_actions()
-        .any(|a| a == KodoAction::RequestRebootToStock));
+    assert!(
+        eng.drain_actions()
+            .any(|a| a == KodoAction::RequestRebootToStock)
+    );
 
     // Row 1 = Clear Pairings: default focus Cancel, touch right half confirms ClearPairings
     eng.handle_input(KodoInput::CommanderRotate(1), 2.45);
     eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), 2.50);
     assert_eq!(eng.frame().confirm_active, Some(ConfirmKind::ClearPairings));
-    assert!(!eng.frame().confirm_focus_right, "Clear Pairings MUST default focus to Cancel!");
+    assert!(
+        !eng.frame().confirm_focus_right,
+        "Clear Pairings MUST default focus to Cancel!"
+    );
     eng.handle_input(
         KodoInput::Touch {
             kind: TouchEventKind::Down,
@@ -1678,9 +1710,10 @@ fn issue_29_reboot_and_clear_pairings_confirm_default_to_cancel_for_safety() {
         },
         2.60,
     );
-    assert!(eng
-        .drain_actions()
-        .any(|a| a == KodoAction::RequestClearPairings));
+    assert!(
+        eng.drain_actions()
+            .any(|a| a == KodoAction::RequestClearPairings)
+    );
 }
 
 #[test]
@@ -1737,7 +1770,17 @@ fn p0_4_p2_2_p2_5_silent_goscreen_nav_ducking_default_live_call_tap_and_reverse_
         2.6,
     );
     eng.handle_input(KodoInput::ReverseChanged { engaged: true }, 2.65);
-    eng.handle_input(KodoInput::VolumeDelta(2), 2.68);
+    eng.handle_input(
+        KodoInput::VolumeUiSync {
+            display_stream: AudioStream::Music,
+            latched_stream: AudioStream::Music,
+            level: 26,
+            music_muted: false,
+            show_overlay: true,
+            is_user_mute: false,
+        },
+        2.68,
+    );
     let _ = step_frames(&mut eng, 20, 1.0 / 60.0, 2.70);
     let before_vol = eng.frame().vol_level;
     eng.handle_input(
@@ -1949,8 +1992,10 @@ fn issue_24_nav_key_routing_respects_active_native_tbt_vs_carplay() {
     eng.handle_input(KodoInput::KeyPress(HardKey::Nav), t + 0.04);
     assert_eq!(eng.frame().screen, Screen::CarPlay);
     assert!(
-        eng.drain_actions()
-            .any(|a| a == KodoAction::FocusCarPlay { deep_link_maps: true }),
+        eng.drain_actions().any(|a| a
+            == KodoAction::FocusCarPlay {
+                deep_link_maps: true
+            }),
         "Nav key with CarPlay live & idle native maps must emit FocusCarPlay(deep_link_maps: true)"
     );
 
@@ -1958,7 +2003,7 @@ fn issue_24_nav_key_routing_respects_active_native_tbt_vs_carplay() {
     eng.handle_input(
         KodoInput::MapGuidanceUpdated {
             state: MapGuidanceUiState::Navigating,
-            maneuver: greenlight_hal::HudManeuver::Left,
+            maneuver: HudManeuver::Left,
             distance_to_maneuver_m: 150,
             remaining_distance_m: 1_900,
             eta_seconds: 240,
@@ -1975,7 +2020,7 @@ fn issue_24_nav_key_routing_respects_active_native_tbt_vs_carplay() {
     eng.handle_input(
         KodoInput::MapGuidanceUpdated {
             state: MapGuidanceUiState::YieldedToCarPlay,
-            maneuver: greenlight_hal::HudManeuver::Straight,
+            maneuver: HudManeuver::Straight,
             distance_to_maneuver_m: 0,
             remaining_distance_m: 0,
             eta_seconds: 0,
@@ -1986,10 +2031,10 @@ fn issue_24_nav_key_routing_respects_active_native_tbt_vs_carplay() {
     );
     eng.handle_input(KodoInput::KeyPress(HardKey::Nav), t + 0.12);
     assert_eq!(eng.frame().screen, Screen::CarPlay);
-    assert!(
-        eng.drain_actions()
-            .any(|a| a == KodoAction::FocusCarPlay { deep_link_maps: true })
-    );
+    assert!(eng.drain_actions().any(|a| a
+        == KodoAction::FocusCarPlay {
+            deep_link_maps: true
+        }));
 
     // 4. Home -> Stop 2 (Maps) ALWAYS opens Screen::Maps even while CarPlay is connected!
     eng.handle_input(KodoInput::GoScreen(Screen::Home), t + 0.14);
@@ -2160,65 +2205,107 @@ fn issue_24_audit_regressions_confirm_lr_reverse_drag_cleanup_call_tap_and_ancho
 
 #[test]
 fn issue_31_capability_gated_oem_settings_trims_formatting_actions_focus_and_0ms_reverse() {
-    use greenlight_hal::{
-        AudioEqDescriptor, AudioEqParam, CapabilitySupport, HalCapabilities,
-        VehicleSettingDescriptor, VehicleSettingKey, VehicleSettingValue,
+    use mzd_protocol::{
+        AudioEqDescriptor, AudioEqParam, CapabilitySupport, GuestStorageBacking, GuestStorageInfo,
+        HalHello, VehicleRegion, VehicleSettingDescriptor, VehicleSettingKey, VehicleSettingValue,
     };
 
-    // 1. Default fail-closed HalCapabilities (OptInExperimental / Unsupported) -> 0 OEM rows!
+    let eq_desc = |param: AudioEqParam, support: CapabilitySupport, live_tx: bool| {
+        let (min, max) = audio_eq_bounds(param);
+        AudioEqDescriptor {
+            param,
+            support,
+            min,
+            max,
+            default: 0,
+            live_tx,
+        }
+    };
+    let bcm_desc = |key: VehicleSettingKey, support: CapabilitySupport, live_tx: bool| {
+        let is_bool = matches!(
+            key,
+            VehicleSettingKey::WalkAwayLock
+                | VehicleSettingKey::ThreeBlinkTurnSignal
+                | VehicleSettingKey::RainSensingWipers
+        );
+        VehicleSettingDescriptor {
+            key_id: key,
+            key: key.as_str().to_string(),
+            support,
+            value_kind: u8::from(!is_bool),
+            live_tx,
+        }
+    };
+    let bcm_default = |key: VehicleSettingKey| match key {
+        VehicleSettingKey::WalkAwayLock
+        | VehicleSettingKey::ThreeBlinkTurnSignal
+        | VehicleSettingKey::RainSensingWipers => {
+            VehicleSettingValue::Bool(vehicle_setting_default_i32(key) != 0)
+        }
+        _ => VehicleSettingValue::Int(vehicle_setting_default_i32(key)),
+    };
+
+    // 1. Default fail-closed HalHello (OptInExperimental / Unsupported) -> 0 OEM rows!
     let mut eng = KodoEngine::new_live();
     let mut t = step_frames(&mut eng, 60, 1.0 / 60.0, 0.0);
-    let caps_default = HalCapabilities {
+    let hello_default = HalHello {
         board_id: "mazda-gen1-imx6q".into(),
+        display: [800, 480],
         has_backup_camera: true,
-        has_mfi_coprocessor: true,
+        has_carplay: true,
+        has_tuner: true,
         has_hud: true,
-        has_commander_knob: true,
-        display_width: 800,
-        display_height: 480,
         hud_support: CapabilitySupport::OptInExperimental,
         hud_live_tx_enabled: true, // Experimental even with TX on -> MUST stay hidden!
-        supported_audio_eq: AudioEqParam::ALL
+        bose_amp: true,
+        max_volume: 63,
+        region: VehicleRegion::NorthAmerica,
+        boot1_bytes: 0,
+        verified_eq_mask: 0,
+        verified_bcm_mask: 0,
+        audio_eq: AUDIO_EQ_UI_ORDER
             .iter()
-            .map(|&p| p.descriptor(CapabilitySupport::OptInExperimental, true))
+            .map(|&p| eq_desc(p, CapabilitySupport::OptInExperimental, true))
             .collect(),
-        supported_vehicle_settings: VehicleSettingKey::ALL
+        vehicle_settings: VEHICLE_BCM_UI_ORDER
             .iter()
-            .map(|&k| k.descriptor(CapabilitySupport::OptInExperimental, true))
+            .map(|&k| bcm_desc(k, CapabilitySupport::OptInExperimental, true))
             .collect(),
+        guest_storage: GuestStorageInfo {
+            path: "/var/lib/mzd/guest/greenlight".into(),
+            backing: GuestStorageBacking::Memory,
+            quota_bytes: 0,
+        },
     };
-    let st_default = KodoVehicleState::from_hal_capabilities(
-        &caps_default,
-        true,
-        75,
-        |_| 0,
-        |k| k.default_value(),
-    );
+    let st_default = KodoVehicleState::from_hal_hello(&hello_default, 75, |_| 0, bcm_default);
     assert!(!st_default.has_any_eq());
     assert!(!st_default.has_any_vehicle());
     eng.handle_input(KodoInput::VehicleCapabilitiesUpdated(st_default), t);
     assert_eq!(eng.settings_cats().len(), 4);
     assert!(eng.category_index(SettingCategoryId::Vehicle).is_none());
     assert_eq!(eng.settings_cats()[CAT_AUDIO].rows.len(), 2);
-    assert!(eng.find_setting_row(SettingRowId::SystemAmplifier).is_none());
+    assert!(
+        eng.find_setting_row(SettingRowId::SystemAmplifier)
+            .is_none()
+    );
 
     // 2. StandardLine + Verified VBS_AM EQ -> 5 EQ rows (Bose Centerpoint/AudioPilot hidden!), 4 tabs
-    let caps_std_eq = HalCapabilities {
-        supported_audio_eq: AudioEqParam::ALL
+    let hello_std_eq = HalHello {
+        bose_amp: false,
+        audio_eq: AUDIO_EQ_UI_ORDER
             .iter()
             .map(|&p| {
-                if p.is_bose_only() {
-                    p.descriptor(CapabilitySupport::Unsupported, false)
+                if matches!(p, AudioEqParam::Centerpoint | AudioEqParam::Audiopilot) {
+                    eq_desc(p, CapabilitySupport::Unsupported, false)
                 } else {
-                    p.descriptor(CapabilitySupport::Verified, true)
+                    eq_desc(p, CapabilitySupport::Verified, true)
                 }
             })
             .collect(),
-        ..caps_default.clone()
+        ..hello_default.clone()
     };
-    let st_std_eq = KodoVehicleState::from_hal_capabilities(
-        &caps_std_eq,
-        false,
+    let st_std_eq = KodoVehicleState::from_hal_hello(
+        &hello_std_eq,
         60,
         |p| match p {
             AudioEqParam::Bass => 3,
@@ -2227,7 +2314,7 @@ fn issue_31_capability_gated_oem_settings_trims_formatting_actions_focus_and_0ms
             AudioEqParam::SpeedVolume => 0,
             _ => 0,
         },
-        |k| k.default_value(),
+        bcm_default,
     );
     eng.handle_input(KodoInput::VehicleCapabilitiesUpdated(st_std_eq), t + 0.02);
     assert_eq!(eng.settings_cats().len(), 4);
@@ -2249,13 +2336,19 @@ fn issue_31_capability_gated_oem_settings_trims_formatting_actions_focus_and_0ms
         ]
     );
     assert_eq!(
-        format_slider_row(eng.find_setting_row(SettingRowId::AudioEq(AudioEqParam::Bass)).unwrap())
-            .as_str(),
+        format_slider_row(
+            eng.find_setting_row(SettingRowId::AudioEq(AudioEqParam::Bass))
+                .unwrap()
+        )
+        .as_str(),
         "+3"
     );
     assert_eq!(
-        format_slider_row(eng.find_setting_row(SettingRowId::AudioEq(AudioEqParam::Fade)).unwrap())
-            .as_str(),
+        format_slider_row(
+            eng.find_setting_row(SettingRowId::AudioEq(AudioEqParam::Fade))
+                .unwrap()
+        )
+        .as_str(),
         "R4"
     );
     assert_eq!(
@@ -2290,36 +2383,21 @@ fn issue_31_capability_gated_oem_settings_trims_formatting_actions_focus_and_0ms
     eng.handle_input(KodoInput::CommanderRotate(1), t + 0.07); // Focus Night Trim
     assert_eq!(eng.frame().set_cat_idx, 1); // Display was index 1 in 4-tab layout
 
-    let caps_full = HalCapabilities {
+    let hello_full = HalHello {
         hud_support: CapabilitySupport::Verified,
         hud_live_tx_enabled: true,
-        supported_audio_eq: AudioEqParam::ALL
+        audio_eq: AUDIO_EQ_UI_ORDER
             .iter()
-            .map(|&p| AudioEqDescriptor {
-                param: p,
-                support: CapabilitySupport::Verified,
-                min_value: p.min_value(),
-                max_value: p.max_value(),
-                default_value: p.default_value(),
-                is_bool: p.is_bool(),
-                live_tx_enabled: true,
-            })
+            .map(|&p| eq_desc(p, CapabilitySupport::Verified, true))
             .collect(),
-        supported_vehicle_settings: VehicleSettingKey::ALL
+        vehicle_settings: VEHICLE_BCM_UI_ORDER
             .iter()
-            .map(|&k| VehicleSettingDescriptor {
-                key: k,
-                support: CapabilitySupport::Verified,
-                value_spec: k.value_spec(),
-                default_value: k.default_value(),
-                live_tx_enabled: true,
-            })
+            .map(|&k| bcm_desc(k, CapabilitySupport::Verified, true))
             .collect(),
-        ..caps_default
+        ..hello_default
     };
-    let st_full = KodoVehicleState::from_hal_capabilities(
-        &caps_full,
-        true,
+    let st_full = KodoVehicleState::from_hal_hello(
+        &hello_full,
         75,
         |p| match p {
             AudioEqParam::Bass => 3,
@@ -2335,7 +2413,7 @@ fn issue_31_capability_gated_oem_settings_trims_formatting_actions_focus_and_0ms
             VehicleSettingKey::HudBrightness => VehicleSettingValue::Int(-4),
             VehicleSettingKey::WalkAwayLock => VehicleSettingValue::Bool(true),
             VehicleSettingKey::DoorLockMode => VehicleSettingValue::Int(2),
-            _ => k.default_value(),
+            _ => bcm_default(k),
         },
     );
     eng.handle_input(KodoInput::VehicleCapabilitiesUpdated(st_full), t + 0.08);
@@ -2398,8 +2476,11 @@ fn issue_31_capability_gated_oem_settings_trims_formatting_actions_focus_and_0ms
         ]
     );
     assert_eq!(
-        format_slider_row(eng.find_setting_row(SettingRowId::AudioEq(AudioEqParam::Fade)).unwrap())
-            .as_str(),
+        format_slider_row(
+            eng.find_setting_row(SettingRowId::AudioEq(AudioEqParam::Fade))
+                .unwrap()
+        )
+        .as_str(),
         "F2"
     );
     assert_eq!(
@@ -2449,7 +2530,8 @@ fn issue_31_capability_gated_oem_settings_trims_formatting_actions_focus_and_0ms
     // 5. Silent canonical hydration STILL hits Display -> Night Trim even when Display is at index 2!
     eng.set_setting_slider_silent(CAT_DISPLAY, DISPLAY_ROW_NIGHT_TRIM, -2);
     assert!(matches!(
-        eng.find_setting_row(SettingRowId::DisplayNightTrim).map(|r| r.kind),
+        eng.find_setting_row(SettingRowId::DisplayNightTrim)
+            .map(|r| r.kind),
         Some(SettingKind::Slider { val: -2, .. })
     ));
 
@@ -2477,7 +2559,11 @@ fn issue_43_cold_boot_frame0_black_reveal_early_input_and_reverse_t0_snap() {
     assert_eq!(eng.frame().wake, 0.0);
     assert_eq!(eng.frame().wake_text, 0.0);
     let mut t = step_frames(&mut eng, 5, 1.0 / 60.0, 0.0);
-    assert_eq!(eng.frame().wake, 0.0, "armed cold boot must hold wake=0.0 until released");
+    assert_eq!(
+        eng.frame().wake,
+        0.0,
+        "armed cold boot must hold wake=0.0 until released"
+    );
     assert_eq!(eng.frame().wake_text, 0.0);
 
     // 2. begin_cold_boot_reveal(): critically damped (~280-320ms), zero overshoot
@@ -2570,8 +2656,14 @@ fn issue_43_first_idr_carplay_attach_mid_reveal_non_hijack_and_cross_interrupts(
             cp_at_267ms = eng.frame().cp_w;
         }
     }
-    assert!(cp_at_267ms >= 0.90, "CarPlay rack-focus should be >=90% by ~267ms: got {cp_at_267ms}");
-    assert!(max_cp <= 1.001, "CarPlay rack-focus must be critically damped: max={max_cp}");
+    assert!(
+        cp_at_267ms >= 0.90,
+        "CarPlay rack-focus should be >=90% by ~267ms: got {cp_at_267ms}"
+    );
+    assert!(
+        max_cp <= 1.001,
+        "CarPlay rack-focus must be critically damped: max={max_cp}"
+    );
     assert!(eng.frame().wake >= 0.99);
     assert!(eng.frame().cp_w >= 0.99);
 
@@ -2598,7 +2690,10 @@ fn issue_43_first_idr_carplay_attach_mid_reveal_non_hijack_and_cross_interrupts(
     assert_eq!(eng.frame().confirm_w, 0.0);
     assert!(eng.frame().confirm_active.is_none());
     eng.handle_input(KodoInput::WakeSleep { awake: false }, t + 0.02);
-    assert!(eng.frame().awake, "FMVSS 111 must inhibit sleep during Reverse");
+    assert!(
+        eng.frame().awake,
+        "FMVSS 111 must inhibit sleep during Reverse"
+    );
     // Cancel pending sleep, exit Reverse, then disconnect CarPlay while on CarPlay
     eng.handle_input(KodoInput::WakeSleep { awake: true }, t + 0.03);
     eng.handle_input(KodoInput::ReverseChanged { engaged: false }, t + 0.04);
@@ -2608,7 +2703,10 @@ fn issue_43_first_idr_carplay_attach_mid_reveal_non_hijack_and_cross_interrupts(
     assert_eq!(eng.frame().home_idx, HOME_STOP_CARPLAY);
     assert!(!eng.frame().carplay_live);
     t = step_frames(&mut eng, 40, 1.0 / 60.0, t + 0.06);
-    assert!(eng.frame().cp_bg_vis < 0.02, "cp_bg_vis must decay to 0 on CarPlay disconnect");
+    assert!(
+        eng.frame().cp_bg_vis < 0.02,
+        "cp_bg_vis must decay to 0 on CarPlay disconnect"
+    );
     let _ = t;
 }
 
@@ -2639,15 +2737,26 @@ fn issue_55_first_boot_usb_notice_storage_and_optional_sd_maps() {
         "UsbKeyPrompt MUST stay silent during Boot #1 first-boot notice"
     );
     assert_eq!(
-        eng.find_setting_row(SettingRowId::SystemStorage).map(|r| match r.kind {
-            SettingKind::Info { val } => val,
-            _ => panic!("Storage row must be Info"),
-        }),
+        eng.find_setting_row(SettingRowId::SystemStorage)
+            .map(|r| match r.kind {
+                SettingKind::Info { val } => val,
+                _ => panic!("Storage row must be Info"),
+            }),
         Some(RowText::from_dynamic("Internal · Persistent"))
     );
 
     // 2. Notice hides cleanly while Volume, Confirm, CarPlay, or Reverse is active
-    eng.handle_input(KodoInput::VolumeDelta(1), t + 0.02);
+    eng.handle_input(
+        KodoInput::VolumeUiSync {
+            display_stream: AudioStream::Music,
+            latched_stream: AudioStream::Music,
+            level: 25,
+            music_muted: false,
+            show_overlay: true,
+            is_user_mute: false,
+        },
+        t + 0.02,
+    );
     t = step_frames(&mut eng, 6, 1.0 / 60.0, t + 0.02);
     assert!(eng.frame().vol_alpha >= 0.05);
     assert!(!eng.frame().first_boot_notice_visible);
@@ -2668,14 +2777,18 @@ fn issue_55_first_boot_usb_notice_storage_and_optional_sd_maps() {
         usb_key: None,
         ..boot1
     };
-    eng.handle_input(KodoInput::SystemLifecycleUpdated(unplugged_with_sd), t + 0.04);
+    eng.handle_input(
+        KodoInput::SystemLifecycleUpdated(unplugged_with_sd),
+        t + 0.04,
+    );
     assert!(!eng.frame().first_boot_notice_visible);
     assert!(eng.frame().lifecycle.sd_card_present);
     assert_eq!(
-        eng.find_setting_row(SettingRowId::SystemStorage).map(|r| match r.kind {
-            SettingKind::Info { val } => val,
-            _ => panic!("Storage row must be Info"),
-        }),
+        eng.find_setting_row(SettingRowId::SystemStorage)
+            .map(|r| match r.kind {
+                SettingKind::Info { val } => val,
+                _ => panic!("Storage row must be Info"),
+            }),
         Some(RowText::from_dynamic("SD Card · GL_DATA"))
     );
 
@@ -2703,7 +2816,11 @@ fn issue_55_system_row_order_capability_gates_and_moving_park_required_guard() {
     };
     eng.handle_input(KodoInput::SystemLifecycleUpdated(sd_only), t);
     let sys_idx = eng.category_index(SettingCategoryId::System).unwrap();
-    let sd_ids: Vec<SettingRowId> = eng.settings_cats()[sys_idx].rows.iter().map(|r| r.id).collect();
+    let sd_ids: Vec<SettingRowId> = eng.settings_cats()[sys_idx]
+        .rows
+        .iter()
+        .map(|r| r.id)
+        .collect();
     assert_eq!(
         sd_ids,
         vec![
@@ -2714,7 +2831,10 @@ fn issue_55_system_row_order_capability_gates_and_moving_park_required_guard() {
             SettingRowId::SystemVipLink,
         ]
     );
-    assert!(eng.find_setting_row(SettingRowId::SystemUninstall).is_none());
+    assert!(
+        eng.find_setting_row(SettingRowId::SystemUninstall)
+            .is_none()
+    );
 
     // 2. Direct-IBC + verified Update USB Key + Bose VBS_AM verified -> exact 8-row capability order!
     let mut veh = KodoVehicleState {
@@ -2756,8 +2876,14 @@ fn issue_55_system_row_order_capability_gates_and_moving_park_required_guard() {
         SettingKind::Action { hint, .. } if hint.as_str() == "v2.1 · USB  ›"
     ));
     assert_eq!(rows[3].label_str(), "Uninstall Greenlight");
-    assert_eq!(eng.setting_row_disabled_badge(SettingRowId::SystemUninstall), None);
-    assert_eq!(eng.setting_row_disabled_badge(SettingRowId::SystemUsbKey), None);
+    assert_eq!(
+        eng.setting_row_disabled_badge(SettingRowId::SystemUninstall),
+        None
+    );
+    assert_eq!(
+        eng.setting_row_disabled_badge(SettingRowId::SystemUsbKey),
+        None
+    );
 
     // Reinstall USB Key label check
     eng.handle_input(
@@ -2773,7 +2899,10 @@ fn issue_55_system_row_order_capability_gates_and_moving_park_required_guard() {
     // 3. Moving vehicle guard: rows stay visible (never disappear mid-drive!) with "Park Required",
     //    tapping/pushing opens ZERO confirm overlay and shows exact 3.0 s bottom notice!
     eng.handle_input(KodoInput::GoScreen(Screen::Settings), t + 0.05);
-    eng.handle_input(KodoInput::FocusSettingsCategory(SettingCategoryId::System), t + 0.06);
+    eng.handle_input(
+        KodoInput::FocusSettingsCategory(SettingCategoryId::System),
+        t + 0.06,
+    );
     eng.handle_input(
         KodoInput::SystemLifecycleUpdated(SystemLifecycleUiState {
             vehicle_parked: false,
@@ -2782,7 +2911,10 @@ fn issue_55_system_row_order_capability_gates_and_moving_park_required_guard() {
         }),
         t + 0.07,
     );
-    assert!(eng.find_setting_row(SettingRowId::SystemUninstall).is_some());
+    assert!(
+        eng.find_setting_row(SettingRowId::SystemUninstall)
+            .is_some()
+    );
     assert_eq!(
         eng.setting_row_disabled_badge(SettingRowId::SystemUninstall),
         Some("Park Required")
@@ -2799,7 +2931,10 @@ fn issue_55_system_row_order_capability_gates_and_moving_park_required_guard() {
     }
     eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.10);
     assert!(eng.frame().confirm_active.is_none());
-    assert_eq!(eng.frame().status_notice.as_str(), "Shift to Park to Uninstall");
+    assert_eq!(
+        eng.frame().status_notice.as_str(),
+        "Shift to Park to Uninstall"
+    );
 
     // Push USB Update row while moving (back to row 0) -> ZERO confirm overlay + "Shift to Park to Update"
     for _ in 0..3 {
@@ -2807,7 +2942,10 @@ fn issue_55_system_row_order_capability_gates_and_moving_park_required_guard() {
     }
     eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.12);
     assert!(eng.frame().confirm_active.is_none());
-    assert_eq!(eng.frame().status_notice.as_str(), "Shift to Park to Update");
+    assert_eq!(
+        eng.frame().status_notice.as_str(),
+        "Shift to Park to Update"
+    );
 
     // 4. Typed interlock badges: LowBattery, BackupUnverified (Uninstall-only!), AccOff
     eng.handle_input(
@@ -2862,8 +3000,14 @@ fn issue_55_system_row_order_capability_gates_and_moving_park_required_guard() {
 
     // 5. Restores immediately to full interactive state when parked & clear
     eng.handle_input(KodoInput::SystemLifecycleUpdated(direct_update), t + 0.20);
-    assert_eq!(eng.setting_row_disabled_badge(SettingRowId::SystemUninstall), None);
-    assert_eq!(eng.setting_row_disabled_badge(SettingRowId::SystemUsbKey), None);
+    assert_eq!(
+        eng.setting_row_disabled_badge(SettingRowId::SystemUninstall),
+        None
+    );
+    assert_eq!(
+        eng.setting_row_disabled_badge(SettingRowId::SystemUsbKey),
+        None
+    );
 }
 
 #[test]
@@ -2880,7 +3024,10 @@ fn issue_55_four_layer_2s_hold_to_uninstall_commander_and_touch_parity() {
     let mut t = step_frames(&mut eng, 20, 1.0 / 60.0, 0.0);
     eng.handle_input(KodoInput::SystemLifecycleUpdated(parked_ibc), t);
     eng.handle_input(KodoInput::GoScreen(Screen::Settings), t);
-    eng.handle_input(KodoInput::FocusSettingsCategory(SettingCategoryId::System), t);
+    eng.handle_input(
+        KodoInput::FocusSettingsCategory(SettingCategoryId::System),
+        t,
+    );
     t = step_frames(&mut eng, 20, 1.0 / 60.0, t);
 
     // Navigate to Uninstall Greenlight (row 2 when no USB Key: Reboot, Clear, Uninstall)
@@ -2889,8 +3036,14 @@ fn issue_55_four_layer_2s_hold_to_uninstall_commander_and_touch_parity() {
         eng.handle_input(KodoInput::CommanderRotate(1), t);
     }
     eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t);
-    assert_eq!(eng.frame().confirm_active, Some(ConfirmKind::UninstallStep1));
-    assert!(!eng.frame().confirm_focus_right, "Step 1 MUST default LEFT to Cancel");
+    assert_eq!(
+        eng.frame().confirm_active,
+        Some(ConfirmKind::UninstallStep1)
+    );
+    assert!(
+        !eng.frame().confirm_focus_right,
+        "Step 1 MUST default LEFT to Cancel"
+    );
 
     // Step 1 default push cancels safely with ZERO action
     let _ = eng.drain_actions().count();
@@ -2903,7 +3056,10 @@ fn issue_55_four_layer_2s_hold_to_uninstall_commander_and_touch_parity() {
     eng.handle_input(KodoInput::CommanderRotate(1), t + 0.05);
     eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.06);
     assert_eq!(eng.frame().confirm_active, Some(ConfirmKind::UninstallHold));
-    assert!(!eng.frame().confirm_focus_right, "Step 2 MUST default LEFT to Cancel");
+    assert!(
+        !eng.frame().confirm_focus_right,
+        "Step 2 MUST default LEFT to Cancel"
+    );
 
     // Commander Hold: rotate right -> press & hold 1.2 s -> early release -> ZERO action + ~180 ms decay!
     eng.handle_input(KodoInput::CommanderRotate(1), t + 0.08);
@@ -2929,7 +3085,10 @@ fn issue_55_four_layer_2s_hold_to_uninstall_commander_and_touch_parity() {
     t = step_frames(&mut eng, 122, 1.0 / 60.0, t); // 2.03 s
     let actions: Vec<KodoAction> = eng.drain_actions().collect();
     assert_eq!(
-        actions.iter().filter(|a| **a == KodoAction::RequestUninstall).count(),
+        actions
+            .iter()
+            .filter(|a| **a == KodoAction::RequestUninstall)
+            .count(),
         1
     );
     assert!(eng.frame().confirm_active.is_none());
@@ -3043,7 +3202,10 @@ fn issue_55_four_layer_2s_hold_to_uninstall_commander_and_touch_parity() {
     );
     assert!(eng.frame().confirm_active.is_none());
     assert_eq!(eng.frame().uninstall_hold_progress, 0.0);
-    assert_eq!(eng.frame().status_notice.as_str(), "Shift to Park to Uninstall");
+    assert_eq!(
+        eng.frame().status_notice.as_str(),
+        "Shift to Park to Uninstall"
+    );
     assert_eq!(eng.drain_actions().count(), 0);
 
     // Full 2.00 s continuous Touch Hold completes cleanly!
@@ -3217,7 +3379,10 @@ fn issue_55_zero_driving_hijack_passive_usb_key_prompt_and_zero_alloc() {
             version: StackStr::from_str_trunc("v2.1"),
         })
     );
-    assert!(!eng.frame().confirm_focus_right, "USB prompt MUST default LEFT (Not Now)");
+    assert!(
+        !eng.frame().confirm_focus_right,
+        "USB prompt MUST default LEFT (Not Now)"
+    );
 
     // Auto-dismiss at 0 ms when vehicle starts moving!
     eng.handle_input(
@@ -3361,7 +3526,10 @@ fn issue_55_reboot_to_stock_interlocks_fail_closed_and_hold_lift_on_failed() {
         ..parked_ibc
     };
     eng.handle_input(KodoInput::GoScreen(Screen::Settings), t);
-    eng.handle_input(KodoInput::FocusSettingsCategory(SettingCategoryId::System), t);
+    eng.handle_input(
+        KodoInput::FocusSettingsCategory(SettingCategoryId::System),
+        t,
+    );
     eng.handle_input(KodoInput::SystemLifecycleUpdated(moving_ibc), t);
     assert_eq!(
         eng.setting_row_disabled_badge(SettingRowId::SystemRebootStock),
@@ -3371,7 +3539,10 @@ fn issue_55_reboot_to_stock_interlocks_fail_closed_and_hold_lift_on_failed() {
     eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.02); // Rail -> Pane row 0 (Reboot to Stock Mazda)
     eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.04);
     assert!(eng.frame().confirm_active.is_none());
-    assert_eq!(eng.frame().status_notice.as_str(), "Shift to Park to Reboot");
+    assert_eq!(
+        eng.frame().status_notice.as_str(),
+        "Shift to Park to Reboot"
+    );
 
     // LowBattery allows one-shot RebootToStock (no flash write), while BackupUnverified blocks
     // Direct-IBC RebootToStock (and allows SD-only RebootToStock).
@@ -3382,7 +3553,10 @@ fn issue_55_reboot_to_stock_interlocks_fail_closed_and_hold_lift_on_failed() {
         }),
         t + 0.06,
     );
-    assert_eq!(eng.setting_row_disabled_badge(SettingRowId::SystemRebootStock), None);
+    assert_eq!(
+        eng.setting_row_disabled_badge(SettingRowId::SystemRebootStock),
+        None
+    );
     assert_eq!(
         eng.setting_row_disabled_badge(SettingRowId::SystemUninstall),
         Some("Low Battery")
@@ -3406,7 +3580,10 @@ fn issue_55_reboot_to_stock_interlocks_fail_closed_and_hold_lift_on_failed() {
         }),
         t + 0.09,
     );
-    assert_eq!(eng.setting_row_disabled_badge(SettingRowId::SystemRebootStock), None);
+    assert_eq!(
+        eng.setting_row_disabled_badge(SettingRowId::SystemRebootStock),
+        None
+    );
 
     // Park & open RebootToStock confirm -> vehicle starts moving mid-confirm -> 0 ms auto-dismiss!
     eng.handle_input(KodoInput::SystemLifecycleUpdated(parked_ibc), t + 0.10);
@@ -3415,7 +3592,10 @@ fn issue_55_reboot_to_stock_interlocks_fail_closed_and_hold_lift_on_failed() {
     let _ = eng.drain_actions().count();
     eng.handle_input(KodoInput::SystemLifecycleUpdated(moving_ibc), t + 0.14);
     assert!(eng.frame().confirm_active.is_none());
-    assert_eq!(eng.frame().status_notice.as_str(), "Shift to Park to Reboot");
+    assert_eq!(
+        eng.frame().status_notice.as_str(),
+        "Shift to Park to Reboot"
+    );
     assert_eq!(eng.drain_actions().count(), 0);
 
     // 3. P2-1: Finger lifted right after a 2.0 s touch-hold transitions to Failed MUST NOT
@@ -3483,9 +3663,10 @@ fn issue_55_reboot_to_stock_interlocks_fail_closed_and_hold_lift_on_failed() {
         t + 0.25,
     );
     assert_eq!(eng.frame().lifecycle_op_visible, LifecycleOpState::Idle);
-    assert!(eng
-        .drain_actions()
-        .any(|a| a == KodoAction::DismissLifecycleFailure));
+    assert!(
+        eng.drain_actions()
+            .any(|a| a == KodoAction::DismissLifecycleFailure)
+    );
 }
 
 #[test]
@@ -3683,7 +3864,10 @@ fn drive3_reverse_camera_legacy_bench_fade_and_exit_reset() {
     // Step 4 frames (66.7 ms): mid-fade; duplicate ReverseChanged { engaged: true } MUST NOT reset fade!
     t = step_frames(&mut eng, 4, 1.0 / 60.0, t);
     let mid = eng.frame().reverse_video_alpha;
-    assert!(mid > 0.5 && mid < 0.95, "expected mid-fade alpha, got {mid}");
+    assert!(
+        mid > 0.5 && mid < 0.95,
+        "expected mid-fade alpha, got {mid}"
+    );
     eng.handle_input(KodoInput::ReverseChanged { engaged: true }, t);
     assert!(
         (eng.frame().reverse_video_alpha - mid).abs() < 1e-5,
@@ -3883,7 +4067,11 @@ fn drive8_single_pass_reverse_transitions_home_carplay_choreography_and_acc_off_
     assert!(eng.frame().wake < 0.90);
     eng.handle_input(KodoInput::ReverseChanged { engaged: true }, t);
     assert!(eng.frame().awake);
-    assert_eq!(eng.frame().wake, 1.0, "Reverse must snap wake=1.0 at 0 ms mid-exhale");
+    assert_eq!(
+        eng.frame().wake,
+        1.0,
+        "Reverse must snap wake=1.0 at 0 ms mid-exhale"
+    );
     eng.handle_input(KodoInput::ReverseChanged { engaged: false }, t);
     t = step_frames(&mut eng, 20, 1.0 / 60.0, t);
 
@@ -3891,9 +4079,14 @@ fn drive8_single_pass_reverse_transitions_home_carplay_choreography_and_acc_off_
     let _ = eng.drain_actions().count();
     eng.handle_input(KodoInput::WakeSleep { awake: false }, t);
     t = step_frames(&mut eng, 14, 1.0 / 60.0, t); // 233 ms <= 250 ms
-    assert!(eng.frame().wake < 0.015, "220 ms exhale must reach black, got {}", eng.frame().wake);
     assert!(
-        eng.drain_actions().any(|a| a == KodoAction::RequestDeepSleep),
+        eng.frame().wake < 0.015,
+        "220 ms exhale must reach black, got {}",
+        eng.frame().wake
+    );
+    assert!(
+        eng.drain_actions()
+            .any(|a| a == KodoAction::RequestDeepSleep),
         "RequestDeepSleep must fire within <= 250 ms quiesce window"
     );
 
@@ -3901,18 +4094,23 @@ fn drive8_single_pass_reverse_transitions_home_carplay_choreography_and_acc_off_
     //    and ActiveAudioStreamChanged NEVER mutates an already-open Volume HUD stream!
     eng.handle_input(KodoInput::WakeSleep { awake: true }, t);
     eng.handle_input(
-        KodoInput::AudioVolumeSync {
-            stream: AudioStream::Music,
+        KodoInput::VolumeUiSync {
+            display_stream: AudioStream::Music,
+            latched_stream: AudioStream::Music,
             level: 2,
-            muted: false,
+            music_muted: false,
             show_overlay: true,
+            is_user_mute: false,
         },
         t,
     );
     eng.step(1.0 / 60.0, t + 1.0 / 60.0);
     assert_eq!(eng.frame().vol_stream, AudioStream::Music);
     assert_eq!(eng.frame().vol_level, 2);
-    eng.handle_input(KodoInput::ActiveAudioStreamChanged(AudioStream::Phone), t + 0.05);
+    eng.handle_input(
+        KodoInput::ActiveAudioStreamChanged(AudioStream::Phone),
+        t + 0.05,
+    );
     assert_eq!(
         eng.frame().vol_stream,
         AudioStream::Music,
@@ -3973,9 +4171,10 @@ fn drive8_zero_crud_spatial_down_bump_boot_latch_and_settings_inline_phones() {
     assert!(!eng.frame().pairing_horizon_open);
     assert!(eng.frame().device_horizon_open);
     assert!(!eng.frame().pairing_active);
-    assert!(eng
-        .drain_actions()
-        .any(|a| a == KodoAction::CancelBtPairing { expired: false }));
+    assert!(
+        eng.drain_actions()
+            .any(|a| a == KodoAction::CancelBtPairing { expired: false })
+    );
 
     // 1-step seamless switch: rotate back to Phone 1 (idle) and Push -> ConnectPairedDevice(1)!
     eng.handle_input(KodoInput::CommanderRotate(-1), t + 0.14);
@@ -3983,15 +4182,19 @@ fn drive8_zero_crud_spatial_down_bump_boot_latch_and_settings_inline_phones() {
     let _ = eng.drain_actions().count();
     eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.16);
     assert!(eng.paired_devices()[1].connecting);
-    assert!(eng
-        .drain_actions()
-        .any(|a| a == KodoAction::ConnectPairedDevice(1)));
+    assert!(
+        eng.drain_actions()
+            .any(|a| a == KodoAction::ConnectPairedDevice(1))
+    );
 
     // 1-push Cancel while connecting on Spatial Device Horizon!
     let _ = eng.drain_actions().count();
     eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.18);
     assert!(!eng.paired_devices()[1].connecting);
-    assert!(eng.drain_actions().any(|a| a == KodoAction::CancelBtConnect));
+    assert!(
+        eng.drain_actions()
+            .any(|a| a == KodoAction::CancelBtConnect)
+    );
 
     // Up-Bump lifts smoothly back to Home Stop 0!
     eng.handle_input(KodoInput::KeyPress(HardKey::Up), t + 0.20);
@@ -4043,8 +4246,14 @@ fn drive8_zero_crud_spatial_down_bump_boot_latch_and_settings_inline_phones() {
     );
     let phones_cat = &eng.settings_cats()[eng.frame().set_cat_idx];
     assert_eq!(phones_cat.name, "Phones");
-    assert_eq!(phones_cat.rows[CARPLAY_ROW_PAIR_NEW].label_str(), "Pair New Phone");
-    assert_eq!(phones_cat.rows[CARPLAY_PAIRED_START].label_str(), "Alex's iPhone");
+    assert_eq!(
+        phones_cat.rows[CARPLAY_ROW_PAIR_NEW].label_str(),
+        "Pair New Phone"
+    );
+    assert_eq!(
+        phones_cat.rows[CARPLAY_PAIRED_START].label_str(),
+        "Alex's iPhone"
+    );
 
     // Down-Bump enters Pane row 0 -> Rotate to Phone 0 (Connected) -> Push expands INLINE!
     eng.handle_input(KodoInput::KeyPress(HardKey::Down), t + 0.34);
@@ -4102,7 +4311,10 @@ fn drive8_zero_crud_spatial_down_bump_boot_latch_and_settings_inline_phones() {
     assert_eq!(eng.frame().phone_inline_action, 1);
     let _ = eng.drain_actions().count();
     eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.46);
-    assert!(eng.frame().confirm_active.is_none(), "Forget MUST be instant 1-push with ZERO modal!");
+    assert!(
+        eng.frame().confirm_active.is_none(),
+        "Forget MUST be instant 1-push with ZERO modal!"
+    );
     assert_eq!(eng.frame().expanded_phone_idx, None);
     assert_eq!(eng.paired_devices().len(), 1);
     assert_eq!(eng.paired_devices()[0].name.as_str(), "Sarah's iPhone");
@@ -4125,9 +4337,10 @@ fn drive8_zero_crud_spatial_down_bump_boot_latch_and_settings_inline_phones() {
     assert_eq!(eng.frame().screen, Screen::Settings);
     assert!(!eng.frame().pairing_horizon_open);
     assert!(!eng.frame().pairing_active);
-    assert!(eng
-        .drain_actions()
-        .any(|a| a == KodoAction::CancelBtPairing { expired: false }));
+    assert!(
+        eng.drain_actions()
+            .any(|a| a == KodoAction::CancelBtPairing { expired: false })
+    );
 
     // 5. FMVSS 111 0 ms Reverse preemption collapses expanded inline phone row unconditionally!
     eng.handle_input(KodoInput::CommanderRotate(1), t + 0.54); // row 1 ("Sarah's Pixel 9")
@@ -4175,11 +4388,13 @@ fn drive8_concept7_crescent_ignition_retract_pearl_hysteresis_and_wave_pulse() {
     // 1. Silent boot TAU volume sync (`show_overlay: false`) MUST keep HUD hidden (zero boot popup!)
     //    and snap vol_norm directly to live level so next Ignition has zero fake 0->N sweep!
     eng.handle_input(
-        KodoInput::AudioVolumeSync {
-            stream: AudioStream::Music,
+        KodoInput::VolumeUiSync {
+            display_stream: AudioStream::Music,
+            latched_stream: AudioStream::Music,
             level: 16,
-            muted: false,
+            music_muted: false,
             show_overlay: false,
+            is_user_mute: false,
         },
         t,
     );
@@ -4212,7 +4427,17 @@ fn drive8_concept7_crescent_ignition_retract_pearl_hysteresis_and_wave_pulse() {
 
     // 3. Kodo Crescent Ignition (280 ms) + directional wave breath + Perceptual Taper + Hold + Retract (320 ms)
     eng.handle_input(KodoInput::GoScreen(Screen::CarPlay), t);
-    eng.handle_input(KodoInput::VolumeDelta(6), t); // 16 -> 22
+    eng.handle_input(
+        KodoInput::VolumeUiSync {
+            display_stream: AudioStream::Music,
+            latched_stream: AudioStream::Music,
+            level: 22,
+            music_muted: false,
+            show_overlay: true,
+            is_user_mute: false,
+        },
+        t,
+    );
     assert_eq!(eng.frame().vol_phase, VolHudPhase::Entering);
     t = step_frames(&mut eng, 5, dt, t); // ~83 ms into 280 ms Ignition
     assert_eq!(eng.frame().vol_phase, VolHudPhase::Entering);
@@ -4239,7 +4464,10 @@ fn drive8_concept7_crescent_ignition_retract_pearl_hysteresis_and_wave_pulse() {
     for step in 0..=63 {
         let lin = step as f32 / 63.0;
         let vis = perceptual_volume_taper(lin);
-        assert!(vis > prev_taper, "perceptual taper must be strictly monotonic");
+        assert!(
+            vis > prev_taper,
+            "perceptual taper must be strictly monotonic"
+        );
         assert!(
             (inverse_perceptual_volume_taper(vis) - lin).abs() < 1e-4,
             "inverse perceptual taper must round-trip cleanly"
@@ -4248,7 +4476,17 @@ fn drive8_concept7_crescent_ignition_retract_pearl_hysteresis_and_wave_pulse() {
     }
 
     // Volume DOWN drives negative directional wave breath (reverses cleanly within ~150 ms)
-    eng.handle_input(KodoInput::VolumeDelta(-4), t);
+    eng.handle_input(
+        KodoInput::VolumeUiSync {
+            display_stream: AudioStream::Music,
+            latched_stream: AudioStream::Music,
+            level: 18,
+            music_muted: false,
+            show_overlay: true,
+            is_user_mute: false,
+        },
+        t,
+    );
     t = step_frames(&mut eng, 10, dt, t);
     assert!(
         eng.frame().vol_wave_pulse < -0.10,
@@ -4261,7 +4499,17 @@ fn drive8_concept7_crescent_ignition_retract_pearl_hysteresis_and_wave_pulse() {
     assert_eq!(eng.frame().vol_phase, VolHudPhase::Exiting);
     let mid_exit_t = eng.frame().vol_anim_t;
     assert!(mid_exit_t > 0.10 && mid_exit_t < 0.90);
-    eng.handle_input(KodoInput::VolumeDelta(1), t);
+    eng.handle_input(
+        KodoInput::VolumeUiSync {
+            display_stream: AudioStream::Music,
+            latched_stream: AudioStream::Music,
+            level: 19,
+            music_muted: false,
+            show_overlay: true,
+            is_user_mute: false,
+        },
+        t,
+    );
     assert_eq!(eng.frame().vol_phase, VolHudPhase::Entering);
     assert!(
         (eng.frame().vol_anim_t - (1.0 - mid_exit_t)).abs() < 0.02,
@@ -4269,7 +4517,17 @@ fn drive8_concept7_crescent_ignition_retract_pearl_hysteresis_and_wave_pulse() {
     );
 
     // 4. Mute preserves remembered level (vol_remembered_norm) while cross-morphing mute_s -> 1.0
-    eng.handle_input(KodoInput::KeyPress(HardKey::Mute), t);
+    eng.handle_input(
+        KodoInput::VolumeUiSync {
+            display_stream: AudioStream::Music,
+            latched_stream: AudioStream::Music,
+            level: 19,
+            music_muted: true,
+            show_overlay: true,
+            is_user_mute: true,
+        },
+        t,
+    );
     t = step_frames(&mut eng, 25, dt, t);
     assert!(eng.frame().vol_muted);
     assert_eq!(eng.frame().vol_level, 0);
@@ -4281,115 +4539,6 @@ fn drive8_concept7_crescent_ignition_retract_pearl_hysteresis_and_wave_pulse() {
     assert_eq!(eng.frame().vol_phase, VolHudPhase::Hidden);
     assert_eq!(eng.frame().vol_alpha, 0.0);
     let _ = t;
-}
-
-#[test]
-fn drive10_continuous_volume_slider_latch_silent_sync_and_nav_mute_lock() {
-    let mut eng = wake_engine();
-    let dt = 1.0 / 60.0;
-    let mut t = 2.0;
-
-    // 1. Open Volume HUD on Nav (`vol_nav = 28 -> 30`)
-    eng.handle_input(KodoInput::ActiveAudioStreamChanged(AudioStream::Nav), t);
-    eng.handle_input(KodoInput::VolumeDelta(2), t);
-    t = step_frames(&mut eng, 25, dt, t);
-    assert_eq!(eng.frame().vol_phase, VolHudPhase::Shown);
-    assert_eq!(eng.frame().vol_stream, AudioStream::Nav);
-    assert_eq!(eng.frame().vol_level, 30);
-    assert_eq!(eng.latched_vol_stream(), Some(AudioStream::Nav));
-    let nav_norm_before = eng.frame().vol_norm;
-
-    // 2. Nav prompt finishes while slider is STILL OPEN: silent Media sync (`show_overlay: false`)
-    //    AND even a same-stream silent sync MUST update ONLY the hidden background cache and NEVER
-    //    change `vol_stream`, `vol_level`, `vol_norm`, or `vol_phase`!
-    eng.handle_input(KodoInput::ActiveAudioStreamChanged(AudioStream::Music), t);
-    eng.handle_input(
-        KodoInput::AudioVolumeSync {
-            stream: AudioStream::Music,
-            level: 11,
-            muted: false,
-            show_overlay: false,
-        },
-        t,
-    );
-    eng.handle_input(
-        KodoInput::AudioVolumeSync {
-            stream: AudioStream::Nav,
-            level: 14,
-            muted: false,
-            show_overlay: false,
-        },
-        t,
-    );
-    t = step_frames(&mut eng, 5, dt, t);
-    assert_eq!(eng.frame().vol_phase, VolHudPhase::Shown);
-    assert_eq!(eng.frame().vol_stream, AudioStream::Nav);
-    assert_eq!(eng.frame().vol_level, 30);
-    assert!((eng.frame().vol_norm - nav_norm_before).abs() < 0.01);
-    assert_eq!(eng.latched_vol_stream(), Some(AudioStream::Nav));
-
-    // 3. `Nav change -> Mute -> More Nav change` is ONE continuous Nav lock with Music mute!
-    //    Wait 1.4 s (near hold expiry), then press Mute: hold timer resets, Music mutes, Nav stays locked!
-    t = step_frames(&mut eng, 84, dt, t);
-    assert_eq!(eng.frame().vol_phase, VolHudPhase::Shown);
-    eng.handle_input(KodoInput::KeyPress(HardKey::Mute), t);
-    assert_eq!(eng.frame().vol_stream, AudioStream::Nav);
-    assert!(!eng.frame().vol_muted);
-    assert!(eng.frame().music_muted);
-    assert_eq!(eng.frame().vol_level, 30);
-    assert_eq!(eng.latched_vol_stream(), Some(AudioStream::Nav));
-    // Even 1.0 s after Mute (2.4 s since last Nav turn!), hold timer was reset so slider is STILL Shown!
-    t = step_frames(&mut eng, 60, dt, t);
-    assert_eq!(eng.frame().vol_phase, VolHudPhase::Shown);
-    assert_eq!(eng.frame().vol_stream, AudioStream::Nav);
-
-    // More Nav turns adjust Nav seamlessly while Music remains muted!
-    eng.handle_input(
-        KodoInput::AudioVolumeSync {
-            stream: AudioStream::Nav,
-            level: 32,
-            muted: false,
-            show_overlay: true,
-        },
-        t,
-    );
-    t = step_frames(&mut eng, 10, dt, t);
-    assert_eq!(eng.frame().vol_stream, AudioStream::Nav);
-    assert_eq!(eng.frame().vol_level, 32);
-    assert!(!eng.frame().vol_muted);
-    assert!(eng.frame().music_muted);
-
-    // 4. During `Exiting` retract, silent sync MUST NOT jump or re-trigger the retracting slider!
-    t = step_frames(&mut eng, 112, dt, t);
-    assert_eq!(eng.frame().vol_phase, VolHudPhase::Exiting);
-    eng.handle_input(
-        KodoInput::AudioVolumeSync {
-            stream: AudioStream::Music,
-            level: 9,
-            muted: true,
-            show_overlay: false,
-        },
-        t,
-    );
-    assert_eq!(eng.frame().vol_phase, VolHudPhase::Exiting);
-    assert_eq!(eng.frame().vol_stream, AudioStream::Nav);
-    assert_eq!(eng.frame().vol_level, 32);
-
-    // 5. Once fully dismissed to `Hidden`, background cache (`Music`, level 9, muted) takes effect
-    //    and the next VolumeDelta targets `Music`!
-    t = step_frames(&mut eng, 30, dt, t);
-    assert_eq!(eng.frame().vol_phase, VolHudPhase::Hidden);
-    assert_eq!(eng.latched_vol_stream(), None);
-    assert_eq!(eng.frame().vol_stream, AudioStream::Music);
-    assert!(eng.frame().vol_muted);
-    assert!(eng.frame().music_muted);
-    assert_eq!(eng.frame().vol_level, 0);
-
-    eng.handle_input(KodoInput::VolumeDelta(1), t);
-    assert_eq!(eng.frame().vol_stream, AudioStream::Music);
-    assert!(!eng.frame().vol_muted);
-    assert!(!eng.frame().music_muted);
-    assert_eq!(eng.frame().vol_level, 10); // 9 + 1 from background cache!
 }
 
 #[test]

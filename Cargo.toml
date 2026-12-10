@@ -1,8 +1,6 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/greenlight-hal",
-    "crates/greenlight-hal-sim",
     "crates/greenlight-compositor",
     "crates/greenlight-kodo",
     "crates/greenlight-carplay",
@@ -20,13 +18,14 @@ edition = "2024"
 license = "GPL-3.0-or-later"
 
 [workspace.dependencies]
-mzd-protocol = "0.2.0"
-mzd-dmabuf-egl = "0.2.0"
+# Temporary sibling checkout pinned to aeharding/mzd-kit @ bf7f04b (mzd-kit uses a SHA-256 Git
+# repo, which Cargo's git fetcher cannot clone directly). Flip to crates.io `"0.4.0"` once published.
+mzd-protocol = { path = "../mzd-kit/sdk/crates/mzd-protocol" }
+mzd-dmabuf-egl = { path = "../mzd-kit/sdk/crates/mzd-dmabuf-egl" }
+mzd-display = { path = "../mzd-kit/sdk/crates/mzd-display" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 libc = "0.2"
-greenlight-hal = { path = "crates/greenlight-hal" }
-greenlight-hal-sim = { path = "crates/greenlight-hal-sim" }
 greenlight-compositor = { path = "crates/greenlight-compositor" }
 greenlight-kodo = { path = "crates/greenlight-kodo" }
 greenlight-carplay = { path = "crates/greenlight-carplay" }

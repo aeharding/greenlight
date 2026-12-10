@@ -6,16 +6,13 @@
 //! - `msdf`: Pre-baked offline Inter 400/500/600 MSDF font atlas & zero-alloc GLES2 vertex batcher.
 //! - `renderer`: Geometry-tight GLES2 renderer (200x120 1/4-res mist FBO, 100x60->50x30 Dual-Kawase
 //!   blur over live CarPlay, pre-allocated triangle-strip silk ribbons, mat4 3D hinges).
-//! - `platform`: Linux ARMv7 DRM/KMS + GBM + EGL (`imx-drm` + `etnaviv` kmsro) & zero-copy
-//!   `EGL_EXT_image_dma_buf_import` for CODA960 CarPlay video, plus desktop offscreen preview hosts.
+//!   Display/GL surface ownership lives canonically in `mzd-display`.
 
 pub const SCREEN_W: u32 = 800;
 pub const SCREEN_H: u32 = 480;
 
-pub mod hal_bridge;
 pub mod layout;
 pub mod msdf;
-pub mod platform;
 pub mod renderer;
 pub mod state;
 pub mod tokens;

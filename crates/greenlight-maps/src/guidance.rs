@@ -2,7 +2,7 @@
 //! Wake-for-Nav Triggers (`#1`), and CarPlay `turnByTurn` Mutual-Exclusion Arbitration (`#2`).
 //!
 //! Safety & Integration Invariants:
-//! - Emits `greenlight_hal::CarCommand::Hud(HudCommand::SetNavGuidance { ... })` directly for
+//! - Emits `greenlight_compositor::HudCommand::SetNavGuidance { ... }` directly for
 //!   Mazda Gen-1's Active Driving Display / HUD and Kodo turn-by-turn banners.
 //! - Emits one-shot-per-step `WakeForNavTrigger` carrying `WakeReason::NavigationManeuver` at
 //!   configurable approach thresholds (default 500 m, 150 m, 40 m), step advances, off-route
@@ -13,9 +13,9 @@
 //! - Respects FMVSS 111 Reverse (`set_reverse_engaged(true)`): suppresses display wake triggers
 //!   while hardware Reverse owns the screen without losing route tracking continuity.
 
-use crate::format::{sanitize_label, MapError};
-use crate::geo::{haversine_distance_m, project_point_to_segment_m, GeoCoord};
-use greenlight_hal::{CarCommand, HudCommand, HudManeuver, ResourceOwner, WakeReason};
+use crate::format::{MapError, sanitize_label};
+use crate::geo::{GeoCoord, haversine_distance_m, project_point_to_segment_m};
+use greenlight_compositor::{HudCommand, HudManeuver, ResourceOwner, WakeReason};
 use serde::{Deserialize, Serialize};
 
 /// Hard ceiling on polyline vertices in a single active guidance route.
@@ -57,13 +57,17 @@ impl RoutePlan {
         mut steps: Vec<RouteStep>,
     ) -> Result<Self, MapError> {
         if polyline.len() < 2 {
-            return Err(MapError::InvalidRoute("route polyline needs at least 2 points"));
+            return Err(MapError::InvalidRoute(
+                "route polyline needs at least 2 points",
+            ));
         }
         if polyline.len() > MAX_ROUTE_POINTS {
             return Err(MapError::LimitExceeded("MAX_ROUTE_POINTS"));
         }
         if steps.is_empty() {
-            return Err(MapError::InvalidRoute("route needs at least 1 maneuver step"));
+            return Err(MapError::InvalidRoute(
+                "route needs at least 1 maneuver step",
+            ));
         }
         if steps.len() > MAX_ROUTE_STEPS {
             return Err(MapError::LimitExceeded("MAX_ROUTE_STEPS"));
@@ -270,7 +274,7 @@ pub struct GuidanceUpdate {
     pub remaining_distance_m: u32,
     pub eta_seconds: u32,
     pub cross_track_error_m: f32,
-    pub hud_command: Option<CarCommand>,
+    pub hud_command: Option<HudCommand>,
     pub wake_trigger: Option<WakeForNavTrigger>,
 }
 
@@ -381,8 +385,14 @@ impl GuidanceEngine {
         let plan = RoutePlan::new(plan.id, plan.destination_name, plan.polyline, plan.steps)?;
 
         let first = plan.steps[0].clone();
-        let first_dist_m = plan.step_end_distance_m(0).round().clamp(0.0, f64::from(u32::MAX)) as u32;
-        let total_m = plan.total_distance_m().round().clamp(0.0, f64::from(u32::MAX)) as u32;
+        let first_dist_m = plan
+            .step_end_distance_m(0)
+            .round()
+            .clamp(0.0, f64::from(u32::MAX)) as u32;
+        let total_m = plan
+            .total_distance_m()
+            .round()
+            .clamp(0.0, f64::from(u32::MAX)) as u32;
         let eta_s = ((f64::from(total_m)) / FALLBACK_ETA_SPEED_MPS).round() as u32;
 
         self.route = Some(plan);
@@ -393,13 +403,13 @@ impl GuidanceEngine {
         self.last_hud_distance_m = Some(first_dist_m);
         self.last_hud_step_index = Some(0);
 
-        let hud_command = Some(CarCommand::Hud(HudCommand::SetNavGuidance {
+        let hud_command = Some(HudCommand::SetNavGuidance {
             active: true,
             maneuver: first.maneuver,
             distance_m: first_dist_m,
             road_name: Some(first.road_name.clone()),
             speed_limit_kph: first.speed_limit_kph,
-        }));
+        });
 
         Ok(GuidanceUpdate {
             state: self.state,
@@ -416,9 +426,9 @@ impl GuidanceEngine {
         })
     }
 
-    /// Cancel active native guidance. Emits `Some(CarCommand::Hud(HudCommand::ClearHud))` ONLY
+    /// Cancel active native guidance. Emits `Some(HudCommand::ClearHud)` ONLY
     /// if Native currently owned the HUD (never clobbering CarPlay).
-    pub fn cancel_route(&mut self) -> Option<CarCommand> {
+    pub fn cancel_route(&mut self) -> Option<HudCommand> {
         self.route = None;
         self.reset_tracking_state();
         if self.tbt_owner == ResourceOwner::Native {
@@ -426,7 +436,7 @@ impl GuidanceEngine {
         }
         if self.hud_owned_by_native && self.tbt_owner == ResourceOwner::Native {
             self.hud_owned_by_native = false;
-            Some(CarCommand::Hud(HudCommand::ClearHud))
+            Some(HudCommand::ClearHud)
         } else {
             self.hud_owned_by_native = false;
             None
@@ -453,7 +463,10 @@ impl GuidanceEngine {
         self.last_fix_ts_ms = Some(fix.timestamp_ms);
 
         if self.tbt_owner == ResourceOwner::CarPlay
-            || !matches!(self.state, GuidanceState::Navigating | GuidanceState::OffRoute)
+            || !matches!(
+                self.state,
+                GuidanceState::Navigating | GuidanceState::OffRoute
+            )
         {
             return Ok(self.idle_or_current_noop());
         }
@@ -521,7 +534,8 @@ impl GuidanceEngine {
                     maneuver: Some(HudManeuver::OffRoute),
                     road_name: None,
                     distance_to_maneuver_m: ct_u32,
-                    remaining_distance_m: remaining_m.round().clamp(0.0, f64::from(u32::MAX)) as u32,
+                    remaining_distance_m: remaining_m.round().clamp(0.0, f64::from(u32::MAX))
+                        as u32,
                     eta_seconds: compute_eta_seconds(remaining_m, fix.speed_mps),
                     cross_track_error_m: cross_track_m as f32,
                     hud_command: hud_cmd,
@@ -563,9 +577,8 @@ impl GuidanceEngine {
         let step = route.steps[self.current_step_index].clone();
         let step_end_m = route.step_end_distance_m(self.current_step_index);
         let dist_to_maneuver_f64 = (step_end_m - along_m).max(0.0);
-        let dist_to_maneuver_m = dist_to_maneuver_f64
-            .round()
-            .clamp(0.0, f64::from(u32::MAX)) as u32;
+        let dist_to_maneuver_m =
+            dist_to_maneuver_f64.round().clamp(0.0, f64::from(u32::MAX)) as u32;
         let remaining_u32 = remaining_m.round().clamp(0.0, f64::from(u32::MAX)) as u32;
         let eta_seconds = compute_eta_seconds(remaining_m, fix.speed_mps);
 
@@ -679,7 +692,7 @@ impl GuidanceEngine {
         speed_limit_kph: Option<u16>,
         step_index: usize,
         force: bool,
-    ) -> Option<CarCommand> {
+    ) -> Option<HudCommand> {
         let changed = force
             || self.last_hud_maneuver != Some(maneuver)
             || self.last_hud_step_index != Some(step_index)
@@ -694,13 +707,13 @@ impl GuidanceEngine {
         self.last_hud_step_index = Some(step_index);
         self.hud_owned_by_native = true;
 
-        Some(CarCommand::Hud(HudCommand::SetNavGuidance {
+        Some(HudCommand::SetNavGuidance {
             active: true,
             maneuver,
             distance_m,
             road_name,
             speed_limit_kph,
-        }))
+        })
     }
 
     fn reset_tracking_state(&mut self) {
@@ -739,7 +752,8 @@ fn find_closest_segment(
     end_seg: usize,
 ) -> (usize, crate::geo::SegmentProjection) {
     let mut best_seg = start_seg;
-    let mut best_proj = project_point_to_segment_m(coord, polyline[start_seg], polyline[start_seg + 1]);
+    let mut best_proj =
+        project_point_to_segment_m(coord, polyline[start_seg], polyline[start_seg + 1]);
     for seg in (start_seg + 1)..=end_seg {
         let proj = project_point_to_segment_m(coord, polyline[seg], polyline[seg + 1]);
         if proj.distance_m < best_proj.distance_m {

@@ -6,7 +6,8 @@ version = 4
 name = "greenlight-carplay"
 version = "2.0.0"
 dependencies = [
- "greenlight-hal",
+ "greenlight-compositor",
+ "mzd-protocol",
  "serde",
  "serde_json",
 ]
@@ -15,8 +16,9 @@ dependencies = [
 name = "greenlight-compositor"
 version = "2.0.0"
 dependencies = [
- "greenlight-hal",
  "libc",
+ "mzd-protocol",
+ "serde",
 ]
 
 [[package]]
@@ -26,13 +28,12 @@ dependencies = [
  "greenlight-carplay",
  "greenlight-compositor",
  "greenlight-fastconnect",
- "greenlight-hal",
- "greenlight-hal-sim",
  "greenlight-kodo",
  "greenlight-maps",
  "greenlight-media",
  "greenlight-recorder",
  "libc",
+ "mzd-display",
  "mzd-dmabuf-egl",
  "mzd-protocol",
  "serde",
@@ -43,58 +44,36 @@ dependencies = [
 name = "greenlight-fastconnect"
 version = "2.0.0"
 dependencies = [
- "greenlight-hal",
+ "mzd-protocol",
  "serde",
-]
-
-[[package]]
-name = "greenlight-hal"
-version = "2.0.0"
-dependencies = [
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "greenlight-hal-sim"
-version = "2.0.0"
-dependencies = [
- "greenlight-compositor",
- "greenlight-hal",
- "greenlight-kodo",
- "greenlight-media",
- "greenlight-recorder",
- "serde_json",
 ]
 
 [[package]]
 name = "greenlight-kodo"
 version = "2.0.0"
 dependencies = [
- "greenlight-hal",
+ "greenlight-compositor",
  "greenlight-maps",
  "libc",
- "mzd-dmabuf-egl",
+ "mzd-protocol",
 ]
 
 [[package]]
 name = "greenlight-maps"
 version = "2.0.0"
 dependencies = [
- "greenlight-hal",
+ "greenlight-compositor",
  "libc",
  "serde",
- "serde_json",
 ]
 
 [[package]]
 name = "greenlight-media"
 version = "2.0.0"
 dependencies = [
- "greenlight-hal",
  "libc",
+ "mzd-protocol",
  "serde",
- "serde_json",
 ]
 
 [[package]]
@@ -110,7 +89,6 @@ dependencies = [
 name = "greenlight-sync"
 version = "2.0.0"
 dependencies = [
- "greenlight-hal",
  "libc",
  "serde",
  "serde_json",
@@ -135,10 +113,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 
 [[package]]
+name = "mzd-display"
+version = "0.4.0"
+dependencies = [
+ "libc",
+ "mzd-protocol",
+]
+
+[[package]]
 name = "mzd-dmabuf-egl"
-version = "0.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ef300e3fdf40f6d0a9c03025f7376bd83d0b27290d51dcabd978243701e9e63f"
+version = "0.4.0"
 dependencies = [
  "libc",
  "mzd-protocol",
@@ -146,9 +130,7 @@ dependencies = [
 
 [[package]]
 name = "mzd-protocol"
-version = "0.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "83acf18aabbb45dcfc6ceda5ded59b414a00c95c0e3138fa124771807ba058c8"
+version = "0.4.0"
 dependencies = [
  "libc",
 ]
