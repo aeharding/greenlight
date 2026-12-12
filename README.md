@@ -5,6 +5,9 @@
 
 **Instant-boot, zero-webview, pure-Rust automotive infotainment Guest built on [`aeharding/mzd-kit`](https://github.com/aeharding/mzd-kit).**
 
+> [!WARNING]
+> **Not ready for public testing:** Greenlight and mzd-kit are still under active development. Please give us a few weeks.
+
 > Turn the key → green light → go.
 
 Greenlight OS is the **Layer-2 infotainment application** running on top of [`aeharding/mzd-kit`](https://github.com/aeharding/mzd-kit) (`PROTOCOL_V1`): locked **60.0 fps** Vivante GC2000 GLES2 UI (`greenlight-kodo`), unconditional **0 ms FMVSS 111** backup camera overlay (with crash-proof Layer-1 DRM failover inside `mzdd`), wireless CarPlay Continuity bridge targeting [`aeharding/cprxd`](https://github.com/aeharding/cprxd), offline vector maps (`.glmap`), native USB FLAC/MP3/WAV playback, and a black-box flight recorder (`.glrec`).
