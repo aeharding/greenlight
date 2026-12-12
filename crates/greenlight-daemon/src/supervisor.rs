@@ -1835,6 +1835,7 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                 }
                 KodoAction::ConnectPairedDevice(idx) => {
                     if let Some(dev) = bt_devices.get(idx) {
+                        subsys.on_explicit_carplay_connect_requested();
                         let _ = mzd.send_cmd(HalCommand::BtConnect {
                             address: dev.address.clone(),
                         });
@@ -1869,6 +1870,7 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                 KodoAction::CancelBtConnect => {
                     pairing_baseline_addrs = None;
                     pairing_requested_at = None;
+                    subsys.on_cancel_carplay_connect();
                     subsys.on_set_pairing_mode(false);
                     subsys.push_hal(HalCommand::BtCancelPairing);
                 }
