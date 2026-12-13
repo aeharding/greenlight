@@ -115,14 +115,9 @@ impl KodoEngine {
             self.deep_sleep_requested = false;
             self.maybe_present_usb_os_bundle_prompt();
         } else {
-            self.abort_uninstall_hold(true);
             if matches!(
                 self.confirm,
-                Some(
-                    ConfirmKind::UsbKeyPrompt { .. }
-                        | ConfirmKind::UsbOsBundlePrompt { .. }
-                        | ConfirmKind::UsbOsBundleInstallConfirm { .. }
-                )
+                Some(ConfirmKind::UsbKeyPrompt { .. } | ConfirmKind::UsbOsBundlePrompt { .. })
             ) {
                 self.confirm = None;
             }
@@ -270,20 +265,16 @@ impl KodoEngine {
         if !self.awake {
             self.set_awake(true);
         }
-        // FMVSS 111: dismiss any non-SSP confirmation overlay, inline phone expansion & active hold at 0 ms!
-        self.abort_uninstall_hold(true);
+        // FMVSS 111: dismiss any non-SSP confirmation overlay & inline phone expansion at 0 ms!
         self.collapse_expanded_phone(true);
         if matches!(
             self.confirm,
             Some(
                 ConfirmKind::RebootToStock
                     | ConfirmKind::ClearPairings
-                    | ConfirmKind::UninstallStep1
-                    | ConfirmKind::UninstallHold
                     | ConfirmKind::UsbKeyPrompt { .. }
                     | ConfirmKind::UsbUpdateConfirm { .. }
                     | ConfirmKind::UsbOsBundlePrompt { .. }
-                    | ConfirmKind::UsbOsBundleInstallConfirm { .. }
             )
         ) {
             self.confirm = None;

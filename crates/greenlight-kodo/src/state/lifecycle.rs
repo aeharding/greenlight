@@ -2,8 +2,8 @@
 
 use super::{
     ConfirmKind, InterlockBlockReason, KodoAction, KodoEngine, LifecycleOpKind, LifecycleOpState,
-    Screen, SettingCategoryId, SettingRowId, SettingsZone, SystemLifecycleUiState,
-    UninstallHoldSource, UsbKeyKind, UsbOsBundleUi, UsbUpdateMode,
+    Screen, SettingCategoryId, SettingRowId, SettingsZone, SystemLifecycleUiState, UsbKeyKind,
+    UsbOsBundleUi, UsbUpdateMode,
 };
 
 impl KodoEngine {
@@ -84,13 +84,7 @@ impl KodoEngine {
             None => {
                 // Auto-dismiss at 0 ms on USB removal (`present == false`).
                 self.usb_os_bundle_dismissed_fp = None;
-                if matches!(
-                    self.confirm,
-                    Some(
-                        ConfirmKind::UsbOsBundlePrompt { .. }
-                            | ConfirmKind::UsbOsBundleInstallConfirm { .. }
-                    )
-                ) {
+                if matches!(self.confirm, Some(ConfirmKind::UsbOsBundlePrompt { .. })) {
                     self.confirm = None;
                 }
             }
@@ -98,13 +92,7 @@ impl KodoEngine {
                 let swapped_bundle = prev.is_some_and(|p| p.fingerprint != bundle.fingerprint);
                 if swapped_bundle {
                     self.usb_os_bundle_dismissed_fp = None;
-                    if matches!(
-                        self.confirm,
-                        Some(
-                            ConfirmKind::UsbOsBundlePrompt { .. }
-                                | ConfirmKind::UsbOsBundleInstallConfirm { .. }
-                        )
-                    ) {
+                    if matches!(self.confirm, Some(ConfirmKind::UsbOsBundlePrompt { .. })) {
                         self.confirm = None;
                     }
                 } else if matches!(self.confirm, Some(ConfirmKind::UsbOsBundlePrompt { .. }))
@@ -129,7 +117,6 @@ impl KodoEngine {
                 self.confirm,
                 Some(
                     ConfirmKind::UsbOsBundlePrompt { .. }
-                        | ConfirmKind::UsbOsBundleInstallConfirm { .. }
                         | ConfirmKind::UsbKeyPrompt { .. }
                         | ConfirmKind::UsbUpdateConfirm { .. }
                 )
@@ -224,21 +211,12 @@ impl KodoEngine {
             self.confirm = None;
         }
 
-        // If vehicle starts moving or an interlock trips mid-confirm or mid-hold -> 0 ms abort!
+        // If vehicle starts moving or an interlock trips mid-confirm -> 0 ms abort!
         if next.is_moving_or_unparked() || next.interlock_block.is_some() {
             if matches!(self.confirm, Some(ConfirmKind::UsbOsBundlePrompt { .. }))
                 && self.effective_usb_bundle_interlock_block(false).is_some()
             {
                 self.confirm = None;
-            } else if matches!(
-                self.confirm,
-                Some(ConfirmKind::UsbOsBundleInstallConfirm { .. })
-            ) && let Some(reason) = self.effective_usb_bundle_interlock_block(true)
-            {
-                self.confirm = None;
-                if self.screen != Screen::Reverse && !next.is_moving_or_unparked() {
-                    self.set_status_notice_for(reason.notice_text(LifecycleOpKind::UsbUpdate), 3.0);
-                }
             }
             if let Some(ConfirmKind::UsbKeyPrompt { kind: usb_kind, .. }) = self.confirm
                 && (next.is_moving_or_unparked()
@@ -249,17 +227,7 @@ impl KodoEngine {
             {
                 self.confirm = None;
             }
-            if matches!(
-                self.confirm,
-                Some(ConfirmKind::UninstallStep1 | ConfirmKind::UninstallHold)
-            ) && let Some(reason) = self.effective_interlock_block(LifecycleOpKind::Uninstall)
-            {
-                self.abort_uninstall_hold(true);
-                self.confirm = None;
-                if self.screen != Screen::Reverse {
-                    self.set_status_notice_for(reason.notice_text(LifecycleOpKind::Uninstall), 3.0);
-                }
-            } else if matches!(self.confirm, Some(ConfirmKind::UsbUpdateConfirm { .. }))
+            if matches!(self.confirm, Some(ConfirmKind::UsbUpdateConfirm { .. }))
                 && let Some(reason) = self.effective_interlock_block(LifecycleOpKind::UsbUpdate)
             {
                 self.confirm = None;
@@ -279,23 +247,11 @@ impl KodoEngine {
             }
         }
 
-        // Hide uninstall confirm if boot mode flips to SD-only.
-        if !next.direct_ibc_installed
-            && matches!(
-                self.confirm,
-                Some(ConfirmKind::UninstallStep1 | ConfirmKind::UninstallHold)
-            )
-        {
-            self.abort_uninstall_hold(true);
-            self.confirm = None;
-        }
-
         // Step-3 pure-obsidian op screen takes priority over non-SSP confirm overlays.
-        if !matches!(next.op_state, LifecycleOpState::Idle) {
-            self.abort_uninstall_hold(true);
-            if !matches!(self.confirm, Some(ConfirmKind::SspPasskey { .. })) {
-                self.confirm = None;
-            }
+        if !matches!(next.op_state, LifecycleOpState::Idle)
+            && !matches!(self.confirm, Some(ConfirmKind::SspPasskey { .. }))
+        {
+            self.confirm = None;
         }
 
         // Calm zero-driving-hijack passive USB Key auto-prompt (ONLY when freshly inserted after boot,
@@ -325,13 +281,6 @@ impl KodoEngine {
 
         self.maybe_present_usb_os_bundle_prompt();
         self.sync_frame_immediate();
-    }
-
-    pub(crate) fn abort_uninstall_hold(&mut self, snap_zero: bool) {
-        self.uninstall_hold_source = None;
-        if snap_zero {
-            self.uninstall_hold_elapsed_s = 0.0;
-        }
     }
 
     pub(crate) fn is_lifecycle_op_blocking_input(&self) -> bool {
@@ -373,7 +322,6 @@ impl KodoEngine {
         if self.hw_reverse_engaged && !matches!(kind, ConfirmKind::SspPasskey { .. }) {
             return;
         }
-        self.abort_uninstall_hold(true);
         let default_idx = kind.default_focus_idx();
         self.confirm = Some(kind);
         self.set_confirm_focus_idx(default_idx);
@@ -388,7 +336,6 @@ impl KodoEngine {
 
     /// Close any open confirmation overlay cleanly (emitting `RespondSspConfirm { accepted: false }` if SSP).
     pub fn cancel_confirm(&mut self) {
-        self.abort_uninstall_hold(true);
         if let Some(kind) = self.confirm.take() {
             match kind {
                 ConfirmKind::SspPasskey { .. } => {
@@ -397,8 +344,7 @@ impl KodoEngine {
                 ConfirmKind::UsbKeyPrompt { .. } => {
                     self.usb_prompt_dismissed = true;
                 }
-                ConfirmKind::UsbOsBundlePrompt { bundle }
-                | ConfirmKind::UsbOsBundleInstallConfirm { bundle } => {
+                ConfirmKind::UsbOsBundlePrompt { bundle } => {
                     self.usb_os_bundle_dismissed_fp = Some(bundle.fingerprint);
                 }
                 _ => {}
@@ -407,34 +353,7 @@ impl KodoEngine {
         self.sync_frame_immediate();
     }
 
-    pub(crate) fn start_uninstall_hold(&mut self, source: UninstallHoldSource) {
-        if self.confirm != Some(ConfirmKind::UninstallHold) || self.screen == Screen::Reverse {
-            return;
-        }
-        if let Some(reason) = self.effective_interlock_block(LifecycleOpKind::Uninstall) {
-            self.abort_uninstall_hold(true);
-            self.confirm = None;
-            self.set_status_notice_for(reason.notice_text(LifecycleOpKind::Uninstall), 3.0);
-            return;
-        }
-        self.set_confirm_focus_idx(1);
-        self.uninstall_hold_source = Some(source);
-        self.sync_frame_immediate();
-    }
-
     pub(crate) fn confirm_focused_overlay(&mut self) {
-        let Some(kind) = self.confirm else {
-            return;
-        };
-        // Step 2 Hold-to-Uninstall NEVER fires on a single push/tap; right focus begins Commander hold!
-        if kind == ConfirmKind::UninstallHold {
-            if self.confirm_focus_idx == 0 {
-                self.cancel_confirm();
-            } else {
-                self.start_uninstall_hold(UninstallHoldSource::Commander);
-            }
-            return;
-        }
         let Some(kind) = self.confirm.take() else {
             return;
         };
@@ -465,21 +384,6 @@ impl KodoEngine {
                     self.push_action(KodoAction::RequestClearPairings);
                 }
             }
-            ConfirmKind::UninstallStep1 => {
-                if accepted {
-                    if let Some(reason) = self.effective_interlock_block(LifecycleOpKind::Uninstall)
-                    {
-                        self.set_status_notice_for(
-                            reason.notice_text(LifecycleOpKind::Uninstall),
-                            3.0,
-                        );
-                    } else {
-                        self.open_confirm(ConfirmKind::UninstallHold);
-                        return;
-                    }
-                }
-            }
-            ConfirmKind::UninstallHold => {}
             ConfirmKind::UsbKeyPrompt { kind: usb_kind, .. } => {
                 self.usb_prompt_dismissed = true;
                 if accepted {
@@ -545,46 +449,32 @@ impl KodoEngine {
                         );
                     } else {
                         self.usb_os_bundle_dismissed_fp = Some(bundle.fingerprint);
-                        self.set_status_notice_for("Starting USB OS…", 3.0);
+                        self.set_status_notice_for("Starting from USB…", 3.0);
                         self.push_action(KodoAction::RequestUsbOsUpdate {
                             mode: UsbUpdateMode::Try,
                         });
                     }
                 }
                 _ if bundle.can_install => {
-                    // Install: transition to standard Cancel-default 2-step confirmation!
+                    // Install: hand off directly to standalone `mzd-boot`'s confirmation screen
+                    // (zero double-confirm inside Greenlight; `Cancel` in `mzd-boot` returns here).
                     if let Some(reason) = self.effective_usb_bundle_interlock_block(true) {
                         self.set_status_notice_for(
                             reason.notice_text(LifecycleOpKind::UsbUpdate),
                             3.0,
                         );
                     } else {
-                        self.open_confirm(ConfirmKind::UsbOsBundleInstallConfirm { bundle });
-                        return;
+                        self.usb_os_bundle_dismissed_fp = Some(bundle.fingerprint);
+                        self.set_status_notice_for("Restarting to installer…", 3.0);
+                        self.push_action(KodoAction::RequestUsbOsUpdate {
+                            mode: UsbUpdateMode::Install,
+                        });
                     }
                 }
                 _ => {
                     self.usb_os_bundle_dismissed_fp = Some(bundle.fingerprint);
                 }
             },
-            ConfirmKind::UsbOsBundleInstallConfirm { bundle } => {
-                if focus_idx == 0 {
-                    // Cancel on Step 2 returns cleanly to Step 1 with Cancel focused.
-                    self.open_confirm(ConfirmKind::UsbOsBundlePrompt { bundle });
-                    return;
-                }
-                if !bundle.can_install {
-                    self.usb_os_bundle_dismissed_fp = Some(bundle.fingerprint);
-                } else if let Some(reason) = self.effective_usb_bundle_interlock_block(true) {
-                    self.set_status_notice_for(reason.notice_text(LifecycleOpKind::UsbUpdate), 3.0);
-                } else {
-                    self.usb_os_bundle_dismissed_fp = Some(bundle.fingerprint);
-                    self.set_status_notice_for("Installing USB OS…", 3.0);
-                    self.push_action(KodoAction::RequestUsbOsUpdate {
-                        mode: UsbUpdateMode::Install,
-                    });
-                }
-            }
         }
         self.sync_frame_immediate();
     }

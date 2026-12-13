@@ -63,12 +63,6 @@ pub use types::*;
 
 use touch::TouchDrag;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum UninstallHoldSource {
-    Commander,
-    Touch,
-}
-
 /// Displayed Volume HUD level/mute snapshot while `vol_phase != VolHudPhase::Hidden`.
 ///
 /// Updated ONLY by explicit user/overlay actions (`VolumeUiSync` with `show_overlay == true`,
@@ -144,8 +138,6 @@ pub struct KodoEngine {
     pub(crate) confirm: Option<ConfirmKind>,
     pub(crate) confirm_focus_right: bool,
     pub(crate) confirm_focus_idx: u8,
-    pub(crate) uninstall_hold_source: Option<UninstallHoldSource>,
-    pub(crate) uninstall_hold_elapsed_s: f32,
     pub(crate) status_notice: StackStr<64>,
     pub(crate) status_notice_timer: f32,
     // Zero-SD Dual-Boot, Uninstall & Passive Ed25519 USB Key state (#54, #55)
@@ -317,8 +309,6 @@ impl KodoEngine {
             confirm: None,
             confirm_focus_right: false,
             confirm_focus_idx: 0,
-            uninstall_hold_source: None,
-            uninstall_hold_elapsed_s: 0.0,
             status_notice: StackStr::new(),
             status_notice_timer: 0.0,
             lifecycle: SystemLifecycleUiState::default(),

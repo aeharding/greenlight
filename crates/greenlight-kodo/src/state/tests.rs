@@ -2875,7 +2875,7 @@ fn issue_55_system_row_order_capability_gates_and_moving_park_required_guard() {
         rows[0].kind,
         SettingKind::Action { hint, .. } if hint.as_str() == "v2.1 · USB  ›"
     ));
-    assert_eq!(rows[3].label_str(), "Uninstall Greenlight");
+    assert_eq!(rows[3].label_str(), "Restore Factory");
     assert_eq!(
         eng.setting_row_disabled_badge(SettingRowId::SystemUninstall),
         None
@@ -2933,7 +2933,7 @@ fn issue_55_system_row_order_capability_gates_and_moving_park_required_guard() {
     assert!(eng.frame().confirm_active.is_none());
     assert_eq!(
         eng.frame().status_notice.as_str(),
-        "Shift to Park to Uninstall"
+        "Shift to Park to Restore Factory"
     );
 
     // Push USB Update row while moving (back to row 0) -> ZERO confirm overlay + "Shift to Park to Update"
@@ -3011,7 +3011,7 @@ fn issue_55_system_row_order_capability_gates_and_moving_park_required_guard() {
 }
 
 #[test]
-fn issue_55_four_layer_2s_hold_to_uninstall_commander_and_touch_parity() {
+fn restore_factory_direct_handoff_commander_touch_and_interlock_safety() {
     let mut eng = KodoEngine::new_live();
     let parked_ibc = SystemLifecycleUiState {
         storage_mode: StorageMode::InternalPersistent,
@@ -3030,211 +3030,91 @@ fn issue_55_four_layer_2s_hold_to_uninstall_commander_and_touch_parity() {
     );
     t = step_frames(&mut eng, 20, 1.0 / 60.0, t);
 
-    // Navigate to Uninstall Greenlight (row 2 when no USB Key: Reboot, Clear, Uninstall)
+    // Navigate to Restore Factory (row 2 when no USB Key: Reboot, Clear, Restore Factory)
     eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t);
     for _ in 0..2 {
         eng.handle_input(KodoInput::CommanderRotate(1), t);
     }
-    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t);
-    assert_eq!(
-        eng.frame().confirm_active,
-        Some(ConfirmKind::UninstallStep1)
-    );
-    assert!(
-        !eng.frame().confirm_focus_right,
-        "Step 1 MUST default LEFT to Cancel"
-    );
 
-    // Step 1 default push cancels safely with ZERO action
+    // 1. Commander Push on Restore Factory hands off directly to standalone `mzd-boot`
+    //    (ZERO double-confirm modal in Kodo, ZERO local InProgress wedge!).
     let _ = eng.drain_actions().count();
     eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.02);
     assert!(eng.frame().confirm_active.is_none());
-    assert_eq!(eng.drain_actions().count(), 0);
-
-    // Re-open Step 1 -> rotate Right ("Continue") -> Push -> opens Step 2 UninstallHold (default LEFT Cancel!)
-    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.04);
-    eng.handle_input(KodoInput::CommanderRotate(1), t + 0.05);
-    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.06);
-    assert_eq!(eng.frame().confirm_active, Some(ConfirmKind::UninstallHold));
-    assert!(
-        !eng.frame().confirm_focus_right,
-        "Step 2 MUST default LEFT to Cancel"
-    );
-
-    // Commander Hold: rotate right -> press & hold 1.2 s -> early release -> ZERO action + ~180 ms decay!
-    eng.handle_input(KodoInput::CommanderRotate(1), t + 0.08);
-    assert!(eng.frame().confirm_focus_right);
-    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.10);
-    assert!(eng.frame().uninstall_holding);
-    t = step_frames(&mut eng, 72, 1.0 / 60.0, t + 0.10); // 1.20 s
-    assert!(
-        (eng.frame().uninstall_hold_progress - 0.60).abs() < 0.03,
-        "1.2s / 2.0s should be ~0.60, got {}",
-        eng.frame().uninstall_hold_progress
-    );
-    assert_eq!(eng.drain_actions().count(), 0);
-    eng.handle_input(KodoInput::KeyRelease(HardKey::CommanderPush), t);
-    assert!(!eng.frame().uninstall_holding);
-    assert_eq!(eng.frame().confirm_active, Some(ConfirmKind::UninstallHold));
-    t = step_frames(&mut eng, 14, 1.0 / 60.0, t); // ~233 ms > 180 ms decay
-    assert_eq!(eng.frame().uninstall_hold_progress, 0.0);
-    assert_eq!(eng.drain_actions().count(), 0);
-
-    // Commander Hold: hold full 2.00 s continuously -> emits RequestUninstall ONCE + enters InProgress!
-    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t);
-    t = step_frames(&mut eng, 122, 1.0 / 60.0, t); // 2.03 s
-    let actions: Vec<KodoAction> = eng.drain_actions().collect();
-    assert_eq!(
-        actions
-            .iter()
-            .filter(|a| **a == KodoAction::RequestUninstall)
-            .count(),
-        1
-    );
-    assert!(eng.frame().confirm_active.is_none());
-    assert_eq!(
-        eng.frame().lifecycle_op_visible,
-        LifecycleOpState::InProgress {
-            op: LifecycleOpKind::Uninstall,
-            progress_pct: None,
-        }
-    );
-
-    // Reset back to Idle and verify Touch Hold 100% parity + drift abort + 0 ms Reverse/Moving aborts!
-    eng.handle_input(KodoInput::SystemLifecycleUpdated(parked_ibc), t);
-    eng.open_confirm(ConfirmKind::UninstallHold);
-    let _ = eng.drain_actions().count();
-
-    // Quick touch tap on right zone (0.1 s) NEVER fires Uninstall!
-    eng.handle_input(
-        KodoInput::Touch {
-            kind: TouchEventKind::Down,
-            x: 540.0,
-            y: 388.0,
-        },
-        t,
-    );
-    assert!(eng.frame().uninstall_holding);
-    t = step_frames(&mut eng, 6, 1.0 / 60.0, t);
-    eng.handle_input(
-        KodoInput::Touch {
-            kind: TouchEventKind::Up,
-            x: 540.0,
-            y: 388.0,
-        },
-        t,
-    );
-    assert!(!eng.frame().uninstall_holding);
-    assert_eq!(eng.drain_actions().count(), 0);
-    t = step_frames(&mut eng, 14, 1.0 / 60.0, t);
-    assert_eq!(eng.frame().uninstall_hold_progress, 0.0);
-
-    // Touch drift out of right zone (x < 380) aborts hold AND lifting over left does not falsely cancel!
-    eng.handle_input(
-        KodoInput::Touch {
-            kind: TouchEventKind::Down,
-            x: 540.0,
-            y: 388.0,
-        },
-        t,
-    );
-    t = step_frames(&mut eng, 45, 1.0 / 60.0, t);
-    assert!(eng.frame().uninstall_hold_progress > 0.3);
-    eng.handle_input(
-        KodoInput::Touch {
-            kind: TouchEventKind::Move,
-            x: 340.0,
-            y: 388.0,
-        },
-        t,
-    );
-    assert!(!eng.frame().uninstall_holding);
-    eng.handle_input(
-        KodoInput::Touch {
-            kind: TouchEventKind::Up,
-            x: 260.0,
-            y: 388.0,
-        },
-        t + 0.01,
-    );
-    assert_eq!(eng.frame().confirm_active, Some(ConfirmKind::UninstallHold));
-    t = step_frames(&mut eng, 14, 1.0 / 60.0, t + 0.01);
-    assert_eq!(eng.frame().uninstall_hold_progress, 0.0);
-
-    // 0 ms FMVSS 111 Reverse preemption mid-hold!
-    eng.handle_input(
-        KodoInput::Touch {
-            kind: TouchEventKind::Down,
-            x: 540.0,
-            y: 388.0,
-        },
-        t,
-    );
-    t = step_frames(&mut eng, 75, 1.0 / 60.0, t);
-    assert!(eng.frame().uninstall_hold_progress > 0.5);
-    eng.handle_input(KodoInput::ReverseChanged { engaged: true }, t);
-    assert_eq!(eng.frame().screen, Screen::Reverse);
-    assert_eq!(eng.frame().rev_w, 1.0);
-    assert!(eng.frame().confirm_active.is_none());
-    assert_eq!(eng.frame().uninstall_hold_progress, 0.0);
-    assert!(!eng.frame().uninstall_holding);
-    assert_eq!(eng.drain_actions().count(), 0);
-    eng.handle_input(KodoInput::ReverseChanged { engaged: false }, t + 0.02);
-
-    // 0 ms Moving-vehicle abort mid-hold -> cancels + "Shift to Park to Uninstall"
-    eng.open_confirm(ConfirmKind::UninstallHold);
-    eng.handle_input(
-        KodoInput::Touch {
-            kind: TouchEventKind::Down,
-            x: 540.0,
-            y: 388.0,
-        },
-        t + 0.04,
-    );
-    t = step_frames(&mut eng, 60, 1.0 / 60.0, t + 0.04);
-    eng.handle_input(
-        KodoInput::SystemLifecycleUpdated(SystemLifecycleUiState {
-            vehicle_parked: false,
-            speed_kph_x10: 150,
-            ..parked_ibc
-        }),
-        t,
-    );
-    assert!(eng.frame().confirm_active.is_none());
-    assert_eq!(eng.frame().uninstall_hold_progress, 0.0);
+    assert_eq!(eng.frame().lifecycle_op_visible, LifecycleOpState::Idle);
     assert_eq!(
         eng.frame().status_notice.as_str(),
-        "Shift to Park to Uninstall"
+        "Restarting to Restore Factory…"
     );
-    assert_eq!(eng.drain_actions().count(), 0);
+    assert_eq!(
+        eng.drain_actions().collect::<Vec<_>>(),
+        vec![KodoAction::RequestUninstall]
+    );
 
-    // Full 2.00 s continuous Touch Hold completes cleanly!
-    eng.handle_input(KodoInput::SystemLifecycleUpdated(parked_ibc), t + 0.02);
-    eng.open_confirm(ConfirmKind::UninstallHold);
+    // 2. Touch tap on Restore Factory row (row 2 -> SET_ROW_TOP + 2 * SET_ROW_PITCH) also hands off directly!
+    let row2_y = SET_ROW_TOP + 2.0 * SET_ROW_PITCH;
     eng.handle_input(
         KodoInput::Touch {
             kind: TouchEventKind::Down,
-            x: 540.0,
-            y: 388.0,
+            x: 400.0,
+            y: row2_y,
         },
-        t + 0.04,
+        t + 0.10,
     );
-    t = step_frames(&mut eng, 122, 1.0 / 60.0, t + 0.04);
-    let touch_actions: Vec<KodoAction> = eng.drain_actions().collect();
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Up,
+            x: 400.0,
+            y: row2_y,
+        },
+        t + 0.14,
+    );
+    assert!(eng.frame().confirm_active.is_none());
     assert_eq!(
-        touch_actions
-            .iter()
-            .filter(|a| **a == KodoAction::RequestUninstall)
-            .count(),
-        1
+        eng.drain_actions().collect::<Vec<_>>(),
+        vec![KodoAction::RequestUninstall]
     );
-    assert_eq!(
-        eng.frame().lifecycle_op_visible,
-        LifecycleOpState::InProgress {
-            op: LifecycleOpKind::Uninstall,
-            progress_pct: None,
-        }
-    );
+
+    // 3. Moving vehicle / LowBattery / BackupUnverified block Restore Factory fail-closed!
+    for (state, expected_notice) in [
+        (
+            SystemLifecycleUiState {
+                vehicle_parked: false,
+                speed_kph_x10: 150,
+                ..parked_ibc
+            },
+            "Shift to Park to Restore Factory",
+        ),
+        (
+            SystemLifecycleUiState {
+                interlock_block: Some(InterlockBlockReason::LowBattery),
+                ..parked_ibc
+            },
+            "Start engine to continue",
+        ),
+        (
+            SystemLifecycleUiState {
+                interlock_block: Some(InterlockBlockReason::BackupUnverified),
+                ..parked_ibc
+            },
+            "Use USB Installer",
+        ),
+    ] {
+        eng.handle_input(KodoInput::SystemLifecycleUpdated(state), t + 0.20);
+        let _ = eng.drain_actions().count();
+        eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.22);
+        assert!(eng.frame().confirm_active.is_none());
+        assert_eq!(eng.drain_actions().count(), 0);
+        assert_eq!(eng.frame().status_notice.as_str(), expected_notice);
+    }
+
+    // 4. Reverse gear blocks Settings Restore Factory unconditionally at 0 ms!
+    eng.handle_input(KodoInput::SystemLifecycleUpdated(parked_ibc), t + 0.30);
+    eng.handle_input(KodoInput::ReverseChanged { engaged: true }, t + 0.32);
+    let _ = eng.drain_actions().count();
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.34);
+    assert_eq!(eng.frame().screen, Screen::Reverse);
+    assert_eq!(eng.drain_actions().count(), 0);
     let _ = t;
 }
 
@@ -3484,7 +3364,7 @@ fn issue_55_zero_driving_hijack_passive_usb_key_prompt_and_zero_alloc() {
 #[test]
 fn issue_55_reboot_to_stock_interlocks_fail_closed_and_hold_lift_on_failed() {
     let mut eng = KodoEngine::new_live();
-    let mut t = step_frames(&mut eng, 20, 1.0 / 60.0, 0.0);
+    let t = step_frames(&mut eng, 20, 1.0 / 60.0, 0.0);
 
     // 1. P2-2: fail_closed() constructor blocks RebootToStock, Uninstall, and UsbUpdate until live Park
     let fc = SystemLifecycleUiState {
@@ -3598,27 +3478,17 @@ fn issue_55_reboot_to_stock_interlocks_fail_closed_and_hold_lift_on_failed() {
     );
     assert_eq!(eng.drain_actions().count(), 0);
 
-    // 3. P2-1: Finger lifted right after a 2.0 s touch-hold transitions to Failed MUST NOT
+    // 3. P2-1: Finger lifted right after a lifecycle op transitions to Failed while pressed MUST NOT
     //    accidentally dismiss the fail-closed error screen before the driver reads it!
     eng.handle_input(KodoInput::SystemLifecycleUpdated(parked_ibc), t + 0.16);
-    eng.open_confirm(ConfirmKind::UninstallHold);
     eng.handle_input(
         KodoInput::Touch {
             kind: TouchEventKind::Down,
-            x: 540.0,
+            x: 400.0,
             y: 388.0,
         },
         t + 0.18,
     );
-    t = step_frames(&mut eng, 122, 1.0 / 60.0, t + 0.18); // completes 2.0 s hold -> InProgress
-    assert!(matches!(
-        eng.frame().lifecycle_op_visible,
-        LifecycleOpState::InProgress {
-            op: LifecycleOpKind::Uninstall,
-            ..
-        }
-    ));
-    // Track 3 immediately reports Failed while finger is still pressed down!
     let failed_state = SystemLifecycleUiState {
         op_state: LifecycleOpState::Failed {
             op: LifecycleOpKind::Uninstall,
@@ -3627,21 +3497,21 @@ fn issue_55_reboot_to_stock_interlocks_fail_closed_and_hold_lift_on_failed() {
         },
         ..parked_ibc
     };
-    eng.handle_input(KodoInput::SystemLifecycleUpdated(failed_state), t);
+    eng.handle_input(KodoInput::SystemLifecycleUpdated(failed_state), t + 0.20);
     let _ = eng.drain_actions().count();
-    // Driver lifts the hold finger -> Failed screen MUST remain visible!
+    // Driver lifts the already-pressed finger -> Failed screen MUST remain visible!
     eng.handle_input(
         KodoInput::Touch {
             kind: TouchEventKind::Up,
-            x: 540.0,
+            x: 400.0,
             y: 388.0,
         },
-        t + 0.02,
+        t + 0.22,
     );
     assert_eq!(
         eng.frame().lifecycle_op_visible,
         failed_state.op_state,
-        "lifting 2.0 s hold finger must NOT dismiss immediate Failed error screen!"
+        "lifting pre-existing touch must NOT dismiss immediate Failed error screen!"
     );
     assert_eq!(eng.drain_actions().count(), 0);
 
@@ -4725,17 +4595,16 @@ fn v1_silicon_p1_active_bt_pairing_never_auto_cancels_on_bouncing_carplay_connec
 }
 
 #[test]
-fn usb_os_bundle_modal_commander_touch_two_step_install_and_try() {
+fn usb_os_bundle_modal_commander_touch_single_screen_install_and_try() {
     use crate::tokens::{
-        CONFIRM_3_CENTER_X, CONFIRM_3_LEFT_X, CONFIRM_3_RIGHT_X, CONFIRM_ACTION_Y, CONFIRM_LEFT_X,
-        CONFIRM_RIGHT_X,
+        CONFIRM_3_CENTER_X, CONFIRM_3_LEFT_X, CONFIRM_3_RIGHT_X, CONFIRM_ACTION_Y,
     };
 
     let mut eng = KodoEngine::new_live();
     eng.set_system_lifecycle(SystemLifecycleUiState::default()); // parked, speed = 0
     let mut t = step_frames(&mut eng, 20, 1.0 / 60.0, 0.0);
 
-    // 1. Insert installable USB OS bundle -> opens Step-1 prompt with Cancel (idx 0) focused by default.
+    // 1. Insert installable USB bundle -> opens single-screen prompt with Cancel (idx 0) focused.
     let bundle = UsbOsBundleUi::new("Demo OS", "1.2.3", "sha256-demo-123", true);
     assert_eq!(bundle.name.as_str(), "Demo OS");
     assert_eq!(bundle.version.as_str(), "1.2.3");
@@ -4756,8 +4625,6 @@ fn usb_os_bundle_modal_commander_touch_two_step_install_and_try() {
     );
     assert_eq!(split_os_name_version("", "0.5.0"), ("<unnamed>", "0.5.0"));
     assert_eq!(split_os_name_version("", ""), ("<unnamed>", ""));
-    assert_eq!(CURRENT_OS_NAME, "Greenlight");
-    assert!(!CURRENT_OS_VERSION.is_empty());
     eng.handle_input(KodoInput::UsbOsBundleChanged(Some(bundle)), t);
     t = step_frames(&mut eng, 15, 1.0 / 60.0, t);
     assert_eq!(
@@ -4781,27 +4648,8 @@ fn usb_os_bundle_modal_commander_touch_two_step_install_and_try() {
     t = step_frames(&mut eng, 45, 1.0 / 60.0, t);
     assert!((eng.frame().confirm_focus_x - CONFIRM_3_RIGHT_X).abs() < 2.0);
 
-    // 3. Push Install -> transitions to Cancel-default 2-step Install confirm with ZERO command emitted yet!
+    // 3. Swipe starting above action band MUST NOT activate Install!
     let _ = eng.drain_actions().count();
-    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t);
-    assert_eq!(
-        eng.frame().confirm_active,
-        Some(ConfirmKind::UsbOsBundleInstallConfirm { bundle })
-    );
-    assert_eq!(eng.frame().confirm_focus_idx, 0);
-    assert!(!eng.frame().confirm_focus_right);
-    assert!((eng.frame().confirm_focus_x - CONFIRM_LEFT_X).abs() < 2.0);
-    assert!(eng.drain_actions().next().is_none());
-
-    // 4. Back on Step 2 returns cleanly to Step 1 with Cancel focused.
-    eng.handle_input(KodoInput::KeyPress(HardKey::Back), t);
-    assert_eq!(
-        eng.frame().confirm_active,
-        Some(ConfirmKind::UsbOsBundlePrompt { bundle })
-    );
-    assert_eq!(eng.frame().confirm_focus_idx, 0);
-
-    // 5. Swipe starting above action band MUST NOT activate Install!
     eng.handle_input(
         KodoInput::Touch {
             kind: TouchEventKind::Down,
@@ -4822,95 +4670,67 @@ fn usb_os_bundle_modal_commander_touch_two_step_install_and_try() {
         eng.frame().confirm_active,
         Some(ConfirmKind::UsbOsBundlePrompt { bundle })
     );
+    assert!(eng.drain_actions().next().is_none());
 
-    // 6. Clean touch tap on Install -> enters Step 2 (Cancel default); tap Cancel -> returns to Step 1.
-    eng.handle_input(
-        KodoInput::Touch {
-            kind: TouchEventKind::Down,
-            x: CONFIRM_3_RIGHT_X,
-            y: CONFIRM_ACTION_Y,
-        },
-        t + 0.10,
-    );
-    eng.handle_input(
-        KodoInput::Touch {
-            kind: TouchEventKind::Up,
-            x: CONFIRM_3_RIGHT_X,
-            y: CONFIRM_ACTION_Y,
-        },
-        t + 0.14,
-    );
-    assert_eq!(
-        eng.frame().confirm_active,
-        Some(ConfirmKind::UsbOsBundleInstallConfirm { bundle })
-    );
-    assert_eq!(eng.frame().confirm_focus_idx, 0);
-
-    eng.handle_input(
-        KodoInput::Touch {
-            kind: TouchEventKind::Down,
-            x: CONFIRM_LEFT_X,
-            y: CONFIRM_ACTION_Y,
-        },
-        t + 0.20,
-    );
-    eng.handle_input(
-        KodoInput::Touch {
-            kind: TouchEventKind::Up,
-            x: CONFIRM_LEFT_X,
-            y: CONFIRM_ACTION_Y,
-        },
-        t + 0.24,
-    );
-    assert_eq!(
-        eng.frame().confirm_active,
-        Some(ConfirmKind::UsbOsBundlePrompt { bundle })
-    );
-
-    // 7. Enter Step 2 and tap Install -> emits RequestUsbOsUpdate { Install } and dismisses!
-    eng.handle_input(KodoInput::KeyPress(HardKey::Right), t + 0.30);
-    eng.handle_input(KodoInput::KeyPress(HardKey::Right), t + 0.32);
-    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.34);
-    assert_eq!(
-        eng.frame().confirm_active,
-        Some(ConfirmKind::UsbOsBundleInstallConfirm { bundle })
-    );
-    let _ = eng.drain_actions().count();
-    eng.handle_input(
-        KodoInput::Touch {
-            kind: TouchEventKind::Down,
-            x: CONFIRM_RIGHT_X,
-            y: CONFIRM_ACTION_Y,
-        },
-        t + 0.40,
-    );
-    eng.handle_input(
-        KodoInput::Touch {
-            kind: TouchEventKind::Up,
-            x: CONFIRM_RIGHT_X,
-            y: CONFIRM_ACTION_Y,
-        },
-        t + 0.44,
-    );
+    // 4. Push Install on single-screen modal -> IMMEDIATELY emits RequestUsbOsUpdate { Install }
+    //    and dismisses (zero Step-2 confirm in Kodo; `mzd-boot` owns the Install confirm!).
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.10);
     assert!(eng.frame().confirm_active.is_none());
-    let acts: Vec<KodoAction> = eng.drain_actions().collect();
     assert_eq!(
-        acts,
+        eng.frame().status_notice.as_str(),
+        "Restarting to installer…"
+    );
+    assert_eq!(
+        eng.drain_actions().collect::<Vec<_>>(),
         vec![KodoAction::RequestUsbOsUpdate {
             mode: UsbUpdateMode::Install
         }]
     );
 
     // Replaying the exact same bundle MUST NOT re-pop after action/dismissal.
-    eng.handle_input(KodoInput::UsbOsBundleChanged(Some(bundle)), t + 0.50);
+    eng.handle_input(KodoInput::UsbOsBundleChanged(Some(bundle)), t + 0.15);
     assert!(eng.frame().confirm_active.is_none());
 
-    // 8. Unplug + re-insert try-only unnamed bundle (`can_install = false`) -> 2 actions (Cancel · Try).
-    eng.handle_input(KodoInput::UsbOsBundleChanged(None), t + 0.60);
+    // 5. Swap to a new installable bundle -> clean touch tap on Install also emits directly!
+    let bundle_touch = UsbOsBundleUi::new("Greenlight", "2.1.0", "sha256-touch-install", true);
+    eng.handle_input(KodoInput::UsbOsBundleChanged(Some(bundle_touch)), t + 0.20);
+    assert_eq!(
+        eng.frame().confirm_active,
+        Some(ConfirmKind::UsbOsBundlePrompt {
+            bundle: bundle_touch
+        })
+    );
+    let _ = eng.drain_actions().count();
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Down,
+            x: CONFIRM_3_RIGHT_X,
+            y: CONFIRM_ACTION_Y,
+        },
+        t + 0.25,
+    );
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Up,
+            x: CONFIRM_3_RIGHT_X,
+            y: CONFIRM_ACTION_Y,
+        },
+        t + 0.29,
+    );
+    assert!(eng.frame().confirm_active.is_none());
+    assert_eq!(
+        eng.drain_actions().collect::<Vec<_>>(),
+        vec![KodoAction::RequestUsbOsUpdate {
+            mode: UsbUpdateMode::Install
+        }]
+    );
+
+    // 6. Unplug + re-insert try-only unnamed bundle (`can_install = false`) -> 2 actions (Cancel · Try).
+    eng.handle_input(KodoInput::UsbOsBundleChanged(None), t + 0.40);
     let unnamed = UsbOsBundleUi::new("", "", "fp-unnamed", false);
     assert_eq!(unnamed.label.as_str(), "<unnamed>");
     assert_eq!(unnamed.name.as_str(), "<unnamed>");
-    eng.handle_input(KodoInput::UsbOsBundleChanged(Some(unnamed)), t + 0.70);
+    eng.handle_input(KodoInput::UsbOsBundleChanged(Some(unnamed)), t + 0.50);
     assert_eq!(
         eng.frame().confirm_active,
         Some(ConfirmKind::UsbOsBundlePrompt { bundle: unnamed })
@@ -4919,13 +4739,14 @@ fn usb_os_bundle_modal_commander_touch_two_step_install_and_try() {
         ConfirmKind::UsbOsBundlePrompt { bundle: unnamed }.action_count(),
         2
     );
-    eng.handle_input(KodoInput::CommanderRotate(1), t + 0.75);
-    eng.handle_input(KodoInput::CommanderRotate(1), t + 0.77);
+    eng.handle_input(KodoInput::CommanderRotate(1), t + 0.55);
+    eng.handle_input(KodoInput::CommanderRotate(1), t + 0.57);
     assert_eq!(eng.frame().confirm_focus_idx, 1); // clamps at Try (no Install)
 
     let _ = eng.drain_actions().count();
-    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.80);
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.60);
     assert!(eng.frame().confirm_active.is_none());
+    assert_eq!(eng.frame().status_notice.as_str(), "Starting from USB…");
     assert_eq!(
         eng.drain_actions().collect::<Vec<_>>(),
         vec![KodoAction::RequestUsbOsUpdate {
@@ -4941,7 +4762,7 @@ fn usb_os_bundle_modal_safety_reverse_motion_unplug_sleep_and_low_battery() {
     let t = step_frames(&mut eng, 20, 1.0 / 60.0, 0.0);
     let bundle = UsbOsBundleUi::new("Greenlight", "2.1.0", "fp-gl-210", true);
 
-    // 1. Active Reverse: inserting bundle MUST NOT interrupt Reverse; exiting Reverse opens Step 1.
+    // 1. Active Reverse: inserting bundle MUST NOT interrupt Reverse; exiting Reverse opens prompt.
     eng.handle_input(KodoInput::ReverseChanged { engaged: true }, t);
     eng.handle_input(KodoInput::UsbOsBundleChanged(Some(bundle)), t + 0.05);
     assert_eq!(eng.frame().screen, Screen::Reverse);
@@ -4952,14 +4773,10 @@ fn usb_os_bundle_modal_safety_reverse_motion_unplug_sleep_and_low_battery() {
         Some(ConfirmKind::UsbOsBundlePrompt { bundle })
     );
 
-    // Arm Step-2 Install confirm, then engage Reverse -> 0 ms clear; exiting Reverse only shows Step 1 (never Step 2!).
+    // Focus Install, then engage Reverse -> 0 ms clear; exiting Reverse resets focus to Cancel (0).
     eng.handle_input(KodoInput::CommanderRotate(1), t + 0.15);
     eng.handle_input(KodoInput::CommanderRotate(1), t + 0.16);
-    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.18);
-    assert_eq!(
-        eng.frame().confirm_active,
-        Some(ConfirmKind::UsbOsBundleInstallConfirm { bundle })
-    );
+    assert_eq!(eng.frame().confirm_focus_idx, 2);
     eng.handle_input(KodoInput::ReverseChanged { engaged: true }, t + 0.20);
     assert!(eng.frame().confirm_active.is_none());
     eng.handle_input(KodoInput::ReverseChanged { engaged: false }, t + 0.25);
@@ -4969,7 +4786,7 @@ fn usb_os_bundle_modal_safety_reverse_motion_unplug_sleep_and_low_battery() {
     );
     assert_eq!(eng.frame().confirm_focus_idx, 0);
 
-    // 2. Vehicle moving (speed > 0) hides Step 1 & Step 2 at 0 ms; coming to stop restores Step 1.
+    // 2. Vehicle moving (speed > 0) hides modal at 0 ms; coming to stop restores prompt.
     eng.handle_input(KodoInput::VehicleSpeedChanged(250), t + 0.30);
     assert!(eng.frame().confirm_active.is_none());
     eng.handle_input(KodoInput::VehicleSpeedChanged(0), t + 0.35);
@@ -4978,7 +4795,7 @@ fn usb_os_bundle_modal_safety_reverse_motion_unplug_sleep_and_low_battery() {
         Some(ConfirmKind::UsbOsBundlePrompt { bundle })
     );
 
-    // 3. Sleep hides modal; waking restores Step 1.
+    // 3. Sleep hides modal; waking restores prompt.
     eng.handle_input(KodoInput::WakeSleep { awake: false }, t + 0.40);
     assert!(eng.frame().confirm_active.is_none());
     eng.handle_input(KodoInput::WakeSleep { awake: true }, t + 0.45);
@@ -5022,27 +4839,24 @@ fn usb_os_bundle_modal_safety_reverse_motion_unplug_sleep_and_low_battery() {
         }]
     );
 
-    // 5. Unplug (`None`) auto-dismisses even from Step 2 and clears dismissed latch.
+    // 5. Unplug (`None`) auto-dismisses cleanly and clears dismissed latch.
     eng.set_system_lifecycle(SystemLifecycleUiState::default());
-    let bundle2 = UsbOsBundleUi::new("Other OS", "2.0", "fp-other-20", true);
+    let bundle2 = UsbOsBundleUi::new("Other", "2.0", "fp-other-20", true);
     eng.handle_input(KodoInput::UsbOsBundleChanged(Some(bundle2)), t + 0.60);
-    eng.handle_input(KodoInput::CommanderRotate(1), t + 0.61);
-    eng.handle_input(KodoInput::CommanderRotate(1), t + 0.62);
-    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.63);
     assert_eq!(
         eng.frame().confirm_active,
-        Some(ConfirmKind::UsbOsBundleInstallConfirm { bundle: bundle2 })
+        Some(ConfirmKind::UsbOsBundlePrompt { bundle: bundle2 })
     );
     eng.handle_input(KodoInput::UsbOsBundleChanged(None), t + 0.65);
     assert!(eng.frame().confirm_active.is_none());
 
-    // 6. Explicit Cancel stays dismissed across motion/Reverse/lifecycle refreshes until unplug!
+    // 6. Explicit Cancel (and Back) stays dismissed across motion/Reverse/lifecycle refreshes until unplug!
     eng.handle_input(KodoInput::UsbOsBundleChanged(Some(bundle2)), t + 0.70);
     assert_eq!(
         eng.frame().confirm_active,
         Some(ConfirmKind::UsbOsBundlePrompt { bundle: bundle2 })
     );
-    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.72); // Cancel (idx 0)
+    eng.handle_input(KodoInput::KeyPress(HardKey::Back), t + 0.72);
     assert!(eng.frame().confirm_active.is_none());
     eng.handle_input(KodoInput::VehicleSpeedChanged(150), t + 0.75);
     eng.handle_input(KodoInput::VehicleSpeedChanged(0), t + 0.78);

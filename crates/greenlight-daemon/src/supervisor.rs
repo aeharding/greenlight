@@ -865,6 +865,7 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
     let mut last_steer_x10: i16 = init_snap.steering_deg_x10;
     let mut last_speed_kph_x10: u16 = init_snap.speed_kph_x10;
     let mut pending_usb_update_cmd_id: Option<u32> = None;
+    let mut pending_uninstall_cmd_id: Option<u32> = None;
     let mut last_hud_hold = false;
     let mut native_touch_down = false;
     let mut dmabuf_frames_presented: u64 = 0;
@@ -1278,6 +1279,24 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                                 ack.detail.as_str()
                             } else {
                                 "USB action unavailable"
+                            };
+                            engine.set_status_notice_for(msg, 3.0);
+                        }
+                    }
+                    if pending_uninstall_cmd_id == Some(id) {
+                        pending_uninstall_cmd_id = None;
+                        gl_log!(
+                            "MZD_UNINSTALL_ACK: id={id} status={:?} detail={}",
+                            ack.status,
+                            ack.detail
+                        );
+                        if ack.status != AckStatus::Ok && !rev_hw {
+                            let msg = if ack.status == AckStatus::BlockedByInterlock {
+                                "Shift to Park to Restore Factory"
+                            } else if !ack.detail.is_empty() {
+                                ack.detail.as_str()
+                            } else {
+                                "Restore Factory unavailable"
                             };
                             engine.set_status_notice_for(msg, 3.0);
                         }
@@ -2105,7 +2124,7 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                 }
                 KodoAction::RequestUninstall => {
                     let _ = storage.flush();
-                    let _ = mzd.send_cmd_ack(HalCommand::Uninstall);
+                    pending_uninstall_cmd_id = mzd.send_cmd_ack(HalCommand::Uninstall);
                 }
                 KodoAction::RequestUsbUpdate => {
                     let _ = storage.flush();

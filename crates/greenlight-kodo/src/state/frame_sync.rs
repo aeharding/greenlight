@@ -10,7 +10,7 @@ use super::{
     MAP_ZOOM_MIN, MapFrameState, MapOrientation, REVERSE_EXIT_BLUR_SECS,
     REVERSE_EXIT_CARPLAY_UNBLUR_SECS, REVERSE_EXIT_NATIVE_DISSOLVE_SECS,
     REVERSE_WARMUP_TIMEOUT_SECS, ReverseExitPhase, SET_ROW_PITCH, SET_VISIBLE_ROWS, Screen,
-    UNINSTALL_HOLD_SECS, ease_out_cubic, ease_out_quart, reverse_fade_ease_out,
+    ease_out_cubic, ease_out_quart, reverse_fade_ease_out,
 };
 
 impl KodoEngine {
@@ -183,8 +183,8 @@ impl KodoEngine {
         self.frame.phone_inline_action_s = self.springs.phone_inline_action_s.v;
         self.frame.can_down_bump_devices = self.can_down_bump_devices();
 
-        // FMVSS 111: Confirmation overlay, 2.0s Hold progress, first-boot USB notice
-        // & Step-3 op overlay are unconditionally suppressed at 0 ms during Reverse!
+        // FMVSS 111: Confirmation overlay, first-boot USB notice & Step-3 op overlay are
+        // unconditionally suppressed at 0 ms during Reverse!
         self.frame.confirm_active = if is_rev { None } else { self.confirm };
         self.frame.confirm_w = if is_rev {
             0.0
@@ -194,12 +194,6 @@ impl KodoEngine {
         self.frame.confirm_focus_right = self.confirm_focus_right;
         self.frame.confirm_focus_idx = self.confirm_focus_idx;
         self.frame.confirm_focus_x = self.springs.confirm_focus_x.v;
-        self.frame.uninstall_hold_progress = if is_rev {
-            0.0
-        } else {
-            (self.uninstall_hold_elapsed_s / UNINSTALL_HOLD_SECS).clamp(0.0, 1.0)
-        };
-        self.frame.uninstall_holding = !is_rev && self.uninstall_hold_source.is_some();
         self.frame.status_notice = self.status_notice;
         self.frame.first_boot_notice_visible = !is_rev
             && self.lifecycle.first_boot_usb_notice

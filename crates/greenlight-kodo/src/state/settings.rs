@@ -275,10 +275,10 @@ impl KodoEngine {
     /// 1. [if verified Ed25519 USB Key] Update Greenlight (`vX.Y · USB ›`) / Reinstall from USB (`›`)
     /// 2. Reboot to Stock Mazda (`›`) — one-shot only
     /// 3. Clear Pairings (`›`)
-    /// 4. [if internal Direct-IBC install] Uninstall Greenlight (`›` or 0.46 alpha `Park Required`)
+    /// 4. [if internal Direct-IBC install] Restore Factory (`›` or 0.46 alpha `Park Required`)
     /// 5. [if VBS_AM verified] Amplifier (Info)
     /// 6. Storage (Info)
-    /// 7. Greenlight OS (Info)
+    /// 7. Greenlight (Info)
     /// 8. MCU / VIP Link (Info)
     pub(super) fn rebuild_system_settings_rows_inner(&mut self) {
         let reboot_row = SETTINGS_CATS[CAT_SYSTEM].rows[SYSTEM_ROW_REBOOT_STOCK];
@@ -321,7 +321,7 @@ impl KodoEngine {
         if self.lifecycle.direct_ibc_installed {
             rows.push(SettingRow {
                 id: SettingRowId::SystemUninstall,
-                label: RowText::Static("Uninstall Greenlight"),
+                label: RowText::Static("Restore Factory"),
                 kind: SettingKind::Action {
                     hint: RowText::Static("›"),
                     action: SettingsRowAction::UninstallGreenlight,
@@ -352,7 +352,7 @@ impl KodoEngine {
         });
         rows.push(SettingRow {
             id: SettingRowId::SystemOsVersion,
-            label: RowText::Static("Greenlight OS"),
+            label: RowText::Static("Greenlight"),
             kind: SettingKind::Info {
                 val: RowText::Dynamic(self.system_os_text),
             },
@@ -448,7 +448,10 @@ impl KodoEngine {
                     self.set_status_notice_for(reason.notice_text(LifecycleOpKind::Uninstall), 3.0);
                     return;
                 }
-                self.open_confirm(ConfirmKind::UninstallStep1);
+                // Hand off directly to standalone `mzd-boot`'s `Restore Factory?` confirm screen
+                // (zero double-confirm inside Greenlight; Cancel there returns right back here).
+                self.set_status_notice_for("Restarting to Restore Factory…", 3.0);
+                self.push_action(KodoAction::RequestUninstall);
             }
         }
     }

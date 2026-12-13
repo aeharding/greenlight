@@ -19,24 +19,22 @@ use super::springs::rubber_band;
 use super::{
     AudioSource, AudioStream, ConfirmKind, FmMode, KodoAction, KodoEngine, LifecycleOpState,
     SET_ROW_PITCH, SET_ROW_TOP, SET_VISIBLE_ROWS, STANDBY_ROW_PITCH, STANDBY_ROW_TOP, Screen,
-    SettingKind, SettingsRowAction, SettingsZone, StandbyMode, TouchEventKind, UninstallHoldSource,
-    VOL_TOUCH_Y_BOT, VOL_TOUCH_Y_TOP, VolHudPhase, ease_out_cubic_01,
-    inverse_perceptual_volume_taper,
+    SettingKind, SettingsRowAction, SettingsZone, StandbyMode, TouchEventKind, VOL_TOUCH_Y_BOT,
+    VOL_TOUCH_Y_TOP, VolHudPhase, ease_out_cubic_01, inverse_perceptual_volume_taper,
 };
 use crate::layout::{
     AUDIO_BOTTOM_SHELF_TOP_Y, DEV_HORIZON_LEFT_MAX_X, DEV_HORIZON_RIGHT_MIN_X, FM_FREQ_MIN,
-    FM_FREQ_SPAN, HIT_AUDIO_WAVE, HIT_CARPLAY_OEM_RETURN, HIT_CONFIRM_LEFT, HIT_DEV_HORIZON_CENTER,
-    HIT_FM_TAB, HIT_HOME_BEADS, HIT_HOME_CARPLAY_STATUS, HIT_HOME_DOWN_BUMP,
-    HIT_HORIZON_BREADCRUMB, HIT_MAPS_CARPLAY_STATUS, HIT_MAPS_COMPASS, HIT_MAPS_RECENTER,
-    HIT_MAPS_ZOOM_MINUS, HIT_MAPS_ZOOM_PLUS, HIT_MID_CALL_TIMER, HIT_OVERLAY_ACTION_BAND,
-    HIT_PAIRING_HORIZON_CTA, HIT_SETTINGS_RAIL, HIT_STANDBY_DEVICE_LIST, HIT_STANDBY_FAULT_CTA,
-    HIT_STANDBY_PAIRING_CTA, HIT_SUB_CARPLAY_STATUS, HIT_TOP_BACK, HIT_TOP_BACK_FM,
-    HIT_TOP_BACK_MAPS, HIT_UNINSTALL_HOLD_DRIFT_GUARD, HIT_UNINSTALL_HOLD_START_LEFT,
-    HIT_UNINSTALL_HOLD_START_RIGHT, HIT_USB_TAB, HIT_VOL_CRESCENT, HOME_TAP_LEFT_MAX_X,
-    HOME_TAP_RIGHT_MIN_X, PHONE_INLINE_DISMISS_BELOW_DY, SETTINGS_PANE_TOP_Y,
-    SETTINGS_ROW_HALF_HIT_H, SLIDER_REST_HIT_X0, SLIDER_REST_HIT_X1, audio_wave_x_to_frac,
-    confirm_touch_action_idx, device_dot_index_at, home_bead_index_at_x, phone_inline_action_band,
-    slider_expand_x_to_norm, slider_expanded_hit_rect, slider_rest_x_to_norm, usb_track_index_at_x,
+    FM_FREQ_SPAN, HIT_AUDIO_WAVE, HIT_CARPLAY_OEM_RETURN, HIT_DEV_HORIZON_CENTER, HIT_FM_TAB,
+    HIT_HOME_BEADS, HIT_HOME_CARPLAY_STATUS, HIT_HOME_DOWN_BUMP, HIT_HORIZON_BREADCRUMB,
+    HIT_MAPS_CARPLAY_STATUS, HIT_MAPS_COMPASS, HIT_MAPS_RECENTER, HIT_MAPS_ZOOM_MINUS,
+    HIT_MAPS_ZOOM_PLUS, HIT_MID_CALL_TIMER, HIT_OVERLAY_ACTION_BAND, HIT_PAIRING_HORIZON_CTA,
+    HIT_SETTINGS_RAIL, HIT_STANDBY_DEVICE_LIST, HIT_STANDBY_FAULT_CTA, HIT_STANDBY_PAIRING_CTA,
+    HIT_SUB_CARPLAY_STATUS, HIT_TOP_BACK, HIT_TOP_BACK_FM, HIT_TOP_BACK_MAPS, HIT_USB_TAB,
+    HIT_VOL_CRESCENT, HOME_TAP_LEFT_MAX_X, HOME_TAP_RIGHT_MIN_X, PHONE_INLINE_DISMISS_BELOW_DY,
+    SETTINGS_PANE_TOP_Y, SETTINGS_ROW_HALF_HIT_H, SLIDER_REST_HIT_X0, SLIDER_REST_HIT_X1,
+    audio_wave_x_to_frac, confirm_touch_action_idx, device_dot_index_at, home_bead_index_at_x,
+    phone_inline_action_band, slider_expand_x_to_norm, slider_expanded_hit_rect,
+    slider_rest_x_to_norm, usb_track_index_at_x,
 };
 use crate::tokens::SCREEN_CENTER_X;
 
@@ -149,16 +147,6 @@ impl KodoEngine {
 
         // If Confirmation Overlay is active (and not in Reverse), capture cleanly!
         if self.screen != Screen::Reverse && self.confirm.is_some() {
-            if self.confirm == Some(ConfirmKind::UninstallHold) {
-                if HIT_UNINSTALL_HOLD_START_RIGHT.contains(x, y) {
-                    self.start_uninstall_hold(UninstallHoldSource::Touch);
-                } else if HIT_UNINSTALL_HOLD_START_LEFT.contains_half_open(x, y)
-                    || (y >= HIT_UNINSTALL_HOLD_START_LEFT.y0 && x < SCREEN_CENTER_X)
-                {
-                    self.abort_uninstall_hold(false);
-                    self.set_confirm_focus_idx(0);
-                }
-            }
             self.drag = Some(drag);
             return;
         }
@@ -208,17 +196,6 @@ impl KodoEngine {
         let dy = y - drag.y0;
         drag.x = x;
         drag.y = y;
-
-        // Abort Touch Hold-to-Uninstall at 0 ms if finger drifts off the right action zone!
-        if self.uninstall_hold_source == Some(UninstallHoldSource::Touch) {
-            if !HIT_UNINSTALL_HOLD_DRIFT_GUARD.contains(x, y)
-                || self.confirm != Some(ConfirmKind::UninstallHold)
-            {
-                self.abort_uninstall_hold(false);
-            }
-            self.drag = Some(drag);
-            return;
-        }
 
         // Never start background Home/Settings drags while Confirm or Step-3 overlay is open!
         if self.screen != Screen::Reverse
@@ -387,10 +364,6 @@ impl KodoEngine {
     }
 
     fn touch_finish(&mut self, x: f32, y: f32, now_s: f64, is_cancel: bool) {
-        let was_touch_holding = self.uninstall_hold_source == Some(UninstallHoldSource::Touch);
-        if was_touch_holding {
-            self.abort_uninstall_hold(false);
-        }
         let Some(d) = self.drag.take() else {
             return;
         };
@@ -499,34 +472,17 @@ impl KodoEngine {
         }
 
         // Reusable Zero-Box Focus Confirmation Overlay touch parity:
-        // Invisible spacious touch targets x=0..400 (Cancel) & x=400..800 (Confirm) for y>=330.
+        // Invisible spacious touch targets along y>=330 (2-action split at x=400, 3-action Voronoi).
         if let Some(kind) = self.confirm {
-            if kind == ConfirmKind::UninstallHold {
-                // Step 2 Hold-to-Uninstall: releasing early from right zone NEVER fires Uninstall,
-                // and drifting left off a right-zone hold NEVER accidentally fires Cancel.
-                if !was_touch_holding
-                    && HIT_CONFIRM_LEFT.contains(d.x0, d.y0)
-                    && d.x0 < SCREEN_CENTER_X
-                    && HIT_CONFIRM_LEFT.contains(x, y)
-                    && x < SCREEN_CENTER_X
-                {
-                    self.set_confirm_focus_idx(0);
-                    self.cancel_confirm();
-                }
-                return;
-            }
             if HIT_OVERLAY_ACTION_BAND.contains(x, y) {
-                let is_usb_os_modal = matches!(
-                    kind,
-                    ConfirmKind::UsbOsBundlePrompt { .. }
-                        | ConfirmKind::UsbOsBundleInstallConfirm { .. }
-                );
-                if is_usb_os_modal && !HIT_OVERLAY_ACTION_BAND.contains(d.x0, d.y0) {
+                if matches!(kind, ConfirmKind::UsbOsBundlePrompt { .. })
+                    && !HIT_OVERLAY_ACTION_BAND.contains(d.x0, d.y0)
+                {
                     return;
                 }
                 let idx = confirm_touch_action_idx(kind.action_count(), x);
                 self.set_confirm_focus_idx(idx);
-                if idx == 0 && !matches!(kind, ConfirmKind::UsbOsBundleInstallConfirm { .. }) {
+                if idx == 0 {
                     self.cancel_confirm();
                 } else {
                     self.confirm_focused_overlay();

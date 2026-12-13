@@ -2,17 +2,15 @@
 
 use super::touch::DragMode;
 use super::{
-    ACC_OFF_EXHALE_SECS, AudioSource, AudioStream, CARPLAY_UNBLUR_SECS, ConfirmKind, FmMode,
-    HOME_STOP_CARPLAY, HOME_TO_CARPLAY_EXHALE_SECS, KodoAction, KodoEngine, KodoFrameState,
-    LifecycleOpKind, LifecycleOpState, MapOrientation, REVERSE_ENTRY_TRANSITION_SECS,
-    REVERSE_EXIT_BLUR_SECS, REVERSE_EXIT_CARPLAY_UNBLUR_SECS, REVERSE_EXIT_HOLD_TIMEOUT_SECS,
-    REVERSE_EXIT_NATIVE_DISSOLVE_SECS, REVERSE_WARMUP_TIMEOUT_SECS, ReverseExitPhase,
-    SET_ROW_PITCH, SET_ROW_TOP, SET_VISIBLE_ROWS, STANDBY_ROW_PITCH, STANDBY_ROW_TOP, Screen,
-    SettingsZone, StandbyMode, UNINSTALL_HOLD_DECAY_SECS, UNINSTALL_HOLD_SECS, VOL_ENTER_SECS,
-    VOL_EXIT_SECS, VOL_HOLD_ACTIVE_SECS, VOL_HOLD_MUTED_SECS, VOL_PEARL_OFF_LUMA,
-    VOL_PEARL_ON_LUMA, VolHudPhase, acc_off_exhale_wake, compute_3d_poses_with_recede,
-    ease_out_cubic, ease_out_cubic_01, freq_to_x, get_vol_stream_colors, preset_center_x,
-    settings_cat_x, station_for_freq,
+    ACC_OFF_EXHALE_SECS, AudioSource, AudioStream, CARPLAY_UNBLUR_SECS, FmMode, HOME_STOP_CARPLAY,
+    HOME_TO_CARPLAY_EXHALE_SECS, KodoAction, KodoEngine, KodoFrameState, MapOrientation,
+    REVERSE_ENTRY_TRANSITION_SECS, REVERSE_EXIT_BLUR_SECS, REVERSE_EXIT_CARPLAY_UNBLUR_SECS,
+    REVERSE_EXIT_HOLD_TIMEOUT_SECS, REVERSE_EXIT_NATIVE_DISSOLVE_SECS, REVERSE_WARMUP_TIMEOUT_SECS,
+    ReverseExitPhase, SET_ROW_PITCH, SET_ROW_TOP, SET_VISIBLE_ROWS, STANDBY_ROW_PITCH,
+    STANDBY_ROW_TOP, Screen, SettingsZone, StandbyMode, VOL_ENTER_SECS, VOL_EXIT_SECS,
+    VOL_HOLD_ACTIVE_SECS, VOL_HOLD_MUTED_SECS, VOL_PEARL_OFF_LUMA, VOL_PEARL_ON_LUMA, VolHudPhase,
+    acc_off_exhale_wake, compute_3d_poses_with_recede, ease_out_cubic, ease_out_cubic_01,
+    freq_to_x, get_vol_stream_colors, preset_center_x, settings_cat_x, station_for_freq,
 };
 
 impl KodoEngine {
@@ -169,40 +167,6 @@ impl KodoEngine {
             self.home_carplay_exhale_active = false;
             self.home_carplay_exhale_elapsed_s = 0.0;
             self.cp_unblur_elapsed_s = 0.0;
-        }
-
-        // 2.0 s continuous Hold-to-Uninstall timer & ~180 ms early-release decay (#55)
-        if self.confirm == Some(ConfirmKind::UninstallHold) && self.uninstall_hold_source.is_some()
-        {
-            if self.screen == Screen::Reverse || self.hw_reverse_engaged {
-                self.abort_uninstall_hold(true);
-            } else if let Some(reason) = self.effective_interlock_block(LifecycleOpKind::Uninstall)
-            {
-                self.abort_uninstall_hold(true);
-                self.confirm = None;
-                self.set_status_notice_for(reason.notice_text(LifecycleOpKind::Uninstall), 3.0);
-            } else {
-                self.uninstall_hold_elapsed_s =
-                    (self.uninstall_hold_elapsed_s + dt).min(UNINSTALL_HOLD_SECS);
-                if self.uninstall_hold_elapsed_s >= UNINSTALL_HOLD_SECS {
-                    self.uninstall_hold_source = None;
-                    self.uninstall_hold_elapsed_s = 0.0;
-                    self.confirm = None;
-                    self.lifecycle.op_state = LifecycleOpState::InProgress {
-                        op: LifecycleOpKind::Uninstall,
-                        progress_pct: None,
-                    };
-                    self.push_action(KodoAction::RequestUninstall);
-                }
-            }
-        } else if self.uninstall_hold_elapsed_s > 0.0 {
-            if self.confirm == Some(ConfirmKind::UninstallHold) && self.screen != Screen::Reverse {
-                let decay_rate = UNINSTALL_HOLD_SECS / UNINSTALL_HOLD_DECAY_SECS;
-                self.uninstall_hold_elapsed_s =
-                    (self.uninstall_hold_elapsed_s - dt * decay_rate).max(0.0);
-            } else {
-                self.uninstall_hold_elapsed_s = 0.0;
-            }
         }
 
         self.springs.wake.target = if self.cold_boot_reveal_armed {

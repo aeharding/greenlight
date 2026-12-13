@@ -18,10 +18,6 @@ pub const PAIRING_WINDOW_SECS: f32 = 120.0;
 pub const MAX_PAIRED_DEVICES_UI: usize = 8;
 /// Seconds before disconnected Home Stop 0 transitions `"Connecting…"` -> `"Waiting for iPhone"`.
 pub const STANDBY_RECONNECT_HINT_SECS: f32 = 15.0;
-/// Continuous Commander push-hold or touch-hold duration for 4-layer Uninstall confirmation (#55).
-pub const UNINSTALL_HOLD_SECS: f32 = 2.0;
-/// Smooth decay duration (~180 ms) when releasing Hold-to-Uninstall early (#55).
-pub const UNINSTALL_HOLD_DECAY_SECS: f32 = 0.18;
 /// Quiet first-boot removable-USB bottom notice copy (#55).
 pub const FIRST_BOOT_USB_NOTICE: &str = "Greenlight ready — you can remove the USB drive";
 /// Smooth single-pass Reverse entry optical crossfade (`200 ms easeOutCubic`) once CVBS locks (Drive #8).
@@ -429,7 +425,7 @@ impl InterlockBlockReason {
             | Self::VipTelemetryStale => match op {
                 LifecycleOpKind::UsbUpdate => "Shift to Park to Update",
                 LifecycleOpKind::RebootToStock => "Shift to Park to Reboot",
-                LifecycleOpKind::Uninstall => "Shift to Park to Uninstall",
+                LifecycleOpKind::Uninstall => "Shift to Park to Restore Factory",
             },
             Self::AccOff => "Turn ignition ON to continue",
             Self::LowBattery => "Start engine to continue",
@@ -486,7 +482,7 @@ pub struct SystemLifecycleUiState {
     pub storage_mode: StorageMode,
     /// True when an optional SD card is present in the Mazda CMU SD slot.
     pub sd_card_present: bool,
-    /// True on internal Zero-SD Direct-IBC installs (hides `Uninstall Greenlight` on SD-only boots).
+    /// True on internal Zero-SD Direct-IBC installs (hides `Restore Factory` on SD-only boots).
     pub direct_ibc_installed: bool,
     /// True on first boot after USB install while installer USB stick remains plugged in.
     pub first_boot_usb_notice: bool,
@@ -543,11 +539,6 @@ impl SystemLifecycleUiState {
         !self.vehicle_parked || self.speed_kph_x10 > 0
     }
 }
-
-/// Canonical display name of the running installed OS shown in Step-2 `Current` row.
-pub const CURRENT_OS_NAME: &str = "Greenlight";
-/// Running installed OS version (`Cargo.toml` workspace version) shown in Step-2 `Current` row.
-pub const CURRENT_OS_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Split `(raw_name, raw_version)` into clean `(display_name, inline_version)` parts:
 /// - Empty name falls back to `"<unnamed>"`.
@@ -632,7 +623,7 @@ impl UsbOsBundleUi {
     }
 }
 
-/// Reusable Zero-Box Focus Confirmation Overlay mode (#28, #29, #55).
+/// Reusable Zero-Box Focus Confirmation Overlay (`#28`, `#29`).
 /// Always preempted unconditionally at 0 ms by FMVSS 111 Reverse!
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConfirmKind {
@@ -645,10 +636,6 @@ pub enum ConfirmKind {
     RebootToStock,
     /// 2-step safety confirmation for `Clear All Pairings`. Default focus: Left (`"Cancel"`).
     ClearPairings,
-    /// Uninstall Step 1 (`[Cancel] · Continue`, default Left `"Cancel"`).
-    UninstallStep1,
-    /// Uninstall Step 2 (`[Cancel] · Hold to Uninstall`, 2.0 s continuous hold, default Left `"Cancel"`).
-    UninstallHold,
     /// Calm parked passive USB Key prompt (`[Not Now] · Update` or `[Dismiss] · System`, default Left).
     UsbKeyPrompt {
         kind: UsbKeyKind,
@@ -659,13 +646,11 @@ pub enum ConfirmKind {
         kind: UsbKeyKind,
         version: StackStr<16>,
     },
-    /// Native Kodo USB OS bundle modal (`GUEST_CAP_BOOT_UI` + `EvtUsbBundleReady`, `0x0015`).
+    /// Native single-screen Kodo USB modal (`GUEST_CAP_BOOT_UI` + `EvtUsbBundleReady`, `0x0015`).
     /// Title: `"<Name> <Version> on USB"` / `"<unnamed> on USB"`.
     /// Actions: `Cancel` (focused default, idx 0) · `Try` (idx 1) [· `Install` (idx 2, if `can_install`)].
+    /// Selecting `Install` hands off directly to standalone `mzd-boot`'s confirmation screen.
     UsbOsBundlePrompt { bundle: UsbOsBundleUi },
-    /// Standard `Cancel`-default 2-step confirmation before permanent USB OS installation.
-    /// Title: `"Install OS?"`, unified 2-row `Current` / `New` comparison, Actions: `Cancel` · `Install`.
-    UsbOsBundleInstallConfirm { bundle: UsbOsBundleUi },
 }
 
 impl ConfirmKind {
@@ -987,11 +972,11 @@ pub enum KodoAction {
     SetHudBrightness {
         percent: u8,
     },
-    /// Issue #55: Driver completed 4-layer safety-gated 2.0 s Hold-to-Uninstall confirmation.
+    /// Driver selected `Restore Factory` in Settings -> System (hands off directly to `mzd-boot`).
     RequestUninstall,
     /// Issue #55: Driver confirmed verified Ed25519 USB Key Update / Reinstall.
     RequestUsbUpdate,
-    /// Native Kodo USB OS Modal (`GUEST_CAP_BOOT_UI`): driver selected `Try` or confirmed `Install`.
+    /// Native Kodo USB modal (`GUEST_CAP_BOOT_UI`): driver selected `Try` or `Install` (hands off directly to `mzd-boot`).
     RequestUsbOsUpdate {
         mode: UsbUpdateMode,
     },
@@ -1226,11 +1211,7 @@ pub struct KodoFrameState {
     pub confirm_focus_right: bool,
     pub confirm_focus_idx: u8,
     pub confirm_focus_x: f32,
-    /// Continuous 2.0 s Hold-to-Uninstall fill progress (`0.0..=1.0`; 0.0 in Reverse, #55).
-    pub uninstall_hold_progress: f32,
-    /// True while driver is actively holding Commander Push or Touch on `"Hold to Uninstall"`.
-    pub uninstall_holding: bool,
-    /// Brief calm status notice (e.g. `"Shift to Park to Uninstall"`), zero box.
+    /// Brief calm status notice (e.g. `"Shift to Park to Restore Factory"`), zero box.
     pub status_notice: StackStr<64>,
     /// True when sticky first-boot removable-USB notice should render (0 ms Reverse/unplug cleared).
     pub first_boot_notice_visible: bool,
@@ -1383,8 +1364,6 @@ impl Default for KodoFrameState {
             confirm_focus_right: false,
             confirm_focus_idx: 0,
             confirm_focus_x: 260.0,
-            uninstall_hold_progress: 0.0,
-            uninstall_holding: false,
             status_notice: StackStr::new(),
             first_boot_notice_visible: false,
             lifecycle: SystemLifecycleUiState::default(),

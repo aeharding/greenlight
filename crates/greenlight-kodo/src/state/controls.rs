@@ -1,10 +1,9 @@
 //! Commander rotary knob, hard-key routing, and audio stream volume controls.
 
 use super::{
-    AudioSource, AudioStream, ConfirmKind, FM_PRESETS, FmMode, HOME_ITEMS, HOME_STOP_CARPLAY,
-    HOME_STOP_FM, HOME_STOP_MAPS, HOME_STOP_SETTINGS, HardKey, KodoAction, KodoEngine,
-    MapGuidanceUiState, PAIRING_WINDOW_SECS, Screen, SettingKind, SettingsRowAction, SettingsZone,
-    StandbyMode,
+    AudioSource, AudioStream, FM_PRESETS, FmMode, HOME_ITEMS, HOME_STOP_CARPLAY, HOME_STOP_FM,
+    HOME_STOP_MAPS, HOME_STOP_SETTINGS, HardKey, KodoAction, KodoEngine, MapGuidanceUiState,
+    PAIRING_WINDOW_SECS, Screen, SettingKind, SettingsRowAction, SettingsZone, StandbyMode,
 };
 
 impl KodoEngine {
@@ -34,7 +33,6 @@ impl KodoEngine {
 
         // Reusable Zero-Box Confirmation Overlay captures Commander Rotate smoothly (Cancel <-> Action)
         if self.confirm.is_some() {
-            self.abort_uninstall_hold(false);
             self.step_confirm_focus(delta);
             return;
         }
@@ -385,11 +383,7 @@ impl KodoEngine {
             return;
         }
         if self.confirm.is_some() {
-            if let Some(ConfirmKind::UsbOsBundleInstallConfirm { bundle }) = self.confirm {
-                self.open_confirm(ConfirmKind::UsbOsBundlePrompt { bundle });
-            } else {
-                self.cancel_confirm();
-            }
+            self.cancel_confirm();
             return;
         }
         match self.screen {
@@ -569,7 +563,6 @@ impl KodoEngine {
                     return;
                 }
                 if self.confirm.is_some() && self.screen != Screen::Reverse {
-                    self.abort_uninstall_hold(false);
                     self.step_confirm_focus(1);
                     return;
                 }
@@ -612,7 +605,6 @@ impl KodoEngine {
                     return;
                 }
                 if self.confirm.is_some() && self.screen != Screen::Reverse {
-                    self.abort_uninstall_hold(false);
                     self.step_confirm_focus(-1);
                     return;
                 }
@@ -645,7 +637,6 @@ impl KodoEngine {
                     return;
                 }
                 if self.confirm.is_some() && self.screen != Screen::Reverse {
-                    self.abort_uninstall_hold(false);
                     self.step_confirm_focus(-1);
                     return;
                 }
@@ -666,7 +657,6 @@ impl KodoEngine {
                     return;
                 }
                 if self.confirm.is_some() && self.screen != Screen::Reverse {
-                    self.abort_uninstall_hold(false);
                     self.step_confirm_focus(1);
                     return;
                 }

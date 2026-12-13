@@ -901,7 +901,7 @@ const SYSTEM_ROWS: &[SettingRow] = &[
     },
     SettingRow {
         id: SettingRowId::SystemOsVersion,
-        label: RowText::Static("Greenlight OS"),
+        label: RowText::Static("Greenlight"),
         kind: SettingKind::Info {
             val: RowText::Static("v1.0.0 · i.MX6Q"),
         },

@@ -429,15 +429,6 @@ pub const HIT_CONFIRM_LEFT: HitRect = HitRect::from_bounds(0.0, 330.0, SCREEN_CE
 pub const HIT_CONFIRM_RIGHT: HitRect =
     HitRect::from_bounds(SCREEN_CENTER_X, 330.0, SCREEN_W_F, SCREEN_H_F);
 
-/// Step-2 `Hold to Uninstall` touch-down start zones (`y >= 340`, split at `SCREEN_CENTER_X`).
-pub const HIT_UNINSTALL_HOLD_START_LEFT: HitRect =
-    HitRect::from_bounds(0.0, 340.0, SCREEN_CENTER_X, SCREEN_H_F);
-pub const HIT_UNINSTALL_HOLD_START_RIGHT: HitRect =
-    HitRect::from_bounds(SCREEN_CENTER_X, 340.0, SCREEN_W_F, SCREEN_H_F);
-/// Step-2 `Hold to Uninstall` drift-abort guard: moving outside `x >= 380, y >= 320` aborts at 0 ms.
-pub const HIT_UNINSTALL_HOLD_DRIFT_GUARD: HitRect =
-    HitRect::from_bounds(380.0, 320.0, SCREEN_W_F, SCREEN_H_F);
-
 /// Canonical focus target X for Confirm Overlay (`CONFIRM_RIGHT_X` vs `CONFIRM_LEFT_X`).
 #[inline]
 pub const fn confirm_focus_target_x(focus_right: bool) -> f32 {
@@ -548,21 +539,9 @@ mod tests {
         let phone_left = HitRect::from_bounds(0.0, phone_band.y0, SCREEN_CENTER_X, phone_band.y1);
         let phone_right =
             HitRect::from_bounds(SCREEN_CENTER_X, phone_band.y0, SCREEN_W_F, phone_band.y1);
-        let dynamic_rects: [(&str, HitRect); 11] = [
+        let dynamic_rects: [(&str, HitRect); 8] = [
             ("HIT_CONFIRM_LEFT", HIT_CONFIRM_LEFT),
             ("HIT_CONFIRM_RIGHT", HIT_CONFIRM_RIGHT),
-            (
-                "HIT_UNINSTALL_HOLD_START_LEFT",
-                HIT_UNINSTALL_HOLD_START_LEFT,
-            ),
-            (
-                "HIT_UNINSTALL_HOLD_START_RIGHT",
-                HIT_UNINSTALL_HOLD_START_RIGHT,
-            ),
-            (
-                "HIT_UNINSTALL_HOLD_DRIFT_GUARD",
-                HIT_UNINSTALL_HOLD_DRIFT_GUARD,
-            ),
             ("HIT_STANDBY_PAIRING_CTA", HIT_STANDBY_PAIRING_CTA),
             ("HIT_STANDBY_FAULT_CTA", HIT_STANDBY_FAULT_CTA),
             ("HIT_STANDBY_DEVICE_LIST", HIT_STANDBY_DEVICE_LIST),
@@ -692,9 +671,6 @@ mod tests {
         // 7. Confirmation & Lifecycle overlays
         assert!(HIT_CONFIRM_LEFT.contains(CONFIRM_LEFT_X, CONFIRM_ACTION_Y));
         assert!(HIT_CONFIRM_RIGHT.contains(CONFIRM_RIGHT_X, CONFIRM_ACTION_Y));
-        assert!(HIT_UNINSTALL_HOLD_START_LEFT.contains(CONFIRM_LEFT_X, CONFIRM_ACTION_Y));
-        assert!(HIT_UNINSTALL_HOLD_START_RIGHT.contains(CONFIRM_RIGHT_X, CONFIRM_ACTION_Y));
-        assert!(HIT_UNINSTALL_HOLD_DRIFT_GUARD.contains(CONFIRM_RIGHT_X, CONFIRM_ACTION_Y));
         assert!(HIT_OVERLAY_ACTION_BAND.contains(SCREEN_CENTER_X, CONFIRM_ACTION_Y));
         assert_eq!(confirm_focus_target_x(false), CONFIRM_LEFT_X);
         assert_eq!(confirm_focus_target_x(true), CONFIRM_RIGHT_X);

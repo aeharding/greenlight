@@ -1,10 +1,10 @@
 //! Zero-alloc hardware Commander, Touch, Audio, Maps, and Vehicle HAL input dispatch.
 
 use super::{
-    AudioStream, CARPLAY_UNBLUR_SECS, ConfirmKind, GeoCoord, HardKey, KodoAction, KodoEngine,
-    KodoInput, MAP_ZOOM_DEFAULT_DRIVING, MAP_ZOOM_DEFAULT_OVERVIEW, MAP_ZOOM_MAX, MAP_ZOOM_MIN,
+    AudioStream, CARPLAY_UNBLUR_SECS, ConfirmKind, GeoCoord, KodoAction, KodoEngine, KodoInput,
+    MAP_ZOOM_DEFAULT_DRIVING, MAP_ZOOM_DEFAULT_OVERVIEW, MAP_ZOOM_MAX, MAP_ZOOM_MIN,
     MapOrientation, ReverseExitPhase, Screen, SettingsZone, StackStr, StandbyMode,
-    UninstallHoldSource, VolHudDisplaySnapshot, VolHudPhase,
+    VolHudDisplaySnapshot, VolHudPhase,
 };
 
 impl KodoEngine {
@@ -29,13 +29,7 @@ impl KodoEngine {
         match input {
             KodoInput::CommanderRotate(delta) => self.cmd_rotate(delta as i32),
             KodoInput::KeyPress(key) => self.handle_key(key),
-            KodoInput::KeyRelease(key) => {
-                if key == HardKey::CommanderPush
-                    && self.uninstall_hold_source == Some(UninstallHoldSource::Commander)
-                {
-                    self.abort_uninstall_hold(false);
-                }
-            }
+            KodoInput::KeyRelease(_) => {}
             KodoInput::Touch { kind, x, y } => self.handle_touch(kind, x, y, now_s),
             KodoInput::ReverseChanged { engaged } => self.handle_reverse_changed(engaged),
             KodoInput::IlluminationChanged { day_mode } => {

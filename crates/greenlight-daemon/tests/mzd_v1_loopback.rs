@@ -1469,6 +1469,81 @@ fn mzd_vm_live_greenlightd_usb_os_bundle_modal_insert_motion_reverse_and_remove(
         );
     }
     assert!(!injector.read_state().is_drm_failover());
+
+    // 7. Re-insert a distinct installable bundle -> Commander Rotate CW x2 (Cancel -> Try -> Install)
+    //    + Commander Push MUST dispatch `UsbUpdate(Install)` and dismiss immediately (single-screen
+    //    modal: zero redundant Step-2 Kodo confirm, zero DRM failover)!
+    send_cmd_expect_ack(
+        &mut injector,
+        HalCommand::SimInject(SimInject::UsbBundle(sample_bundle("sha256-e2e-demo-3"))),
+        AckStatus::Ok,
+        &mut events,
+    );
+    if has_gles_kodo {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if dpy_shm.read_latest_xrgb(&mut pixels).is_some()
+                && action_band_xrgb_stats(&pixels).1 > home_band_nonblack + 3.0
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+    } else {
+        thread::sleep(Duration::from_millis(200));
+    }
+    send_cmd_expect_ack(
+        &mut injector,
+        HalCommand::SimInject(SimInject::Input(MzdInputEvent::rotary(
+            620,
+            RotaryId::Commander,
+            2,
+            3,
+        ))),
+        AckStatus::Ok,
+        &mut events,
+    );
+    thread::sleep(Duration::from_millis(40));
+    send_cmd_expect_ack(
+        &mut injector,
+        HalCommand::SimInject(SimInject::Input(MzdInputEvent::button(
+            660,
+            CarKey::CommanderPush,
+            true,
+            4,
+        ))),
+        AckStatus::Ok,
+        &mut events,
+    );
+    send_cmd_expect_ack(
+        &mut injector,
+        HalCommand::SimInject(SimInject::Input(MzdInputEvent::button(
+            700,
+            CarKey::CommanderPush,
+            false,
+            5,
+        ))),
+        AckStatus::Ok,
+        &mut events,
+    );
+    if has_gles_kodo {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut band_nonblack = 100.0;
+        while Instant::now() < deadline {
+            if dpy_shm.read_latest_xrgb(&mut pixels).is_some() {
+                band_nonblack = action_band_xrgb_stats(&pixels).1;
+                if band_nonblack <= home_band_nonblack + 1.5 {
+                    break;
+                }
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            band_nonblack <= home_band_nonblack + 1.5,
+            "Commander Push on Install must dismiss single-screen modal directly (home={home_band_nonblack:.1}%, post_install={band_nonblack:.1}%)"
+        );
+    }
+    assert!(!injector.read_state().is_drm_failover());
     let done_png = tmp.path().join("usb-os-after-remove.png");
     let (done_out, _) = capture_mzd_vm_png(&vm_bin, &run_dir, &done_png);
     assert!(

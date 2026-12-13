@@ -1094,8 +1094,7 @@ mod macos_preview {
         // =========================================================================
         use greenlight_kodo::state::{
             ConfirmKind as P2bConfirmKind, InterlockBlockReason, LifecycleOpKind, LifecycleOpState,
-            StorageMode, SystemLifecycleUiState, TouchEventKind as P2bTouchKind, UsbKeyKind,
-            VerifiedUsbKeyUi,
+            StorageMode, SystemLifecycleUiState, UsbKeyKind, VerifiedUsbKeyUi,
         };
 
         let make_p2b_eng = |now_t: &mut f64| -> KodoEngine {
@@ -1186,7 +1185,7 @@ mod macos_preview {
             }),
             pt,
         );
-        p2b.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), pt); // Triggers "Shift to Park to Uninstall"
+        p2b.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), pt); // Triggers "Shift to Park to Restore Factory"
         step_settled(&mut p2b, 30, &mut pt);
         shot("41-p2b-system-moving-park-required", &p2b, &mut renderer)?;
 
@@ -1199,26 +1198,19 @@ mod macos_preview {
         step_settled(&mut p2b, 35, &mut pt);
         shot("42-p2b-confirm-reboot-stock", &p2b, &mut renderer)?;
 
-        // 43. Uninstall Step 1 Confirm Overlay (warm-coral horizon, default LEFT Cancel)
-        p2b.open_confirm(P2bConfirmKind::UninstallStep1);
+        // 43. Single-Screen USB Bundle Popup (Cancel [default] · Try · Install -> direct mzd-boot handoff)
+        p2b.open_confirm(P2bConfirmKind::UsbOsBundlePrompt {
+            bundle: greenlight_kodo::state::UsbOsBundleUi::new(
+                "Greenlight",
+                "2.1.0",
+                "preview-usb-bundle",
+                true,
+            ),
+        });
         step_settled(&mut p2b, 35, &mut pt);
-        shot("43-p2b-uninstall-step1-confirm", &p2b, &mut renderer)?;
+        shot("43-p2b-usb-bundle-prompt", &p2b, &mut renderer)?;
 
-        // 44. Uninstall Step 2: 2.0 s Hold-to-Uninstall at 60% Mid-Hold Fill (216 px coral track + leading bead!)
-        p2b.open_confirm(P2bConfirmKind::UninstallHold);
-        step_settled(&mut p2b, 20, &mut pt);
-        p2b.handle_input(
-            KodoInput::Touch {
-                kind: P2bTouchKind::Down,
-                x: 540.0,
-                y: 388.0,
-            },
-            pt,
-        );
-        step_settled(&mut p2b, 72, &mut pt); // 1.20 s / 2.00 s = 60% hold fill!
-        shot("44-p2b-uninstall-step2-hold-60pct", &p2b, &mut renderer)?;
-
-        // 45. Uninstall Step 3: Pure-Obsidian (#000000) "Restoring Factory Mazda…" Progress Screen
+        // 44. Restore Factory Step 3: Pure-Obsidian (#000000) "Restoring Factory Mazda…" Progress Screen
         p2b.handle_input(
             KodoInput::SystemLifecycleUpdated(SystemLifecycleUiState {
                 op_state: LifecycleOpState::InProgress {
