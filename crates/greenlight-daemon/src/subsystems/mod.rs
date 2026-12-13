@@ -2391,12 +2391,8 @@ mod tests {
         assert_eq!(subsys.modes.screen_owner(), Entity::Controller);
 
         // Insert USB OS bundle while parked on CarPlay -> modal opens WITHOUT stealing CarPlay screen/audio!
-        let bundle = greenlight_kodo::state::UsbOsBundleUi::new(
-            "GreenlightOS 0.5.0",
-            "GreenlightOS",
-            "fp-cp-usb",
-            true,
-        );
+        let bundle =
+            greenlight_kodo::state::UsbOsBundleUi::new("Greenlight", "2.1.0", "fp-cp-usb", true);
         subsys.outbox_continuity.clear();
         subsys.outbox_directives.clear();
         engine.handle_input(KodoInput::UsbOsBundleChanged(Some(bundle)), 1.5);

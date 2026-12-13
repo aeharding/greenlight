@@ -485,8 +485,8 @@ pub fn mzd_usb_bundle_to_kodo_ui(info: &UsbBundleInfo) -> Option<UsbOsBundleUi> 
         )
     };
     Some(UsbOsBundleUi::new(
-        &label,
         &info.name,
+        &info.version,
         &fp,
         info.can_install,
     ))
@@ -745,8 +745,23 @@ mod tests {
         let ui = mzd_usb_bundle_to_kodo_ui(&named).expect("present bundle");
         assert_eq!(ui.label.as_str(), "Demo OS 1.2.3");
         assert_eq!(ui.name.as_str(), "Demo OS");
+        assert_eq!(ui.version.as_str(), "1.2.3");
         assert_eq!(ui.fingerprint.as_str(), "abc123def456");
         assert!(ui.can_install);
+
+        // Name already carrying trailing version does not duplicate version!
+        let dup_ver = UsbBundleInfo {
+            present: true,
+            can_install: true,
+            name: "Greenlight 2.1.0".into(),
+            version: "2.1.0".into(),
+            sha256: "fp-gl-210".into(),
+            ..Default::default()
+        };
+        let ui_dup = mzd_usb_bundle_to_kodo_ui(&dup_ver).expect("dup ver bundle");
+        assert_eq!(ui_dup.name.as_str(), "Greenlight");
+        assert_eq!(ui_dup.version.as_str(), "2.1.0");
+        assert_eq!(ui_dup.label.as_str(), "Greenlight 2.1.0");
 
         let unnamed = UsbBundleInfo {
             present: true,
@@ -757,6 +772,7 @@ mod tests {
         let ui_u = mzd_usb_bundle_to_kodo_ui(&unnamed).expect("unnamed bundle");
         assert_eq!(ui_u.label.as_str(), "<unnamed>");
         assert_eq!(ui_u.name.as_str(), "<unnamed>");
+        assert_eq!(ui_u.version.as_str(), "");
         assert!(!ui_u.can_install);
         assert!(
             ui_u.fingerprint

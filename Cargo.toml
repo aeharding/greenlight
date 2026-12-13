@@ -18,7 +18,7 @@ edition = "2024"
 license = "GPL-3.0-or-later"
 
 [workspace.dependencies]
-# Temporary sibling checkout pinned to aeharding/mzd-kit @ 37d6011 (mzd-kit uses a SHA-256 Git
+# Temporary sibling checkout pinned to aeharding/mzd-kit @ bff793d (mzd-kit uses a SHA-256 Git
 # repo, which Cargo's git fetcher cannot clone directly). Flip to crates.io `"0.4.0"` once published.
 mzd-protocol = { path = "../mzd-kit/sdk/crates/mzd-protocol" }
 mzd-dmabuf-egl = { path = "../mzd-kit/sdk/crates/mzd-dmabuf-egl" }

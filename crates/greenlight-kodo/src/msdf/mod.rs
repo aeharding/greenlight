@@ -310,6 +310,46 @@ impl TextBatcher {
         }
     }
 
+    /// Measure exact rendered width of `push_truncated(text, max_w, ..., weight, size_px, ...)`.
+    pub fn measure_truncated(
+        &self,
+        text: &str,
+        max_w: f32,
+        weight: FontWeight,
+        size_px: f32,
+    ) -> f32 {
+        if text.is_empty() || max_w <= 0.0 || size_px <= 0.0 {
+            return 0.0;
+        }
+        let full_w = self.measure_width(text, weight, size_px);
+        if full_w <= max_w {
+            return full_w;
+        }
+        let ell_w = self.measure_width("…", weight, size_px);
+        let budget = (max_w - ell_w).max(0.0);
+        let mut acc = 0.0f32;
+        let mut end_byte = 0usize;
+        for (idx, ch) in text.char_indices() {
+            let cw = self
+                .atlas
+                .lookup(weight, ch)
+                .map(|g| g.advance * size_px)
+                .unwrap_or(0.0);
+            if acc + cw > budget {
+                break;
+            }
+            acc += cw;
+            end_byte = idx + ch.len_utf8();
+        }
+        let prefix = text[..end_byte].trim_end_matches(' ');
+        let prefix_w = if prefix.len() == end_byte {
+            acc
+        } else {
+            self.measure_width(prefix, weight, size_px)
+        };
+        prefix_w + ell_w
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn push_truncated(
         &mut self,
@@ -494,9 +534,8 @@ mod tests {
         FontWeight::Semibold,
     ];
 
-    const KODO_REQUIRED_SYMBOLS: [char; 11] = [
-        '‹', '›', '—', '…', '↱', '⏮', '⏸', '⏭', '◎', '⌂', '⏻',
-    ];
+    const KODO_REQUIRED_SYMBOLS: [char; 11] =
+        ['‹', '›', '—', '…', '↱', '⏮', '⏸', '⏭', '◎', '⌂', '⏻'];
 
     #[test]
     fn atlas_dimensions_rgb_buffer_and_multichannel_signal() {
@@ -592,9 +631,12 @@ mod tests {
 
             // Required Kodo UI symbols
             for ch in KODO_REQUIRED_SYMBOLS {
-                let g = atlas
-                    .lookup_exact(weight, ch)
-                    .unwrap_or_else(|| panic!("missing Kodo symbol '{ch}' (U+{:04X}) for {weight:?}", ch as u32));
+                let g = atlas.lookup_exact(weight, ch).unwrap_or_else(|| {
+                    panic!(
+                        "missing Kodo symbol '{ch}' (U+{:04X}) for {weight:?}",
+                        ch as u32
+                    )
+                });
                 assert!(g.advance > 0.0);
                 assert!(
                     g.uv_right > g.uv_left && g.uv_bottom > g.uv_top,
@@ -636,9 +678,15 @@ mod tests {
         }
 
         // Verify distinct optical progression across weights (Regular < Medium < Semibold)
-        let r0 = atlas.lookup_exact(FontWeight::Regular, '0').unwrap().advance;
+        let r0 = atlas
+            .lookup_exact(FontWeight::Regular, '0')
+            .unwrap()
+            .advance;
         let m0 = atlas.lookup_exact(FontWeight::Medium, '0').unwrap().advance;
-        let s0 = atlas.lookup_exact(FontWeight::Semibold, '0').unwrap().advance;
+        let s0 = atlas
+            .lookup_exact(FontWeight::Semibold, '0')
+            .unwrap()
+            .advance;
         assert!(r0 < m0 && m0 < s0);
     }
 
@@ -681,10 +729,16 @@ mod tests {
                 !src.contains("OES_standard_derivatives"),
                 "{name} shader must not require OES_standard_derivatives"
             );
-            assert!(!src.contains("fwidth"), "{name} shader must not call fwidth()");
+            assert!(
+                !src.contains("fwidth"),
+                "{name} shader must not call fwidth()"
+            );
             assert!(!src.contains("dFdx"), "{name} shader must not call dFdx()");
             assert!(!src.contains("dFdy"), "{name} shader must not call dFdy()");
-            assert!(!src.contains("#version 300"), "{name} shader must be GLSL ES 1.00");
+            assert!(
+                !src.contains("#version 300"),
+                "{name} shader must be GLSL ES 1.00"
+            );
         }
         assert!(MSDF_VERT_SRC.contains("uMVP"));
         assert!(MSDF_FRAG_SRC.contains("median3"));
@@ -742,18 +796,42 @@ mod tests {
         assert!(w > 120.0 && w < 260.0);
 
         // Left vs Center vs Right X-shift exactness
-        batcher.push_text(text, 400.0, 240.0, FontWeight::Medium, size, TextAlign::Left, [1.0; 4]);
+        batcher.push_text(
+            text,
+            400.0,
+            240.0,
+            FontWeight::Medium,
+            size,
+            TextAlign::Left,
+            [1.0; 4],
+        );
         let left_x0 = batcher.vertices()[0].x;
         let expected_px_range = (atlas.px_range * (size / atlas.glyph_px)).max(1.0);
         assert!((batcher.vertices()[0].screen_px_range - expected_px_range).abs() < 1e-5);
 
         batcher.clear();
-        batcher.push_text(text, 400.0, 240.0, FontWeight::Medium, size, TextAlign::Center, [1.0; 4]);
+        batcher.push_text(
+            text,
+            400.0,
+            240.0,
+            FontWeight::Medium,
+            size,
+            TextAlign::Center,
+            [1.0; 4],
+        );
         let center_x0 = batcher.vertices()[0].x;
         assert!(((left_x0 - center_x0) - w * 0.5).abs() < 1e-3);
 
         batcher.clear();
-        batcher.push_text(text, 400.0, 240.0, FontWeight::Medium, size, TextAlign::Right, [1.0; 4]);
+        batcher.push_text(
+            text,
+            400.0,
+            240.0,
+            FontWeight::Medium,
+            size,
+            TextAlign::Right,
+            [1.0; 4],
+        );
         let right_x0 = batcher.vertices()[0].x;
         assert!(((left_x0 - right_x0) - w).abs() < 1e-3);
 
@@ -826,13 +904,39 @@ mod tests {
         let line_h = 28.0;
 
         // max_lines == 0 emits nothing
-        batcher.push_wrapped(prose, 220.0, 0, line_h, 40.0, 100.0, FontWeight::Regular, size, TextAlign::Left, [1.0; 4]);
+        batcher.push_wrapped(
+            prose,
+            220.0,
+            0,
+            line_h,
+            40.0,
+            100.0,
+            FontWeight::Regular,
+            size,
+            TextAlign::Left,
+            [1.0; 4],
+        );
         assert!(batcher.vertices().is_empty());
 
         // max_lines == 1 strictly stays on 1 line and truncates with ellipsis
-        batcher.push_wrapped(prose, 220.0, 1, line_h, 40.0, 100.0, FontWeight::Regular, size, TextAlign::Left, [1.0; 4]);
+        batcher.push_wrapped(
+            prose,
+            220.0,
+            1,
+            line_h,
+            40.0,
+            100.0,
+            FontWeight::Regular,
+            size,
+            TextAlign::Left,
+            [1.0; 4],
+        );
         assert!(!batcher.vertices().is_empty());
-        let max_y_1 = batcher.vertices().iter().map(|v| v.y).fold(f32::NEG_INFINITY, f32::max);
+        let max_y_1 = batcher
+            .vertices()
+            .iter()
+            .map(|v| v.y)
+            .fold(f32::NEG_INFINITY, f32::max);
         assert!(
             max_y_1 < 100.0 + line_h,
             "max_lines=1 spilled onto a second line (max_y={max_y_1})"
@@ -843,7 +947,18 @@ mod tests {
 
         // max_lines == 2 emits 2 distinct rows and truncates overflow on line 2
         batcher.clear();
-        batcher.push_wrapped(prose, 220.0, 2, line_h, 40.0, 100.0, FontWeight::Regular, size, TextAlign::Left, [1.0; 4]);
+        batcher.push_wrapped(
+            prose,
+            220.0,
+            2,
+            line_h,
+            40.0,
+            100.0,
+            FontWeight::Regular,
+            size,
+            TextAlign::Left,
+            [1.0; 4],
+        );
         let verts = batcher.vertices();
         assert!(!verts.is_empty());
         let min_y_2 = verts.iter().map(|v| v.y).fold(f32::INFINITY, f32::min);

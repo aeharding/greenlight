@@ -544,13 +544,57 @@ impl SystemLifecycleUiState {
     }
 }
 
+/// Canonical display name of the running installed OS shown in Step-2 `Current` row.
+pub const CURRENT_OS_NAME: &str = "Greenlight";
+/// Running installed OS version (`Cargo.toml` workspace version) shown in Step-2 `Current` row.
+pub const CURRENT_OS_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Split `(raw_name, raw_version)` into clean `(display_name, inline_version)` parts:
+/// - Empty name falls back to `"<unnamed>"`.
+/// - When `raw_version` is non-empty and `raw_name` already ends with `" <raw_version>"` (or equals
+///   `raw_version`), avoids duplicating the version string.
+/// - When `raw_version` is empty and `raw_name` ends with a trailing version token (`" <digit...>"`
+///   or `" v<digit...>"`, matching `mzd-boot`), splits it into `inline_version` for subtle styling.
+pub fn split_os_name_version<'a>(raw_name: &'a str, raw_version: &'a str) -> (&'a str, &'a str) {
+    let name = raw_name.trim();
+    let ver = raw_version.trim();
+    if name.is_empty() {
+        return ("<unnamed>", ver);
+    }
+    if !ver.is_empty() {
+        if name == ver {
+            return (name, "");
+        }
+        if let Some(stripped) = name.strip_suffix(ver) {
+            let trimmed = stripped.trim_end();
+            if !trimmed.is_empty() && stripped.len() > trimmed.len() {
+                return (trimmed, ver);
+            }
+        }
+        return (name, ver);
+    }
+    if let Some((head, tail)) = name.rsplit_once(' ') {
+        let head = head.trim_end();
+        let bytes = tail.as_bytes();
+        let looks_like_ver = !bytes.is_empty()
+            && (bytes[0].is_ascii_digit()
+                || (bytes.len() >= 2 && bytes[0] == b'v' && bytes[1].is_ascii_digit()));
+        if !head.is_empty() && looks_like_ver {
+            return (head, tail);
+        }
+    }
+    (name, "")
+}
+
 /// Zero-allocation verified USB OS bundle descriptor from `EvtUsbBundleReady` (`0x0015`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UsbOsBundleUi {
-    /// Human-readable display label (`"<Name> <Version>"`, `"<Name>"`, or `"<unnamed>"`).
+    /// Human-readable combined label (`"<Name> <Version>"`, `"<Name>"`, or `"<unnamed>"`).
     pub label: StackStr<48>,
-    /// Short OS name for 2-step install confirm (`"<Name>"` or `"<unnamed>"`).
+    /// Short OS display name (`"<Name>"` or `"<unnamed>"`).
     pub name: StackStr<32>,
+    /// Optional subtle inline version (`""` when omitted).
+    pub version: StackStr<24>,
     /// Stable bundle identity (SHA-256 or path+label fallback) so dismissing one stick stays
     /// dismissed until unplugged (`present == false`) or swapped for a distinct bundle.
     pub fingerprint: StackStr<64>,
@@ -559,27 +603,29 @@ pub struct UsbOsBundleUi {
 }
 
 impl UsbOsBundleUi {
-    pub fn new(label: &str, name: &str, fingerprint: &str, can_install: bool) -> Self {
-        let trimmed_label = label.trim();
-        let trimmed_name = name.trim();
-        let safe_label = if trimmed_label.is_empty() {
-            "<unnamed>"
+    pub fn new(raw_name: &str, raw_version: &str, fingerprint: &str, can_install: bool) -> Self {
+        let (safe_name, safe_ver) = split_os_name_version(raw_name, raw_version);
+        let mut label = StackStr::<48>::from_str_trunc(safe_name);
+        if !safe_ver.is_empty() {
+            use core::fmt::Write as _;
+            let _ = write!(label, " ");
+            for ch in safe_ver.chars() {
+                let mut tmp = [0u8; 4];
+                if label.write_str(ch.encode_utf8(&mut tmp)).is_err() {
+                    break;
+                }
+            }
+        }
+        let fp_trim = fingerprint.trim();
+        let safe_fp = if fp_trim.is_empty() {
+            label.as_str()
         } else {
-            trimmed_label
-        };
-        let safe_name = if trimmed_name.is_empty() {
-            "<unnamed>"
-        } else {
-            trimmed_name
-        };
-        let safe_fp = if fingerprint.trim().is_empty() {
-            safe_label
-        } else {
-            fingerprint.trim()
+            fp_trim
         };
         Self {
-            label: StackStr::from_str_trunc(safe_label),
+            label,
             name: StackStr::from_str_trunc(safe_name),
+            version: StackStr::from_str_trunc(safe_ver),
             fingerprint: StackStr::from_str_trunc(safe_fp),
             can_install,
         }
@@ -618,7 +664,7 @@ pub enum ConfirmKind {
     /// Actions: `Cancel` (focused default, idx 0) · `Try` (idx 1) [· `Install` (idx 2, if `can_install`)].
     UsbOsBundlePrompt { bundle: UsbOsBundleUi },
     /// Standard `Cancel`-default 2-step confirmation before permanent USB OS installation.
-    /// Title: `"Install <Name>?"`, Subtitle: `"Overwrites Greenlight."`, Actions: `Cancel` · `Install`.
+    /// Title: `"Install OS?"`, unified 2-row `Current` / `New` comparison, Actions: `Cancel` · `Install`.
     UsbOsBundleInstallConfirm { bundle: UsbOsBundleUi },
 }
 

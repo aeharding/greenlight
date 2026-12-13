@@ -12,9 +12,9 @@ use crate::layout::{
 use crate::msdf::{FontWeight, TextAlign};
 use crate::renderer::gl::*;
 use crate::state::{
-    AudioSource, CarPlayLinkStatus, ConfirmKind, KodoEngine, KodoFrameState, LifecycleOpKind,
-    LifecycleOpState, Screen, UsbKeyKind, VOL_ARC_CX, VOL_ARC_CY, VOL_ARC_HALF_ANGLE,
-    VOL_ARC_RADIUS, format_ssp_passkey, perceptual_volume_taper,
+    AudioSource, CURRENT_OS_NAME, CURRENT_OS_VERSION, CarPlayLinkStatus, ConfirmKind, KodoEngine,
+    KodoFrameState, LifecycleOpKind, LifecycleOpState, Screen, UsbKeyKind, VOL_ARC_CX, VOL_ARC_CY,
+    VOL_ARC_HALF_ANGLE, VOL_ARC_RADIUS, format_ssp_passkey, perceptual_volume_taper,
 };
 use crate::tokens::{
     CONFIRM_3_CENTER_X, CONFIRM_3_LEFT_X, CONFIRM_3_RIGHT_X, CONFIRM_ACTION_Y, CONFIRM_LEFT_X,
@@ -79,7 +79,9 @@ impl KodoRenderer {
             } => [0.52, 0.78, 0.96], // calm cobalt-silver
         };
 
-        // 2. Context label (y=118, 22px Regular #CBD5E1)
+        let is_usb_install_confirm = matches!(kind, ConfirmKind::UsbOsBundleInstallConfirm { .. });
+
+        // 2. Context label (y=116 normally; y=76 on Step-2 Install OS? to give Current/New breathing room)
         self.str_buf.clear();
         match kind {
             ConfirmKind::SspPasskey { device_name, .. } => {
@@ -108,22 +110,28 @@ impl KodoRenderer {
             ConfirmKind::UsbKeyPrompt { .. } | ConfirmKind::UsbUpdateConfirm { .. } => {
                 let _ = write!(self.str_buf, "Greenlight USB Key");
             }
-            ConfirmKind::UsbOsBundlePrompt { .. } => {
+            ConfirmKind::UsbOsBundlePrompt { .. }
+            | ConfirmKind::UsbOsBundleInstallConfirm { .. } => {
                 let _ = write!(self.str_buf, "USB OS");
-            }
-            ConfirmKind::UsbOsBundleInstallConfirm { .. } => {
-                let _ = write!(self.str_buf, "USB OS  ·  Confirm Install");
             }
         }
         self.text.push_truncated(
             self.str_buf.as_str(),
             720.0,
             400.0,
-            116.0,
+            if is_usb_install_confirm { 76.0 } else { 116.0 },
             FontWeight::Regular,
-            24.0,
+            if is_usb_install_confirm {
+                FONT_CAPTION
+            } else {
+                FONT_BODY
+            },
             TextAlign::Center,
-            [0.835, 0.871, 0.914, a],
+            if is_usb_install_confirm {
+                [0.650, 0.710, 0.790, a]
+            } else {
+                [0.835, 0.871, 0.914, a]
+            },
         );
 
         // 3. Hero focal (y=198): 72px Semibold 3+3 tabular digits for SSP; 38px Med question otherwise
@@ -242,27 +250,74 @@ impl KodoRenderer {
                 );
             }
             ConfirmKind::UsbOsBundlePrompt { bundle } => {
-                self.str_buf.clear();
-                let _ = write!(self.str_buf, "{} on USB", bundle.label.as_str());
+                // Centered inline `<Name>  <Ver>  on USB` with subtle muted inline version (matching mzd-boot).
+                let name = bundle.name.as_str();
+                let ver = bundle.version.as_str();
+                let suffix = "on USB";
+                let ver_sz = FONT_ACTION; // 26.0 px Regular muted inline version (>= 22 px ISO 15008)
+                let gap = 12.0;
+                let w_suffix =
+                    self.text
+                        .measure_width(suffix, FontWeight::Medium, FONT_OVERLAY_HERO);
+                let w_ver = if ver.is_empty() {
+                    0.0
+                } else {
+                    self.text
+                        .measure_truncated(ver, 180.0, FontWeight::Regular, ver_sz)
+                };
+                let tail_w = if ver.is_empty() {
+                    gap + w_suffix
+                } else {
+                    gap + w_ver + gap + w_suffix
+                };
+                let name_max_w = (720.0 - tail_w).max(120.0);
+                let w_name = self.text.measure_truncated(
+                    name,
+                    name_max_w,
+                    FontWeight::Medium,
+                    FONT_OVERLAY_HERO,
+                );
+                let start_x = SCREEN_CENTER_X - (w_name + tail_w) * 0.5;
                 self.text.push_truncated(
-                    self.str_buf.as_str(),
-                    720.0,
-                    400.0,
+                    name,
+                    name_max_w,
+                    start_x,
                     OVERLAY_HERO_Y,
                     FontWeight::Medium,
                     FONT_OVERLAY_HERO,
-                    TextAlign::Center,
+                    TextAlign::Left,
+                    [1.0, 1.0, 1.0, a],
+                );
+                let mut pen_x = start_x + w_name + gap;
+                if !ver.is_empty() {
+                    self.text.push_truncated(
+                        ver,
+                        180.0,
+                        pen_x,
+                        OVERLAY_HERO_Y + 4.0,
+                        FontWeight::Regular,
+                        ver_sz,
+                        TextAlign::Left,
+                        [0.620, 0.686, 0.773, a],
+                    );
+                    pen_x += w_ver + gap;
+                }
+                self.text.push_text(
+                    suffix,
+                    pen_x,
+                    OVERLAY_HERO_Y,
+                    FontWeight::Medium,
+                    FONT_OVERLAY_HERO,
+                    TextAlign::Left,
                     [1.0, 1.0, 1.0, a],
                 );
             }
-            ConfirmKind::UsbOsBundleInstallConfirm { bundle } => {
-                self.str_buf.clear();
-                let _ = write!(self.str_buf, "Install {}?", bundle.name.as_str());
-                self.text.push_truncated(
-                    self.str_buf.as_str(),
-                    720.0,
-                    400.0,
-                    OVERLAY_HERO_Y,
+            ConfirmKind::UsbOsBundleInstallConfirm { .. } => {
+                // Universal non-brittle Step-2 title matching mzd-boot ("Install OS?").
+                self.text.push_text(
+                    "Install OS?",
+                    SCREEN_CENTER_X,
+                    132.0,
                     FontWeight::Medium,
                     FONT_OVERLAY_HERO,
                     TextAlign::Center,
@@ -271,45 +326,168 @@ impl KodoRenderer {
             }
         }
 
-        // 4. Curved Horizon Line (y=266, 1.57 px FWHM)
+        // 4. Curved Horizon Line (y=186 on Step-2 Install OS? comparison; y=266 otherwise)
+        let horizon_y = if is_usb_install_confirm { 186.0 } else { 266.0 };
         self.ribbons
-            .push_tinted_curved_horizon(266.0, 19.0, horizon_rgb, None, a, day_boost);
+            .push_tinted_curved_horizon(horizon_y, 19.0, horizon_rgb, None, a, day_boost);
 
-        // 5. Sub-prompt (y=310, 20px Regular #94A3B8)
-        let sub_prompt = match kind {
-            ConfirmKind::SspPasskey { .. } => "Verify code matches phone",
-            ConfirmKind::RebootToStock => "One-time boot  ·  Next ignition returns to Greenlight",
-            ConfirmKind::ClearPairings => "Remove all paired phones",
-            ConfirmKind::UninstallStep1 => "Restores 100% factory Mazda Connect",
-            ConfirmKind::UninstallHold => "Do not turn off ignition once started",
-            ConfirmKind::UsbKeyPrompt {
-                kind: UsbKeyKind::Update,
-                ..
-            } => "Update from USB  ·  Keep ignition on",
-            ConfirmKind::UsbKeyPrompt {
-                kind: UsbKeyKind::Reinstall,
-                ..
-            } => "Already up to date  ·  Open System for options",
-            ConfirmKind::UsbUpdateConfirm { .. } => "Do not turn off ignition or remove USB",
-            ConfirmKind::UsbOsBundlePrompt { bundle } => {
-                if bundle.can_install {
-                    "Try runs from USB  ·  Install replaces Greenlight"
-                } else {
-                    "Try runs from USB  ·  Greenlight stays installed"
-                }
+        // 5. Sub-prompt (or unified 2-row Current / New comparison on Step-2 Install OS?)
+        if let ConfirmKind::UsbOsBundleInstallConfirm { bundle } = kind {
+            let key_col_w = 124.0;
+            let val_max_w = 400.0;
+            let gap = 11.0;
+            let key_col = [0.580, 0.640, 0.725, a];
+            let cur_name_col = [0.910, 0.933, 0.960, a];
+            let new_name_col = [1.0, 1.0, 1.0, a];
+            let ver_col = [0.580, 0.640, 0.725, a];
+
+            let cur_ver_w = self.text.measure_truncated(
+                CURRENT_OS_VERSION,
+                140.0,
+                FontWeight::Regular,
+                FONT_MICRO,
+            );
+            let cur_name_max_w = (val_max_w - gap - cur_ver_w).max(120.0);
+            let cur_name_w = self.text.measure_truncated(
+                CURRENT_OS_NAME,
+                cur_name_max_w,
+                FontWeight::Medium,
+                FONT_BODY_LG,
+            );
+            let cur_total_w = cur_name_w + gap + cur_ver_w;
+
+            let new_name = bundle.name.as_str();
+            let new_ver = bundle.version.as_str();
+            let new_ver_w = if new_ver.is_empty() {
+                0.0
+            } else {
+                self.text
+                    .measure_truncated(new_ver, 160.0, FontWeight::Regular, FONT_MICRO)
+            };
+            let new_name_max_w = if new_ver.is_empty() {
+                val_max_w
+            } else {
+                (val_max_w - gap - new_ver_w).max(120.0)
+            };
+            let new_name_w = self.text.measure_truncated(
+                new_name,
+                new_name_max_w,
+                FontWeight::Medium,
+                FONT_BODY_LG,
+            );
+            let new_total_w = if new_ver.is_empty() {
+                new_name_w
+            } else {
+                new_name_w + gap + new_ver_w
+            };
+
+            let block_w = key_col_w + cur_total_w.max(new_total_w);
+            let x_key = (SCREEN_CENTER_X - block_w * 0.5).clamp(110.0, 236.0);
+            let x_val = x_key + key_col_w;
+
+            // Row 1: Current   Greenlight  <CURRENT_OS_VERSION>
+            let y_cur = 242.0;
+            self.text.push_text(
+                "Current",
+                x_key,
+                y_cur,
+                FontWeight::Regular,
+                FONT_BODY,
+                TextAlign::Left,
+                key_col,
+            );
+            self.text.push_truncated(
+                CURRENT_OS_NAME,
+                cur_name_max_w,
+                x_val,
+                y_cur,
+                FontWeight::Medium,
+                FONT_BODY_LG,
+                TextAlign::Left,
+                cur_name_col,
+            );
+            self.text.push_truncated(
+                CURRENT_OS_VERSION,
+                140.0,
+                x_val + cur_name_w + gap,
+                y_cur + 1.5,
+                FontWeight::Regular,
+                FONT_MICRO,
+                TextAlign::Left,
+                ver_col,
+            );
+
+            // Row 2: New       <incoming_name>  <incoming_version>
+            let y_new = 286.0;
+            self.text.push_text(
+                "New",
+                x_key,
+                y_new,
+                FontWeight::Regular,
+                FONT_BODY,
+                TextAlign::Left,
+                key_col,
+            );
+            self.text.push_truncated(
+                new_name,
+                new_name_max_w,
+                x_val,
+                y_new,
+                FontWeight::Medium,
+                FONT_BODY_LG,
+                TextAlign::Left,
+                new_name_col,
+            );
+            if !new_ver.is_empty() {
+                self.text.push_truncated(
+                    new_ver,
+                    160.0,
+                    x_val + new_name_w + gap,
+                    y_new + 1.5,
+                    FontWeight::Regular,
+                    FONT_MICRO,
+                    TextAlign::Left,
+                    ver_col,
+                );
             }
-            ConfirmKind::UsbOsBundleInstallConfirm { .. } => "Overwrites Greenlight.",
-        };
-        self.text.push_truncated(
-            sub_prompt,
-            720.0,
-            400.0,
-            312.0,
-            FontWeight::Regular,
-            23.0,
-            TextAlign::Center,
-            [0.680, 0.740, 0.820, a],
-        );
+        } else {
+            let sub_prompt = match kind {
+                ConfirmKind::SspPasskey { .. } => "Verify code matches phone",
+                ConfirmKind::RebootToStock => {
+                    "One-time boot  ·  Next ignition returns to Greenlight"
+                }
+                ConfirmKind::ClearPairings => "Remove all paired phones",
+                ConfirmKind::UninstallStep1 => "Restores 100% factory Mazda Connect",
+                ConfirmKind::UninstallHold => "Do not turn off ignition once started",
+                ConfirmKind::UsbKeyPrompt {
+                    kind: UsbKeyKind::Update,
+                    ..
+                } => "Update from USB  ·  Keep ignition on",
+                ConfirmKind::UsbKeyPrompt {
+                    kind: UsbKeyKind::Reinstall,
+                    ..
+                } => "Already up to date  ·  Open System for options",
+                ConfirmKind::UsbUpdateConfirm { .. } => "Do not turn off ignition or remove USB",
+                ConfirmKind::UsbOsBundlePrompt { bundle } => {
+                    if bundle.can_install {
+                        "Try runs from USB  ·  Install to internal storage"
+                    } else {
+                        "Try runs from USB  ·  Internal OS untouched"
+                    }
+                }
+                ConfirmKind::UsbOsBundleInstallConfirm { .. } => "",
+            };
+            self.text.push_truncated(
+                sub_prompt,
+                720.0,
+                400.0,
+                312.0,
+                FontWeight::Regular,
+                23.0,
+                TextAlign::Center,
+                [0.680, 0.740, 0.820, a],
+            );
+        }
 
         // 6. Spacious open-space actions (y=388; 2-action x=260/540, or 3-action x=180/400/620)
         if let ConfirmKind::UsbOsBundlePrompt { bundle } = kind

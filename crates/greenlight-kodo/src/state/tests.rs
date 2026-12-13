@@ -4736,7 +4736,28 @@ fn usb_os_bundle_modal_commander_touch_two_step_install_and_try() {
     let mut t = step_frames(&mut eng, 20, 1.0 / 60.0, 0.0);
 
     // 1. Insert installable USB OS bundle -> opens Step-1 prompt with Cancel (idx 0) focused by default.
-    let bundle = UsbOsBundleUi::new("Demo OS 1.2.3", "Demo OS", "sha256-demo-123", true);
+    let bundle = UsbOsBundleUi::new("Demo OS", "1.2.3", "sha256-demo-123", true);
+    assert_eq!(bundle.name.as_str(), "Demo OS");
+    assert_eq!(bundle.version.as_str(), "1.2.3");
+    assert_eq!(bundle.label.as_str(), "Demo OS 1.2.3");
+    // Verify split_os_name_version handles embedded versions, duplicate versions, non-version words & unnamed cleanly.
+    assert_eq!(
+        split_os_name_version("Greenlight 2.1.0", "2.1.0"),
+        ("Greenlight", "2.1.0")
+    );
+    assert_eq!(
+        split_os_name_version("Greenlight 2.1.0", ""),
+        ("Greenlight", "2.1.0")
+    );
+    assert_eq!(split_os_name_version("MyOS v0.5.0", ""), ("MyOS", "v0.5.0"));
+    assert_eq!(
+        split_os_name_version("Mazda Connect vNext", ""),
+        ("Mazda Connect vNext", "")
+    );
+    assert_eq!(split_os_name_version("", "0.5.0"), ("<unnamed>", "0.5.0"));
+    assert_eq!(split_os_name_version("", ""), ("<unnamed>", ""));
+    assert_eq!(CURRENT_OS_NAME, "Greenlight");
+    assert!(!CURRENT_OS_VERSION.is_empty());
     eng.handle_input(KodoInput::UsbOsBundleChanged(Some(bundle)), t);
     t = step_frames(&mut eng, 15, 1.0 / 60.0, t);
     assert_eq!(
@@ -4918,7 +4939,7 @@ fn usb_os_bundle_modal_safety_reverse_motion_unplug_sleep_and_low_battery() {
     let mut eng = KodoEngine::new_live();
     eng.set_system_lifecycle(SystemLifecycleUiState::default()); // parked, speed = 0
     let t = step_frames(&mut eng, 20, 1.0 / 60.0, 0.0);
-    let bundle = UsbOsBundleUi::new("GreenlightOS 0.5.0", "GreenlightOS", "fp-gl-050", true);
+    let bundle = UsbOsBundleUi::new("Greenlight", "2.1.0", "fp-gl-210", true);
 
     // 1. Active Reverse: inserting bundle MUST NOT interrupt Reverse; exiting Reverse opens Step 1.
     eng.handle_input(KodoInput::ReverseChanged { engaged: true }, t);
@@ -5003,7 +5024,7 @@ fn usb_os_bundle_modal_safety_reverse_motion_unplug_sleep_and_low_battery() {
 
     // 5. Unplug (`None`) auto-dismisses even from Step 2 and clears dismissed latch.
     eng.set_system_lifecycle(SystemLifecycleUiState::default());
-    let bundle2 = UsbOsBundleUi::new("Other OS 2.0", "Other OS", "fp-other-20", true);
+    let bundle2 = UsbOsBundleUi::new("Other OS", "2.0", "fp-other-20", true);
     eng.handle_input(KodoInput::UsbOsBundleChanged(Some(bundle2)), t + 0.60);
     eng.handle_input(KodoInput::CommanderRotate(1), t + 0.61);
     eng.handle_input(KodoInput::CommanderRotate(1), t + 0.62);
