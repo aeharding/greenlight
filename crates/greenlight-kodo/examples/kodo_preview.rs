@@ -1972,6 +1972,94 @@ mod macos_preview {
         step_settled(&mut cvol, 22, &mut cv_t);
         shot("90-home-with-vol-v2-night", &cvol, &mut renderer)?;
 
+        // =========================================================================
+        // 91..95: B3 Spatial-Split Pure-Kodo USB Popup & Confirm Overlays
+        // =========================================================================
+        let mut b3_t = 700.0f64;
+        let b3_bundle = greenlight_kodo::state::UsbOsBundleUi::new(
+            "Greenlight",
+            "2.1.0",
+            "preview-b3-bundle",
+            true,
+        );
+
+        // 91. B3 USB Popup over bright Light CarPlay Maps (real 4-pass Kawase blur + radial scrim + unclipped Luminous Beam!)
+        let mut b3_cp = KodoEngine::new_live();
+        b3_cp.handle_input(KodoInput::IlluminationChanged { day_mode: true }, b3_t);
+        b3_cp.handle_input(KodoInput::CarPlayConnected(true), b3_t);
+        b3_cp.handle_input(KodoInput::CarPlayVideoReady(true), b3_t);
+        b3_cp.handle_input(KodoInput::GoScreen(Screen::CarPlay), b3_t);
+        step_settled(&mut b3_cp, 40, &mut b3_t);
+        renderer.upload_carplay_rgba(&day_maps_rgba);
+        renderer.render_frame(&b3_cp, target_fbo);
+        b3_cp.open_confirm(ConfirmKind::UsbOsBundlePrompt { bundle: b3_bundle });
+        for _ in 0..40 {
+            b3_t += 1.0 / 60.0;
+            b3_cp.step(1.0 / 60.0, b3_t);
+            renderer.render_frame(&b3_cp, target_fbo);
+        }
+        shot("91-b3-usb-modal-carplay-day", &b3_cp, &mut renderer)?;
+
+        // 92. B3 USB Popup over Dark Home (no active CarPlay bokeh -> deep obsidian atmosphere + unclipped beam!)
+        let mut b3_home = KodoEngine::new_live();
+        b3_home.handle_input(
+            KodoInput::ClockSync {
+                hour_24: 10,
+                minute: 14,
+                date_label: StackStr::from_str_trunc("SUN · DEC 7"),
+                clock_valid: true,
+                outside_temp_f: Some(46),
+            },
+            b3_t,
+        );
+        renderer.reset_carplay_to_black();
+        step_settled(&mut b3_home, 40, &mut b3_t);
+        b3_home.open_confirm(ConfirmKind::UsbOsBundlePrompt { bundle: b3_bundle });
+        step_settled(&mut b3_home, 40, &mut b3_t);
+        shot("92-b3-usb-modal-home", &b3_home, &mut renderer)?;
+
+        // 93. B3 USB Popup (Try focused) over FM Radio atmosphere
+        let mut b3_fm = KodoEngine::new_live();
+        b3_fm.handle_input(KodoInput::GoScreen(Screen::Fm), b3_t);
+        step_settled(&mut b3_fm, 40, &mut b3_t);
+        b3_fm.open_confirm(ConfirmKind::UsbOsBundlePrompt { bundle: b3_bundle });
+        b3_fm.handle_input(KodoInput::CommanderRotate(1), b3_t); // focus "Try"
+        step_settled(&mut b3_fm, 40, &mut b3_t);
+        shot("93-b3-usb-modal-fm-try", &b3_fm, &mut renderer)?;
+
+        // 94. B3 Destructive Confirm ("Clear Pairings?" -> "Clear All" focused -> calm crimson unclipped aura + beam!)
+        b3_cp.cancel_confirm();
+        step_settled(&mut b3_cp, 30, &mut b3_t);
+        renderer.upload_carplay_rgba(&day_maps_rgba);
+        renderer.render_frame(&b3_cp, target_fbo);
+        b3_cp.open_confirm(ConfirmKind::ClearPairings);
+        b3_cp.handle_input(KodoInput::CommanderRotate(1), b3_t); // focus destructive "Clear All"
+        for _ in 0..40 {
+            b3_t += 1.0 / 60.0;
+            b3_cp.step(1.0 / 60.0, b3_t);
+            renderer.render_frame(&b3_cp, target_fbo);
+        }
+        shot("94-b3-confirm-clear-pairings-danger", &b3_cp, &mut renderer)?;
+
+        // 95. B3 6-Digit SSP Pairing Confirm ("482 910" / "Pair · Alex's iPhone" / Cancel · Pair [focused]) over Light CarPlay
+        b3_cp.cancel_confirm();
+        step_settled(&mut b3_cp, 30, &mut b3_t);
+        renderer.upload_carplay_rgba(&day_maps_rgba);
+        renderer.render_frame(&b3_cp, target_fbo);
+        b3_cp.handle_input(
+            KodoInput::SspConfirmRequest {
+                passkey: 482_910,
+                device_name: StackStr::from_str_trunc("Alex's iPhone"),
+            },
+            b3_t,
+        );
+        for _ in 0..40 {
+            b3_t += 1.0 / 60.0;
+            b3_cp.step(1.0 / 60.0, b3_t);
+            renderer.render_frame(&b3_cp, target_fbo);
+        }
+        shot("95-b3-ssp-confirm-carplay-day", &b3_cp, &mut renderer)?;
+
         // Benchmark 120 frames of Home + Kawase + Ribbons + MSDF for frame-time report
         let b0 = Instant::now();
         for _ in 0..120 {

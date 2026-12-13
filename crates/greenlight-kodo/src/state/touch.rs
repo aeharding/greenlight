@@ -17,10 +17,10 @@ use super::data::{
 use super::settings::settings_row_screen_y;
 use super::springs::rubber_band;
 use super::{
-    AudioSource, AudioStream, ConfirmKind, FmMode, KodoAction, KodoEngine, LifecycleOpState,
-    SET_ROW_PITCH, SET_ROW_TOP, SET_VISIBLE_ROWS, STANDBY_ROW_PITCH, STANDBY_ROW_TOP, Screen,
-    SettingKind, SettingsRowAction, SettingsZone, StandbyMode, TouchEventKind, VOL_TOUCH_Y_BOT,
-    VOL_TOUCH_Y_TOP, VolHudPhase, ease_out_cubic_01, inverse_perceptual_volume_taper,
+    AudioSource, AudioStream, FmMode, KodoAction, KodoEngine, LifecycleOpState, SET_ROW_PITCH,
+    SET_ROW_TOP, SET_VISIBLE_ROWS, STANDBY_ROW_PITCH, STANDBY_ROW_TOP, Screen, SettingKind,
+    SettingsRowAction, SettingsZone, StandbyMode, TouchEventKind, VOL_TOUCH_Y_BOT, VOL_TOUCH_Y_TOP,
+    VolHudPhase, ease_out_cubic_01, inverse_perceptual_volume_taper,
 };
 use crate::layout::{
     AUDIO_BOTTOM_SHELF_TOP_Y, DEV_HORIZON_LEFT_MAX_X, DEV_HORIZON_RIGHT_MIN_X, FM_FREQ_MIN,
@@ -471,18 +471,17 @@ impl KodoEngine {
             return;
         }
 
-        // Reusable Zero-Box Focus Confirmation Overlay touch parity:
-        // Invisible spacious touch targets along y>=330 (2-action split at x=400, 3-action Voronoi).
+        // B3 Spatial-Split Focus Confirmation / USB Overlay touch parity:
+        // Right-column 78 px vertical rows with same-row touch-down == touch-up drag-across guard.
         if let Some(kind) = self.confirm {
-            if HIT_OVERLAY_ACTION_BAND.contains(x, y) {
-                if matches!(kind, ConfirmKind::UsbOsBundlePrompt { .. })
-                    && !HIT_OVERLAY_ACTION_BAND.contains(d.x0, d.y0)
-                {
-                    return;
-                }
-                let idx = confirm_touch_action_idx(kind.action_count(), x);
-                self.set_confirm_focus_idx(idx);
-                if idx == 0 {
+            let count = kind.action_count();
+            if let (Some(down_idx), Some(up_idx)) = (
+                confirm_touch_action_idx(count, d.x0, d.y0),
+                confirm_touch_action_idx(count, x, y),
+            ) && down_idx == up_idx
+            {
+                self.set_confirm_focus_idx(up_idx);
+                if up_idx == 0 {
                     self.cancel_confirm();
                 } else {
                     self.confirm_focused_overlay();

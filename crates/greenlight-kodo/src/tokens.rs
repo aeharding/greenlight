@@ -39,6 +39,8 @@ pub const FONT_HEADING: f32 = 32.0;
 pub const FONT_TITLE: f32 = 37.0;
 /// Confirmation / lifecycle / fault modal hero title.
 pub const FONT_OVERLAY_HERO: f32 = 38.0;
+/// B3 spatial-split Confirm / USB overlay left-column title (`40 px`).
+pub const FONT_CONFIRM_TITLE: f32 = 40.0;
 /// In-place `Pair Phone` horizon hero title.
 pub const FONT_HERO_PAIR: f32 = 44.0;
 /// Focused Home destination hero title (`28.0 + 30.0`).
@@ -66,12 +68,20 @@ pub const EDGE_MARGIN_LEFT_X: f32 = 34.0;
 pub const EDGE_MARGIN_RIGHT_X: f32 = 764.0;
 /// Right-edge scroll filament track X coordinate (`Settings`).
 pub const SCROLL_TRACK_X: f32 = 774.0;
-/// Confirm overlay dual-action left/right & tri-action (`Cancel` · `Try` · `Install`) X anchors & baseline Y.
-pub const CONFIRM_LEFT_X: f32 = 260.0;
-pub const CONFIRM_RIGHT_X: f32 = 540.0;
-pub const CONFIRM_3_LEFT_X: f32 = 180.0;
-pub const CONFIRM_3_CENTER_X: f32 = 400.0;
-pub const CONFIRM_3_RIGHT_X: f32 = 620.0;
+/// B3 spatial widescreen split Confirm / USB Overlay anchors (`800x480`, zero boxes).
+pub const CONFIRM_B3_LEFT_X: f32 = 56.0;
+pub const CONFIRM_B3_LEFT_MAX_W: f32 = 320.0;
+pub const CONFIRM_B3_TITLE_Y: f32 = 224.0;
+pub const CONFIRM_B3_META_Y: f32 = 264.0;
+pub const CONFIRM_B3_DIVIDER_X: f32 = 412.0;
+pub const CONFIRM_B3_DIVIDER_SPAN: f32 = 59.0;
+pub const CONFIRM_B3_ACTION_TEXT_X: f32 = 469.0;
+pub const CONFIRM_B3_ACTION_MAX_W: f32 = 275.0;
+pub const CONFIRM_B3_ROW_PITCH: f32 = 78.0;
+pub const CONFIRM_B3_AURA_CX: f32 = 568.0;
+pub const CONFIRM_B3_BEAM_CX: f32 = 560.0;
+pub const CONFIRM_B3_BEAM_OFFSET_Y: f32 = 29.0;
+/// Step-3 Lifecycle `[Done]` centered action baseline Y.
 pub const CONFIRM_ACTION_Y: f32 = 388.0;
 /// Primary overlay / modal hero baseline Y coordinate.
 pub const OVERLAY_HERO_Y: f32 = 198.0;
@@ -203,6 +213,7 @@ mod tests {
             FONT_HEADING,
             FONT_TITLE,
             FONT_OVERLAY_HERO,
+            FONT_CONFIRM_TITLE,
             FONT_HERO_PAIR,
             FONT_HOME_HERO,
         ];

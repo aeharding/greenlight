@@ -18,7 +18,7 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   RUST_TOOLCHAIN_VERSION: "1.100.1"
-  MZD_KIT_REF: "72751e7cd1c617d35b93f76ab7d068464c5d031f89aecbdbb093f42a7f61a8e2"
+  MZD_KIT_REF: "57a4f2d15dcb1a5f2131676e595ec3cd898f711d8b294c07bf0b63f0bfc5cfd0"
 
 jobs:
   safety-gate:
@@ -64,7 +64,7 @@ jobs:
           path: greenlight
           persist-credentials: false
 
-      - name: Checkout Pinned mzd-kit SDK (@ 72751e7 until crates.io 0.4.0 publish)
+      - name: Checkout Pinned mzd-kit SDK (@ 57a4f2d until crates.io 0.4.0 publish)
         working-directory: .
         run: |
           git init --object-format=sha256 mzd-kit
@@ -107,7 +107,7 @@ jobs:
           path: greenlight
           persist-credentials: false
 
-      - name: Checkout Pinned mzd-kit SDK (@ 72751e7 until crates.io 0.4.0 publish)
+      - name: Checkout Pinned mzd-kit SDK (@ 57a4f2d until crates.io 0.4.0 publish)
         working-directory: .
         run: |
           git init --object-format=sha256 mzd-kit

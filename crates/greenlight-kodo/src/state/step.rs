@@ -285,23 +285,34 @@ impl KodoEngine {
                 0.0
             };
         self.springs.phone_inline_action_s.target = (self.phone_inline_action.min(1)) as f32;
-        self.springs.confirm_w.target = if !is_rev && self.confirm.is_some() {
-            1.0
+        // Alert open/dismiss spring: calm inhale (k=210, d=28), snappier exhale (k=260, d=31).
+        if !is_rev && self.confirm.is_some() {
+            self.springs.confirm_w.k = 210.0;
+            self.springs.confirm_w.d = 28.0;
+            self.springs.confirm_w.target = 1.0;
         } else {
-            0.0
-        };
-        self.springs.confirm_focus_x.target = match self.confirm {
-            Some(kind) => {
-                crate::layout::confirm_action_x(kind.action_count(), self.confirm_focus_idx)
-            }
-            None => crate::layout::confirm_focus_target_x(self.confirm_focus_right),
-        };
+            self.springs.confirm_w.k = 260.0;
+            self.springs.confirm_w.d = 31.0;
+            self.springs.confirm_w.target = 0.0;
+        }
+        if let Some(kind) = self.confirm {
+            self.springs.confirm_focus_y.target =
+                crate::layout::confirm_action_y(kind.action_count(), self.confirm_focus_idx);
+            self.springs.confirm_danger.target =
+                if kind.is_destructive_action(self.confirm_focus_idx) {
+                    1.0
+                } else {
+                    0.0
+                };
+        }
 
         // Safety Rule (FMVSS 111): Reverse suppresses all modals/inline actions at 0 ms; `rev_w` is driven
         // cleanly by Reverse entry/exit state (0.0 during crisp WarmingUpPassthrough, 1.0 when locked/blurring).
         if is_rev {
             self.springs.phone_expand_s.snap(0.0);
             self.springs.confirm_w.snap(0.0);
+            self.springs.confirm_danger.snap(0.0);
+            self.confirm_visual = None;
             let rev_active_visual = self.camera_signal_live
                 || !(self.camera_warming_up
                     && self.reverse_warmup_elapsed_s <= REVERSE_WARMUP_TIMEOUT_SECS);
@@ -587,6 +598,15 @@ impl KodoEngine {
         if is_rev {
             self.springs.phone_expand_s.snap(0.0);
             self.springs.confirm_w.snap(0.0);
+            self.springs.confirm_danger.snap(0.0);
+            self.confirm_visual = None;
+        } else if self.confirm.is_none()
+            && self.springs.confirm_w.v <= 0.005
+            && self.springs.confirm_w.vel.abs() < 0.05
+        {
+            self.springs.confirm_w.snap(0.0);
+            self.springs.confirm_danger.snap(0.0);
+            self.confirm_visual = None;
         }
         if self.home_dragging && base_screen == Screen::Home && !is_rev {
             self.sync_home_drag_backdrops();

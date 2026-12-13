@@ -324,13 +324,21 @@ impl KodoEngine {
         }
         let default_idx = kind.default_focus_idx();
         self.confirm = Some(kind);
+        self.confirm_visual = Some(kind);
         self.set_confirm_focus_idx(default_idx);
         self.springs
-            .confirm_focus_x
-            .snap(crate::layout::confirm_action_x(
+            .confirm_focus_y
+            .snap(crate::layout::confirm_action_y(
                 kind.action_count(),
                 default_idx,
             ));
+        self.springs
+            .confirm_danger
+            .snap(if kind.is_destructive_action(default_idx) {
+                1.0
+            } else {
+                0.0
+            });
         self.sync_frame_immediate();
     }
 

@@ -787,14 +787,37 @@ fn frame_xrgb_stats(pixels: &[u32]) -> (f64, f64, f64) {
     )
 }
 
-/// Measure `(avg_luma, nonblack_pct)` in the Kodo confirm action band (`y = 365..420`, `800 px` wide),
-/// which stays quiet obsidian on Kodo Home and lights up cleanly when a Kodo confirmation modal renders.
+/// Measure `(avg_luma, nonblack_pct)` in the B3 confirm right-column action band
+/// (`x = 440..720`, `y = 128..356`), which captures the vertical action stack + unclipped
+/// Kodo Luminous Beam cleanly when a Kodo confirmation modal renders.
 fn action_band_xrgb_stats(pixels: &[u32]) -> (f64, f64) {
-    let start = 365 * 800;
-    let end = (420 * 800).min(pixels.len());
-    let slice = &pixels[start..end];
-    let (luma, nonblack, _) = frame_xrgb_stats(slice);
-    (luma, nonblack)
+    let mut sum_luma = 0.0f64;
+    let mut nonblack = 0usize;
+    let mut total = 0usize;
+    for y in 128..356 {
+        let row = y * 800;
+        if row + 720 > pixels.len() {
+            break;
+        }
+        for &px in &pixels[row + 440..row + 720] {
+            let r = ((px >> 16) & 0xff) as f64;
+            let g = ((px >> 8) & 0xff) as f64;
+            let b = (px & 0xff) as f64;
+            let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+            sum_luma += luma;
+            if luma > 12.0 {
+                nonblack += 1;
+            }
+            total += 1;
+        }
+    }
+    if total == 0 {
+        return (0.0, 0.0);
+    }
+    (
+        sum_luma / total as f64,
+        (nonblack as f64) * 100.0 / (total as f64),
+    )
 }
 
 fn capture_mzd_vm_png(vm_bin: &Path, run_dir: &Path, out_png: &Path) -> (String, Vec<u8>) {

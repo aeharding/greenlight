@@ -7,8 +7,8 @@
 //! Zero heap allocations, zero GL dependencies, `const`-evaluable wherever possible.
 
 use crate::tokens::{
-    CONFIRM_3_CENTER_X, CONFIRM_3_LEFT_X, CONFIRM_3_RIGHT_X, CONFIRM_LEFT_X, CONFIRM_RIGHT_X,
-    DEVICE_DOT_PITCH, DEVICE_DOT_Y, SCREEN_CENTER_X, TOP_BAR_Y,
+    CONFIRM_B3_DIVIDER_X, CONFIRM_B3_ROW_PITCH, DEVICE_DOT_PITCH, DEVICE_DOT_Y, SCREEN_CENTER_X,
+    TOP_BAR_Y,
 };
 use crate::{SCREEN_H, SCREEN_W};
 
@@ -422,60 +422,56 @@ pub const HIT_VOL_CRESCENT: HitRect = HitRect::from_bounds(
 // 8. Focus Confirmation & Step-3 Lifecycle Overlays (`overlays.rs`, `touch.rs`)
 // ---------------------------------------------------------------------------
 
-/// Spacious lower action band (`y >= 330`) for Confirmation left/right & Lifecycle `[Done]`.
+/// Spacious lower action band (`y >= 330`) for Step-3 Lifecycle `[Done]`.
 pub const HIT_OVERLAY_ACTION_BAND: HitRect =
     HitRect::from_bounds(0.0, 330.0, SCREEN_W_F, SCREEN_H_F);
-pub const HIT_CONFIRM_LEFT: HitRect = HitRect::from_bounds(0.0, 330.0, SCREEN_CENTER_X, SCREEN_H_F);
-pub const HIT_CONFIRM_RIGHT: HitRect =
-    HitRect::from_bounds(SCREEN_CENTER_X, 330.0, SCREEN_W_F, SCREEN_H_F);
 
-/// Canonical focus target X for Confirm Overlay (`CONFIRM_RIGHT_X` vs `CONFIRM_LEFT_X`).
+/// Right-column interactive touch zone for B3 spatial-split Confirm / USB Overlays (`x >= 412`).
+pub const HIT_CONFIRM_ACTION_LIST: HitRect =
+    HitRect::from_bounds(CONFIRM_B3_DIVIDER_X, 123.0, SCREEN_W_F, 357.0);
+
+/// Canonical row center Y for B3 vertical Confirm / USB Overlay actions (`78 px` pitch centered in `480 px`):
+/// - 2 actions: `[201.0, 279.0]`
+/// - 3 actions: `[162.0, 240.0, 318.0]`
 #[inline]
-pub const fn confirm_focus_target_x(focus_right: bool) -> f32 {
-    if focus_right {
-        CONFIRM_RIGHT_X
+pub const fn confirm_action_y(action_count: u8, focus_idx: u8) -> f32 {
+    let count = if action_count >= 3 { 3 } else { 2 };
+    let idx = if focus_idx >= count {
+        count - 1
     } else {
-        CONFIRM_LEFT_X
-    }
+        focus_idx
+    };
+    let first_y = 240.0 - 0.5 * ((count - 1) as f32) * CONFIRM_B3_ROW_PITCH;
+    first_y + (idx as f32) * CONFIRM_B3_ROW_PITCH
 }
 
-/// Canonical action center X for 2-action (`Cancel` · `Action`) and 3-action
-/// (`Cancel` · `Try` · `Install`) Confirm Overlays — shared by `overlays.rs`, `step.rs`, and `touch.rs`.
+/// Canonical touch hit-rect for B3 Confirm / USB Overlay action row `idx` (`388 x 78 px`).
 #[inline]
-pub const fn confirm_action_x(action_count: u8, focus_idx: u8) -> f32 {
-    if action_count >= 3 {
-        match focus_idx {
-            0 => CONFIRM_3_LEFT_X,
-            1 => CONFIRM_3_CENTER_X,
-            _ => CONFIRM_3_RIGHT_X,
-        }
-    } else if focus_idx > 0 {
-        CONFIRM_RIGHT_X
-    } else {
-        CONFIRM_LEFT_X
-    }
+pub const fn confirm_action_hit_rect(action_count: u8, idx: u8) -> HitRect {
+    let cy = confirm_action_y(action_count, idx);
+    let half_h = CONFIRM_B3_ROW_PITCH * 0.5;
+    HitRect::from_bounds(CONFIRM_B3_DIVIDER_X, cy - half_h, SCREEN_W_F, cy + half_h)
 }
 
-/// Voronoi midpoint X split for 3-action Confirm Overlays (`Cancel` | `Try` | `Install`):
-/// `x < 290` -> `0`, `290 <= x < 510` -> `1`, `x >= 510` -> `2` (every zone >= 220 px wide!).
-pub const CONFIRM_3_SPLIT_01_X: f32 = (CONFIRM_3_LEFT_X + CONFIRM_3_CENTER_X) * 0.5;
-pub const CONFIRM_3_SPLIT_12_X: f32 = (CONFIRM_3_CENTER_X + CONFIRM_3_RIGHT_X) * 0.5;
-
-/// Map touchscreen X inside [`HIT_OVERLAY_ACTION_BAND`] to a 2-action or 3-action index.
+/// Map a touchscreen coordinate `(x, y)` to a B3 Confirm / USB Overlay row index (`0..count`),
+/// returning `None` if outside the right-column action rows.
 #[inline]
-pub const fn confirm_touch_action_idx(action_count: u8, x: f32) -> u8 {
-    if action_count >= 3 {
-        if x < CONFIRM_3_SPLIT_01_X {
-            0
-        } else if x < CONFIRM_3_SPLIT_12_X {
-            1
-        } else {
-            2
-        }
-    } else if x < SCREEN_CENTER_X {
-        0
+pub const fn confirm_touch_action_idx(action_count: u8, x: f32, y: f32) -> Option<u8> {
+    let count = if action_count >= 3 { 3 } else { 2 };
+    if x < CONFIRM_B3_DIVIDER_X || x > SCREEN_W_F {
+        return None;
+    }
+    let half_h = CONFIRM_B3_ROW_PITCH * 0.5;
+    let top = confirm_action_y(count, 0) - half_h;
+    let bot = confirm_action_y(count, count - 1) + half_h;
+    if y < top || y > bot {
+        return None;
+    }
+    let raw = ((y - top) / CONFIRM_B3_ROW_PITCH) as u8;
+    if raw >= count {
+        Some(count - 1)
     } else {
-        1
+        Some(raw)
     }
 }
 
@@ -539,9 +535,13 @@ mod tests {
         let phone_left = HitRect::from_bounds(0.0, phone_band.y0, SCREEN_CENTER_X, phone_band.y1);
         let phone_right =
             HitRect::from_bounds(SCREEN_CENTER_X, phone_band.y0, SCREEN_W_F, phone_band.y1);
-        let dynamic_rects: [(&str, HitRect); 8] = [
-            ("HIT_CONFIRM_LEFT", HIT_CONFIRM_LEFT),
-            ("HIT_CONFIRM_RIGHT", HIT_CONFIRM_RIGHT),
+        let dynamic_rects: [(&str, HitRect); 12] = [
+            ("HIT_CONFIRM_ACTION_LIST", HIT_CONFIRM_ACTION_LIST),
+            ("confirm_2_row_0", confirm_action_hit_rect(2, 0)),
+            ("confirm_2_row_1", confirm_action_hit_rect(2, 1)),
+            ("confirm_3_row_0", confirm_action_hit_rect(3, 0)),
+            ("confirm_3_row_1", confirm_action_hit_rect(3, 1)),
+            ("confirm_3_row_2", confirm_action_hit_rect(3, 2)),
             ("HIT_STANDBY_PAIRING_CTA", HIT_STANDBY_PAIRING_CTA),
             ("HIT_STANDBY_FAULT_CTA", HIT_STANDBY_FAULT_CTA),
             ("HIT_STANDBY_DEVICE_LIST", HIT_STANDBY_DEVICE_LIST),
@@ -668,26 +668,28 @@ mod tests {
         assert_eq!(VOL_VEIL_SCISSOR_X as f32, VOL_VEIL_QUAD.x0);
         assert_eq!(VOL_VEIL_SCISSOR_W as f32, VOL_VEIL_QUAD.width());
 
-        // 7. Confirmation & Lifecycle overlays
-        assert!(HIT_CONFIRM_LEFT.contains(CONFIRM_LEFT_X, CONFIRM_ACTION_Y));
-        assert!(HIT_CONFIRM_RIGHT.contains(CONFIRM_RIGHT_X, CONFIRM_ACTION_Y));
+        // 7. B3 Spatial-Split Confirmation & Step-3 Lifecycle overlays
         assert!(HIT_OVERLAY_ACTION_BAND.contains(SCREEN_CENTER_X, CONFIRM_ACTION_Y));
-        assert_eq!(confirm_focus_target_x(false), CONFIRM_LEFT_X);
-        assert_eq!(confirm_focus_target_x(true), CONFIRM_RIGHT_X);
-        assert_eq!(confirm_action_x(2, 0), CONFIRM_LEFT_X);
-        assert_eq!(confirm_action_x(2, 1), CONFIRM_RIGHT_X);
-        assert_eq!(confirm_action_x(3, 0), CONFIRM_3_LEFT_X);
-        assert_eq!(confirm_action_x(3, 1), CONFIRM_3_CENTER_X);
-        assert_eq!(confirm_action_x(3, 2), CONFIRM_3_RIGHT_X);
-        assert_eq!(confirm_touch_action_idx(2, CONFIRM_LEFT_X), 0);
-        assert_eq!(confirm_touch_action_idx(2, CONFIRM_RIGHT_X), 1);
-        assert_eq!(confirm_touch_action_idx(3, CONFIRM_3_LEFT_X), 0);
-        assert_eq!(confirm_touch_action_idx(3, CONFIRM_3_CENTER_X), 1);
-        assert_eq!(confirm_touch_action_idx(3, CONFIRM_3_RIGHT_X), 2);
-        const {
-            assert!(CONFIRM_3_SPLIT_01_X >= 220.0);
-            assert!(CONFIRM_3_SPLIT_12_X - CONFIRM_3_SPLIT_01_X >= 220.0);
-            assert!(SCREEN_W_F - CONFIRM_3_SPLIT_12_X >= 220.0);
-        }
+        assert_eq!(confirm_action_y(2, 0), 201.0);
+        assert_eq!(confirm_action_y(2, 1), 279.0);
+        assert_eq!(confirm_action_y(3, 0), 162.0);
+        assert_eq!(confirm_action_y(3, 1), 240.0);
+        assert_eq!(confirm_action_y(3, 2), 318.0);
+        assert_eq!(confirm_touch_action_idx(2, 580.0, 201.0), Some(0));
+        assert_eq!(confirm_touch_action_idx(2, 580.0, 279.0), Some(1));
+        assert_eq!(confirm_touch_action_idx(2, 200.0, 201.0), None);
+        assert_eq!(confirm_touch_action_idx(3, 580.0, 162.0), Some(0));
+        assert_eq!(confirm_touch_action_idx(3, 580.0, 240.0), Some(1));
+        assert_eq!(confirm_touch_action_idx(3, 580.0, 318.0), Some(2));
+        assert_eq!(confirm_touch_action_idx(3, 580.0, 80.0), None);
+        assert_eq!(confirm_touch_action_idx(3, 580.0, 420.0), None);
+        assert_eq!(
+            confirm_action_hit_rect(3, 0).y1,
+            confirm_action_hit_rect(3, 1).y0
+        );
+        assert_eq!(
+            confirm_action_hit_rect(3, 1).y1,
+            confirm_action_hit_rect(3, 2).y0
+        );
     }
 }

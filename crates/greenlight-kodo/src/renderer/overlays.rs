@@ -5,11 +5,12 @@ use std::f32::consts::PI;
 
 use super::geometry::{concept7_motion, concept7_night_accent, smoothstep};
 use super::{KodoRenderer, ORTHO_800X480, day_mix, format_mm_ss};
+use crate::SCREEN_H;
 use crate::layout::{
     FM_TAB_TEXT_X, HOME_STATUS_DOT_X, HOME_WIFI_X, SUB_STATUS_DOT_OFFSET_X, SUB_WIFI_MAX_X,
-    USB_TAB_TEXT_X, VOL_VEIL_SCISSOR_W, VOL_VEIL_SCISSOR_X,
+    USB_TAB_TEXT_X, VOL_VEIL_SCISSOR_W, VOL_VEIL_SCISSOR_X, confirm_action_y,
 };
-use crate::msdf::{FontWeight, TextAlign};
+use crate::msdf::{FontWeight, TextAlign, TextBatcher};
 use crate::renderer::gl::*;
 use crate::state::{
     AudioSource, CarPlayLinkStatus, ConfirmKind, KodoEngine, KodoFrameState, LifecycleOpKind,
@@ -17,505 +18,424 @@ use crate::state::{
     VOL_ARC_RADIUS, format_ssp_passkey, perceptual_volume_taper,
 };
 use crate::tokens::{
-    CONFIRM_3_CENTER_X, CONFIRM_3_LEFT_X, CONFIRM_3_RIGHT_X, CONFIRM_ACTION_Y, CONFIRM_LEFT_X,
-    CONFIRM_RIGHT_X, EDGE_MARGIN_RIGHT_X, FONT_ACTION, FONT_BODY, FONT_BODY_LG, FONT_CAPTION,
-    FONT_CTA, FONT_MICRO, FONT_OVERLAY_HERO, FONT_SUBHEAD, HINGE_HOME_Y, OVERLAY_HERO_Y,
+    CONFIRM_ACTION_Y, CONFIRM_B3_ACTION_MAX_W, CONFIRM_B3_ACTION_TEXT_X, CONFIRM_B3_AURA_CX,
+    CONFIRM_B3_BEAM_CX, CONFIRM_B3_BEAM_OFFSET_Y, CONFIRM_B3_DIVIDER_SPAN, CONFIRM_B3_DIVIDER_X,
+    CONFIRM_B3_LEFT_MAX_W, CONFIRM_B3_LEFT_X, CONFIRM_B3_META_Y, CONFIRM_B3_TITLE_Y,
+    EDGE_MARGIN_RIGHT_X, FONT_ACTION, FONT_BODY, FONT_BODY_LG, FONT_CAPTION, FONT_CONFIRM_TITLE,
+    FONT_CTA, FONT_HEADING, FONT_MICRO, FONT_OVERLAY_HERO, HINGE_HOME_Y, OVERLAY_HERO_Y,
     RADIUS_STATUS_DOT, RADIUS_SUB_STATUS_DOT, RGB_AMBER_FOCUS, RGB_CRIMSON_DANGER, RGB_DOT_OFFLINE,
     RGB_EMERALD_DOT, RGB_MINT_GLOW, RGB_TEXT_HINT, RGB_TEXT_SUB, RGB_TOPBAR_META, RGB_WHITE,
     RGB_WIFI_OFFLINE, RGB_WIFI_ONLINE, SCREEN_CENTER_X, STROKE_HAIRLINE, STROKE_STANDARD,
     TOP_BAR_Y, rgba,
 };
-use crate::{SCREEN_H, SCREEN_W};
+
+/// Pure Z-depth orthographic 800x480 projection scaled cleanly around screen center `(400, 240)`
+/// (zero horizontal `translateX` drift, bit-exact match with `ORTHO_800X480` at `scale == 1.0`).
+#[inline]
+fn scaled_ortho_800x480(scale: f32) -> [f32; 16] {
+    [
+        (2.0 * scale) / 800.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        (-2.0 * scale) / 480.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        -1.0,
+        0.0,
+        -scale,
+        scale,
+        0.0,
+        1.0,
+    ]
+}
 
 impl KodoRenderer {
-    /// PASS 8b: Reusable Zero-Box Focus Confirmation Overlay (`#28`, `#29`).
-    /// Used for 6-digit Bluetooth SSP comparison, Reboot to Stock Mazda, Clear All Pairings,
-    /// parked verified USB Key prompts, and single-screen USB bundle handoff (`Cancel · Try · Install`).
-    /// Zero rounded cards/boxes; preempted unconditionally at 0 ms by FMVSS 111 Reverse!
+    /// PASS 8b: Unclipped B3 Spatial-Split Kodo Focus Confirmation & USB Overlay (`#28`, `#29`).
+    ///
+    /// Background Kawase blur + calibrated radial dark obsidian scrim (`0.58` center -> `0.85` edge,
+    /// `1.00 -> 1.09` backdrop Z-zoom) are composited in Pass 3 (`COMPOSITE_FRAG`, `GL_BLEND` OFF ->
+    /// zero extra full-screen blended pass on Vivante GC2000!).
+    /// - Pure Z-depth optical zoom (`0.91 -> 1.00` inhale, `1.00 -> 0.91` exhale, ZERO horizontal slide).
+    /// - Left column (`x=56..376`): crisp open-space title + subtle `23 px` metadata line (zero boxes/arcs).
+    /// - Divider (`x=412`, `y=128..352`): tapered vertical hairline unsheathing from center (`scaleY 0 -> 1`).
+    /// - Right column (`x=469..744`, `78 px` pitch): unclipped open-space Kodo Luminous Beam
+    ///   (`push_gaussian_aura` + `push_tapered_h_beam` matching `settings.rs`, >= 30 px clear of
+    ///   the vertical divider) with velocity-reactive aura stretch + beam taper gliding behind
+    ///   continuous proximity-morphed rows (`25 -> 29 px`, `0.62 -> 1.0` alpha, zero X-shift) —
+    ///   neutral ice-white by default, crossfading calmly to crimson ONLY on destructive focus.
+    ///
+    /// Preempted unconditionally at 0 ms by FMVSS 111 Reverse!
     pub(super) fn draw_confirm_overlay(&mut self, f: &KodoFrameState, day_boost: f32) {
-        let Some(kind) = f.confirm_active else {
+        let Some(kind) = f.confirm_active.or(f.confirm_visual) else {
             return;
         };
-        let a = f.confirm_w.clamp(0.0, 1.0);
-        if a <= 0.01 {
+        let aw = f.confirm_w.clamp(0.0, 1.0);
+        if aw <= 0.01 {
+            return;
+        }
+        let fg_t = smoothstep(0.10, 0.96, aw);
+        let div_t = smoothstep(0.12, 0.88, aw);
+        let light_t = smoothstep(0.24, 1.0, aw);
+        let fg_scale = 0.91 + 0.09 * fg_t;
+        let ortho_z = scaled_ortho_800x480(fg_scale);
+        let a = fg_t;
+        if a <= 0.005 && div_t <= 0.005 {
             return;
         }
 
         self.ribbons.clear();
         self.text.clear();
 
-        // 1. 94% smoked obsidian full-screen veil (dims underlying screen cleanly — ZERO modal box!)
-        self.ribbons.push_gradient_rect(
-            0.0,
-            0.0,
-            SCREEN_W as f32,
-            SCREEN_H as f32,
-            [0.020, 0.026, 0.042, 0.94 * a],
-            [0.014, 0.018, 0.030, 0.95 * a],
-        );
+        let action_count = kind.action_count();
+        let focus_y = f.confirm_focus_y;
+        let speed = (f.confirm_focus_vel.abs() / 900.0).min(1.0);
+        let danger_t = f.confirm_danger.clamp(0.0, 1.0);
 
-        let horizon_rgb = match kind {
-            ConfirmKind::SspPasskey { .. } => [0.64, 0.96, 0.82], // subtle emerald-silver tint
-            ConfirmKind::RebootToStock | ConfirmKind::ClearPairings => [0.98, 0.84, 0.56], // warm amber-silver
-            ConfirmKind::UsbKeyPrompt {
-                kind: UsbKeyKind::Update,
-                ..
-            }
-            | ConfirmKind::UsbUpdateConfirm {
-                kind: UsbKeyKind::Update,
-                ..
-            }
-            | ConfirmKind::UsbOsBundlePrompt { .. } => [0.52, 0.88, 0.96], // crisp cyan-silver
-            ConfirmKind::UsbKeyPrompt {
-                kind: UsbKeyKind::Reinstall,
-                ..
-            }
-            | ConfirmKind::UsbUpdateConfirm {
-                kind: UsbKeyKind::Reinstall,
-                ..
-            } => [0.52, 0.78, 0.96], // calm cobalt-silver
-        };
-
-        // 2. Context label (y=116)
-        self.str_buf.clear();
-        match kind {
-            ConfirmKind::SspPasskey { device_name, .. } => {
-                if device_name.is_empty() {
-                    let _ = write!(self.str_buf, "Bluetooth Pairing");
-                } else {
-                    let _ = write!(
-                        self.str_buf,
-                        "Bluetooth Pairing  ·  {}",
-                        device_name.as_str()
-                    );
-                }
-            }
-            ConfirmKind::RebootToStock => {
-                let _ = write!(self.str_buf, "Dual-Boot  ·  Stock Mazda");
-            }
-            ConfirmKind::ClearPairings => {
-                let _ = write!(self.str_buf, "Phones  ·  Bluetooth");
-            }
-            ConfirmKind::UsbKeyPrompt { .. } | ConfirmKind::UsbUpdateConfirm { .. } => {
-                let _ = write!(self.str_buf, "Greenlight USB Key");
-            }
-            ConfirmKind::UsbOsBundlePrompt { .. } => {
-                let _ = write!(self.str_buf, "USB");
-            }
-        }
-        self.text.push_truncated(
-            self.str_buf.as_str(),
-            720.0,
-            400.0,
-            116.0,
-            FontWeight::Regular,
-            FONT_BODY,
-            TextAlign::Center,
-            [0.835, 0.871, 0.914, a],
-        );
-
-        // 3. Hero focal (y=198): 72px Semibold 3+3 tabular digits for SSP; 38px Med question otherwise
-        match kind {
-            ConfirmKind::SspPasskey { passkey, .. } => {
-                let formatted = format_ssp_passkey(passkey);
-                self.text.push_text(
-                    formatted.as_str(),
-                    400.0,
-                    198.0,
-                    FontWeight::Semibold,
-                    72.0,
-                    TextAlign::Center,
-                    [1.0, 1.0, 1.0, a],
-                );
-            }
-            ConfirmKind::RebootToStock => {
-                self.text.push_text(
-                    "Reboot to Stock Mazda?",
-                    400.0,
-                    198.0,
-                    FontWeight::Medium,
-                    38.0,
-                    TextAlign::Center,
-                    [1.0, 1.0, 1.0, a],
-                );
-            }
-            ConfirmKind::ClearPairings => {
-                self.text.push_text(
-                    "Clear All Pairings?",
-                    400.0,
-                    198.0,
-                    FontWeight::Medium,
-                    38.0,
-                    TextAlign::Center,
-                    [1.0, 1.0, 1.0, a],
-                );
-            }
-            ConfirmKind::UsbKeyPrompt {
-                kind: usb_kind,
-                version,
-            } => {
-                self.str_buf.clear();
-                match usb_kind {
-                    UsbKeyKind::Update => {
-                        if version.is_empty() {
-                            let _ = write!(self.str_buf, "Greenlight Update Ready");
-                        } else {
-                            let _ = write!(self.str_buf, "Greenlight {} Ready", version.as_str());
-                        }
-                    }
-                    UsbKeyKind::Reinstall => {
-                        let _ = write!(self.str_buf, "Greenlight USB Ready");
-                    }
-                }
-                self.text.push_truncated(
-                    self.str_buf.as_str(),
-                    720.0,
-                    400.0,
-                    198.0,
-                    FontWeight::Medium,
-                    38.0,
-                    TextAlign::Center,
-                    [1.0, 1.0, 1.0, a],
-                );
-            }
-            ConfirmKind::UsbUpdateConfirm {
-                kind: usb_kind,
-                version,
-            } => {
-                self.str_buf.clear();
-                match usb_kind {
-                    UsbKeyKind::Update => {
-                        if version.is_empty() {
-                            let _ = write!(self.str_buf, "Update Greenlight?");
-                        } else {
-                            let _ =
-                                write!(self.str_buf, "Update to Greenlight {}?", version.as_str());
-                        }
-                    }
-                    UsbKeyKind::Reinstall => {
-                        let _ = write!(self.str_buf, "Reinstall Greenlight?");
-                    }
-                }
-                self.text.push_truncated(
-                    self.str_buf.as_str(),
-                    720.0,
-                    400.0,
-                    198.0,
-                    FontWeight::Medium,
-                    38.0,
-                    TextAlign::Center,
-                    [1.0, 1.0, 1.0, a],
-                );
-            }
-            ConfirmKind::UsbOsBundlePrompt { bundle } => {
-                // Centered inline `<Name>  <Ver>  on USB` with subtle muted inline version (matching mzd-boot).
-                let name = bundle.name.as_str();
-                let ver = bundle.version.as_str();
-                let suffix = "on USB";
-                let ver_sz = FONT_ACTION; // 26.0 px Regular muted inline version (>= 22 px ISO 15008)
-                let gap = 12.0;
-                let w_suffix =
-                    self.text
-                        .measure_width(suffix, FontWeight::Medium, FONT_OVERLAY_HERO);
-                let w_ver = if ver.is_empty() {
-                    0.0
-                } else {
-                    self.text
-                        .measure_truncated(ver, 180.0, FontWeight::Regular, ver_sz)
-                };
-                let tail_w = if ver.is_empty() {
-                    gap + w_suffix
-                } else {
-                    gap + w_ver + gap + w_suffix
-                };
-                let name_max_w = (720.0 - tail_w).max(120.0);
-                let w_name = self.text.measure_truncated(
-                    name,
-                    name_max_w,
-                    FontWeight::Medium,
-                    FONT_OVERLAY_HERO,
-                );
-                let start_x = SCREEN_CENTER_X - (w_name + tail_w) * 0.5;
-                self.text.push_truncated(
-                    name,
-                    name_max_w,
-                    start_x,
-                    OVERLAY_HERO_Y,
-                    FontWeight::Medium,
-                    FONT_OVERLAY_HERO,
-                    TextAlign::Left,
-                    [1.0, 1.0, 1.0, a],
-                );
-                let mut pen_x = start_x + w_name + gap;
-                if !ver.is_empty() {
-                    self.text.push_truncated(
-                        ver,
-                        180.0,
-                        pen_x,
-                        OVERLAY_HERO_Y + 4.0,
-                        FontWeight::Regular,
-                        ver_sz,
-                        TextAlign::Left,
-                        [0.620, 0.686, 0.773, a],
-                    );
-                    pen_x += w_ver + gap;
-                }
-                self.text.push_text(
-                    suffix,
-                    pen_x,
-                    OVERLAY_HERO_Y,
-                    FontWeight::Medium,
-                    FONT_OVERLAY_HERO,
-                    TextAlign::Left,
-                    [1.0, 1.0, 1.0, a],
-                );
-            }
-        }
-
-        // 4. Curved Horizon Line (y=266)
-        self.ribbons
-            .push_tinted_curved_horizon(266.0, 19.0, horizon_rgb, None, a, day_boost);
-
-        // 5. Sub-prompt (y=312)
-        let sub_prompt = match kind {
-            ConfirmKind::SspPasskey { .. } => "Verify code matches phone",
-            ConfirmKind::RebootToStock => "One-time boot  ·  Next ignition returns to Greenlight",
-            ConfirmKind::ClearPairings => "Remove all paired phones",
-            ConfirmKind::UsbKeyPrompt {
-                kind: UsbKeyKind::Update,
-                ..
-            } => "Update from USB  ·  Keep ignition on",
-            ConfirmKind::UsbKeyPrompt {
-                kind: UsbKeyKind::Reinstall,
-                ..
-            } => "Already up to date  ·  Open System for options",
-            ConfirmKind::UsbUpdateConfirm { .. } => "Do not turn off ignition or remove USB",
-            ConfirmKind::UsbOsBundlePrompt { bundle } => {
-                if bundle.can_install {
-                    "Try runs from USB  ·  Install to internal storage"
-                } else {
-                    "Try runs from USB  ·  Nothing installed"
-                }
-            }
-        };
-        self.text.push_truncated(
-            sub_prompt,
-            720.0,
-            400.0,
-            312.0,
-            FontWeight::Regular,
-            23.0,
-            TextAlign::Center,
-            [0.680, 0.740, 0.820, a],
-        );
-
-        // 6. Spacious open-space actions (y=388; 2-action x=260/540, or 3-action x=180/400/620)
-        if let ConfirmKind::UsbOsBundlePrompt { bundle } = kind
-            && bundle.can_install
-        {
-            let focus_idx = f.confirm_focus_idx.min(2);
-            let try_rgb = [0.655, 0.953, 0.816];
-            let install_rgb = [0.992, 0.902, 0.541];
-            let focus_beam_rgb = match focus_idx {
-                0 => [0.95, 0.97, 1.0],
-                1 => [0.525, 0.937, 0.760],
-                _ => [0.992, 0.840, 0.480],
-            };
+        // 1. Full-canvas UNCLIPPED Kodo Luminous Beam (velocity-reactive, >= 30 px clear of x=412 divider!)
+        if light_t > 0.005 {
+            let aura_rgb = [
+                0.902 + (0.973 - 0.902) * danger_t,
+                0.949 + (0.443 - 0.949) * danger_t,
+                1.000 + (0.443 - 1.000) * danger_t,
+            ];
+            let aura_rx = 78.0 * (1.0 - speed * 0.08) * (0.75 + 0.25 * light_t);
+            let aura_ry = 34.0 * (1.0 + speed * 0.24);
+            let aura_alpha = (0.17 + 0.05 * danger_t) * light_t * day_boost;
             self.ribbons.push_gaussian_aura(
-                f.confirm_focus_x,
-                390.0,
-                76.0,
-                34.0,
+                CONFIRM_B3_AURA_CX,
+                focus_y,
+                aura_rx,
+                aura_ry,
+                [aura_rgb[0], aura_rgb[1], aura_rgb[2], aura_alpha.min(1.0)],
+            );
+
+            let beam_rgb = [
+                0.941 + (0.973 - 0.941) * danger_t,
+                0.969 + (0.443 - 0.969) * danger_t,
+                1.000 + (0.443 - 1.000) * danger_t,
+            ];
+            let beam_y = focus_y + CONFIRM_B3_BEAM_OFFSET_Y;
+            let beam_scale_x = (1.0 - speed * 0.16) * (0.50 + 0.50 * light_t);
+            let beam_vis = (1.0 - speed * 0.28) * light_t;
+            // Soft ambient beam halo + crisp 1.4 px tapered horizontal core (matches settings.rs!)
+            self.ribbons.push_tapered_h_beam(
+                CONFIRM_B3_BEAM_CX,
+                beam_y,
+                62.0 * beam_scale_x,
+                1.45,
+                7.0,
+                0.45,
                 [
-                    focus_beam_rgb[0],
-                    focus_beam_rgb[1],
-                    focus_beam_rgb[2],
-                    0.14 * a,
+                    beam_rgb[0],
+                    beam_rgb[1],
+                    beam_rgb[2],
+                    ((0.30 + 0.06 * danger_t) * beam_vis * day_boost).min(1.0),
                 ],
+                24,
             );
             self.ribbons.push_tapered_h_beam(
-                f.confirm_focus_x,
-                414.0,
-                58.0,
-                1.4,
+                CONFIRM_B3_BEAM_CX,
+                beam_y,
+                58.0 * beam_scale_x,
+                1.35,
                 4.6,
                 1.25,
                 [
-                    focus_beam_rgb[0],
-                    focus_beam_rgb[1],
-                    focus_beam_rgb[2],
-                    0.86 * a * day_boost,
+                    beam_rgb[0],
+                    beam_rgb[1],
+                    beam_rgb[2],
+                    ((0.82 + 0.06 * danger_t) * beam_vis * day_boost).min(1.0),
                 ],
-                28,
+                24,
             );
-
-            let actions: [(&str, f32, [f32; 3], bool); 3] = [
-                ("Cancel", CONFIRM_3_LEFT_X, RGB_WHITE, true),
-                ("Try", CONFIRM_3_CENTER_X, try_rgb, false),
-                ("Install", CONFIRM_3_RIGHT_X, install_rgb, false),
-            ];
-            for (idx, (label, x, rgb, is_cancel)) in actions.into_iter().enumerate() {
-                let focused = focus_idx as usize == idx;
-                let (w, sz, col) = if focused {
-                    (FontWeight::Medium, FONT_CTA, rgba(rgb, a))
-                } else if is_cancel {
-                    (
-                        FontWeight::Regular,
-                        FONT_ACTION,
-                        rgba(RGB_TEXT_SUB, 0.74 * a),
-                    )
-                } else {
-                    (FontWeight::Regular, FONT_SUBHEAD, rgba(rgb, 0.72 * a))
-                };
-                self.text
-                    .push_text(label, x, CONFIRM_ACTION_Y, w, sz, TextAlign::Center, col);
-            }
-
-            self.flush_ribbons(&ORTHO_800X480, false);
-            self.flush_text(&ORTHO_800X480, false);
-            self.last_stats.fullscreen_passes += 1;
-            self.last_stats.fullscreen_blended_passes += 1;
-            return;
         }
 
-        let left_label = match kind {
-            ConfirmKind::UsbKeyPrompt {
-                kind: UsbKeyKind::Update,
-                ..
-            } => "Not Now",
-            ConfirmKind::UsbKeyPrompt {
-                kind: UsbKeyKind::Reinstall,
-                ..
-            } => "Dismiss",
-            _ => "Cancel",
-        };
-        let right_label = match kind {
-            ConfirmKind::SspPasskey { .. } => "Pair",
-            ConfirmKind::RebootToStock => "Reboot",
-            ConfirmKind::ClearPairings => "Clear",
-            ConfirmKind::UsbKeyPrompt {
-                kind: UsbKeyKind::Update,
-                ..
+        // 2. Whisper-fine tapered vertical spatial divider unsheathing from center (`scaleY 0 -> 1`)
+        let div_span = CONFIRM_B3_DIVIDER_SPAN * div_t;
+        if div_t > 0.02 && div_span > 1.0 {
+            self.ribbons.push_tapered_v_beam(
+                CONFIRM_B3_DIVIDER_X,
+                240.0,
+                div_span,
+                1.65,
+                1.8,
+                1.60,
+                [0.941, 0.969, 1.0, (0.22 * div_t * day_boost).min(1.0)],
+                20,
+            );
+        }
+
+        // 3. Left column (x=56..376): crisp open-space title + subtle 23 px metadata line.
+        // Fit long titles cleanly between `FONT_CONFIRM_TITLE` (40 px) and `FONT_HEADING` (32 px)
+        // before falling back to ellipsis truncation (zero "Reboot to Stoc..." clipping!).
+        let fit_title_px = |text: &TextBatcher, title: &str| -> f32 {
+            let full_w = text.measure_width(title, FontWeight::Medium, FONT_CONFIRM_TITLE);
+            if full_w <= CONFIRM_B3_LEFT_MAX_W {
+                FONT_CONFIRM_TITLE
+            } else {
+                (FONT_CONFIRM_TITLE * (CONFIRM_B3_LEFT_MAX_W / full_w))
+                    .floor()
+                    .clamp(FONT_HEADING, FONT_CONFIRM_TITLE)
             }
-            | ConfirmKind::UsbUpdateConfirm {
+        };
+        let meta_col = [0.808, 0.855, 0.918, 0.70 * a];
+        match kind {
+            ConfirmKind::UsbOsBundlePrompt { bundle } => {
+                let title_px = fit_title_px(&self.text, bundle.name.as_str());
+                self.text.push_truncated(
+                    bundle.name.as_str(),
+                    CONFIRM_B3_LEFT_MAX_W,
+                    CONFIRM_B3_LEFT_X,
+                    CONFIRM_B3_TITLE_Y,
+                    FontWeight::Medium,
+                    title_px,
+                    TextAlign::Left,
+                    rgba(RGB_WHITE, a),
+                );
+                self.str_buf.clear();
+                if bundle.version.is_empty() {
+                    let _ = write!(self.str_buf, "USB");
+                } else {
+                    let _ = write!(self.str_buf, "{} · USB", bundle.version.as_str());
+                }
+                self.text.push_truncated(
+                    self.str_buf.as_str(),
+                    CONFIRM_B3_LEFT_MAX_W,
+                    CONFIRM_B3_LEFT_X,
+                    CONFIRM_B3_META_Y,
+                    FontWeight::Regular,
+                    FONT_CAPTION,
+                    TextAlign::Left,
+                    meta_col,
+                );
+            }
+            ConfirmKind::ClearPairings => {
+                let title_px = fit_title_px(&self.text, "Clear Pairings?");
+                self.text.push_truncated(
+                    "Clear Pairings?",
+                    CONFIRM_B3_LEFT_MAX_W,
+                    CONFIRM_B3_LEFT_X,
+                    CONFIRM_B3_TITLE_Y,
+                    FontWeight::Medium,
+                    title_px,
+                    TextAlign::Left,
+                    rgba(RGB_WHITE, a),
+                );
+                self.text.push_truncated(
+                    "Removes saved phones",
+                    CONFIRM_B3_LEFT_MAX_W,
+                    CONFIRM_B3_LEFT_X,
+                    CONFIRM_B3_META_Y,
+                    FontWeight::Regular,
+                    FONT_CAPTION,
+                    TextAlign::Left,
+                    meta_col,
+                );
+            }
+            ConfirmKind::RebootToStock => {
+                let title_px = fit_title_px(&self.text, "Reboot to Stock?");
+                self.text.push_truncated(
+                    "Reboot to Stock?",
+                    CONFIRM_B3_LEFT_MAX_W,
+                    CONFIRM_B3_LEFT_X,
+                    CONFIRM_B3_TITLE_Y,
+                    FontWeight::Medium,
+                    title_px,
+                    TextAlign::Left,
+                    rgba(RGB_WHITE, a),
+                );
+                self.text.push_truncated(
+                    "One-time boot",
+                    CONFIRM_B3_LEFT_MAX_W,
+                    CONFIRM_B3_LEFT_X,
+                    CONFIRM_B3_META_Y,
+                    FontWeight::Regular,
+                    FONT_CAPTION,
+                    TextAlign::Left,
+                    meta_col,
+                );
+            }
+            ConfirmKind::SspPasskey {
+                passkey,
+                device_name,
+            } => {
+                let formatted = format_ssp_passkey(passkey);
+                self.text.push_truncated(
+                    formatted.as_str(),
+                    CONFIRM_B3_LEFT_MAX_W,
+                    CONFIRM_B3_LEFT_X,
+                    CONFIRM_B3_TITLE_Y - 6.0,
+                    FontWeight::Semibold,
+                    56.0,
+                    TextAlign::Left,
+                    rgba(RGB_WHITE, a),
+                );
+                self.str_buf.clear();
+                if device_name.is_empty() {
+                    let _ = write!(self.str_buf, "Bluetooth Pairing");
+                } else {
+                    let _ = write!(self.str_buf, "Pair · {}", device_name.as_str());
+                }
+                self.text.push_truncated(
+                    self.str_buf.as_str(),
+                    CONFIRM_B3_LEFT_MAX_W,
+                    CONFIRM_B3_LEFT_X,
+                    CONFIRM_B3_META_Y + 8.0,
+                    FontWeight::Regular,
+                    FONT_CAPTION,
+                    TextAlign::Left,
+                    meta_col,
+                );
+            }
+            ConfirmKind::UsbKeyPrompt {
+                kind: usb_kind,
+                version,
+            } => {
+                let title_px = fit_title_px(&self.text, "Greenlight");
+                self.text.push_truncated(
+                    "Greenlight",
+                    CONFIRM_B3_LEFT_MAX_W,
+                    CONFIRM_B3_LEFT_X,
+                    CONFIRM_B3_TITLE_Y,
+                    FontWeight::Medium,
+                    title_px,
+                    TextAlign::Left,
+                    rgba(RGB_WHITE, a),
+                );
+                self.str_buf.clear();
+                match usb_kind {
+                    UsbKeyKind::Update if !version.is_empty() => {
+                        let _ = write!(self.str_buf, "{} · USB Key", version.as_str());
+                    }
+                    UsbKeyKind::Update => {
+                        let _ = write!(self.str_buf, "Update · USB Key");
+                    }
+                    UsbKeyKind::Reinstall => {
+                        let _ = write!(self.str_buf, "Already up to date · USB");
+                    }
+                }
+                self.text.push_truncated(
+                    self.str_buf.as_str(),
+                    CONFIRM_B3_LEFT_MAX_W,
+                    CONFIRM_B3_LEFT_X,
+                    CONFIRM_B3_META_Y,
+                    FontWeight::Regular,
+                    FONT_CAPTION,
+                    TextAlign::Left,
+                    meta_col,
+                );
+            }
+            ConfirmKind::UsbUpdateConfirm {
+                kind: usb_kind,
+                version,
+            } => {
+                let title = match usb_kind {
+                    UsbKeyKind::Update => "Update Greenlight?",
+                    UsbKeyKind::Reinstall => "Reinstall?",
+                };
+                let title_px = fit_title_px(&self.text, title);
+                self.text.push_truncated(
+                    title,
+                    CONFIRM_B3_LEFT_MAX_W,
+                    CONFIRM_B3_LEFT_X,
+                    CONFIRM_B3_TITLE_Y,
+                    FontWeight::Medium,
+                    title_px,
+                    TextAlign::Left,
+                    rgba(RGB_WHITE, a),
+                );
+                self.str_buf.clear();
+                if usb_kind == UsbKeyKind::Update && !version.is_empty() {
+                    let _ = write!(self.str_buf, "{} · Keep ignition on", version.as_str());
+                } else {
+                    let _ = write!(self.str_buf, "Keep ignition on");
+                }
+                self.text.push_truncated(
+                    self.str_buf.as_str(),
+                    CONFIRM_B3_LEFT_MAX_W,
+                    CONFIRM_B3_LEFT_X,
+                    CONFIRM_B3_META_Y,
+                    FontWeight::Regular,
+                    FONT_CAPTION,
+                    TextAlign::Left,
+                    meta_col,
+                );
+            }
+        }
+
+        // 4. Right column (x=469..744): spacious 78 px vertical rotary rows (29 px Med / 25 px Reg)
+        let labels: [&str; 3] = match kind {
+            ConfirmKind::UsbOsBundlePrompt { bundle } if bundle.can_install => {
+                ["Cancel", "Try", "Install"]
+            }
+            ConfirmKind::UsbOsBundlePrompt { .. } => ["Cancel", "Try", ""],
+            ConfirmKind::ClearPairings => ["Cancel", "Clear All", ""],
+            ConfirmKind::RebootToStock => ["Cancel", "Reboot", ""],
+            ConfirmKind::SspPasskey { .. } => ["Cancel", "Pair", ""],
+            ConfirmKind::UsbKeyPrompt {
                 kind: UsbKeyKind::Update,
                 ..
-            } => "Update",
+            } => ["Not Now", "Update", ""],
             ConfirmKind::UsbKeyPrompt {
                 kind: UsbKeyKind::Reinstall,
                 ..
-            } => "System",
+            } => ["Dismiss", "System", ""],
+            ConfirmKind::UsbUpdateConfirm {
+                kind: UsbKeyKind::Update,
+                ..
+            } => ["Cancel", "Update", ""],
             ConfirmKind::UsbUpdateConfirm {
                 kind: UsbKeyKind::Reinstall,
                 ..
-            } => "Reinstall",
-            ConfirmKind::UsbOsBundlePrompt { .. } => "Try",
-        };
-        let foc_right = f.confirm_focus_right;
-
-        let right_rgb = match kind {
-            ConfirmKind::SspPasskey { .. }
-            | ConfirmKind::UsbKeyPrompt {
-                kind: UsbKeyKind::Update,
-                ..
-            }
-            | ConfirmKind::UsbUpdateConfirm { .. }
-            | ConfirmKind::UsbOsBundlePrompt { .. } => [0.655, 0.953, 0.816], // #A7F3D0
-            ConfirmKind::UsbKeyPrompt {
-                kind: UsbKeyKind::Reinstall,
-                ..
-            } => [0.886, 0.910, 0.941], // #E2E8F0
-            ConfirmKind::RebootToStock | ConfirmKind::ClearPairings => [0.992, 0.902, 0.541], // #FDE68A
-        };
-        let right_beam_rgb = match kind {
-            ConfirmKind::SspPasskey { .. }
-            | ConfirmKind::UsbKeyPrompt {
-                kind: UsbKeyKind::Update,
-                ..
-            }
-            | ConfirmKind::UsbUpdateConfirm { .. }
-            | ConfirmKind::UsbOsBundlePrompt { .. } => [0.525, 0.937, 0.760],
-            ConfirmKind::UsbKeyPrompt {
-                kind: UsbKeyKind::Reinstall,
-                ..
-            } => [0.760, 0.855, 0.960],
-            ConfirmKind::RebootToStock | ConfirmKind::ClearPairings => [0.992, 0.840, 0.480],
-        };
-        let focus_beam_rgb = if !foc_right {
-            [0.95, 0.97, 1.0]
-        } else {
-            right_beam_rgb
+            } => ["Cancel", "Reinstall", ""],
         };
 
-        // Soft focus aura + underline at y=414
-        self.ribbons.push_gaussian_aura(
-            f.confirm_focus_x,
-            390.0,
-            84.0,
-            34.0,
-            [
-                focus_beam_rgb[0],
-                focus_beam_rgb[1],
-                focus_beam_rgb[2],
-                0.14 * a,
-            ],
-        );
-        self.ribbons.push_tapered_h_beam(
-            f.confirm_focus_x,
-            414.0,
-            66.0,
-            1.4,
-            4.6,
-            1.25,
-            [
-                focus_beam_rgb[0],
-                focus_beam_rgb[1],
-                focus_beam_rgb[2],
-                0.86 * a * day_boost,
-            ],
-            28,
-        );
+        // Continuous Gaussian proximity morph (`25 -> 29 px`, `0.62 -> 1.0` alpha, ZERO X-shift!)
+        for idx in 0..action_count {
+            let label = labels[idx as usize];
+            let y = confirm_action_y(action_count, idx);
+            let dist = (y - focus_y).abs();
+            let prox = (-(dist * dist) / (2.0 * 34.0 * 34.0)).exp();
+            let sz = FONT_BODY_LG + (FONT_CTA - FONT_BODY_LG) * prox;
+            let weight = if prox > 0.55 {
+                FontWeight::Medium
+            } else {
+                FontWeight::Regular
+            };
+            let is_danger = kind.is_destructive_action(idx);
+            let col = if is_danger {
+                [
+                    0.855 + (0.988 - 0.855) * prox,
+                    0.894 + (0.647 - 0.894) * prox,
+                    0.941 + (0.647 - 0.941) * prox,
+                    (0.62 + (1.0 - 0.62) * prox) * a,
+                ]
+            } else {
+                [
+                    0.855 + (1.0 - 0.855) * prox,
+                    0.894 + (1.0 - 0.894) * prox,
+                    0.941 + (1.0 - 0.941) * prox,
+                    (0.62 + (1.0 - 0.62) * prox) * a,
+                ]
+            };
+            self.text.push_truncated(
+                label,
+                CONFIRM_B3_ACTION_MAX_W,
+                CONFIRM_B3_ACTION_TEXT_X,
+                y,
+                weight,
+                sz,
+                TextAlign::Left,
+                col,
+            );
+        }
 
-        // Left action (x=260, y=388)
-        let (lw, lsz, lcol) = if !foc_right {
-            (FontWeight::Medium, FONT_CTA, rgba(RGB_WHITE, a))
-        } else {
-            (
-                FontWeight::Regular,
-                FONT_ACTION,
-                rgba(RGB_TEXT_SUB, 0.74 * a),
-            )
-        };
-        self.text.push_text(
-            left_label,
-            CONFIRM_LEFT_X,
-            CONFIRM_ACTION_Y,
-            lw,
-            lsz,
-            TextAlign::Center,
-            lcol,
-        );
-
-        // Right action (x=540, y=388)
-        let (rw, rsz, rcol) = if foc_right {
-            (FontWeight::Medium, 30.0, rgba(right_rgb, a))
-        } else {
-            (FontWeight::Regular, FONT_SUBHEAD, rgba(right_rgb, 0.72 * a))
-        };
-        self.text.push_text(
-            right_label,
-            CONFIRM_RIGHT_X,
-            CONFIRM_ACTION_Y,
-            rw,
-            rsz,
-            TextAlign::Center,
-            rcol,
-        );
-
-        self.flush_ribbons(&ORTHO_800X480, false);
-        self.flush_text(&ORTHO_800X480, false);
-        self.last_stats.fullscreen_passes += 1;
-        self.last_stats.fullscreen_blended_passes += 1;
+        self.flush_ribbons(&ortho_z, false);
+        self.flush_text(&ortho_z, false);
     }
 
     /// PASS 8c: Pure-Obsidian (`#000000`) Step-3 Lifecycle Progress / Complete / Failed screen (#55).

@@ -136,6 +136,7 @@ pub struct KodoEngine {
 
     // Reusable Zero-Box Focus Confirmation Overlay (#28, #29, #55)
     pub(crate) confirm: Option<ConfirmKind>,
+    pub(crate) confirm_visual: Option<ConfirmKind>,
     pub(crate) confirm_focus_right: bool,
     pub(crate) confirm_focus_idx: u8,
     pub(crate) status_notice: StackStr<64>,
@@ -307,6 +308,7 @@ impl KodoEngine {
             expanded_phone_name: StackStr::new(),
             phone_inline_action: 0,
             confirm: None,
+            confirm_visual: None,
             confirm_focus_right: false,
             confirm_focus_idx: 0,
             status_notice: StackStr::new(),

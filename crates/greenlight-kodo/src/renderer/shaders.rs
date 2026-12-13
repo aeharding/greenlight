@@ -221,7 +221,7 @@ uniform float uCpBgVis;
 uniform float uWake;
 uniform float uDayW;
 uniform float uRevW;
-uniform vec4  uTransition; // x=revBlurMix, y=zoomOverride, z=smokeOverride, w=dstBlurDissolve
+uniform vec4  uTransition; // x=revBlurMix (when uRevW>0.5) or modalScrimW, y=zoomOverride, z=smokeOverride, w=dstBlurDissolve
 
 void main() {
     // Flip V for top-down 2D texture uploads (`uCarPlaySharp` / `uReverseTex`) vs bottom-up GL FBOs (`uMistTex` / `uCarPlayBlur`).
@@ -271,9 +271,13 @@ void main() {
     float cpUnderlayVis = max(uCpW, uCpBgVis * uWake);
     vec3 outCol = mistCol;
 
+    float modalW = clamp(uTransition.x, 0.0, 1.0);
+
     if (cpUnderlayVis > 0.01) {
-        // Optical rack-focus zoom: 1.18x when blurred on Home Stop 0 -> 1.00x razor-sharp in CarPlay!
-        float zoom = mix(1.18, 1.0, clamp(uCpW, 0.0, 1.0));
+        // Optical rack-focus zoom: 1.18x blurred on Home Stop 0, 1.09x blurred behind B3 overlays,
+        // 1.00x razor-sharp in live CarPlay!
+        float blurZoom = mix(1.18, 1.09, modalW);
+        float zoom = mix(blurZoom, 1.0, clamp(uCpW, 0.0, 1.0));
         vec2 zoomedFbo = (vUv - 0.5) / zoom + 0.5;
         float blurMix = clamp((1.0 - uCpW) * 1.15, 0.0, 1.0);
 
@@ -297,7 +301,7 @@ void main() {
         // Calibrated smoked obsidian vignette + quieted mist over blurred CarPlay for lush bokeh contrast
         float cpSmokeAlpha = mix(mix(0.90, 0.86, uDayW), mix(0.46, 0.54, uDayW), vig);
         float baseAlpha = mix(1.0, cpSmokeAlpha, uCpBgVis * mistVis);
-        float overlayAlpha = clamp(baseAlpha * (1.0 - uCpW), 0.0, 1.0);
+        float overlayAlpha = clamp(baseAlpha * (1.0 - uCpW) * (1.0 - modalW * 0.50), 0.0, 1.0);
         vec3 smokedMist = mistCol * mix(1.0, 0.22, uCpBgVis * (1.0 - uCpW));
         float cpWakeVis = mix(mistVis, smoothstep(0.42, 0.98, uWake), uCpW);
 
@@ -310,6 +314,13 @@ void main() {
         vec2 zBlurUv = clamp((vUv - 0.5) / rz + 0.5, 0.0, 1.0);
         vec3 revBlurCol = texture2D(uCarPlayBlur, zBlurUv).rgb * (1.0 - clamp(uTransition.z, 0.0, 1.0));
         outCol = mix(outCol, revBlurCol, clamp(uTransition.w, 0.0, 1.0));
+    }
+
+    // Calibrated radial dark obsidian scrim for B3 Confirm / USB Overlays (0.58 center -> 0.85 edge, 0 extra blended passes!).
+    if (modalW > 0.001) {
+        float scrimA = mix(0.85, 0.58, vig) * modalW;
+        vec3 scrimCol = mix(vec3(0.008, 0.016, 0.031), vec3(0.016, 0.027, 0.051), vig);
+        outCol = mix(outCol, scrimCol, scrimA);
     }
 
     gl_FragColor = vec4(outCol, 1.0);
@@ -384,8 +395,11 @@ void main() {
     float cpUnderlayVis = max(uCpW, uCpBgVis * uWake);
     vec3 outCol = mistCol;
 
+    float modalW = clamp(uTransition.x, 0.0, 1.0);
+
     if (cpUnderlayVis > 0.01) {
-        float zoom = mix(1.18, 1.0, clamp(uCpW, 0.0, 1.0));
+        float blurZoom = mix(1.18, 1.09, modalW);
+        float zoom = mix(blurZoom, 1.0, clamp(uCpW, 0.0, 1.0));
         vec2 zoomedFbo = clamp((vUv - 0.5) / zoom + 0.5, 0.0, 1.0);
         float blurMix = clamp((1.0 - uCpW) * 1.15, 0.0, 1.0);
 
@@ -405,7 +419,7 @@ void main() {
 
         float cpSmokeAlpha = mix(mix(0.90, 0.86, uDayW), mix(0.46, 0.54, uDayW), vig);
         float baseAlpha = mix(1.0, cpSmokeAlpha, uCpBgVis * mistVis);
-        float overlayAlpha = clamp(baseAlpha * (1.0 - uCpW), 0.0, 1.0);
+        float overlayAlpha = clamp(baseAlpha * (1.0 - uCpW) * (1.0 - modalW * 0.50), 0.0, 1.0);
         vec3 smokedMist = mistCol * mix(1.0, 0.22, uCpBgVis * (1.0 - uCpW));
         float cpWakeVis = mix(mistVis, smoothstep(0.42, 0.98, uWake), uCpW);
 
@@ -417,6 +431,12 @@ void main() {
         vec2 zBlurUv = clamp((vUv - 0.5) / rz + 0.5, 0.0, 1.0);
         vec3 revBlurCol = texture2D(uCarPlayBlur, zBlurUv).rgb * (1.0 - clamp(uTransition.z, 0.0, 1.0));
         outCol = mix(outCol, revBlurCol, clamp(uTransition.w, 0.0, 1.0));
+    }
+
+    if (modalW > 0.001) {
+        float scrimA = mix(0.85, 0.58, vig) * modalW;
+        vec3 scrimCol = mix(vec3(0.008, 0.016, 0.031), vec3(0.016, 0.027, 0.051), vig);
+        outCol = mix(outCol, scrimCol, scrimA);
     }
 
     gl_FragColor = vec4(outCol, 1.0);

@@ -546,6 +546,37 @@ impl RibbonBatcher {
         self.extrude_scratch(half_w, falloff_rate, false);
     }
 
+    /// Draw a luminous tapered vertical filament (B3 Confirm / USB overlay spatial divider).
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_tapered_v_beam(
+        &mut self,
+        x: f32,
+        cy: f32,
+        span_radius: f32,
+        taper_power: f32,
+        half_w: f32,
+        falloff_rate: f32,
+        color: [f32; 4],
+        steps: usize,
+    ) {
+        let steps = steps.min(self.pts_scratch.capacity().saturating_sub(1));
+        if color[3] <= 0.002 || steps < 2 || span_radius <= 0.5 {
+            return;
+        }
+        let y0 = (cy - span_radius * 1.9).max(0.0);
+        let y1 = (cy + span_radius * 1.9).min(480.0);
+        self.pts_scratch.clear();
+        for i in 0..=steps {
+            let u = i as f32 / steps as f32;
+            let y = y0 + (y1 - y0) * u;
+            let ny = (y - cy) / span_radius;
+            let taper = (-ny * ny * taper_power).exp();
+            self.pts_scratch
+                .push((x, y, [color[0], color[1], color[2], color[3] * taper]));
+        }
+        self.extrude_scratch(half_w, falloff_rate, false);
+    }
+
     /// Draw the signature Home 3D Curved Horizon Line + soft mist + emerald CarPlay arrival shimmer
     /// + subtle cobalt meridian tint when near Stop 2 (Offline Maps), in a single ribbon pair!
     #[allow(clippy::too_many_arguments)]

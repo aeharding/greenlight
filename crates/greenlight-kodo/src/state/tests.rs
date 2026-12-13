@@ -1686,7 +1686,8 @@ fn issue_29_reboot_and_clear_pairings_confirm_default_to_cancel_for_safety() {
             .any(|a| a == KodoAction::RequestRebootToStock)
     );
 
-    // Row 1 = Clear Pairings: default focus Cancel, touch right half confirms ClearPairings
+    // Row 1 = Clear Pairings: default focus Cancel, drag from Cancel -> Clear All is blocked,
+    // and clean touch tap on right-column row 1 (`Clear All`, y=279) confirms ClearPairings!
     eng.handle_input(KodoInput::CommanderRotate(1), 2.45);
     eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), 2.50);
     assert_eq!(eng.frame().confirm_active, Some(ConfirmKind::ClearPairings));
@@ -1694,19 +1695,40 @@ fn issue_29_reboot_and_clear_pairings_confirm_default_to_cancel_for_safety() {
         !eng.frame().confirm_focus_right,
         "Clear Pairings MUST default focus to Cancel!"
     );
+    // P2-2 same-row drag-across guard: dragging Cancel (y=201) -> Clear All (y=279) MUST NOT fire!
     eng.handle_input(
         KodoInput::Touch {
             kind: TouchEventKind::Down,
-            x: 540.0,
-            y: 388.0,
+            x: 580.0,
+            y: crate::layout::confirm_action_y(2, 0),
+        },
+        2.52,
+    );
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Up,
+            x: 580.0,
+            y: crate::layout::confirm_action_y(2, 1),
+        },
+        2.54,
+    );
+    assert_eq!(eng.frame().confirm_active, Some(ConfirmKind::ClearPairings));
+    assert!(eng.drain_actions().next().is_none());
+
+    // Clean touch tap on Clear All row (x=580, y=279) confirms ClearPairings!
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Down,
+            x: 580.0,
+            y: crate::layout::confirm_action_y(2, 1),
         },
         2.55,
     );
     eng.handle_input(
         KodoInput::Touch {
             kind: TouchEventKind::Up,
-            x: 540.0,
-            y: 388.0,
+            x: 580.0,
+            y: crate::layout::confirm_action_y(2, 1),
         },
         2.60,
     );
@@ -4596,15 +4618,14 @@ fn v1_silicon_p1_active_bt_pairing_never_auto_cancels_on_bouncing_carplay_connec
 
 #[test]
 fn usb_os_bundle_modal_commander_touch_single_screen_install_and_try() {
-    use crate::tokens::{
-        CONFIRM_3_CENTER_X, CONFIRM_3_LEFT_X, CONFIRM_3_RIGHT_X, CONFIRM_ACTION_Y,
-    };
+    use crate::layout::confirm_action_y;
+    use crate::tokens::CONFIRM_B3_ACTION_TEXT_X;
 
     let mut eng = KodoEngine::new_live();
     eng.set_system_lifecycle(SystemLifecycleUiState::default()); // parked, speed = 0
     let mut t = step_frames(&mut eng, 20, 1.0 / 60.0, 0.0);
 
-    // 1. Insert installable USB bundle -> opens single-screen prompt with Cancel (idx 0) focused.
+    // 1. Insert installable USB bundle -> opens single-screen B3 prompt with Cancel (idx 0) focused.
     let bundle = UsbOsBundleUi::new("Demo OS", "1.2.3", "sha256-demo-123", true);
     assert_eq!(bundle.name.as_str(), "Demo OS");
     assert_eq!(bundle.version.as_str(), "1.2.3");
@@ -4633,44 +4654,53 @@ fn usb_os_bundle_modal_commander_touch_single_screen_install_and_try() {
     );
     assert_eq!(eng.frame().confirm_focus_idx, 0);
     assert!(!eng.frame().confirm_focus_right);
-    assert!((eng.frame().confirm_focus_x - CONFIRM_3_LEFT_X).abs() < 2.0);
+    assert!((eng.frame().confirm_focus_y - confirm_action_y(3, 0)).abs() < 2.0);
 
-    // 2. Commander rotate steps Cancel(0) -> Try(1) -> Install(2), clamping cleanly at both ends.
+    // 2. Commander rotate steps Cancel(0) -> Try(1) -> Install(2) vertically, clamping cleanly.
     eng.handle_input(KodoInput::CommanderRotate(1), t);
     assert_eq!(eng.frame().confirm_focus_idx, 1);
     t = step_frames(&mut eng, 45, 1.0 / 60.0, t);
-    assert!((eng.frame().confirm_focus_x - CONFIRM_3_CENTER_X).abs() < 2.0);
+    assert!((eng.frame().confirm_focus_y - confirm_action_y(3, 1)).abs() < 2.0);
 
     eng.handle_input(KodoInput::CommanderRotate(1), t);
     assert_eq!(eng.frame().confirm_focus_idx, 2);
     eng.handle_input(KodoInput::CommanderRotate(1), t);
     assert_eq!(eng.frame().confirm_focus_idx, 2); // clamps at Install
     t = step_frames(&mut eng, 45, 1.0 / 60.0, t);
-    assert!((eng.frame().confirm_focus_x - CONFIRM_3_RIGHT_X).abs() < 2.0);
+    assert!((eng.frame().confirm_focus_y - confirm_action_y(3, 2)).abs() < 2.0);
 
-    // 3. Swipe starting above action band MUST NOT activate Install!
+    // 3. Touch drag guards: swipe from left title column OR drag from Cancel -> Install MUST NOT fire!
     let _ = eng.drain_actions().count();
-    eng.handle_input(
-        KodoInput::Touch {
-            kind: TouchEventKind::Down,
-            x: CONFIRM_3_RIGHT_X,
-            y: 120.0,
-        },
-        t,
-    );
-    eng.handle_input(
-        KodoInput::Touch {
-            kind: TouchEventKind::Up,
-            x: CONFIRM_3_RIGHT_X,
-            y: CONFIRM_ACTION_Y,
-        },
-        t + 0.05,
-    );
-    assert_eq!(
-        eng.frame().confirm_active,
-        Some(ConfirmKind::UsbOsBundlePrompt { bundle })
-    );
-    assert!(eng.drain_actions().next().is_none());
+    let row_x = CONFIRM_B3_ACTION_TEXT_X + 60.0;
+    let cancel_y = confirm_action_y(3, 0);
+    let install_y = confirm_action_y(3, 2);
+    for (x0, y0, x1, y1) in [
+        (200.0, install_y, row_x, install_y), // left title column -> Install
+        (row_x, 60.0, row_x, install_y),      // above list -> Install
+        (row_x, cancel_y, row_x, install_y),  // P2-2: Cancel row -> Install row drag-across!
+    ] {
+        eng.handle_input(
+            KodoInput::Touch {
+                kind: TouchEventKind::Down,
+                x: x0,
+                y: y0,
+            },
+            t,
+        );
+        eng.handle_input(
+            KodoInput::Touch {
+                kind: TouchEventKind::Up,
+                x: x1,
+                y: y1,
+            },
+            t + 0.05,
+        );
+        assert_eq!(
+            eng.frame().confirm_active,
+            Some(ConfirmKind::UsbOsBundlePrompt { bundle })
+        );
+        assert!(eng.drain_actions().next().is_none());
+    }
 
     // 4. Push Install on single-screen modal -> IMMEDIATELY emits RequestUsbOsUpdate { Install }
     //    and dismisses (zero Step-2 confirm in Kodo; `mzd-boot` owns the Install confirm!).
@@ -4691,7 +4721,7 @@ fn usb_os_bundle_modal_commander_touch_single_screen_install_and_try() {
     eng.handle_input(KodoInput::UsbOsBundleChanged(Some(bundle)), t + 0.15);
     assert!(eng.frame().confirm_active.is_none());
 
-    // 5. Swap to a new installable bundle -> clean touch tap on Install also emits directly!
+    // 5. Swap to a new installable bundle -> clean same-row touch tap on Install also emits directly!
     let bundle_touch = UsbOsBundleUi::new("Greenlight", "2.1.0", "sha256-touch-install", true);
     eng.handle_input(KodoInput::UsbOsBundleChanged(Some(bundle_touch)), t + 0.20);
     assert_eq!(
@@ -4704,16 +4734,16 @@ fn usb_os_bundle_modal_commander_touch_single_screen_install_and_try() {
     eng.handle_input(
         KodoInput::Touch {
             kind: TouchEventKind::Down,
-            x: CONFIRM_3_RIGHT_X,
-            y: CONFIRM_ACTION_Y,
+            x: row_x,
+            y: install_y,
         },
         t + 0.25,
     );
     eng.handle_input(
         KodoInput::Touch {
             kind: TouchEventKind::Up,
-            x: CONFIRM_3_RIGHT_X,
-            y: CONFIRM_ACTION_Y,
+            x: row_x,
+            y: install_y,
         },
         t + 0.29,
     );
@@ -4725,7 +4755,7 @@ fn usb_os_bundle_modal_commander_touch_single_screen_install_and_try() {
         }]
     );
 
-    // 6. Unplug + re-insert try-only unnamed bundle (`can_install = false`) -> 2 actions (Cancel · Try).
+    // 6. Unplug + re-insert try-only unnamed bundle (`can_install = false`) -> 2 vertical rows (Cancel · Try).
     eng.handle_input(KodoInput::UsbOsBundleChanged(None), t + 0.40);
     let unnamed = UsbOsBundleUi::new("", "", "fp-unnamed", false);
     assert_eq!(unnamed.label.as_str(), "<unnamed>");
@@ -4739,6 +4769,7 @@ fn usb_os_bundle_modal_commander_touch_single_screen_install_and_try() {
         ConfirmKind::UsbOsBundlePrompt { bundle: unnamed }.action_count(),
         2
     );
+    assert!((eng.frame().confirm_focus_y - confirm_action_y(2, 0)).abs() < 2.0);
     eng.handle_input(KodoInput::CommanderRotate(1), t + 0.55);
     eng.handle_input(KodoInput::CommanderRotate(1), t + 0.57);
     assert_eq!(eng.frame().confirm_focus_idx, 1); // clamps at Try (no Install)
@@ -4864,4 +4895,56 @@ fn usb_os_bundle_modal_safety_reverse_motion_unplug_sleep_and_low_battery() {
     eng.handle_input(KodoInput::ReverseChanged { engaged: false }, t + 0.82);
     eng.set_system_lifecycle(SystemLifecycleUiState::default());
     assert!(eng.frame().confirm_active.is_none());
+}
+
+#[test]
+fn b3_z_depth_inhale_exhale_velocity_danger_and_reverse_preempt_springs() {
+    let mut eng = KodoEngine::new_live();
+    let mut t = step_frames(&mut eng, 20, 1.0 / 60.0, 0.0);
+
+    // 1. Inhale uses k=210/d=28 and ramps confirm_w -> 1.0 with confirm_visual set
+    eng.open_confirm(ConfirmKind::ClearPairings);
+    assert_eq!(eng.frame().confirm_active, Some(ConfirmKind::ClearPairings));
+    assert_eq!(eng.frame().confirm_visual, Some(ConfirmKind::ClearPairings));
+    t = step_frames(&mut eng, 2, 1.0 / 60.0, t);
+    assert!((eng.springs.confirm_w.k - 210.0).abs() < 1e-4);
+    assert!((eng.springs.confirm_w.d - 28.0).abs() < 1e-4);
+    assert!(eng.frame().confirm_w > 0.01 && eng.frame().confirm_w < 0.99);
+    t = step_frames(&mut eng, 40, 1.0 / 60.0, t);
+    assert!(eng.frame().confirm_w > 0.99);
+    assert_eq!(eng.frame().confirm_danger, 0.0);
+
+    // 2. Commander CW onto destructive "Clear All" glides row_y (k=210, d=28.2) with live velocity
+    //    and smoothly crossfades confirm_danger (k=180, d=25) from 0 -> 1.
+    eng.handle_input(KodoInput::CommanderRotate(1), t);
+    t = step_frames(&mut eng, 3, 1.0 / 60.0, t);
+    assert!(eng.frame().confirm_focus_vel.abs() > 20.0);
+    assert!(eng.frame().confirm_danger > 0.01 && eng.frame().confirm_danger < 0.99);
+    t = step_frames(&mut eng, 40, 1.0 / 60.0, t);
+    assert!((eng.frame().confirm_focus_y - 279.0).abs() < 0.5);
+    assert!(eng.frame().confirm_danger > 0.99);
+
+    // 3. Cancel switches to snappier exhale (k=260, d=31), keeps confirm_visual alive during smooth
+    //    Z-recede while confirm_active is immediately None, and clears confirm_visual once settled.
+    eng.cancel_confirm();
+    assert!(eng.frame().confirm_active.is_none());
+    assert_eq!(eng.frame().confirm_visual, Some(ConfirmKind::ClearPairings));
+    t = step_frames(&mut eng, 3, 1.0 / 60.0, t);
+    assert!((eng.springs.confirm_w.k - 260.0).abs() < 1e-4);
+    assert!((eng.springs.confirm_w.d - 31.0).abs() < 1e-4);
+    assert!(eng.frame().confirm_w > 0.05 && eng.frame().confirm_w < 0.99);
+    assert_eq!(eng.frame().confirm_visual, Some(ConfirmKind::ClearPairings));
+    t = step_frames(&mut eng, 45, 1.0 / 60.0, t);
+    assert_eq!(eng.frame().confirm_w, 0.0);
+    assert!(eng.frame().confirm_visual.is_none());
+
+    // 4. FMVSS 111 Reverse snaps confirm_w, confirm_danger, confirm_active, and confirm_visual to 0 at 0 ms!
+    eng.open_confirm(ConfirmKind::ClearPairings);
+    t = step_frames(&mut eng, 30, 1.0 / 60.0, t);
+    eng.handle_input(KodoInput::ReverseChanged { engaged: true }, t);
+    eng.step(1.0 / 60.0, t + 1.0 / 60.0);
+    assert_eq!(eng.frame().confirm_w, 0.0);
+    assert_eq!(eng.frame().confirm_danger, 0.0);
+    assert!(eng.frame().confirm_active.is_none());
+    assert!(eng.frame().confirm_visual.is_none());
 }

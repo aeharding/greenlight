@@ -2,7 +2,7 @@
 //!
 //! Exact `k`/`d` constants and `step_spring` formula matching `index.html` lines 807–871.
 
-use super::data::{freq_to_x, preset_center_x, settings_cat_x, SETTINGS_CATS};
+use super::data::{SETTINGS_CATS, freq_to_x, preset_center_x, settings_cat_x};
 use super::{SET_ROW_TOP, STANDBY_ROW_TOP};
 
 /// Standard ignition/ACC-Off exhale wake spring constants (gentle ~700 ms breath).
@@ -102,7 +102,8 @@ pub struct KodoSprings {
     pub phone_expand_s: Spring,
     pub phone_inline_action_s: Spring,
     pub confirm_w: Spring,
-    pub confirm_focus_x: Spring,
+    pub confirm_focus_y: Spring,
+    pub confirm_danger: Spring,
     pub cp_w: Spring,
     pub cp_bg_vis: Spring,
     pub rev_w: Spring,
@@ -195,7 +196,8 @@ impl KodoSprings {
             phone_expand_s: Spring::new(0.0, 185.0, 23.0),
             phone_inline_action_s: Spring::new(0.0, 210.0, 25.0),
             confirm_w: Spring::new(0.0, 210.0, 28.0),
-            confirm_focus_x: Spring::new(260.0, 250.0, 30.5),
+            confirm_focus_y: Spring::new(201.0, 210.0, 28.2),
+            confirm_danger: Spring::new(0.0, 180.0, 25.0),
             // Critically-damped ~250 ms CarPlay rack-focus & smoked glass ambient fade (#43)
             cp_w: Spring::new(0.0, 260.0, 27.5),
             cp_bg_vis: Spring::new(1.0, 220.0, 26.0),
@@ -283,7 +285,8 @@ impl KodoSprings {
         step_spring(&mut self.phone_expand_s, dt);
         step_spring(&mut self.phone_inline_action_s, dt);
         step_spring(&mut self.confirm_w, dt);
-        step_spring(&mut self.confirm_focus_x, dt);
+        step_spring(&mut self.confirm_focus_y, dt);
+        step_spring(&mut self.confirm_danger, dt);
         step_spring(&mut self.cp_w, dt);
         step_spring(&mut self.cp_bg_vis, dt);
         // Note: rev_w is strictly instant 0ms hardware cut — never spring-delayed!

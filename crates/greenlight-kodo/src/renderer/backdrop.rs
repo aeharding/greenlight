@@ -1,6 +1,6 @@
 //! PASS 1–4: Quarter-res atmospheric mist, 3-level Dual-Kawase blur pyramid, and base composite.
 
-use super::{FboTarget, KodoRenderer, BLUR_A_H, BLUR_A_W, BLUR_B_H, BLUR_B_W, BLUR_C_H, BLUR_C_W};
+use super::{BLUR_A_H, BLUR_A_W, BLUR_B_H, BLUR_B_W, BLUR_C_H, BLUR_C_W, FboTarget, KodoRenderer};
 use crate::renderer::gl::*;
 use crate::state::KodoFrameState;
 use crate::{SCREEN_H, SCREEN_W};
@@ -258,7 +258,11 @@ impl KodoRenderer {
             Some((tex, false)) => tex,
             _ => self.active_reverse_tex(),
         };
-        let mist_tex_2d = self.fbo_mist.get().map(|t| t.tex).unwrap_or(self.tex_carplay);
+        let mist_tex_2d = self
+            .fbo_mist
+            .get()
+            .map(|t| t.tex)
+            .unwrap_or(self.tex_carplay);
         let blur_tex_2d = self
             .fbo_blur_abc
             .get()
@@ -312,12 +316,13 @@ impl KodoRenderer {
         force_direct_cp_blit: bool,
     ) {
         let has_sharp_cp = self.has_sharp_carplay_surface();
+        let modal_scrim_w = transition[0].clamp(0.0, 1.0);
         let unblurring_cp = transition[1] > 0.5 && transition[3] <= 0.001;
         let unblurring_from_rev = unblurring_cp
             && f.reverse_exit_phase == crate::state::ReverseExitPhase::UnblurringCarPlay;
 
         // Effective optical CarPlay un-blur weight (`0.0` = serene blurred hold until fresh DMABUF
-        // binds, `1.0` = crisp 1.00x live CarPlay!).
+        // binds or while a B3 Confirm / USB Overlay is active, `1.0` = crisp 1.00x live CarPlay!).
         let optical_cp_w = if unblurring_from_rev {
             f.reverse_exit_progress.clamp(0.0, 1.0)
         } else if f.screen == crate::state::Screen::CarPlay
@@ -325,9 +330,9 @@ impl KodoRenderer {
                 && f.camera_warming_up
                 && f.prev_screen == crate::state::Screen::CarPlay)
         {
-            f.cp_unblur.clamp(0.0, 1.0)
+            f.cp_unblur.clamp(0.0, 1.0) * (1.0 - modal_scrim_w)
         } else {
-            f.cp_w.clamp(0.0, 1.0)
+            f.cp_w.clamp(0.0, 1.0) * (1.0 - modal_scrim_w)
         };
 
         // Vivante GC2000 60.0 FPS fast-path: settled fullscreen live external-OES CarPlay
@@ -336,6 +341,7 @@ impl KodoRenderer {
         // -> single-texture `REVERSE_EXT_FRAG` blit.
         let direct_ext_eligible = force_direct_cp_blit
             || (optical_cp_w >= 0.999
+                && modal_scrim_w <= 0.001
                 && transition[3] <= 0.001
                 && f.wake >= 0.999
                 && (f.screen == crate::state::Screen::CarPlay
@@ -372,17 +378,20 @@ impl KodoRenderer {
         let effective_cp_bg_vis = if unblurring_cp {
             1.0
         } else if has_sharp_cp && (self.blur_valid || f.screen == crate::state::Screen::CarPlay) {
-            self.effective_cp_bg_vis(f).max(if f.screen == crate::state::Screen::CarPlay {
-                1.0
-            } else {
-                0.0
-            })
+            self.effective_cp_bg_vis(f)
+                .max(if f.screen == crate::state::Screen::CarPlay {
+                    1.0
+                } else {
+                    0.0
+                })
         } else if self.retained_cp_blur {
-            f.cp_bg_vis.max(f.cp_w).max(if f.screen == crate::state::Screen::CarPlay {
-                1.0
-            } else {
-                0.0
-            })
+            f.cp_bg_vis
+                .max(f.cp_w)
+                .max(if f.screen == crate::state::Screen::CarPlay {
+                    1.0
+                } else {
+                    0.0
+                })
         } else {
             0.0
         };
@@ -391,35 +400,39 @@ impl KodoRenderer {
         // Outside explicit rack-focus un-blur, drop back to lightweight 2D `COMPOSITE_FRAG` once
         // `effective_cp_w <= 0.132` (`blurMix = (1 - uCpW)*1.15 >= 1.0`, so `uCarPlaySharp` is unused!).
         let use_ext_sharp = effective_cp_w > 0.132 || (unblurring_cp && has_sharp_cp);
-        let (comp, cp_target, cp_tex, cp_used_ext) = match (use_ext_sharp, self.external_carplay_tex)
-        {
-            (true, Some((tex, true))) => {
-                if let Some(comp_ext) = self.ensure_composite_ext() {
-                    (comp_ext, GL_TEXTURE_EXTERNAL_OES, tex, true)
-                } else if let Some(comp_2d) = self.ensure_composite() {
-                    (comp_2d, GL_TEXTURE_2D, self.tex_carplay, false)
-                } else {
-                    return;
+        let (comp, cp_target, cp_tex, cp_used_ext) =
+            match (use_ext_sharp, self.external_carplay_tex) {
+                (true, Some((tex, true))) => {
+                    if let Some(comp_ext) = self.ensure_composite_ext() {
+                        (comp_ext, GL_TEXTURE_EXTERNAL_OES, tex, true)
+                    } else if let Some(comp_2d) = self.ensure_composite() {
+                        (comp_2d, GL_TEXTURE_2D, self.tex_carplay, false)
+                    } else {
+                        return;
+                    }
                 }
-            }
-            (true, Some((tex, false))) => {
-                let Some(comp_2d) = self.ensure_composite() else {
-                    return;
-                };
-                (comp_2d, GL_TEXTURE_2D, tex, false)
-            }
-            _ => {
-                let Some(comp_2d) = self.ensure_composite() else {
-                    return;
-                };
-                (comp_2d, GL_TEXTURE_2D, self.tex_carplay, false)
-            }
-        };
+                (true, Some((tex, false))) => {
+                    let Some(comp_2d) = self.ensure_composite() else {
+                        return;
+                    };
+                    (comp_2d, GL_TEXTURE_2D, tex, false)
+                }
+                _ => {
+                    let Some(comp_2d) = self.ensure_composite() else {
+                        return;
+                    };
+                    (comp_2d, GL_TEXTURE_2D, self.tex_carplay, false)
+                }
+            };
         let rev_tex_2d = match self.external_reverse_tex {
             Some((tex, false)) => tex,
             _ => self.active_reverse_tex(),
         };
-        let mist_tex_2d = self.fbo_mist.get().map(|t| t.tex).unwrap_or(self.tex_carplay);
+        let mist_tex_2d = self
+            .fbo_mist
+            .get()
+            .map(|t| t.tex)
+            .unwrap_or(self.tex_carplay);
         let blur_tex_2d = self
             .fbo_blur_abc
             .get()

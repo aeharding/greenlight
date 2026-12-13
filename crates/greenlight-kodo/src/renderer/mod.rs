@@ -35,10 +35,10 @@ use core::mem::size_of;
 use lazy_gl::LazySlot;
 
 use crate::msdf::{FontWeight, MsdfAtlas, TextAlign, TextBatcher, TextVertex};
-use crate::renderer::geometry::{smoothstep, RibbonBatcher, RibbonVertex, StackStr};
+use crate::renderer::geometry::{RibbonBatcher, RibbonVertex, StackStr, smoothstep};
 use crate::renderer::gl::*;
-use crate::state::{KodoEngine, KodoFrameState, LifecycleOpState, Screen, FIRST_BOOT_USB_NOTICE};
-use crate::tokens::{rgba, FONT_CAPTION, FONT_HEADING, RGB_TEXT_SUB, RGB_WHITE, SCREEN_CENTER_X};
+use crate::state::{FIRST_BOOT_USB_NOTICE, KodoEngine, KodoFrameState, LifecycleOpState, Screen};
+use crate::tokens::{FONT_CAPTION, FONT_HEADING, RGB_TEXT_SUB, RGB_WHITE, SCREEN_CENTER_X, rgba};
 use crate::{SCREEN_H, SCREEN_W};
 use greenlight_maps::ViewportFrame;
 
@@ -227,10 +227,22 @@ pub(super) fn bgra_upload_formats(is_gles: bool, has_bgra_ext: bool) -> Option<(
 
 /// Flat orthographic 800x480 column-major `mat4` (top-left origin `(0, 0)` -> `(-1, +1)`).
 pub const ORTHO_800X480: [f32; 16] = [
-    2.0 / 800.0, 0.0, 0.0, 0.0,
-    0.0, -2.0 / 480.0, 0.0, 0.0,
-    0.0, 0.0, -1.0, 0.0,
-    -1.0, 1.0, 0.0, 1.0,
+    2.0 / 800.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    -2.0 / 480.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    -1.0,
+    0.0,
+    -1.0,
+    1.0,
+    0.0,
+    1.0,
 ];
 
 #[derive(Clone, Copy)]
@@ -369,7 +381,7 @@ pub(super) fn is_pure_black_frame(f: &KodoFrameState) -> bool {
         && (f.cp_w <= 0.001 || !f.awake)
         && f.vol_phase == crate::state::VolHudPhase::Hidden
         && f.vol_alpha <= 0.015
-        && (f.confirm_w <= 0.01 || f.confirm_active.is_none())
+        && (f.confirm_w <= 0.01 || (f.confirm_active.is_none() && f.confirm_visual.is_none()))
         && matches!(f.lifecycle_op_visible, LifecycleOpState::Idle)
 }
 
@@ -633,7 +645,9 @@ impl KodoRenderer {
             self.retained_cp_blur = true;
             return;
         }
-        let (src_tex, is_ext) = self.external_carplay_tex.unwrap_or((self.tex_carplay, false));
+        let (src_tex, is_ext) = self
+            .external_carplay_tex
+            .unwrap_or((self.tex_carplay, false));
         self.run_kawase_pyramid(src_tex, is_ext, self.tex_carplay, 1.22, vib_gain);
         self.blur_valid = true;
         self.blur_holds_reverse = false;
@@ -1217,8 +1231,8 @@ impl KodoRenderer {
                         // 200 ms easeOutCubic single-pass optical crossfade: blurred outgoing -> crisp Reverse
                         if !self.reverse_entry_blur_captured {
                             self.reverse_entry_blur_captured = true;
-                            let already_has_blur =
-                                (self.blur_valid || self.retained_cp_blur) && !self.blur_holds_reverse;
+                            let already_has_blur = (self.blur_valid || self.retained_cp_blur)
+                                && !self.blur_holds_reverse;
                             if !already_has_blur {
                                 if self.has_sharp_carplay_surface()
                                     && (f.prev_screen == Screen::CarPlay
@@ -1408,8 +1422,8 @@ impl KodoRenderer {
         // ------------------------------------------------------------------
         // PASS 1 & 2: Quarter-res Mist + 1-Shot Dual-Kawase Blur over Live CarPlay
         // ------------------------------------------------------------------
-        let reverse_unblur_cp =
-            !in_reverse_screen && f.reverse_exit_phase == crate::state::ReverseExitPhase::UnblurringCarPlay;
+        let reverse_unblur_cp = !in_reverse_screen
+            && f.reverse_exit_phase == crate::state::ReverseExitPhase::UnblurringCarPlay;
         let reverse_dissolve_native = !in_reverse_screen
             && f.reverse_exit_phase == crate::state::ReverseExitPhase::DissolvingToNative;
 
@@ -1423,32 +1437,46 @@ impl KodoRenderer {
             0.0
         };
         let cp_underlay_now = cp_underlay_vis > 0.015;
-        if cp_underlay_now && !self.prev_cp_underlay_vis && has_sharp_cp && !self.blur_holds_reverse {
+        if cp_underlay_now && !self.prev_cp_underlay_vis && has_sharp_cp && !self.blur_holds_reverse
+        {
             self.blur_valid = false;
         }
         self.prev_cp_underlay_vis = cp_underlay_now;
 
-        let vol_visible =
-            f.vol_phase != crate::state::VolHudPhase::Hidden || f.vol_alpha > 0.015;
+        let vol_visible = f.vol_phase != crate::state::VolHudPhase::Hidden || f.vol_alpha > 0.015;
         if !vol_visible {
             // Invalidate transient K1 wing frost once HUD hides so the next fresh Ignition never
             // samples a 1-frame stale `fbo_blur_a` from a prior screen/transition.
             self.vol_frost_valid = false;
             self.vol_frost_skip = 0;
         }
+        let modal_w = if !in_reverse_screen
+            && f.rev_w <= 0.001
+            && (f.confirm_active.is_some() || f.confirm_visual.is_some())
+        {
+            f.confirm_w.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let modal_active = modal_w > 0.005;
+        let modal_blur_cp =
+            modal_active && f.screen == Screen::CarPlay && has_sharp_cp && !self.blur_holds_reverse;
         let settled_opaque_maps = f.maps_w >= 0.995
             && f.map.pack_loaded
             && f.wake >= 0.96
             && !vol_visible
+            && !modal_active
             && !reverse_dissolve_native;
         let pure_black_backdrop = !cp_underlay_now
             && mist_vis <= 0.0
+            && !modal_active
             && !reverse_unblur_cp
             && !reverse_dissolve_native;
         let direct_crisp_cp = (f.screen == Screen::CarPlay
             || (in_reverse_screen && f.prev_screen == Screen::CarPlay))
             && f.cp_unblur >= 0.999
             && has_sharp_cp
+            && !modal_active
             && !reverse_unblur_cp;
         // Fast single-pass CarPlay rack-focus un-blur (Home/Settings/Native -> CarPlay once fresh
         // sharp DMABUF IDR binds): uses the exact same 1-draw-call GL_BLEND-OFF early-return path
@@ -1457,22 +1485,24 @@ impl KodoRenderer {
             && f.screen == Screen::CarPlay
             && f.reverse_exit_phase == crate::state::ReverseExitPhase::Idle
             && has_sharp_cp
+            && !modal_active
             && f.cp_unblur > 0.001
             && f.cp_unblur < 0.999;
         if direct_crisp_cp && self.carplay_dirty && !self.blur_holds_reverse {
-            // Mark blur stale while settled on live crisp CarPlay so the next CarPlay -> Home or
-            // CarPlay -> Reverse transition captures a fresh 1-shot snapshot of the current frame.
+            // Mark blur stale while settled on live crisp CarPlay so the next CarPlay -> Home,
+            // CarPlay -> Confirm/USB modal, or CarPlay -> Reverse transition captures a fresh
+            // 1-shot snapshot of the current frame.
             self.blur_valid = false;
             self.retained_cp_blur = false;
         }
 
         // CRITICAL 60.0 FPS RULE (Drive #8 + Drive #9b):
         // - NEVER overwrite `fbo_blur_b` while it holds the Reverse exit blur (`blur_holds_reverse`).
-        // - During CarPlay <-> Home transitions (`0.001 < cp_w < 0.99`), run Kawase AT MOST ONCE
-        //   (`!self.blur_valid`) — ZERO per-frame NV12 Kawase stalls!
-        // - On the single 1-shot NV12 Kawase capture frame leaving CarPlay (`cp_w > 0.65`), skip
-        //   MIST and present via the fast 1-tex direct blit so 4-pass NV12 Kawase NEVER stacks
-        //   with MIST + 3-tex NV12 COMPOSITE_EXT on the same 16.67 ms Vivante GC2000 VSync!
+        // - During CarPlay <-> Home transitions (`0.001 < cp_w < 0.99`) or B3 Confirm / USB modal
+        //   over live CarPlay, run Kawase AT MOST ONCE (`!self.blur_valid`) — ZERO per-frame stalls!
+        // - On the single 1-shot NV12 Kawase capture frame leaving CarPlay (`cp_w > 0.65` or
+        //   modal enter frame), skip MIST and present via the fast 1-tex direct blit so 4-pass
+        //   NV12 Kawase NEVER stacks with MIST + 3-tex NV12 COMPOSITE_EXT on the same 16.67 ms VSync!
         // - On settled Home with a live hot-screen CarPlay surface (`GL_OEM_RETURN_TAKE_SCREEN=0`),
         //   FREEZE the fresh 28px Gaussian bokeh snapshot already captured on `CarPlay -> Home`
         //   entry (or once on cold connect when `!self.blur_valid`)! Even a single GC2000 etnaviv
@@ -1486,19 +1516,21 @@ impl KodoRenderer {
             && !reverse_dissolve_native
             && !direct_cp_unblur
             && cp_underlay_now
-            && f.cp_unblur < 0.99;
-        let cp_blur_vib_gain = if f.cp_unblur < 0.99 {
+            && (f.cp_unblur < 0.99 || modal_blur_cp);
+        let cp_blur_vib_gain = if f.cp_unblur < 0.99 || modal_blur_cp {
             0.78 + (0.68 - 0.78) * f.day_w
         } else {
             0.0
         };
         let cp_blur_vib_q = (cp_blur_vib_gain * 100.0).round() as i32;
-        let animating_transition = f.cp_w > 0.001 && f.cp_w < 0.99;
+        let animating_transition =
+            (f.cp_w > 0.001 && f.cp_w < 0.99) || (modal_blur_cp && modal_w < 0.99);
         let run_cp_kawase = need_cp_blur
             && (!self.blur_valid
                 || (!animating_transition && !vol_visible && cp_blur_vib_q != self.blur_vib_q));
-        let kawase_capture_fast_blit =
-            run_cp_kawase && f.cp_w > 0.65 && self.external_carplay_tex.is_some();
+        let kawase_capture_fast_blit = run_cp_kawase
+            && ((!modal_active && f.cp_w > 0.65) || (modal_blur_cp && modal_w < 0.50))
+            && self.external_carplay_tex.is_some();
 
         if !direct_crisp_cp
             && !direct_cp_unblur
@@ -1512,20 +1544,35 @@ impl KodoRenderer {
 
         if need_cp_blur {
             if run_cp_kawase {
-                let (src_tex, is_ext) = self.external_carplay_tex.unwrap_or((self.tex_carplay, false));
-                self.run_kawase_pyramid(src_tex, is_ext, self.tex_carplay, 1.22, cp_blur_vib_gain);
+                let (src_tex, is_ext) = self
+                    .external_carplay_tex
+                    .unwrap_or((self.tex_carplay, false));
+                let sat_boost = if modal_blur_cp { 1.16 } else { 1.22 };
+                self.run_kawase_pyramid(
+                    src_tex,
+                    is_ext,
+                    self.tex_carplay,
+                    sat_boost,
+                    cp_blur_vib_gain,
+                );
                 self.blur_valid = true;
                 self.blur_holds_reverse = false;
                 self.blur_vib_q = cp_blur_vib_q;
                 self.carplay_dirty = false;
                 self.last_stats.kawase_ran = true;
             }
-        } else if vol_visible && has_sharp_cp && f.cp_w > 0.5 && !reverse_unblur_cp && !direct_cp_unblur {
+        } else if vol_visible
+            && has_sharp_cp
+            && f.cp_w > 0.5
+            && !reverse_unblur_cp
+            && !direct_cp_unblur
+        {
             // Concept #7 Frosted Right Wing on live CarPlay: 1 tiny 200x120 K1 pass into
             // `fbo_blur_a` ONLY (<=30 Hz, NEVER touches `fbo_blur_b`!).
             if !self.vol_frost_valid || (self.carplay_dirty && self.vol_frost_skip == 0) {
-                let (src_tex, is_ext) =
-                    self.external_carplay_tex.unwrap_or((self.tex_carplay, false));
+                let (src_tex, is_ext) = self
+                    .external_carplay_tex
+                    .unwrap_or((self.tex_carplay, false));
                 self.run_vol_wing_frost(src_tex, is_ext, self.tex_carplay);
                 self.vol_frost_skip = 1;
             } else {
@@ -1556,9 +1603,9 @@ impl KodoRenderer {
             }
         } else if reverse_dissolve_native {
             let d = (1.0 - f.reverse_exit_progress.clamp(0.0, 1.0)).clamp(0.0, 1.0);
-            [0.0, 1.06, 0.14, d]
+            [modal_w, 1.06, 0.14, d]
         } else {
-            [0.0; 4]
+            [modal_w, 0.0, 0.0, 0.0]
         };
 
         if settled_opaque_maps || pure_black_backdrop {
@@ -1580,7 +1627,12 @@ impl KodoRenderer {
                 (gl.clear)(GL_COLOR_BUFFER_BIT);
             }
         } else {
-            self.draw_base_composite(f, target_fbo, composite_transition, kawase_capture_fast_blit);
+            self.draw_base_composite(
+                f,
+                target_fbo,
+                composite_transition,
+                kawase_capture_fast_blit,
+            );
         }
 
         // During ReverseExitPhase::UnblurringCarPlay, fast single-pass CarPlay un-blur, or the
@@ -1604,9 +1656,9 @@ impl KodoRenderer {
             self.flush_ribbons(&ORTHO_800X480, false);
         }
 
-        // Dissolve underlying foreground text cleanly while Confirm Overlay is open
-        let modal_w = f.confirm_w.clamp(0.0, 1.0);
-        let confirm_att = 1.0 - 0.96 * modal_w;
+        // Dissolve underlying foreground planes & Top Bar cleanly while B3 Confirm Overlay is open
+        // (skips occluded 3D foreground plane draw calls completely once settled at modal_w >= 0.99!).
+        let confirm_att = (1.0 - modal_w).clamp(0.0, 1.0);
         let native_reveal = if reverse_dissolve_native {
             f.reverse_exit_progress.clamp(0.0, 1.0)
         } else {
@@ -1616,15 +1668,18 @@ impl KodoRenderer {
         let cp_att = (1.0 - f.cp_w) * (1.0 - f.cp_unblur.clamp(0.0, 1.0)) * home_exhale_att;
         // Strict non-overlapping Z-plane crossfade (0.50..0.90) guarantees AT MOST ONE 3D foreground
         // UI plane renders on any frame of any transition (eliminates dual-plane overdraw on GC2000!)
-        // AND suppresses all native planes cleanly while full-screen NV12 COMPOSITE_EXT is active.
+        // AND suppresses all native planes cleanly while full-screen NV12 COMPOSITE_EXT or B3 Confirm is active.
         let plane_gate = if self.last_stats.sampled_ext_carplay_composite {
             0.0
         } else {
-            mist_vis * cp_att
+            mist_vis * cp_att * confirm_att
         };
         let ui_vis = f.wake_text * confirm_att * native_reveal * cp_att;
-        let top_bar_vis =
-            f.wake_text * (1.0 - 0.65 * modal_w) * native_reveal * home_exhale_att * (1.0 - f.cp_unblur.clamp(0.0, 1.0));
+        let top_bar_vis = f.wake_text
+            * confirm_att
+            * native_reveal
+            * home_exhale_att
+            * (1.0 - f.cp_unblur.clamp(0.0, 1.0));
         let day_boost = 1.0 + 0.25 * f.day_w;
 
         // ------------------------------------------------------------------
@@ -1660,15 +1715,20 @@ impl KodoRenderer {
         let maps_vis = smoothstep(0.50, 0.90, f.maps_w) * plane_gate;
         if maps_vis > 0.015 {
             self.last_stats.active_ui_planes += 1;
-            self.draw_maps_plane(f, map_frame, maps_vis, ui_vis, day_boost, settled_opaque_maps);
+            self.draw_maps_plane(
+                f,
+                map_frame,
+                maps_vis,
+                ui_vis,
+                day_boost,
+                settled_opaque_maps,
+            );
         }
 
         // ------------------------------------------------------------------
         // PASS 7b: CARPLAY STANDBY / PAIRING 3D HORIZON PLANE (Z=2, #28)
         // ------------------------------------------------------------------
-        let standby_vis = smoothstep(0.50, 0.90, f.standby_w)
-            * plane_gate
-            * (1.0 - 0.88 * modal_w);
+        let standby_vis = smoothstep(0.50, 0.90, f.standby_w) * plane_gate * (1.0 - 0.88 * modal_w);
         if standby_vis > 0.015 {
             self.last_stats.active_ui_planes += 1;
             self.draw_carplay_standby_plane(engine, f, standby_vis, ui_vis, day_boost);
@@ -1734,7 +1794,10 @@ impl KodoRenderer {
         // PASS 8b: CONFIRMATION OVERLAY (SSP, Reboot, Clear Pairings, Uninstall, USB Key)
         // 0 draw calls when hidden or preempted by FMVSS 111 Reverse!
         // ------------------------------------------------------------------
-        if !in_reverse_screen && f.rev_w <= 0.001 && f.confirm_w > 0.01 && f.confirm_active.is_some()
+        if !in_reverse_screen
+            && f.rev_w <= 0.001
+            && f.confirm_w > 0.01
+            && (f.confirm_active.is_some() || f.confirm_visual.is_some())
         {
             self.draw_confirm_overlay(f, day_boost);
         }
@@ -1758,7 +1821,6 @@ impl KodoRenderer {
             self.last_stats.fullscreen_blended_passes += 1;
         }
     }
-
 
     /// Advance the triple-buffered streaming VBO ring to the next GPU-idle slot and reset
     /// monotonic per-frame append cursors (zero per-frame `glBufferData` CMA/GEM orphaning!).
@@ -1837,8 +1899,10 @@ impl KodoRenderer {
                 area_px += 0.5 * ((x1 - x0) * (y2 - y0) - (x2 - x0) * (y1 - y0)).abs();
                 i += 3;
             }
-            self.last_stats.blended_ribbon_px =
-                self.last_stats.blended_ribbon_px.saturating_add(area_px.round() as u32);
+            self.last_stats.blended_ribbon_px = self
+                .last_stats
+                .blended_ribbon_px
+                .saturating_add(area_px.round() as u32);
         }
     }
 
@@ -1960,11 +2024,7 @@ impl Drop for KodoRenderer {
                 (gl.delete_framebuffers)(fbo_n as GLsizei, fbos.as_ptr());
             }
             (gl.delete_textures)(tex_n as GLsizei, texs.as_ptr());
-            let vbos = [
-                self.vbo_fs_quad,
-                self.vbo_mercury_quad,
-                self.vbo_vol_strip,
-            ];
+            let vbos = [self.vbo_fs_quad, self.vbo_mercury_quad, self.vbo_vol_strip];
             (gl.delete_buffers)(vbos.len() as GLsizei, vbos.as_ptr());
             self.vbo_ribbon_ring.delete(gl);
             self.vbo_text_ring.delete(gl);

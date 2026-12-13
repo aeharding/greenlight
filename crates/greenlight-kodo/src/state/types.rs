@@ -654,7 +654,7 @@ pub enum ConfirmKind {
 }
 
 impl ConfirmKind {
-    /// Number of horizontal action stops rendered by this confirmation overlay (`2` or `3`).
+    /// Number of vertical action stops rendered by this confirmation overlay (`2` or `3`).
     pub const fn action_count(self) -> u8 {
         match self {
             Self::UsbOsBundlePrompt { bundle } if bundle.can_install => 3,
@@ -670,9 +670,14 @@ impl ConfirmKind {
         }
     }
 
-    /// Default action focus when the overlay opens (`true` = Right action, `false` = Left Cancel).
+    /// Default action focus when the overlay opens (`true` = Right/second action, `false` = Cancel).
     pub const fn default_focus_right(self) -> bool {
         self.default_focus_idx() > 0
+    }
+
+    /// True ONLY when action `idx` is destructive (shifts the unclipped Kodo Luminous Beam to crimson).
+    pub const fn is_destructive_action(self, idx: u8) -> bool {
+        matches!(self, Self::ClearPairings) && idx == 1
     }
 }
 
@@ -1207,10 +1212,15 @@ pub struct KodoFrameState {
 
     // Reusable Zero-Box Confirmation Overlay (#28, #29, #55; 0 ms Reverse preempted!)
     pub confirm_active: Option<ConfirmKind>,
+    /// Visual confirmation kind retained strictly during smooth Z-depth exhale (`confirm_w > 0.005`),
+    /// always `None` at 0 ms during FMVSS 111 Reverse.
+    pub confirm_visual: Option<ConfirmKind>,
     pub confirm_w: f32,
     pub confirm_focus_right: bool,
     pub confirm_focus_idx: u8,
-    pub confirm_focus_x: f32,
+    pub confirm_focus_y: f32,
+    pub confirm_focus_vel: f32,
+    pub confirm_danger: f32,
     /// Brief calm status notice (e.g. `"Shift to Park to Restore Factory"`), zero box.
     pub status_notice: StackStr<64>,
     /// True when sticky first-boot removable-USB notice should render (0 ms Reverse/unplug cleared).
@@ -1360,10 +1370,13 @@ impl Default for KodoFrameState {
             phone_inline_action_s: 0.0,
             can_down_bump_devices: false,
             confirm_active: None,
+            confirm_visual: None,
             confirm_w: 0.0,
             confirm_focus_right: false,
             confirm_focus_idx: 0,
-            confirm_focus_x: 260.0,
+            confirm_focus_y: 201.0,
+            confirm_focus_vel: 0.0,
+            confirm_danger: 0.0,
             status_notice: StackStr::new(),
             first_boot_notice_visible: false,
             lifecycle: SystemLifecycleUiState::default(),

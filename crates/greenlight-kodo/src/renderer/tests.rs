@@ -3269,3 +3269,73 @@ fn v1_silicon_p0_cold_reverse_boot_compiles_only_composite_zero_home_mist_kawase
     assert_eq!(renderer.last_stats().fullscreen_blended_passes, 0);
     assert!(!renderer.last_stats().kawase_ran);
 }
+
+#[test]
+fn b3_usb_modal_over_live_ext_carplay_runs_single_kawase_and_zero_blended_fullscreen_passes() {
+    use crate::state::{KodoInput, Screen, SystemLifecycleUiState, UsbOsBundleUi};
+
+    let _guard = mock_gl::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut renderer = KodoRenderer::new(
+        mock_gl::make_gl(mock_gl::MODE_GLES2_GC2000),
+        MsdfAtlas::builtin(),
+    )
+    .expect("GLES2 GC2000 renderer");
+    let mut engine = KodoEngine::new_live();
+    engine.set_system_lifecycle(SystemLifecycleUiState::default());
+    let dt = 1.0 / 60.0;
+    let mut now = 0.0f64;
+
+    // 1. Settle on live crisp external-OES CarPlay (simulating CODA960 DMABUF video).
+    engine.handle_input(KodoInput::CarPlayConnected(true), now);
+    engine.handle_input(KodoInput::CarPlayVideoReady(true), now);
+    renderer.set_external_carplay_texture(Some((77, true)));
+    for _ in 0..45 {
+        now += dt as f64;
+        engine.step(dt, now);
+    }
+    assert_eq!(engine.frame().screen, Screen::CarPlay);
+    assert!(engine.frame().cp_unblur >= 0.999);
+    renderer.render_frame(&engine, 0);
+    let crisp = renderer.last_stats();
+    assert_eq!(crisp.fullscreen_passes, 1);
+    assert_eq!(crisp.fullscreen_blended_passes, 0);
+    assert!(!crisp.kawase_ran);
+
+    // 2. Plug in verified USB bundle over live CarPlay -> MUST capture 28px Dual-Kawase blur
+    //    AT MOST ONCE, NEVER stack Kawase + COMPOSITE_EXT on the same VSync, and keep
+    //    fullscreen_passes <= 1 & fullscreen_blended_passes == 0 on EVERY frame!
+    let bundle = UsbOsBundleUi::new("Greenlight", "2.1.0", "sha256-b3-gc2000", true);
+    engine.handle_input(KodoInput::UsbOsBundleChanged(Some(bundle)), now);
+    let mut kawase_runs = 0u32;
+    for frame_i in 0..45 {
+        now += dt as f64;
+        engine.step(dt, now);
+        // Simulate incoming 60 Hz CarPlay video frames while B3 modal is open!
+        renderer.set_external_carplay_texture(Some((77, true)));
+        renderer.render_frame(&engine, 0);
+        let st = renderer.last_stats();
+        if st.kawase_ran {
+            kawase_runs += 1;
+        }
+        assert!(
+            st.fullscreen_passes <= 1,
+            "B3 modal frame {frame_i} blew GC2000 fullscreen pass budget: {st:?}"
+        );
+        assert_eq!(
+            st.fullscreen_blended_passes, 0,
+            "B3 modal frame {frame_i} must use Pass-3 non-blended radial scrim (0 blended fullscreen passes): {st:?}"
+        );
+        assert!(
+            !(st.kawase_ran && st.sampled_ext_carplay_composite),
+            "B3 modal frame {frame_i} stacked 4-pass Kawase + NV12 COMPOSITE_EXT on one VSync: {st:?}"
+        );
+    }
+    assert_eq!(
+        kawase_runs, 1,
+        "B3 USB modal over live CarPlay must capture Kawase blur EXACTLY ONCE (got {kawase_runs})"
+    );
+    let settled = renderer.last_stats();
+    assert!(settled.ribbon_verts > 0 && settled.text_verts > 0);
+    assert!(!settled.kawase_ran);
+    assert_eq!(settled.active_ui_planes, 0);
+}

@@ -191,9 +191,20 @@ impl KodoEngine {
         } else {
             self.springs.confirm_w.v
         };
+        self.frame.confirm_visual = if is_rev {
+            None
+        } else {
+            self.confirm.or(if self.springs.confirm_w.v > 0.005 {
+                self.confirm_visual
+            } else {
+                None
+            })
+        };
         self.frame.confirm_focus_right = self.confirm_focus_right;
         self.frame.confirm_focus_idx = self.confirm_focus_idx;
-        self.frame.confirm_focus_x = self.springs.confirm_focus_x.v;
+        self.frame.confirm_focus_y = self.springs.confirm_focus_y.v;
+        self.frame.confirm_focus_vel = self.springs.confirm_focus_y.vel;
+        self.frame.confirm_danger = self.springs.confirm_danger.v.clamp(0.0, 1.0);
         self.frame.status_notice = self.status_notice;
         self.frame.first_boot_notice_visible = !is_rev
             && self.lifecycle.first_boot_usb_notice
