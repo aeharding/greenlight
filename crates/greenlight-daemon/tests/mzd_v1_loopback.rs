@@ -43,6 +43,7 @@ use mzd_protocol::{
 };
 use std::fs;
 use std::os::unix::net::{UnixDatagram, UnixListener};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -79,12 +80,47 @@ impl Drop for TempDirGuard {
     }
 }
 
-struct ChildGuard(Child);
+struct ChildGuard {
+    child: Child,
+    pgid: libc::pid_t,
+}
+
+impl ChildGuard {
+    /// Spawns `cmd` as leader of its own process group (`setpgid(0, 0)`) so `Drop` can tear down
+    /// the entire process tree (`mzd-vm` plus any guest grandchild such as `greenlightd --cmu`),
+    /// preventing orphaned background daemons and inherited-pipe deadlocks across parallel tests.
+    fn spawn_in_process_group(cmd: &mut Command) -> std::io::Result<Self> {
+        cmd.process_group(0);
+        let child = cmd.spawn()?;
+        let pgid = child.id() as libc::pid_t;
+        Ok(Self { child, pgid })
+    }
+}
 
 impl Drop for ChildGuard {
     fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        if self.pgid > 0 {
+            // SAFETY: `self.pgid` is the dedicated process-group leader created via
+            // `CommandExt::process_group(0)` and has not been reaped yet, so its PGID cannot
+            // have been recycled. `SIGKILL` to `-pgid` atomically terminates both `mzd-vm` and
+            // any guest grandchild.
+            unsafe {
+                libc::kill(-self.pgid, libc::SIGKILL);
+            }
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        if self.pgid > 0 {
+            // Wait briefly for kernel exit/FD teardown of any killed grandchild in the group.
+            let deadline = Instant::now() + Duration::from_millis(200);
+            while Instant::now() < deadline {
+                // SAFETY: signal 0 only probes process-group existence without delivering a signal.
+                if unsafe { libc::kill(-self.pgid, 0) } != 0 {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
     }
 }
 
@@ -504,24 +540,22 @@ fn fork_c_live_mzd_vm_loopback() {
     fs::create_dir_all(&guest_dir).unwrap();
 
     // Launch `mzd-vm`'s built-in pure API-level simulator (zero `mzdd-sim` dependency!).
-    let child = match Command::new(&vm_bin)
-        .args(["run", "--run-dir"])
+    let mut cmd = Command::new(&vm_bin);
+    cmd.args(["run", "--run-dir"])
         .arg(&run_dir)
         .arg("--data-dir")
         .arg(&guest_dir)
         .args(["--guest-id", "greenlight", "--", "/bin/sleep", "30"])
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-    {
-        Ok(c) => c,
+        .stderr(Stdio::null());
+    let _guard = match ChildGuard::spawn_in_process_group(&mut cmd) {
+        Ok(g) => g,
         Err(e) if !explicit_env && e.raw_os_error() == Some(libc::ENOEXEC) => {
             eprintln!("skipping auto-discovered foreign-arch mzd-vm ({e})");
             return;
         }
         Err(e) => panic!("spawn mzd-vm ({}): {e}", vm_bin.display()),
     };
-    let _guard = ChildGuard(child);
 
     let mut client = MzdGuestClient::new(&run_dir);
     assert!(
@@ -848,9 +882,10 @@ fn mzd_vm_live_greenlightd_reverse_camera_shm_and_acc_off_on_wake() {
     fs::create_dir_all(&data_dir).unwrap();
 
     // Launch live `greenlightd --cmu` (without --exit-on-shutdown so ACC Off -> On wake executes)
-    // inside `mzd-vm`, protected by `ChildGuard` so teardown is guaranteed even on panic.
-    let child = match Command::new(&vm_bin)
-        .args(["run", "--run-dir"])
+    // inside `mzd-vm`, protected by a process-group `ChildGuard` so both `mzd-vm` and its
+    // `greenlightd --cmu` grandchild terminate deterministically even on panic.
+    let mut cmd = Command::new(&vm_bin);
+    cmd.args(["run", "--run-dir"])
         .arg(&run_dir)
         .arg("--data-dir")
         .arg(&data_dir)
@@ -858,17 +893,15 @@ fn mzd_vm_live_greenlightd_reverse_camera_shm_and_acc_off_on_wake() {
         .arg(env!("CARGO_BIN_EXE_greenlightd"))
         .arg("--cmu")
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-    {
-        Ok(c) => c,
+        .stderr(Stdio::null());
+    let _guard = match ChildGuard::spawn_in_process_group(&mut cmd) {
+        Ok(g) => g,
         Err(e) if !explicit_env && e.raw_os_error() == Some(libc::ENOEXEC) => {
             eprintln!("skipping auto-discovered foreign-arch mzd-vm ({e})");
             return;
         }
         Err(e) => panic!("spawn mzd-vm + greenlightd ({}): {e}", vm_bin.display()),
     };
-    let _guard = ChildGuard(child);
 
     let mut injector = MzdGuestClient::new(&run_dir);
     assert!(
