@@ -41,9 +41,18 @@ Greenlight OS is a pure-Rust **Layer-2 automotive infotainment Guest** running o
 | **Offline Maps & USB Audio** | `greenlight-maps` renders `.glmap` vector cartography in a single `RibbonBatcher` + `MsdfTextBatcher` draw call with `openat(O_NOFOLLOW)` pack loading; `greenlight-media` decodes native USB FLAC/MP3/WAV into ALSA without third-party audio bloat. |
 | **Guest Preferences & Flight Recorder** | `guest_storage.rs` writes atomic JSON (`O_NOFOLLOW` + `fsync`) inside `$MZD_GUEST_DIR` and triggers `HalCommand::SyncGuestStorage` so `mzd-persist` commits safely within Mazda's `250 ms` ACC-OFF quiesce window. `greenlight-recorder` emits `.glrec` telemetry. |
 
-## 3. Workspace Crate Map
+## 3. Repository & Workspace Map
 
-- **UI & Display:** `greenlight-kodo`, `greenlight-compositor` (surface state machine, shared view types, SHM fallback reader).
-- **CarPlay, Media & Navigation:** `greenlight-carplay`, `greenlight-media`, `greenlight-maps`.
-- **Guest Daemon & SDK:** `greenlight-daemon` (`greenlightd`, `glctl`), consuming `mzd-protocol`, `mzd-dmabuf-egl`, and `mzd-display` `0.4.0` from `aeharding/mzd-kit`.
-- **Telemetry & Sync:** `greenlight-recorder`, `greenlight-fastconnect`, `greenlight-sync`.
+| Area | Paths | Role |
+|---|---|---|
+| **UI & Compositor** | `crates/greenlight-kodo`, `crates/greenlight-compositor` | 60 fps Vivante GC2000 GLES2 Kodo Obsidian UI + fallback CPU DRM compositor |
+| **CarPlay & Media** | `crates/greenlight-carplay`, `crates/greenlight-media`, `crates/greenlight-maps` | CarPlay Continuity/ModeArbitrator/ButtonRouter, native USB audio, offline `.glmap` maps |
+| **Guest Daemon** | `crates/greenlight-daemon` | `greenlightd` (`/run/mzd/*` client, `mzd-display` host, DMABUF video/camera client, `$MZD_GUEST_DIR` store) + `glctl` |
+| **Telemetry & Sync** | `crates/greenlight-recorder`, `crates/greenlight-fastconnect`, `crates/greenlight-sync` | `.glrec` flight recorder, boot waterfall profiler, and Guest storage/Wi-Fi/OTA helpers |
+| **Packaging & Tools** | `mzd-guest.toml`, `mzd-kit.lock`, `tools/{kodo-atlas-baker,bench-probes}`, `scripts/` | `mzd-pack` manifests, offline MSDF/icon bakers, HIL smoke & Guest safety gate |
+
+## 4. Technical Documentation
+
+- **Layer-2 Guest Guides:** [`docs/architecture.md`](docs/architecture.md) · [`docs/developing.md`](docs/developing.md) · [`docs/quickstart.md`](docs/quickstart.md) · [`docs/carplay-continuity.md`](docs/carplay-continuity.md) · [`docs/offline-maps.md`](docs/offline-maps.md) · [`docs/usb-media.md`](docs/usb-media.md) · [`docs/experiments.md`](docs/experiments.md)
+- **Layer-1 Platform & SDK:** [`aeharding.github.io/mzd-kit`](https://aeharding.github.io/mzd-kit/) · [`aeharding/mzd-kit`](https://github.com/aeharding/mzd-kit) · crates.io: [`mzd-protocol`](https://crates.io/crates/mzd-protocol), [`mzd-dmabuf-egl`](https://crates.io/crates/mzd-dmabuf-egl)
+- **Wireless CarPlay Receiver:** [`aeharding/cprxd`](https://github.com/aeharding/cprxd)

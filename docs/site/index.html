@@ -1,0 +1,1428 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="color-scheme" content="dark" />
+  <meta name="theme-color" content="#04080F" />
+  <title>Greenlight — Instant wireless CarPlay for Mazda</title>
+  <meta name="description" content="Instant wireless CarPlay for 2014+ Mazda Connect Gen-1. A pure-Rust, 60 fps infotainment OS built for Mazda's 7-inch display and Commander knob." />
+  <link rel="icon" type="image/svg+xml" href="assets/favicon.svg" />
+  <style>
+    :root {
+      --bg: #04080F;
+      --border: rgba(242, 250, 255, 0.085);
+      --border-soft: rgba(242, 250, 255, 0.05);
+      --ink: #F2FAFF;
+      --ink-soft: #B8C8DB;
+      --ink-muted: #7C90A8;
+      --ink-dim: #4C5D73;
+      --emerald: #22C55E;
+      --mint: #6EE7B7;
+      --sapphire: #7DD3FC;
+      --radius-bezel: 22px;
+      --radius-screen: 12px;
+      --max-w: 1080px;
+      --font: "Inter", -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", Roboto, system-ui, sans-serif;
+      --scroll-progress: 0;
+    }
+
+    *, *::before, *::after {
+      box-sizing: border-box;
+    }
+
+    html {
+      background: var(--bg);
+      color: var(--ink);
+      font-family: var(--font);
+      -webkit-font-smoothing: antialiased;
+      -moz-osx-font-smoothing: grayscale;
+      text-rendering: optimizeLegibility;
+      scroll-behavior: smooth;
+    }
+
+    body {
+      margin: 0;
+      min-height: 100vh;
+      background:
+        radial-gradient(1100px 680px at 50% -120px, rgba(34, 197, 94, 0.085), transparent 64%),
+        radial-gradient(900px 620px at 82% 28%, rgba(125, 211, 252, 0.04), transparent 68%),
+        var(--bg);
+      color: var(--ink);
+      overflow-x: clip;
+      line-height: 1.55;
+    }
+
+    code {
+      font-family: inherit;
+      font-size: 0.94em;
+      color: var(--ink-soft);
+      padding: 1px 6px;
+      border-radius: 6px;
+      background: rgba(242, 250, 255, 0.06);
+      border: 1px solid rgba(242, 250, 255, 0.08);
+    }
+
+    a {
+      color: inherit;
+      text-decoration: none;
+    }
+
+    :focus-visible {
+      outline: 2px solid var(--mint);
+      outline-offset: 3px;
+      border-radius: 8px;
+    }
+
+    /* ── Top hairline scroll progress filament ── */
+    .scroll-filament {
+      position: fixed;
+      top: 0;
+      left: 0;
+      right: 0;
+      height: 2px;
+      z-index: 60;
+      pointer-events: none;
+      background: linear-gradient(90deg, rgba(110, 231, 183, 0.35), var(--emerald) 65%, var(--mint));
+      transform-origin: 0% 50%;
+      transform: scaleX(0);
+      opacity: 0.92;
+    }
+
+    /* ── Minimal floating navigation ── */
+    .topbar {
+      position: fixed;
+      top: 0;
+      left: 0;
+      right: 0;
+      z-index: 40;
+      height: 64px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 0 24px;
+      background: rgba(4, 8, 15, 0.66);
+      backdrop-filter: blur(18px) saturate(135%);
+      -webkit-backdrop-filter: blur(18px) saturate(135%);
+      border-bottom: 1px solid var(--border-soft);
+    }
+
+    .topbar-inner {
+      width: 100%;
+      max-width: var(--max-w);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 20px;
+    }
+
+    .brand {
+      display: inline-flex;
+      align-items: center;
+      gap: 11px;
+      font-size: 16px;
+      font-weight: 500;
+      letter-spacing: -0.015em;
+      color: var(--ink);
+    }
+
+    .brand img {
+      width: 26px;
+      height: 26px;
+      display: block;
+    }
+
+    .nav-links {
+      display: flex;
+      align-items: center;
+      gap: 26px;
+      font-size: 14px;
+      font-weight: 400;
+      color: var(--ink-muted);
+    }
+
+    .nav-links a {
+      transition: color 180ms ease;
+    }
+
+    .nav-links a:hover {
+      color: var(--ink);
+    }
+
+    .nav-actions {
+      display: flex;
+      align-items: center;
+      gap: 14px;
+    }
+
+    .nav-gh {
+      font-size: 14px;
+      color: var(--ink-muted);
+      padding: 6px 10px;
+      border-radius: 999px;
+      transition: color 180ms ease;
+    }
+
+    .nav-gh:hover {
+      color: var(--ink);
+    }
+
+    /* ── Disabled Coming Soon download button ── */
+    .btn-download {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 9px;
+      border-radius: 999px;
+      border: 1px solid rgba(242, 250, 255, 0.14);
+      background: rgba(242, 250, 255, 0.045);
+      color: rgba(242, 250, 255, 0.62);
+      font-family: inherit;
+      font-weight: 450;
+      letter-spacing: -0.01em;
+      cursor: not-allowed;
+      user-select: none;
+      white-space: nowrap;
+    }
+
+    .btn-download-sm {
+      font-size: 13px;
+      padding: 7px 14px;
+    }
+
+    .btn-download-lg {
+      font-size: 15px;
+      padding: 13px 24px;
+      border-color: rgba(110, 231, 183, 0.22);
+      background: linear-gradient(180deg, rgba(34, 197, 94, 0.10), rgba(34, 197, 94, 0.04));
+      color: rgba(242, 250, 255, 0.78);
+    }
+
+    .soon-tag {
+      font-size: 11px;
+      font-weight: 500;
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+      color: var(--mint);
+      opacity: 0.85;
+      padding: 2px 7px;
+      border-radius: 999px;
+      background: rgba(34, 197, 94, 0.12);
+      border: 1px solid rgba(110, 231, 183, 0.2);
+    }
+
+    .btn-ghost {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      font-size: 15px;
+      font-weight: 400;
+      color: var(--ink-soft);
+      padding: 13px 18px;
+      border-radius: 999px;
+      transition: color 180ms ease, background 180ms ease;
+    }
+
+    .btn-ghost:hover {
+      color: var(--ink);
+      background: rgba(242, 250, 255, 0.04);
+    }
+
+    /* ── Page chapters ("pages") ── */
+    .page {
+      position: relative;
+      min-height: 92svh;
+      padding: 120px 24px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+    }
+
+    .page-inner {
+      width: 100%;
+      max-width: var(--max-w);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      text-align: center;
+    }
+
+    .page + .page::before {
+      content: "";
+      position: absolute;
+      top: 0;
+      left: 50%;
+      transform: translateX(-50%);
+      width: min(680px, 78vw);
+      height: 1px;
+      background: linear-gradient(90deg, transparent, rgba(242, 250, 255, 0.09), transparent);
+    }
+
+    /* ── Hero ── */
+    .hero {
+      min-height: 100svh;
+      padding-top: 108px;
+      padding-bottom: 72px;
+    }
+
+    .hero-stage {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      max-width: 820px;
+    }
+
+    .hero-mark {
+      width: 82px;
+      height: 82px;
+      margin-bottom: 28px;
+      filter: drop-shadow(0 0 34px rgba(34, 197, 94, 0.24));
+    }
+
+    .eyebrow {
+      display: inline-flex;
+      align-items: center;
+      gap: 9px;
+      font-size: 13px;
+      font-weight: 450;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      color: var(--mint);
+      margin-bottom: 18px;
+      opacity: 0.88;
+    }
+
+    .eyebrow-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: var(--emerald);
+      box-shadow: 0 0 12px rgba(34, 197, 94, 0.85);
+    }
+
+    h1 {
+      margin: 0;
+      font-size: clamp(2.6rem, 6.4vw, 4.65rem);
+      font-weight: 300;
+      line-height: 1.06;
+      letter-spacing: -0.04em;
+      color: var(--ink);
+      text-wrap: balance;
+    }
+
+    h1 .accent {
+      background: linear-gradient(100deg, #F2FAFF 10%, #A7F3D0 72%, #6EE7B7 100%);
+      -webkit-background-clip: text;
+      background-clip: text;
+      color: transparent;
+    }
+
+    .hero-sub {
+      margin: 24px 0 0;
+      max-width: 560px;
+      font-size: clamp(1.02rem, 1.8vw, 1.22rem);
+      font-weight: 350;
+      line-height: 1.6;
+      color: var(--ink-muted);
+      letter-spacing: -0.01em;
+      text-wrap: pretty;
+    }
+
+    .cta-row {
+      margin-top: 38px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: center;
+      gap: 12px;
+    }
+
+    .dev-note {
+      margin-top: 22px;
+      font-size: 13px;
+      color: var(--ink-dim);
+      letter-spacing: 0.005em;
+    }
+
+    .hero-horizon {
+      width: min(860px, 92vw);
+      margin-top: 56px;
+      opacity: 0.9;
+    }
+
+    .scroll-cue {
+      margin-top: 26px;
+      display: inline-flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 8px;
+      font-size: 12px;
+      letter-spacing: 0.1em;
+      text-transform: uppercase;
+      color: var(--ink-dim);
+      transition: color 180ms ease;
+    }
+
+    .scroll-cue:hover {
+      color: var(--ink-muted);
+    }
+
+    .scroll-cue-line {
+      width: 1px;
+      height: 28px;
+      background: linear-gradient(180deg, rgba(110, 231, 183, 0.55), transparent);
+    }
+
+    /* ── Feature chapter copy ── */
+    .chapter-head {
+      max-width: 660px;
+      margin-bottom: 48px;
+    }
+
+    h2 {
+      margin: 0;
+      font-size: clamp(2rem, 4.6vw, 3.35rem);
+      font-weight: 300;
+      line-height: 1.1;
+      letter-spacing: -0.036em;
+      color: var(--ink);
+      text-wrap: balance;
+    }
+
+    .chapter-desc {
+      margin: 18px 0 0;
+      font-size: clamp(1rem, 1.6vw, 1.14rem);
+      font-weight: 350;
+      line-height: 1.65;
+      color: var(--ink-muted);
+      text-wrap: pretty;
+    }
+
+    /* ── Mazda 7" 800x480 Dash Bezel ── */
+    .dash-wrap {
+      width: min(824px, 100%);
+      position: relative;
+    }
+
+    .dash-glow {
+      position: absolute;
+      inset: -14% -6%;
+      pointer-events: none;
+      z-index: 0;
+      background: radial-gradient(ellipse 65% 55% at 50% 52%, rgba(34, 197, 94, 0.12), transparent 72%);
+      filter: blur(24px);
+    }
+
+    .dash-glow.sapphire {
+      background: radial-gradient(ellipse 65% 55% at 50% 52%, rgba(125, 211, 252, 0.11), transparent 72%);
+    }
+
+    .dash-glow.amber {
+      background: radial-gradient(ellipse 65% 55% at 50% 52%, rgba(245, 180, 90, 0.085), transparent 72%);
+    }
+
+    .dash-glow.mono {
+      background: radial-gradient(ellipse 60% 50% at 50% 52%, rgba(242, 250, 255, 0.065), transparent 72%);
+    }
+
+    .dash-bezel {
+      position: relative;
+      z-index: 1;
+      padding: 13px 14px 16px;
+      border-radius: var(--radius-bezel);
+      background:
+        linear-gradient(180deg, rgba(255, 255, 255, 0.085) 0%, rgba(255, 255, 255, 0.02) 14%, rgba(6, 10, 18, 0.96) 100%),
+        #070B12;
+      border: 1px solid rgba(242, 250, 255, 0.11);
+      box-shadow:
+        0 34px 80px rgba(0, 0, 0, 0.68),
+        0 1px 0 rgba(242, 250, 255, 0.13) inset;
+      overflow: hidden;
+    }
+
+    /* Subtle top rim specular glint that drifts as you scroll */
+    .dash-bezel::after {
+      content: "";
+      position: absolute;
+      top: 0;
+      left: 0;
+      width: 44%;
+      height: 1px;
+      pointer-events: none;
+      background: linear-gradient(90deg, transparent, rgba(242, 250, 255, 0.42), transparent);
+      transform: translateX(64%);
+      opacity: 0.65;
+    }
+
+    .dash-screen {
+      width: 100%;
+      aspect-ratio: 5 / 3;
+      border-radius: var(--radius-screen);
+      overflow: hidden;
+      background: #04080F;
+      border: 1px solid rgba(242, 250, 255, 0.07);
+      display: block;
+    }
+
+    .dash-screen img,
+    .dash-screen canvas {
+      width: 100%;
+      height: 100%;
+      display: block;
+      object-fit: cover;
+    }
+
+    .dash-screen canvas {
+      cursor: pointer;
+      touch-action: pan-y;
+    }
+
+    .canvas-caption {
+      margin: 14px 0 0;
+      font-size: 13px;
+      color: var(--ink-dim);
+      letter-spacing: 0.01em;
+    }
+
+    /* ── macOS Desktop Window Chrome (mzd-vm showcase) ── */
+    .macos-wrap {
+      width: min(940px, 100%);
+      position: relative;
+    }
+
+    .macos-window {
+      position: relative;
+      z-index: 1;
+      border-radius: 14px;
+      overflow: hidden;
+      background: #1C1D20;
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      box-shadow:
+        0 38px 90px rgba(0, 0, 0, 0.74),
+        0 1px 0 rgba(255, 255, 255, 0.10) inset;
+    }
+
+    .macos-titlebar {
+      height: 34px;
+      display: grid;
+      grid-template-columns: 72px 1fr 72px;
+      align-items: center;
+      padding: 0 14px;
+      background: linear-gradient(180deg, #2D2E32 0%, #242529 100%);
+      border-bottom: 1px solid rgba(0, 0, 0, 0.48);
+      user-select: none;
+    }
+
+    .macos-lights {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .macos-light {
+      width: 12px;
+      height: 12px;
+      border-radius: 50%;
+      box-shadow: 0 0 0 0.5px rgba(0, 0, 0, 0.35) inset;
+    }
+
+    .macos-light.close { background: #FF5F56; }
+    .macos-light.min   { background: #FFBD2E; }
+    .macos-light.max   { background: #27C93F; }
+
+    .macos-title {
+      font-size: 12.5px;
+      font-weight: 500;
+      color: rgba(242, 250, 255, 0.72);
+      letter-spacing: -0.005em;
+      text-align: center;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .macos-body {
+      background: #1C1D20;
+      line-height: 0;
+    }
+
+    .macos-body img {
+      width: 100%;
+      height: auto;
+      display: block;
+    }
+
+    /* ── Boot stage rail (Page 1) ── */
+    .boot-rail {
+      width: min(824px, 100%);
+      margin-top: 34px;
+      padding-top: 18px;
+      text-align: left;
+    }
+
+    .boot-track {
+      position: relative;
+      height: 3px;
+      border-radius: 999px;
+      background: rgba(242, 250, 255, 0.09);
+      overflow: hidden;
+    }
+
+    .boot-fill {
+      position: absolute;
+      inset: 0;
+      border-radius: 999px;
+      background: linear-gradient(90deg, rgba(125, 211, 252, 0.65), var(--emerald) 65%, var(--mint));
+      transform-origin: 0% 50%;
+      transform: scaleX(1);
+    }
+
+    .boot-marks {
+      margin-top: 14px;
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 12px;
+    }
+
+    .boot-mark strong {
+      display: block;
+      font-size: 14px;
+      font-weight: 500;
+      color: var(--ink);
+      font-variant-numeric: tabular-nums;
+    }
+
+    .boot-mark span {
+      display: block;
+      margin-top: 2px;
+      font-size: 13px;
+      color: var(--ink-muted);
+    }
+
+    .boot-mark.final strong {
+      color: var(--mint);
+    }
+
+    /* ── Quiet spec strip ── */
+    .spec-strip {
+      width: min(824px, 100%);
+      margin-top: 34px;
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 24px;
+      text-align: left;
+      padding-top: 22px;
+      border-top: 1px solid var(--border-soft);
+    }
+
+    .spec-item strong {
+      display: block;
+      font-size: 15px;
+      font-weight: 480;
+      color: var(--ink);
+      letter-spacing: -0.01em;
+    }
+
+    .spec-item span {
+      display: block;
+      margin-top: 5px;
+      font-size: 13.5px;
+      line-height: 1.5;
+      color: var(--ink-muted);
+    }
+
+    /* ── 2-up real screenshot gallery ── */
+    .duo-grid {
+      width: min(1020px, 100%);
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 28px;
+      align-items: stretch;
+    }
+
+    .duo-card {
+      display: flex;
+      flex-direction: column;
+      text-align: left;
+      padding: 14px 14px 24px;
+      border-radius: 20px;
+      background: linear-gradient(180deg, rgba(242, 250, 255, 0.036), rgba(242, 250, 255, 0.01));
+      border: 1px solid var(--border);
+      box-shadow: 0 24px 60px rgba(0, 0, 0, 0.5);
+    }
+
+    .duo-visual {
+      width: 100%;
+      aspect-ratio: 5 / 3;
+      border-radius: 12px;
+      overflow: hidden;
+      background: #04080F;
+      border: 1px solid rgba(242, 250, 255, 0.08);
+      margin-bottom: 18px;
+    }
+
+    .duo-visual img {
+      width: 100%;
+      height: 100%;
+      display: block;
+      object-fit: cover;
+    }
+
+    .duo-card h3 {
+      margin: 0 6px;
+      font-size: 19px;
+      font-weight: 430;
+      letter-spacing: -0.02em;
+      color: var(--ink);
+    }
+
+    .duo-card p {
+      margin: 7px 6px 0;
+      font-size: 14.5px;
+      line-height: 1.6;
+      color: var(--ink-muted);
+    }
+
+    /* ── Closing CTA ── */
+    .closing {
+      min-height: 76svh;
+      padding-bottom: 84px;
+    }
+
+    .closing-mark {
+      width: 64px;
+      height: 64px;
+      margin-bottom: 26px;
+      filter: drop-shadow(0 0 28px rgba(34, 197, 94, 0.25));
+    }
+
+    .warning-pill {
+      margin-top: 28px;
+      max-width: 540px;
+      padding: 14px 20px;
+      border-radius: 14px;
+      background: rgba(245, 158, 11, 0.06);
+      border: 1px solid rgba(245, 158, 11, 0.2);
+      font-size: 13.5px;
+      line-height: 1.55;
+      color: rgba(253, 230, 138, 0.88);
+    }
+
+    .warning-pill strong {
+      color: #FDE68A;
+      font-weight: 500;
+    }
+
+    /* ── Footer ── */
+    footer {
+      border-top: 1px solid var(--border-soft);
+      padding: 36px 24px 48px;
+    }
+
+    .footer-inner {
+      max-width: var(--max-w);
+      margin: 0 auto;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 18px 28px;
+      font-size: 13px;
+      color: var(--ink-dim);
+    }
+
+    .footer-links {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 20px;
+    }
+
+    .footer-links a {
+      color: var(--ink-muted);
+      transition: color 180ms ease;
+    }
+
+    .footer-links a:hover {
+      color: var(--ink);
+    }
+
+    /* ═══════════════════════════════════════════════════════════════════════
+       MODERN NATIVE CSS SCROLL-DRIVEN ANIMATIONS
+       Zero scroll hijacking — 100% compositor-driven where supported.
+       Browsers without animation-timeline render every element cleanly at rest.
+       ═══════════════════════════════════════════════════════════════════════ */
+    @keyframes filament-grow {
+      from { transform: scaleX(0); }
+      to   { transform: scaleX(1); }
+    }
+
+    @keyframes hero-depart {
+      from { opacity: 1; transform: translateY(0) scale(1); }
+      to   { opacity: 0.16; transform: translateY(-34px) scale(0.98); }
+    }
+
+    @keyframes hero-horizon-spread {
+      from { transform: scaleX(0.92); opacity: 0.72; }
+      to   { transform: scaleX(1.06); opacity: 1; }
+    }
+
+    @keyframes chapter-copy-in {
+      from { opacity: 0.12; transform: translateY(28px); }
+      to   { opacity: 1; transform: translateY(0); }
+    }
+
+    @keyframes stage-emerge {
+      from { opacity: 0.18; transform: translateY(42px) scale(0.948); }
+      to   { opacity: 1; transform: translateY(0) scale(1); }
+    }
+
+    @keyframes rim-sheen {
+      from { transform: translateX(-20%); opacity: 0.2; }
+      50%  { opacity: 0.85; }
+      to   { transform: translateX(170%); opacity: 0.2; }
+    }
+
+    @keyframes glow-breathe {
+      0%   { opacity: 0.25; transform: scale(0.88); }
+      50%  { opacity: 1; transform: scale(1.05); }
+      100% { opacity: 0.35; transform: scale(0.92); }
+    }
+
+    @keyframes rail-sweep {
+      from { transform: scaleX(0.06); }
+      to   { transform: scaleX(1); }
+    }
+
+    @keyframes card-rise {
+      from { opacity: 0.16; transform: translateY(36px) scale(0.97); }
+      to   { opacity: 1; transform: translateY(0) scale(1); }
+    }
+
+    @media (prefers-reduced-motion: no-preference) {
+      @supports (animation-timeline: scroll()) {
+        .scroll-filament {
+          animation: filament-grow linear both;
+          animation-timeline: scroll(root block);
+        }
+
+        .hero-stage {
+          animation: hero-depart linear both;
+          animation-timeline: scroll(root block);
+          animation-range: 40px 520px;
+        }
+
+        .hero-horizon {
+          animation: hero-horizon-spread linear both;
+          animation-timeline: scroll(root block);
+          animation-range: 0px 480px;
+        }
+      }
+
+      @supports (animation-timeline: view()) and (view-timeline-name: --chapter) {
+        [data-chapter] {
+          view-timeline-name: --chapter;
+          view-timeline-axis: block;
+        }
+
+        .chapter-head {
+          animation: chapter-copy-in linear both;
+          animation-timeline: --chapter;
+          animation-range: entry 4% cover 32%;
+        }
+
+        .dash-bezel,
+        .macos-window {
+          animation: stage-emerge linear both;
+          animation-timeline: --chapter;
+          animation-range: entry 8% cover 42%;
+        }
+
+        .dash-bezel::after {
+          animation: rim-sheen linear both;
+          animation-timeline: --chapter;
+          animation-range: entry 0% exit 100%;
+        }
+
+        .dash-glow {
+          animation: glow-breathe linear both;
+          animation-timeline: --chapter;
+          animation-range: entry 0% exit 100%;
+        }
+
+        .boot-fill {
+          animation: rail-sweep linear both;
+          animation-timeline: --chapter;
+          animation-range: entry 18% cover 54%;
+        }
+
+        .duo-card {
+          animation: card-rise linear both;
+          animation-timeline: --chapter;
+          animation-range: entry 8% cover 40%;
+        }
+
+        .duo-card:nth-child(2) {
+          animation-range: entry 14% cover 46%;
+        }
+
+        .spec-strip {
+          animation: chapter-copy-in linear both;
+          animation-timeline: --chapter;
+          animation-range: entry 22% cover 52%;
+        }
+      }
+
+      /* Passive read-only fallback ONLY for browsers without animation-timeline: view() */
+      html[data-scroll-fallback="1"] .scroll-filament {
+        transform: scaleX(var(--scroll-progress, 0));
+      }
+
+      html[data-scroll-fallback="1"] [data-chapter] .chapter-head {
+        opacity: calc(0.16 + 0.84 * var(--vp-in, 1));
+        transform: translateY(calc((1 - var(--vp-in, 1)) * 26px));
+      }
+
+      html[data-scroll-fallback="1"] [data-chapter] .dash-bezel,
+      html[data-scroll-fallback="1"] [data-chapter] .macos-window,
+      html[data-scroll-fallback="1"] [data-chapter] .duo-card {
+        opacity: calc(0.2 + 0.8 * var(--vp-in, 1));
+        transform: translateY(calc((1 - var(--vp-in, 1)) * 34px)) scale(calc(0.955 + 0.045 * var(--vp-in, 1)));
+      }
+
+      html[data-scroll-fallback="1"] [data-chapter] .boot-fill {
+        transform: scaleX(calc(0.08 + 0.92 * var(--vp-in, 1)));
+      }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      html {
+        scroll-behavior: auto;
+      }
+      .scroll-filament {
+        display: none;
+      }
+    }
+
+    /* ── Responsive ── */
+    @media (max-width: 820px) {
+      .nav-links {
+        display: none;
+      }
+
+      .page {
+        min-height: auto;
+        padding: 96px 18px;
+      }
+
+      .hero {
+        min-height: 92svh;
+        padding-top: 108px;
+      }
+
+      .spec-strip {
+        grid-template-columns: 1fr;
+        gap: 18px;
+      }
+
+      .boot-marks {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+      }
+
+      .duo-grid {
+        grid-template-columns: 1fr;
+      }
+
+      .dash-bezel {
+        padding: 8px 9px 10px;
+        border-radius: 16px;
+      }
+
+      .dash-screen {
+        border-radius: 9px;
+      }
+    }
+  </style>
+</head>
+<body>
+  <div class="scroll-filament" aria-hidden="true"></div>
+
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a class="brand" href="#top" aria-label="Greenlight home">
+        <img src="assets/greenlight-logo.svg" alt="" width="26" height="26" />
+        <span>Greenlight</span>
+      </a>
+
+      <nav class="nav-links" aria-label="Sections">
+        <a href="#rebuild">Rebuild</a>
+        <a href="#interface">Interface</a>
+        <a href="#audio">Audio</a>
+        <a href="#hardware">Vehicle</a>
+        <a href="#reversible">Dual-Boot</a>
+        <a href="#opensource">Open Source</a>
+      </nav>
+
+      <div class="nav-actions">
+        <a class="nav-gh" href="https://github.com/aeharding/greenlight">GitHub</a>
+        <button class="btn-download btn-download-sm" type="button" disabled aria-disabled="true" title="Downloads are coming soon">
+          <span>Download</span>
+          <span class="soon-tag">Soon</span>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main id="top">
+    <!-- ═══════════════════════════════════════════════════════════════════
+         PAGE 0 · HERO
+         ═══════════════════════════════════════════════════════════════════ -->
+    <section class="page hero" aria-label="Introduction">
+      <div class="page-inner">
+        <div class="hero-stage">
+          <img class="hero-mark" src="assets/greenlight-logo.svg" alt="Greenlight" width="82" height="82" />
+          <div class="eyebrow">
+            <span class="eyebrow-dot" aria-hidden="true"></span>
+            <span>2014+ Mazda Connect Gen-1</span>
+          </div>
+          <h1>Instant <span class="accent">wireless CarPlay.</span></h1>
+          <p class="hero-sub">
+            Zero retrofit hardware or dongles required. A pure-Rust infotainment OS built for your factory Mazda display.
+          </p>
+          <div class="cta-row">
+            <button class="btn-download btn-download-lg" type="button" disabled aria-disabled="true" title="Downloads are coming soon">
+              <span>Download Greenlight</span>
+              <span class="soon-tag">Coming soon</span>
+            </button>
+            <a class="btn-ghost" href="https://github.com/aeharding/greenlight">View on GitHub →</a>
+          </div>
+          <p class="dev-note">Under active development &mdash; not ready for public testing yet.</p>
+        </div>
+
+        <svg class="hero-horizon" viewBox="0 0 860 64" fill="none" aria-hidden="true">
+          <defs>
+            <linearGradient id="hero-line-g" x1="0" y1="32" x2="860" y2="32" gradientUnits="userSpaceOnUse">
+              <stop offset="0%" stop-color="#F2FAFF" stop-opacity="0"/>
+              <stop offset="22%" stop-color="#7DD3FC" stop-opacity="0.28"/>
+              <stop offset="50%" stop-color="#6EE7B7" stop-opacity="0.72"/>
+              <stop offset="78%" stop-color="#7DD3FC" stop-opacity="0.28"/>
+              <stop offset="100%" stop-color="#F2FAFF" stop-opacity="0"/>
+            </linearGradient>
+            <radialGradient id="hero-dot-g" cx="50%" cy="50%" r="50%">
+              <stop offset="0%" stop-color="#22C55E" stop-opacity="0.75"/>
+              <stop offset="100%" stop-color="#22C55E" stop-opacity="0"/>
+            </radialGradient>
+          </defs>
+          <path d="M 20 50 Q 430 4 840 50" stroke="url(#hero-line-g)" stroke-width="1.6" stroke-linecap="round"/>
+          <circle cx="430" cy="27" r="18" fill="url(#hero-dot-g)"/>
+          <circle cx="430" cy="27" r="3.2" fill="#22C55E"/>
+        </svg>
+
+        <a class="scroll-cue" href="#rebuild">
+          <span>Scroll</span>
+          <span class="scroll-cue-line" aria-hidden="true"></span>
+        </a>
+      </div>
+    </section>
+
+    <!-- ═══════════════════════════════════════════════════════════════════
+         PAGE 1 · A GROUND-UP REBUILD
+         ═══════════════════════════════════════════════════════════════════ -->
+    <section class="page" id="rebuild" data-chapter aria-labelledby="h-rebuild">
+      <div class="page-inner">
+        <div class="chapter-head">
+          <div class="eyebrow">
+            <span class="eyebrow-dot" aria-hidden="true"></span>
+            <span>Zero Legacy Code</span>
+          </div>
+          <h2 id="h-rebuild">A ground-up rebuild.</h2>
+          <p class="chapter-desc">
+            No factory JavaScript, no patched webviews, and no leftover Mazda Connect code. Greenlight boots mainline Linux straight into pure-Rust 60&nbsp;fps graphics and wireless CarPlay.
+          </p>
+        </div>
+
+        <div class="dash-wrap">
+          <div class="dash-glow" aria-hidden="true"></div>
+          <div class="dash-bezel">
+            <div class="dash-screen">
+              <img
+                src="assets/screens/home-carplay.png"
+                alt="Real Greenlight Kodo Obsidian home screen showing CarPlay connected"
+                width="800"
+                height="480"
+                loading="eager"
+              />
+            </div>
+          </div>
+        </div>
+
+        <div class="boot-rail">
+          <div class="boot-track">
+            <div class="boot-fill"></div>
+          </div>
+          <div class="boot-marks">
+            <div class="boot-mark">
+              <strong>0.0 s</strong>
+              <span>Push to start</span>
+            </div>
+            <div class="boot-mark">
+              <strong>2.2 s</strong>
+              <span>Mainline Linux</span>
+            </div>
+            <div class="boot-mark">
+              <strong>3.8 s</strong>
+              <span>60 fps Kodo UI</span>
+            </div>
+            <div class="boot-mark final">
+              <strong>&le; 6.0 s</strong>
+              <span>Wireless CarPlay</span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ═══════════════════════════════════════════════════════════════════
+         PAGE 2 · KODO OBSIDIAN AT 60 FPS (RADIO SHOWCASE)
+         ═══════════════════════════════════════════════════════════════════ -->
+    <section class="page" id="interface" data-chapter aria-labelledby="h-interface">
+      <div class="page-inner">
+        <div class="chapter-head">
+          <div class="eyebrow">
+            <span class="eyebrow-dot" aria-hidden="true"></span>
+            <span>Kodo Obsidian</span>
+          </div>
+          <h2 id="h-interface">Built for dark glass and the Commander knob.</h2>
+          <p class="chapter-desc">
+            Every frequency horizon, silk waveform, and station preset is rendered directly in pure-Rust OpenGL ES 2.0 at a locked 60 frames per second.
+          </p>
+        </div>
+
+        <div class="dash-wrap">
+          <div class="dash-glow amber" aria-hidden="true"></div>
+          <div class="dash-bezel">
+            <div class="dash-screen">
+              <img
+                src="assets/screens/fm-radio.png"
+                alt="Real Greenlight Kodo Obsidian FM Radio screen showing 91.5 MHz WERN-FM with woven silk tuning wave"
+                width="800"
+                height="480"
+                loading="lazy"
+              />
+            </div>
+          </div>
+        </div>
+
+        <div class="spec-strip">
+          <div class="spec-item">
+            <strong>Locked 60.0 fps GLES2</strong>
+            <span>Runs natively on the stock Vivante GC2000 GPU with zero browser overhead.</span>
+          </div>
+          <div class="spec-item">
+            <strong>Commander-first physics</strong>
+            <span>Detent-matched springs, rotary inertia, and full steering-wheel integration.</span>
+          </div>
+          <div class="spec-item">
+            <strong>Eyes-on-the-road clarity</strong>
+            <span>ISO 15008 typography, deep obsidian contrast, and automatic night dimming.</span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ═══════════════════════════════════════════════════════════════════
+         PAGE 3 · LOSSLESS USB AUDIO & FACTORY BOSE DSP
+         ═══════════════════════════════════════════════════════════════════ -->
+    <section class="page" id="audio" data-chapter aria-labelledby="h-audio">
+      <div class="page-inner">
+        <div class="chapter-head">
+          <div class="eyebrow">
+            <span class="eyebrow-dot" aria-hidden="true"></span>
+            <span>Native Audio</span>
+          </div>
+          <h2 id="h-audio">Lossless USB and factory audio DSP.</h2>
+          <p class="chapter-desc">
+            Play 24-bit FLAC, MP3, and WAV files directly through Mazda's stock amplifier, with native Bass, Treble, Fade, Balance, and Bose Centerpoint controls (if equipped).
+          </p>
+        </div>
+
+        <div class="duo-grid">
+          <article class="duo-card">
+            <div class="duo-visual">
+              <img
+                src="assets/screens/usb-audio.png"
+                alt="Real Greenlight USB Audio screen playing 24-bit FLAC with woven silk waveform"
+                width="800"
+                height="480"
+                loading="lazy"
+              />
+            </div>
+            <h3>Lossless USB Playback</h3>
+            <p>Bit-clean FLAC, MP3, and WAV playback directly to ALSA with full Commander browsing.</p>
+          </article>
+
+          <article class="duo-card">
+            <div class="duo-visual">
+              <img
+                src="assets/screens/settings-bose.png"
+                alt="Real Greenlight Audio Settings screen with Bass, Treble, Fade, Balance, and Bose Centerpoint controls"
+                width="800"
+                height="480"
+                loading="lazy"
+              />
+            </div>
+            <h3>Factory Audio &amp; Bose DSP</h3>
+            <p>Full native tone and staging controls &mdash; including Bose Centerpoint and AudioPilot, if equipped.</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- ═══════════════════════════════════════════════════════════════════
+         PAGE 5 · FACTORY CONTROLS & i-ELOOP TELEMETRY
+         ═══════════════════════════════════════════════════════════════════ -->
+    <section class="page" id="hardware" data-chapter aria-labelledby="h-hardware">
+      <div class="page-inner">
+        <div class="chapter-head">
+          <div class="eyebrow">
+            <span class="eyebrow-dot" aria-hidden="true"></span>
+            <span>Mazda Native</span>
+          </div>
+          <h2 id="h-hardware">Factory vehicle controls, reimagined.</h2>
+          <p class="chapter-desc">
+            Live i-ELOOP telemetry, Active Driving Display (HUD) alignment, lighting and door-lock settings, and steering-wheel controls &mdash; automatically matched to what your car is equipped with.
+          </p>
+        </div>
+
+        <div class="dash-wrap">
+          <div class="dash-glow sapphire" aria-hidden="true"></div>
+          <div class="dash-bezel">
+            <div class="dash-screen">
+              <canvas
+                id="eloop-canvas"
+                width="1600"
+                height="960"
+                role="img"
+                aria-label="Interactive Kodo Obsidian i-ELOOP regenerative energy loop concept showing Mazda3 wireframe, 25V alternator capture, and EDLC supercapacitor charge"
+              ></canvas>
+            </div>
+          </div>
+        </div>
+        <p class="canvas-caption">i-ELOOP concept preview (if equipped) &mdash; press and hold display to simulate braking regen.</p>
+
+        <div class="spec-strip">
+          <div class="spec-item">
+            <strong>i-ELOOP &amp; CAN telemetry</strong>
+            <span>Real-time regenerative braking, capacitor charge, and economy visualization on equipped trims.</span>
+          </div>
+          <div class="spec-item">
+            <strong>HUD &amp; vehicle settings</strong>
+            <span>Adjust Active Driving Display height/brightness, Walk-Away Lock, rain wipers, and 3-blink signals (if equipped).</span>
+          </div>
+          <div class="spec-item">
+            <strong>Power-cut safe</strong>
+            <span>Atomic persistence flushes cleanly on shutdown, with hardware-backed Reverse failover.</span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ═══════════════════════════════════════════════════════════════════
+         PAGE 6 · 100% REVERSIBLE (MZD-KIT / MZD-BOOT)
+         ═══════════════════════════════════════════════════════════════════ -->
+    <section class="page" id="reversible" data-chapter aria-labelledby="h-reversible">
+      <div class="page-inner">
+        <div class="chapter-head">
+          <div class="eyebrow">
+            <span class="eyebrow-dot" aria-hidden="true"></span>
+            <span>Built on mzd-kit</span>
+          </div>
+          <h2 id="h-reversible">Dual-boot with Mazda Connect.</h2>
+          <p class="chapter-desc">
+            Try Greenlight from a USB drive with zero flash writes, or dual-boot right alongside stock Mazda Connect. Switch your default anytime with the &#9733; button &mdash; or run a byte-perfect factory restore straight from the car.
+          </p>
+        </div>
+
+        <div class="dash-wrap">
+          <div class="dash-glow mono" aria-hidden="true"></div>
+          <div class="dash-bezel">
+            <div class="dash-screen">
+              <img
+                src="assets/screens/mzd-boot-main.png"
+                alt="Real mzd-boot monochrome boot menu showing Boot Greenlight, Boot Mazda Connect, and Restore Factory"
+                width="800"
+                height="480"
+                loading="lazy"
+              />
+            </div>
+          </div>
+        </div>
+
+        <div class="spec-strip">
+          <div class="spec-item">
+            <strong>Live USB trial</strong>
+            <span>Try Greenlight with zero internal writes &mdash; unplug to boot straight back into stock Mazda Connect.</span>
+          </div>
+          <div class="spec-item">
+            <strong>Dual-boot with &#9733;</strong>
+            <span>Keep Mazda Connect right beside Greenlight and toggle your default OS with the physical Favorites button.</span>
+          </div>
+          <div class="spec-item">
+            <strong>Byte-perfect restore</strong>
+            <span>Restore a byte-for-byte exact factory system anytime straight from the Commander knob, no laptop needed.</span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ═══════════════════════════════════════════════════════════════════
+         PAGE 6 · MAKE IT YOUR OWN (OPEN SOURCE + MZD-KIT + MZD-VM)
+         ═══════════════════════════════════════════════════════════════════ -->
+    <section class="page" id="opensource" data-chapter aria-labelledby="h-opensource">
+      <div class="page-inner">
+        <div class="chapter-head">
+          <div class="eyebrow">
+            <span class="eyebrow-dot" aria-hidden="true"></span>
+            <span>Open Source &middot; mzd-kit</span>
+          </div>
+          <h2 id="h-opensource">Make it your own.</h2>
+          <p class="chapter-desc">
+            Greenlight is 100% open source and the flagship OS of <a href="https://github.com/aeharding/mzd-kit" style="color:var(--mint)"><code>mzd-kit</code></a> &mdash; an open platform with a full desktop simulator. Customize the UI or build your own car OS right on your computer, no hardware required.
+          </p>
+        </div>
+
+        <div class="macos-wrap">
+          <div class="dash-glow mono" aria-hidden="true"></div>
+          <div class="macos-window">
+            <div class="macos-titlebar" aria-hidden="true">
+              <div class="macos-lights">
+                <span class="macos-light close"></span>
+                <span class="macos-light min"></span>
+                <span class="macos-light max"></span>
+              </div>
+              <div class="macos-title">mzd-vm &mdash; Mazda Connect Gen-1</div>
+              <div></div>
+            </div>
+            <div class="macos-body">
+              <img
+                src="assets/screens/mzd-vm-desktop.png"
+                alt="Real Greenlight running inside the mzd-vm desktop simulator with Commander knob controls, audio fader, and vehicle toggles"
+                width="1180"
+                height="650"
+                loading="lazy"
+              />
+            </div>
+          </div>
+        </div>
+
+        <div class="spec-strip">
+          <div class="spec-item">
+            <strong>Built on mzd-kit</strong>
+            <span>Drivers, mainline Linux, and boot recovery live cleanly in a reusable Layer-1 platform.</span>
+          </div>
+          <div class="spec-item">
+            <strong>Desktop simulator</strong>
+            <span>Run Greenlight or your own app on macOS and Linux with virtual Commander, audio, and Reverse inputs.</span>
+          </div>
+          <div class="spec-item">
+            <strong>100% GPL-3.0 open source</strong>
+            <span>Fork the interface, add your own screens, or ship an entirely new Mazda OS from scratch.</span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ═══════════════════════════════════════════════════════════════════
+         PAGE 7 · CLOSING & DOWNLOAD (COMING SOON)
+         ═══════════════════════════════════════════════════════════════════ -->
+    <section class="page closing" id="download" data-chapter aria-labelledby="h-download">
+      <div class="page-inner">
+        <img class="closing-mark" src="assets/greenlight-logo.svg" alt="Greenlight" width="64" height="64" />
+        <h2 id="h-download">Instant wireless CarPlay.</h2>
+        <p class="chapter-desc">
+          Zero retrofit hardware required. Open source under GPL-3.0 for 2014+ Mazda Connect Gen-1.
+        </p>
+
+        <div class="cta-row">
+          <button class="btn-download btn-download-lg" type="button" disabled aria-disabled="true" title="Downloads are coming soon">
+            <span>Download Greenlight</span>
+            <span class="soon-tag">Coming soon</span>
+          </button>
+          <a class="btn-ghost" href="https://github.com/aeharding/greenlight">Follow on GitHub →</a>
+        </div>
+
+        <div class="warning-pill" role="note">
+          <strong>Early development:</strong> Greenlight and <code>mzd-kit</code> are still under active development and unstable. Public downloads will open once hardware validation wraps up.
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <div class="footer-inner">
+      <span>Greenlight &middot; GNU GPL-3.0-or-later &middot; Experimental automotive software, no warranty.</span>
+      <div class="footer-links">
+        <a href="https://github.com/aeharding/greenlight">GitHub</a>
+        <a href="https://github.com/aeharding/greenlight/blob/main/docs/quickstart.md">Quickstart</a>
+        <a href="https://github.com/aeharding/greenlight/blob/main/ARCHITECTURE.md">Architecture</a>
+        <a href="https://github.com/aeharding/mzd-kit">mzd-kit</a>
+        <a href="https://github.com/aeharding/cprxd">cprxd</a>
+      </div>
+    </div>
+  </footer>
+
+  <script src="assets/eloop-demo.js" defer></script>
+  <script>
+    (function () {
+      'use strict';
+      if (window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+        return;
+      }
+      if (
+        window.CSS &&
+        typeof CSS.supports === 'function' &&
+        CSS.supports('animation-timeline: view()') &&
+        CSS.supports('view-timeline-name: --chapter')
+      ) {
+        return;
+      }
+
+      /* Passive read-only fallback for browsers without CSS Scroll-Driven Animations.
+         Never intercepts wheel/touch events or alters scroll position. */
+      document.documentElement.setAttribute('data-scroll-fallback', '1');
+      var chapters = Array.prototype.slice.call(document.querySelectorAll('[data-chapter]'));
+      var raf = 0;
+
+      function clamp01(v) {
+        return v < 0 ? 0 : (v > 1 ? 1 : v);
+      }
+
+      function update() {
+        raf = 0;
+        var doc = document.documentElement;
+        var maxScroll = Math.max(1, doc.scrollHeight - window.innerHeight);
+        doc.style.setProperty('--scroll-progress', clamp01(window.scrollY / maxScroll).toFixed(4));
+
+        var vh = window.innerHeight || 800;
+        for (var i = 0; i < chapters.length; i++) {
+          var el = chapters[i];
+          var rect = el.getBoundingClientRect();
+          var progress = clamp01((vh * 0.94 - rect.top) / (vh * 0.56));
+          el.style.setProperty('--vp-in', progress.toFixed(4));
+        }
+      }
+
+      function schedule() {
+        if (!raf) {
+          raf = window.requestAnimationFrame(update);
+        }
+      }
+
+      window.addEventListener('scroll', schedule, { passive: true });
+      window.addEventListener('resize', schedule, { passive: true });
+      update();
+    })();
+  </script>
+</body>
+</html>
