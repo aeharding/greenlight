@@ -11,7 +11,13 @@
 //!    `CmdSetRadioCoex`, and Reverse engage/disengage cleanly in `< 1 s`.
 //! 3. `mzd_vm_live_greenlightd_renders_kodo_via_mzd_display`: runs `greenlightd --cmu --exit-on-shutdown`
 //!    inside `mzd-vm` and verifies live Kodo GL rendering through `mzd-display::GlDisplay` +
-//!    Reverse DRM master yield/reclaim + valid `800x480` PNG screenshot!
+//!    valid `800x480` PNG screenshot.
+//! 4. `mzd_vm_live_greenlightd_reverse_camera_shm_and_acc_off_on_wake`: verifies `greenlightd`
+//!    opts into `GUEST_CAP_REVERSE_RENDER = 1` under `mzd-vm` (`SimShm`), renders live Kodo
+//!    Reverse from `mzd-vm`'s simulated `720x480` RGB565 `/run/mzd/camera.shm` (zero L1 DRM
+//!    failover, real non-failover `source=guest(` PNG + colorful camera pixels), handles
+//!    `CameraSignalState::NoSignal` cleanly without stale frames, and wakes immediately on
+//!    ACC Off -> On (`SCREEN_OFF` & `scrim_alpha` cleared, bright Kodo Home restored) with zero touch.
 
 use greenlight_carplay::{
     ButtonRouterConfig, ContinuityCommand, ContinuityEnvelope, ContinuityEvent, ContinuityMessage,
@@ -27,12 +33,13 @@ use greenlight_kodo::state::{
     AudioStream as KodoAudioStream, KodoEngine, KodoVehicleState, VolHudPhase,
 };
 use mzd_protocol::{
-    AckStatus, AudioEqDescriptor, AudioEqParam, AudioStream as MzdAudioStream, CapabilitySupport,
+    AckStatus, AudioEqDescriptor, AudioEqParam, AudioStream as MzdAudioStream, CAM_SHM_FILE,
+    CameraSignalState, CapabilitySupport, DISPLAY_SHM_FILE, DisplayShmHost,
     GUEST_CAP_REVERSE_RENDER, GuestStorageBacking, GuestStorageInfo, HAL_SOCK_FILE, HEALTHY_FILE,
-    HalAck, HalCommand, HalEvent, HalFrame, HalHello, HalServer, INPUT_SOCK_FILE, InputServer,
-    MzdFlags, MzdInputEvent, ReverseSource, RotaryId, STATE_SHM_FILE, SimInject, StateShmWriter,
-    StateSnapshot, VehicleRegion, VehicleSettingDescriptor, VehicleSettingKey, VehicleSettingValue,
-    VolumeEventOrigin, VolumeUiEvent,
+    HalAck, HalCommand, HalEvent, HalFrame, HalHello, HalServer, INPUT_SOCK_FILE, IgnitionState,
+    InputServer, MzdFlags, MzdInputEvent, ReverseSource, RotaryId, STATE_SHM_FILE, SimInject,
+    StateShmWriter, StateSnapshot, VehicleRegion, VehicleSettingDescriptor, VehicleSettingKey,
+    VehicleSettingValue, VideoStandard, VolumeEventOrigin, VolumeUiEvent,
 };
 use std::fs;
 use std::os::unix::net::{UnixDatagram, UnixListener};
@@ -712,9 +719,61 @@ fn fork_c_live_mzd_vm_loopback() {
     assert!(!client.read_state().is_drm_failover());
 }
 
+fn frame_xrgb_stats(pixels: &[u32]) -> (f64, f64, f64) {
+    let n = pixels.len().max(1) as f64;
+    let mut sum_luma = 0u64;
+    let mut nonblack = 0u64;
+    let mut colorful = 0u64;
+    for &px in pixels {
+        let r = (px >> 16) & 0xff;
+        let g = (px >> 8) & 0xff;
+        let b = px & 0xff;
+        let luma = (r * 77 + g * 150 + b * 29) >> 8;
+        sum_luma += u64::from(luma);
+        if luma > 16 {
+            nonblack += 1;
+        }
+        let mx = r.max(g).max(b);
+        let mn = r.min(g).min(b);
+        if mx - mn > 25 {
+            colorful += 1;
+        }
+    }
+    (
+        sum_luma as f64 / n,
+        (nonblack as f64 * 100.0) / n,
+        (colorful as f64 * 100.0) / n,
+    )
+}
+
+fn capture_mzd_vm_png(vm_bin: &Path, run_dir: &Path, out_png: &Path) -> (String, Vec<u8>) {
+    let out = Command::new(vm_bin)
+        .args(["screenshot", "--run-dir"])
+        .arg(run_dir)
+        .arg("--out")
+        .arg(out_png)
+        .output()
+        .expect("run mzd-vm screenshot");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "mzd-vm screenshot failed ({:?}):\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        out.status
+    );
+    let png_bytes = fs::read(out_png).expect("read captured PNG");
+    assert!(
+        png_bytes.len() > 2_000 && png_bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
+        "expected valid PNG at {}, got {} bytes",
+        out_png.display(),
+        png_bytes.len()
+    );
+    (format!("{stdout}{stderr}"), png_bytes)
+}
+
 #[test]
 fn mzd_vm_live_greenlightd_renders_kodo_via_mzd_display() {
-    let Some((vm_bin, _)) = find_mzd_vm_bin() else {
+    let Some((vm_bin, explicit_env)) = find_mzd_vm_bin() else {
         eprintln!(
             "skipping live greenlightd+mzd-vm render test (MZD_VM_BIN not set and host-native sibling mzd-vm absent)"
         );
@@ -728,11 +787,11 @@ fn mzd_vm_live_greenlightd_renders_kodo_via_mzd_display() {
     let shot_png = tmp.path().join("kodo-home.png");
     fs::write(
         &script_path,
-        "sleep 600\nreverse on\nsleep 250\nreverse off\nsleep 450\nacc off\n",
+        "wait-ready 4000\nsleep 350\nreverse on\nsleep 300\nreverse off\nsleep 350\nacc off\n",
     )
     .unwrap();
 
-    let out = Command::new(&vm_bin)
+    let out = match Command::new(&vm_bin)
         .args(["run", "--run-dir"])
         .arg(&run_dir)
         .arg("--data-dir")
@@ -745,7 +804,14 @@ fn mzd_vm_live_greenlightd_renders_kodo_via_mzd_display() {
         .arg(env!("CARGO_BIN_EXE_greenlightd"))
         .args(["--cmu", "--exit-on-shutdown"])
         .output()
-        .expect("run greenlightd under mzd-vm");
+    {
+        Ok(o) => o,
+        Err(e) if !explicit_env && e.raw_os_error() == Some(libc::ENOEXEC) => {
+            eprintln!("skipping auto-discovered foreign-arch mzd-vm ({e})");
+            return;
+        }
+        Err(e) => panic!("run greenlightd under mzd-vm: {e}"),
+    };
 
     let stderr = String::from_utf8_lossy(&out.stderr);
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -763,5 +829,269 @@ fn mzd_vm_live_greenlightd_renders_kodo_via_mzd_display() {
         png_bytes.len() > 20_000 && png_bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
         "expected valid non-empty 800x480 Kodo PNG, got {} bytes",
         png_bytes.len()
+    );
+}
+
+#[test]
+fn mzd_vm_live_greenlightd_reverse_camera_shm_and_acc_off_on_wake() {
+    let Some((vm_bin, explicit_env)) = find_mzd_vm_bin() else {
+        eprintln!(
+            "skipping live greenlightd Reverse camera.shm + ACC wake test (MZD_VM_BIN not set and host-native sibling mzd-vm absent)"
+        );
+        return;
+    };
+
+    let tmp = TempDirGuard::new("rev-cam-acc");
+    let run_dir = tmp.path().join("run");
+    let data_dir = tmp.path().join("data");
+    fs::create_dir_all(&run_dir).unwrap();
+    fs::create_dir_all(&data_dir).unwrap();
+
+    // Launch live `greenlightd --cmu` (without --exit-on-shutdown so ACC Off -> On wake executes)
+    // inside `mzd-vm`, protected by `ChildGuard` so teardown is guaranteed even on panic.
+    let child = match Command::new(&vm_bin)
+        .args(["run", "--run-dir"])
+        .arg(&run_dir)
+        .arg("--data-dir")
+        .arg(&data_dir)
+        .args(["--guest-id", "greenlight", "--"])
+        .arg(env!("CARGO_BIN_EXE_greenlightd"))
+        .arg("--cmu")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) if !explicit_env && e.raw_os_error() == Some(libc::ENOEXEC) => {
+            eprintln!("skipping auto-discovered foreign-arch mzd-vm ({e})");
+            return;
+        }
+        Err(e) => panic!("spawn mzd-vm + greenlightd ({}): {e}", vm_bin.display()),
+    };
+    let _guard = ChildGuard(child);
+
+    let mut injector = MzdGuestClient::new(&run_dir);
+    assert!(
+        injector.connect_with_wait(Duration::from_secs(3)),
+        "failed to connect injector to mzd-vm under {}",
+        run_dir.display()
+    );
+
+    // 1. Wait for `greenlightd` to open display.shm and signal CmdGuestReady.
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < deadline && !injector.read_state().is_guest_ready() {
+        thread::sleep(Duration::from_millis(15));
+    }
+    assert!(
+        injector.read_state().is_guest_ready(),
+        "greenlightd did not signal GUEST_READY in time"
+    );
+    let dpy_shm = DisplayShmHost::open_readonly(&run_dir.join(DISPLAY_SHM_FILE))
+        .expect("open mzd-vm display.shm");
+    assert!(
+        run_dir.join(CAM_SHM_FILE).is_file(),
+        "mzd-vm must publish simulated /run/mzd/camera.shm"
+    );
+
+    // Wait briefly for settled initial Kodo Home frame.
+    let mut pixels = vec![0u32; 800 * 480];
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline && dpy_shm.current_seq() < 5 {
+        thread::sleep(Duration::from_millis(15));
+    }
+    thread::sleep(Duration::from_millis(250));
+    assert!(dpy_shm.read_latest_xrgb(&mut pixels).is_some());
+    let (home_luma, home_nonblack, _) = frame_xrgb_stats(&pixels);
+
+    // 2. Engage Reverse -> greenlightd MUST own Reverse (CAP_REVERSE_RENDER=1, DRM_FAILOVER=0)
+    //    and composite live 720x480 RGB565 pixels from mzd-vm's simulated camera.shm!
+    let mut events = Vec::new();
+    send_cmd_expect_ack(
+        &mut injector,
+        HalCommand::SimInject(SimInject::Reverse {
+            engaged: true,
+            source: ReverseSource::Sim,
+        }),
+        AckStatus::Ok,
+        &mut events,
+    );
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut rev_stats = (0.0, 0.0, 0.0);
+    while Instant::now() < deadline {
+        if dpy_shm.read_latest_xrgb(&mut pixels).is_some() {
+            rev_stats = frame_xrgb_stats(&pixels);
+            if rev_stats.0 > 35.0 && rev_stats.2 > 10.0 {
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    let rev_snap = injector.read_state();
+    assert!(rev_snap.is_reverse());
+    assert!(
+        !rev_snap.is_drm_failover(),
+        "greenlightd under mzd-vm must opt into GUEST_CAP_REVERSE_RENDER=1 (zero L1 DRM failover)"
+    );
+    assert!(
+        rev_stats.0 > 35.0 && rev_stats.2 > 10.0,
+        "expected live Kodo Reverse frame compositing simulated camera.shm RGB565, got avg_luma={:.1} nonblack={:.1}% colorful={:.1}%",
+        rev_stats.0,
+        rev_stats.1,
+        rev_stats.2
+    );
+
+    let rev_png = tmp.path().join("reverse-locked.png");
+    let (rev_stderr, rev_bytes) = capture_mzd_vm_png(&vm_bin, &run_dir, &rev_png);
+    assert!(
+        rev_stderr.contains("source=guest("),
+        "Reverse screenshot must come from live Guest Kodo frame (non-failover), got:\n{rev_stderr}"
+    );
+    assert!(
+        rev_bytes.len() > 20_000,
+        "expected rich 800x480 Kodo Reverse PNG, got {} bytes",
+        rev_bytes.len()
+    );
+
+    // 3. Inject CameraSignalState::NoSignal during Reverse -> must clear stale camera pixels
+    //    cleanly (zero colorful bars, still non-failover Guest Kodo rendering).
+    send_cmd_expect_ack(
+        &mut injector,
+        HalCommand::SimInject(SimInject::CameraSignal {
+            signal: CameraSignalState::NoSignal,
+            standard: VideoStandard::Ntsc,
+            power_good: false,
+        }),
+        AckStatus::Ok,
+        &mut events,
+    );
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut nosig_stats = (99.0, 100.0, 100.0);
+    while Instant::now() < deadline {
+        if dpy_shm.read_latest_xrgb(&mut pixels).is_some() {
+            nosig_stats = frame_xrgb_stats(&pixels);
+            if nosig_stats.2 < 1.0 && nosig_stats.0 < 15.0 {
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        !injector.read_state().is_drm_failover(),
+        "NoSignal during Reverse must stay in Guest Kodo Reverse (no L1 failover)"
+    );
+    assert!(
+        nosig_stats.2 < 1.0 && nosig_stats.0 < 15.0,
+        "NoSignal must clear stale camera pixels cleanly, got avg_luma={:.1} colorful={:.1}%",
+        nosig_stats.0,
+        nosig_stats.2
+    );
+
+    // Restore camera signal & exit Reverse cleanly.
+    send_cmd_expect_ack(
+        &mut injector,
+        HalCommand::SimInject(SimInject::CameraSignal {
+            signal: CameraSignalState::Locked,
+            standard: VideoStandard::Ntsc,
+            power_good: true,
+        }),
+        AckStatus::Ok,
+        &mut events,
+    );
+    send_cmd_expect_ack(
+        &mut injector,
+        HalCommand::SimInject(SimInject::Reverse {
+            engaged: false,
+            source: ReverseSource::Sim,
+        }),
+        AckStatus::Ok,
+        &mut events,
+    );
+    thread::sleep(Duration::from_millis(250));
+
+    // 4. ACC Off -> Kodo exhales to sleep & sends SetScreenOff(true) (SCREEN_OFF=1, dark frame).
+    send_cmd_expect_ack(
+        &mut injector,
+        HalCommand::SimInject(SimInject::Acc {
+            on: false,
+            ignition: IgnitionState::Off,
+        }),
+        AckStatus::Ok,
+        &mut events,
+    );
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        let s = injector.read_state();
+        if !s.is_acc_on() && s.has_flag(MzdFlags::SCREEN_OFF) && s.scrim_alpha == 255 {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    let off_snap = injector.read_state();
+    assert!(!off_snap.is_acc_on());
+    assert!(
+        off_snap.has_flag(MzdFlags::SCREEN_OFF),
+        "Kodo sleep exhale on ACC Off must request SCREEN_OFF"
+    );
+    assert_eq!(off_snap.scrim_alpha, 255);
+    thread::sleep(Duration::from_millis(100));
+    assert!(dpy_shm.read_latest_xrgb(&mut pixels).is_some());
+    let (off_luma, _, _) = frame_xrgb_stats(&pixels);
+    assert!(
+        off_luma < 2.0,
+        "ACC Off sleep frame must be dark, got avg_luma={off_luma:.1}"
+    );
+
+    // 5. ACC On (ZERO touch input!) -> clears SCREEN_OFF & scrim_alpha and wakes Kodo UI!
+    send_cmd_expect_ack(
+        &mut injector,
+        HalCommand::SimInject(SimInject::Acc {
+            on: true,
+            ignition: IgnitionState::Run,
+        }),
+        AckStatus::Ok,
+        &mut events,
+    );
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        let s = injector.read_state();
+        if s.is_acc_on() && !s.has_flag(MzdFlags::SCREEN_OFF) && s.scrim_alpha == 0 {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    let on_snap = injector.read_state();
+    assert!(on_snap.is_acc_on());
+    assert!(
+        !on_snap.has_flag(MzdFlags::SCREEN_OFF),
+        "ACC On must clear SCREEN_OFF without requiring touch"
+    );
+    assert_eq!(on_snap.scrim_alpha, 0, "ACC On must clear scrim_alpha");
+
+    // If GLES Kodo was active (bright initial Home frame), verify live Kodo UI wakes right back!
+    if home_luma > 8.0 && home_nonblack > 10.0 {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut wake_stats = (0.0, 0.0, 0.0);
+        while Instant::now() < deadline {
+            if dpy_shm.read_latest_xrgb(&mut pixels).is_some() {
+                wake_stats = frame_xrgb_stats(&pixels);
+                if wake_stats.0 > 8.0 && wake_stats.1 > 10.0 {
+                    break;
+                }
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            wake_stats.0 > 8.0 && wake_stats.1 > 10.0,
+            "Kodo UI must wake immediately on ACC On without touch (home_luma={home_luma:.1}, wake_luma={:.1}, wake_nonblack={:.1}%)",
+            wake_stats.0,
+            wake_stats.1
+        );
+    }
+
+    let wake_png = tmp.path().join("acc-on-wake.png");
+    let (wake_stderr, _) = capture_mzd_vm_png(&vm_bin, &run_dir, &wake_png);
+    assert!(
+        wake_stderr.contains("source=guest("),
+        "ACC On screenshot must come from live Guest Kodo frame, got:\n{wake_stderr}"
     );
 }

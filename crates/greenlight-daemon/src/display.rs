@@ -9,7 +9,7 @@
 use crate::kodo_host::kodo_frame_to_active_view;
 use greenlight_compositor::ui::{ActiveView, SCREEN_H, SCREEN_W};
 use greenlight_kodo::state::KodoEngine;
-use mzd_display::{Display, DisplayBackendKind};
+use mzd_display::Display;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -77,10 +77,8 @@ impl CpuDrmDisplay {
         }
     }
 
-    pub fn has_drm(&self) -> bool {
-        self.display
-            .as_ref()
-            .is_some_and(|d| d.backend() == DisplayBackendKind::DrmKms)
+    pub fn has_display(&self) -> bool {
+        self.display.is_some()
     }
 
     pub fn drop_master(&mut self) -> Result<(), String> {

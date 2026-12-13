@@ -9,10 +9,11 @@
 //! Under Fork A/C:
 //! - `mzdd` strictly owns `/run/mzd/healthy` (created upon `CmdGuestReady`, unlinked on drop).
 //!   Guests NEVER write into `/run/mzd/`.
-//! - Guests declare `HalCommand::GuestReady { caps: GUEST_CAP_REVERSE_RENDER }` on DRM/KMS to
-//!   explicitly opt out of `mzdd` Reverse DRM takeover (zero DRM interference, even across Guest
-//!   restarts/crashes, while `mzdd` still delivers `REVERSE_ACTIVE`, `EvtReverse`, and `camera.sock`
-//!   DMABUFs); headless/`mzd-vm` sessions send `caps: 0` (safe-by-default cooperative DRM yield).
+//! - Guests declare `HalCommand::GuestReady { caps: GUEST_CAP_REVERSE_RENDER }` on live display
+//!   surfaces (`DrmKms` on Mazda Linux and `SimShm` under `mzd-vm`) to explicitly opt out of
+//!   `mzdd` Reverse DRM takeover (zero DRM interference while rendering Kodo Reverse from
+//!   `camera.sock` / `camera.shm`); headless sessions (`--mzd-smoke` / no display) send `caps: 0`
+//!   so safe-by-default cooperative DRM yield stays active.
 //! - Zero `Instant - Duration` subtractions (100% safe at `CLOCK_MONOTONIC == 0.000 s` on cold boot).
 
 use crate::guest_storage::GuestStorage;

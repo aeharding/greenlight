@@ -55,7 +55,7 @@ use mzd_protocol::{
     AudioStream as MzdAudioStream, BluetoothDevice, CarKey as MzdCarKey, DrmYieldReason,
     GUEST_CAP_REVERSE_RENDER, HalCommand, HalEvent, HalFrame, INPUT_FLAG_STEALTH_DARK,
     INPUT_FLAG_WAKE_CONSUMED, InputKind, InputPhase, MzdFlags, MzdInputEvent, NightModePolicy,
-    RadioBand, RotaryId, StateSnapshot, VehicleSettingKey as MzdVehicleSettingKey,
+    RadioBand, RotaryId, StateSnapshot, UsbUpdateMode, VehicleSettingKey as MzdVehicleSettingKey,
     VehicleSettingValue,
 };
 use std::collections::{HashSet, VecDeque};
@@ -119,8 +119,73 @@ fn should_skip_l1_input(flags: u8) -> bool {
     (flags & (INPUT_FLAG_WAKE_CONSUMED | INPUT_FLAG_STEALTH_DARK)) != 0
 }
 
-const fn guest_ready_caps_for_drm(has_drm: bool) -> u32 {
-    if has_drm { GUEST_CAP_REVERSE_RENDER } else { 0 }
+const fn guest_ready_caps_for_display(has_display: bool) -> u32 {
+    if has_display {
+        GUEST_CAP_REVERSE_RENDER
+    } else {
+        0
+    }
+}
+
+/// Edge-tracked Display `SCREEN_OFF` and Power (`acc_on && !stealth_dark`) wake synchronizer.
+///
+/// Prevents unrelated `HalEvent::Power` / `HalEvent::Display` updates from aborting a manual
+/// Screen Off exhale or waking a manually blanked display, while guaranteeing zero-touch wake on:
+/// - `acc_on && !stealth_dark` transitions `false -> true` (ACC Off -> On or Stealth-Dark exit)
+/// - Layer-1 `SCREEN_OFF` transitions `true -> false` (wake-on-touch/knob or ACC-On clear).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DisplayPowerSync {
+    last_power_awake: bool,
+    last_screen_off: bool,
+}
+
+impl DisplayPowerSync {
+    fn from_initial_snapshot(init_snap: &StateSnapshot) -> Self {
+        let last_power_awake = if init_snap.seq == 0 {
+            true
+        } else {
+            init_snap.is_acc_on() && (init_snap.flags & MzdFlags::STEALTH_DARK) == 0
+        };
+        let last_screen_off = (init_snap.flags & MzdFlags::SCREEN_OFF) != 0;
+        Self {
+            last_power_awake,
+            last_screen_off,
+        }
+    }
+
+    fn initial_should_sleep(&self) -> bool {
+        !self.last_power_awake || self.last_screen_off
+    }
+
+    fn on_screen_off_observed(&mut self, screen_off: bool, snap: &StateSnapshot) -> bool {
+        let woke = self.last_screen_off && !screen_off;
+        self.last_screen_off = screen_off;
+        let power_awake = if snap.seq == 0 {
+            self.last_power_awake
+        } else {
+            snap.is_acc_on() && (snap.flags & MzdFlags::STEALTH_DARK) == 0
+        };
+        woke && power_awake
+    }
+
+    fn on_power_event(
+        &mut self,
+        acc_on: bool,
+        stealth_dark: bool,
+        snap: &StateSnapshot,
+    ) -> (Option<bool>, bool) {
+        let awake = acc_on && !stealth_dark;
+        let prev = self.last_power_awake;
+        self.last_power_awake = awake;
+        if !awake {
+            (Some(false), false)
+        } else if !prev {
+            let clear_screen_off = (snap.flags & MzdFlags::SCREEN_OFF) != 0 || self.last_screen_off;
+            (Some(true), clear_screen_off)
+        } else {
+            (None, false)
+        }
+    }
 }
 
 /// Explicit cooperative DRM-master yield/reclaim state machine (`EvtYieldDrmMaster` ->
@@ -324,10 +389,10 @@ impl DisplayBackend {
         matches!(self, Self::KodoGles(_))
     }
 
-    fn has_drm(&self) -> bool {
+    fn has_display(&self) -> bool {
         match self {
-            Self::KodoGles(h) => h.is_drm_kms(),
-            Self::CpuDrm(c) => c.has_drm(),
+            Self::KodoGles(_) => true,
+            Self::CpuDrm(c) => c.has_display(),
         }
     }
 
@@ -346,7 +411,7 @@ impl DisplayBackend {
     }
 
     fn guest_ready_caps(&self) -> u32 {
-        guest_ready_caps_for_drm(self.has_drm())
+        guest_ready_caps_for_display(self.has_display())
     }
 
     fn dmabuf_stream_live(&self) -> bool {
@@ -682,10 +747,17 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
     }
     let init_cam_locked = init_snap.camera_sig_state == 2;
     let init_cam_warming = !init_cam_locked && init_snap.camera_sig_state != 1;
+    let mut power_sync = DisplayPowerSync::from_initial_snapshot(&init_snap);
     if init_rev {
         engine.enter_cold_reverse_boot(init_cam_locked, init_cam_warming);
-    } else if (init_snap.flags & MzdFlags::STEALTH_DARK) != 0 {
+    } else if power_sync.initial_should_sleep() {
         engine.handle_input(KodoInput::WakeSleep { awake: false }, 0.0);
+    }
+    if init_snap.scrim_alpha != 0 {
+        engine.handle_input(
+            KodoInput::SetNightScrim(f32::from(init_snap.scrim_alpha) / 255.0),
+            0.0,
+        );
     }
 
     // 3. Open Vivante GC2000 GLES2 (`$MZD_DRM_DEVICE`) or CPU DRM fallback and paint Frame 0.
@@ -745,9 +817,10 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
     }
 
     // Signal Layer 1 (`CmdGuestReady { caps }`) right before entering the 60 Hz compositor loop!
-    // Only declare `GUEST_CAP_REVERSE_RENDER` (explicit zero-interference opt-out from `mzdd`
-    // Reverse DRM takeover) when we actually hold a live KMS/DRM display node; headless and
-    // `mzd-vm` sessions send `caps = 0` so safe-by-default cooperative DRM yield stays active.
+    // Declare `GUEST_CAP_REVERSE_RENDER` (explicit zero-interference opt-out from `mzdd` Reverse
+    // DRM takeover) whenever we own a live display surface (`DrmKms` on Mazda Linux OR `SimShm`
+    // under `mzd-vm`, consuming `/run/mzd/camera.sock` / `/run/mzd/camera.shm`); truly headless
+    // runs without a display surface send `caps = 0` so safe-by-default failover stays active.
     let init_caps = backend.as_ref().map_or(0, DisplayBackend::guest_ready_caps);
     let _ = mzd.signal_guest_ready(init_caps);
     let reveal_bl = mzd
@@ -894,6 +967,11 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                 elapsed_s,
             );
         }
+        if power_sync.on_screen_off_observed((snap.flags & MzdFlags::SCREEN_OFF) != 0, &snap)
+            && !engine.frame().awake
+        {
+            engine.handle_input(KodoInput::WakeSleep { awake: true }, elapsed_s);
+        }
         if snap.steering_deg_x10 != last_steer_x10 {
             last_steer_x10 = snap.steering_deg_x10;
             engine.handle_input(KodoInput::SteeringAngleDeg(snap.steering_deg()), elapsed_s);
@@ -1015,17 +1093,37 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                             STOP_REQUESTED.store(true, Ordering::SeqCst);
                         }
                     }
+                    HalEvent::Display {
+                        scrim_alpha,
+                        screen_off,
+                        ..
+                    } => {
+                        if scrim_alpha != last_scrim {
+                            last_scrim = scrim_alpha;
+                            engine.handle_input(
+                                KodoInput::SetNightScrim(f32::from(last_scrim) / 255.0),
+                                elapsed_s,
+                            );
+                        }
+                        if power_sync.on_screen_off_observed(screen_off, &snap)
+                            && !engine.frame().awake
+                        {
+                            engine.handle_input(KodoInput::WakeSleep { awake: true }, elapsed_s);
+                        }
+                    }
                     HalEvent::Power {
                         acc_on,
                         stealth_dark,
                         ..
                     } => {
-                        engine.handle_input(
-                            KodoInput::WakeSleep {
-                                awake: acc_on && !stealth_dark,
-                            },
-                            elapsed_s,
-                        );
+                        let (wake_opt, clear_screen_off) =
+                            power_sync.on_power_event(acc_on, stealth_dark, &snap);
+                        if let Some(awake) = wake_opt {
+                            engine.handle_input(KodoInput::WakeSleep { awake }, elapsed_s);
+                        }
+                        if clear_screen_off {
+                            let _ = mzd.send_cmd(HalCommand::SetScreenOff { off: false });
+                        }
                     }
                     HalEvent::Tuner {
                         band: RadioBand::Fm,
@@ -1954,10 +2052,14 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                 }
                 KodoAction::RequestUsbUpdate => {
                     let _ = storage.flush();
-                    let _ = mzd.send_cmd_ack(HalCommand::UsbUpdate);
+                    let _ = mzd.send_cmd_ack(HalCommand::UsbUpdate {
+                        mode: UsbUpdateMode::Install,
+                    });
                 }
                 KodoAction::RequestDeepSleep => {
-                    let _ = mzd.send_cmd(HalCommand::SetScreenOff { off: true });
+                    if !engine.frame().awake && !rev_hw {
+                        let _ = mzd.send_cmd(HalCommand::SetScreenOff { off: true });
+                    }
                 }
                 KodoAction::DismissFirstBootNotice | KodoAction::DismissLifecycleFailure => {}
             }
@@ -2572,7 +2674,7 @@ mod tests {
         assert!(
             client
                 .send_cmd_ack(HalCommand::GuestReady {
-                    caps: guest_ready_caps_for_drm(true),
+                    caps: guest_ready_caps_for_display(true),
                 })
                 .is_some()
         );
@@ -2586,9 +2688,78 @@ mod tests {
     }
 
     #[test]
-    fn p1_3_guest_ready_caps_fails_safe_without_drm() {
-        assert_eq!(guest_ready_caps_for_drm(true), GUEST_CAP_REVERSE_RENDER);
-        assert_eq!(guest_ready_caps_for_drm(false), 0);
+    fn p1_3_guest_ready_caps_fails_safe_without_display() {
+        assert_eq!(guest_ready_caps_for_display(true), GUEST_CAP_REVERSE_RENDER);
+        assert_eq!(guest_ready_caps_for_display(false), 0);
+    }
+
+    #[test]
+    fn display_power_sync_wakes_on_acc_on_without_aborting_manual_sleep() {
+        let mut snap = StateSnapshot {
+            seq: 1,
+            flags: MzdFlags::ACC_ON,
+            ..Default::default()
+        };
+        let mut sync = DisplayPowerSync::from_initial_snapshot(&snap);
+        assert!(!sync.initial_should_sleep());
+
+        // 1. Manual Screen Off exhale while ACC stays ON: unrelated Display/Power updates MUST NOT
+        //    abort sleep exhale or spuriously wake a manually blanked screen.
+        assert!(!sync.on_screen_off_observed(false, &snap));
+        assert_eq!(sync.on_power_event(true, false, &snap), (None, false));
+
+        // Once Layer 1 latches SCREEN_OFF=1, unrelated Power ticks still MUST NOT wake.
+        snap.flags |= MzdFlags::SCREEN_OFF;
+        assert!(!sync.on_screen_off_observed(true, &snap));
+        assert_eq!(sync.on_power_event(true, false, &snap), (None, false));
+
+        // Wake-on-touch clears SCREEN_OFF (true -> false) -> wakes Kodo cleanly.
+        snap.flags &= !MzdFlags::SCREEN_OFF;
+        assert!(sync.on_screen_off_observed(false, &snap));
+
+        // 2. ACC Off -> Sleep -> SCREEN_OFF=1 -> ACC On wakes immediately with zero touch!
+        snap.flags &= !MzdFlags::ACC_ON;
+        assert_eq!(
+            sync.on_power_event(false, false, &snap),
+            (Some(false), false)
+        );
+        snap.flags |= MzdFlags::SCREEN_OFF;
+        assert!(!sync.on_screen_off_observed(true, &snap));
+
+        // Case A: Layer 1 already cleared SCREEN_OFF in state.shm on ACC On.
+        snap.flags = MzdFlags::ACC_ON;
+        assert!(sync.on_screen_off_observed(false, &snap));
+        assert_eq!(sync.on_power_event(true, false, &snap), (Some(true), false));
+
+        // Case B: Layer 1 still had SCREEN_OFF=1 when HalEvent::Power(acc_on=true) arrived ->
+        // wakes Kodo AND emits defense-in-depth SetScreenOff(false).
+        snap.flags = MzdFlags::SCREEN_OFF;
+        assert_eq!(
+            sync.on_power_event(false, false, &snap),
+            (Some(false), false)
+        );
+        assert!(!sync.on_screen_off_observed(true, &snap));
+        assert_eq!(sync.on_power_event(true, false, &snap), (Some(true), true));
+        // Next tick observes Layer 1 clearing SCREEN_OFF after SetScreenOff(false).
+        snap.flags = MzdFlags::ACC_ON;
+        assert!(sync.on_screen_off_observed(false, &snap));
+
+        // Case C: ACC Off -> ACC On mid-exhale (before SCREEN_OFF ever latches) still wakes!
+        snap.flags = 0;
+        assert_eq!(
+            sync.on_power_event(false, false, &snap),
+            (Some(false), false)
+        );
+        snap.flags = MzdFlags::ACC_ON;
+        assert_eq!(sync.on_power_event(true, false, &snap), (Some(true), false));
+
+        // 3. Startup while SCREEN_OFF or ACC Off starts asleep.
+        let sleeping_snap = StateSnapshot {
+            seq: 2,
+            flags: MzdFlags::ACC_ON | MzdFlags::SCREEN_OFF,
+            ..Default::default()
+        };
+        assert!(DisplayPowerSync::from_initial_snapshot(&sleeping_snap).initial_should_sleep());
     }
 
     #[test]
