@@ -1068,6 +1068,18 @@ impl GuestSubsystems {
             return;
         }
 
+        if !self.reverse_borrowed
+            && (engine.frame().confirm_active.is_some()
+                || !matches!(engine.frame().lifecycle_op_visible, LifecycleOpState::Idle))
+            && let Some(hk) = car_key_to_hard_key(key)
+        {
+            // While a Kodo confirmation modal or lifecycle overlay is visible (even over CarPlay),
+            // route Commander / navigation buttons directly to Kodo so Cancel/Try/Install & Back/Home
+            // operate the modal cleanly without leaking into CarPlay or disrupting SWC audio/calls.
+            self.push_directive(DaemonDirective::ForwardToKodo(hk));
+            return;
+        }
+
         let in_carplay =
             self.modes.carplay_connected() && self.modes.screen_owner() == Entity::Controller;
         let act = self.buttons.handle_button(key, true, now_ms, &self.modes);
@@ -2356,5 +2368,61 @@ mod tests {
                 .outbox_directives
                 .contains(&DaemonDirective::StopNativeUsbAudio)
         );
+    }
+
+    #[test]
+    fn usb_os_modal_over_carplay_routes_commander_to_kodo_and_preserves_carplay_audio() {
+        let mut engine = KodoEngine::new_live();
+        engine.set_system_lifecycle(greenlight_kodo::state::SystemLifecycleUiState::default());
+        let mut subsys = GuestSubsystems::new(ButtonRouterConfig::default(), None);
+
+        // Bring up active CarPlay foreground session + audio.
+        subsys.on_continuity_event(
+            ContinuityEvent::SessionState {
+                connected: true,
+                device_name: Some("Driver iPhone".into()),
+                wireless: true,
+            },
+            1_000,
+            &mut engine,
+            1.0,
+        );
+        assert_eq!(engine.frame().screen, Screen::CarPlay);
+        assert_eq!(subsys.modes.screen_owner(), Entity::Controller);
+
+        // Insert USB OS bundle while parked on CarPlay -> modal opens WITHOUT stealing CarPlay screen/audio!
+        let bundle = greenlight_kodo::state::UsbOsBundleUi::new(
+            "GreenlightOS 0.5.0",
+            "GreenlightOS",
+            "fp-cp-usb",
+            true,
+        );
+        subsys.outbox_continuity.clear();
+        subsys.outbox_directives.clear();
+        engine.handle_input(KodoInput::UsbOsBundleChanged(Some(bundle)), 1.5);
+        assert_eq!(engine.frame().screen, Screen::CarPlay);
+        assert!(engine.frame().confirm_active.is_some());
+        assert!(subsys.outbox_continuity.is_empty());
+
+        // Commander Home/Back/Push/Right MUST route directly to Kodo (NOT CarPlay AcHomePulse!).
+        subsys.handle_button(CarKey::CommanderRight, true, 1_600, &mut engine, 1.6);
+        subsys.handle_button(CarKey::Home, true, 1_700, &mut engine, 1.7);
+        assert!(
+            subsys
+                .outbox_directives
+                .contains(&DaemonDirective::ForwardToKodo(HardKey::Right))
+        );
+        assert!(
+            subsys
+                .outbox_directives
+                .contains(&DaemonDirective::ForwardToKodo(HardKey::Home))
+        );
+        assert!(
+            !subsys
+                .outbox_directives
+                .iter()
+                .any(|d| matches!(d, DaemonDirective::CarPlayHidHome { .. }))
+        );
+        assert_eq!(subsys.modes.screen_owner(), Entity::Controller);
     }
 }

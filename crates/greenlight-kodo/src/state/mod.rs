@@ -46,8 +46,8 @@ pub use greenlight_maps::{
     GeoCoord, PIXELS_PER_TILE, ViewportCamera, fractional_tile_to_geo, geo_to_fractional_tile,
 };
 pub use mzd_protocol::{
-    AudioEqDescriptor, AudioEqParam, CapabilitySupport, HalHello, VehicleSettingDescriptor,
-    VehicleSettingKey, VehicleSettingValue,
+    AudioEqDescriptor, AudioEqParam, CapabilitySupport, HalHello, UsbUpdateMode,
+    VehicleSettingDescriptor, VehicleSettingKey, VehicleSettingValue,
 };
 pub use pose::{
     ComputedPoses, PERSPECTIVE_PX, PIVOT_X, PIVOT_Y, compute_3d_poses,
@@ -143,6 +143,7 @@ pub struct KodoEngine {
     // Reusable Zero-Box Focus Confirmation Overlay (#28, #29, #55)
     pub(crate) confirm: Option<ConfirmKind>,
     pub(crate) confirm_focus_right: bool,
+    pub(crate) confirm_focus_idx: u8,
     pub(crate) uninstall_hold_source: Option<UninstallHoldSource>,
     pub(crate) uninstall_hold_elapsed_s: f32,
     pub(crate) status_notice: StackStr<64>,
@@ -151,6 +152,9 @@ pub struct KodoEngine {
     pub(crate) lifecycle: SystemLifecycleUiState,
     pub(crate) usb_prompt_dismissed: bool,
     pub(crate) last_usb_key_present: bool,
+    // Native Kodo USB OS Bundle modal (`GUEST_CAP_BOOT_UI` + `EvtUsbBundleReady`)
+    pub(crate) usb_os_bundle: Option<UsbOsBundleUi>,
+    pub(crate) usb_os_bundle_dismissed_fp: Option<StackStr<64>>,
 
     // Settings
     pub(crate) set_zone: SettingsZone,
@@ -312,6 +316,7 @@ impl KodoEngine {
             phone_inline_action: 0,
             confirm: None,
             confirm_focus_right: false,
+            confirm_focus_idx: 0,
             uninstall_hold_source: None,
             uninstall_hold_elapsed_s: 0.0,
             status_notice: StackStr::new(),
@@ -319,6 +324,8 @@ impl KodoEngine {
             lifecycle: SystemLifecycleUiState::default(),
             usb_prompt_dismissed: false,
             last_usb_key_present: false,
+            usb_os_bundle: None,
+            usb_os_bundle_dismissed_fp: None,
             set_zone: SettingsZone::Rail,
             set_cat_idx: 0,
             set_row_idx: 0,

@@ -4,7 +4,7 @@ use core::fmt::Write;
 use std::f32::consts::PI;
 
 use super::geometry::{concept7_motion, concept7_night_accent, smoothstep};
-use super::{day_mix, format_mm_ss, KodoRenderer, ORTHO_800X480};
+use super::{KodoRenderer, ORTHO_800X480, day_mix, format_mm_ss};
 use crate::layout::{
     FM_TAB_TEXT_X, HOME_STATUS_DOT_X, HOME_WIFI_X, SUB_STATUS_DOT_OFFSET_X, SUB_WIFI_MAX_X,
     USB_TAB_TEXT_X, VOL_VEIL_SCISSOR_W, VOL_VEIL_SCISSOR_X,
@@ -12,17 +12,18 @@ use crate::layout::{
 use crate::msdf::{FontWeight, TextAlign};
 use crate::renderer::gl::*;
 use crate::state::{
-    format_ssp_passkey, perceptual_volume_taper, AudioSource, CarPlayLinkStatus, ConfirmKind,
-    KodoEngine, KodoFrameState, LifecycleOpKind, LifecycleOpState, Screen, UsbKeyKind, VOL_ARC_CX,
-    VOL_ARC_CY, VOL_ARC_HALF_ANGLE, VOL_ARC_RADIUS,
+    AudioSource, CarPlayLinkStatus, ConfirmKind, KodoEngine, KodoFrameState, LifecycleOpKind,
+    LifecycleOpState, Screen, UsbKeyKind, VOL_ARC_CX, VOL_ARC_CY, VOL_ARC_HALF_ANGLE,
+    VOL_ARC_RADIUS, format_ssp_passkey, perceptual_volume_taper,
 };
 use crate::tokens::{
-    rgba, CONFIRM_ACTION_Y, CONFIRM_LEFT_X, CONFIRM_RIGHT_X, EDGE_MARGIN_RIGHT_X, FONT_ACTION,
-    FONT_BODY, FONT_BODY_LG, FONT_CAPTION, FONT_CTA, FONT_MICRO, FONT_OVERLAY_HERO, FONT_SUBHEAD,
-    HINGE_HOME_Y, OVERLAY_HERO_Y, RADIUS_STATUS_DOT, RADIUS_SUB_STATUS_DOT, RGB_AMBER_FOCUS,
-    RGB_CRIMSON_DANGER, RGB_DOT_OFFLINE, RGB_EMERALD_DOT, RGB_MINT_GLOW, RGB_TEXT_HINT,
-    RGB_TEXT_SUB, RGB_TOPBAR_META, RGB_WHITE, RGB_WIFI_OFFLINE, RGB_WIFI_ONLINE, SCREEN_CENTER_X,
-    STROKE_HAIRLINE, STROKE_STANDARD, TOP_BAR_Y,
+    CONFIRM_3_CENTER_X, CONFIRM_3_LEFT_X, CONFIRM_3_RIGHT_X, CONFIRM_ACTION_Y, CONFIRM_LEFT_X,
+    CONFIRM_RIGHT_X, EDGE_MARGIN_RIGHT_X, FONT_ACTION, FONT_BODY, FONT_BODY_LG, FONT_CAPTION,
+    FONT_CTA, FONT_MICRO, FONT_OVERLAY_HERO, FONT_SUBHEAD, HINGE_HOME_Y, OVERLAY_HERO_Y,
+    RADIUS_STATUS_DOT, RADIUS_SUB_STATUS_DOT, RGB_AMBER_FOCUS, RGB_CRIMSON_DANGER, RGB_DOT_OFFLINE,
+    RGB_EMERALD_DOT, RGB_MINT_GLOW, RGB_TEXT_HINT, RGB_TEXT_SUB, RGB_TOPBAR_META, RGB_WHITE,
+    RGB_WIFI_OFFLINE, RGB_WIFI_ONLINE, SCREEN_CENTER_X, STROKE_HAIRLINE, STROKE_STANDARD,
+    TOP_BAR_Y, rgba,
 };
 use crate::{SCREEN_H, SCREEN_W};
 
@@ -55,7 +56,9 @@ impl KodoRenderer {
 
         let horizon_rgb = match kind {
             ConfirmKind::SspPasskey { .. } => [0.64, 0.96, 0.82], // subtle emerald-silver tint
-            ConfirmKind::RebootToStock | ConfirmKind::ClearPairings => [0.98, 0.84, 0.56], // warm amber-silver
+            ConfirmKind::RebootToStock
+            | ConfirmKind::ClearPairings
+            | ConfirmKind::UsbOsBundleInstallConfirm { .. } => [0.98, 0.84, 0.56], // warm amber-silver
             ConfirmKind::UninstallStep1 | ConfirmKind::UninstallHold => [0.973, 0.443, 0.443], // warm coral
             ConfirmKind::UsbKeyPrompt {
                 kind: UsbKeyKind::Update,
@@ -64,7 +67,8 @@ impl KodoRenderer {
             | ConfirmKind::UsbUpdateConfirm {
                 kind: UsbKeyKind::Update,
                 ..
-            } => [0.52, 0.88, 0.96], // crisp cyan-silver
+            }
+            | ConfirmKind::UsbOsBundlePrompt { .. } => [0.52, 0.88, 0.96], // crisp cyan-silver
             ConfirmKind::UsbKeyPrompt {
                 kind: UsbKeyKind::Reinstall,
                 ..
@@ -82,7 +86,11 @@ impl KodoRenderer {
                 if device_name.is_empty() {
                     let _ = write!(self.str_buf, "Bluetooth Pairing");
                 } else {
-                    let _ = write!(self.str_buf, "Bluetooth Pairing  ·  {}", device_name.as_str());
+                    let _ = write!(
+                        self.str_buf,
+                        "Bluetooth Pairing  ·  {}",
+                        device_name.as_str()
+                    );
                 }
             }
             ConfirmKind::RebootToStock => {
@@ -99,6 +107,12 @@ impl KodoRenderer {
             }
             ConfirmKind::UsbKeyPrompt { .. } | ConfirmKind::UsbUpdateConfirm { .. } => {
                 let _ = write!(self.str_buf, "Greenlight USB Key");
+            }
+            ConfirmKind::UsbOsBundlePrompt { .. } => {
+                let _ = write!(self.str_buf, "USB OS");
+            }
+            ConfirmKind::UsbOsBundleInstallConfirm { .. } => {
+                let _ = write!(self.str_buf, "USB OS  ·  Confirm Install");
             }
         }
         self.text.push_truncated(
@@ -227,6 +241,34 @@ impl KodoRenderer {
                     [1.0, 1.0, 1.0, a],
                 );
             }
+            ConfirmKind::UsbOsBundlePrompt { bundle } => {
+                self.str_buf.clear();
+                let _ = write!(self.str_buf, "{} on USB", bundle.label.as_str());
+                self.text.push_truncated(
+                    self.str_buf.as_str(),
+                    720.0,
+                    400.0,
+                    OVERLAY_HERO_Y,
+                    FontWeight::Medium,
+                    FONT_OVERLAY_HERO,
+                    TextAlign::Center,
+                    [1.0, 1.0, 1.0, a],
+                );
+            }
+            ConfirmKind::UsbOsBundleInstallConfirm { bundle } => {
+                self.str_buf.clear();
+                let _ = write!(self.str_buf, "Install {}?", bundle.name.as_str());
+                self.text.push_truncated(
+                    self.str_buf.as_str(),
+                    720.0,
+                    400.0,
+                    OVERLAY_HERO_Y,
+                    FontWeight::Medium,
+                    FONT_OVERLAY_HERO,
+                    TextAlign::Center,
+                    [1.0, 1.0, 1.0, a],
+                );
+            }
         }
 
         // 4. Curved Horizon Line (y=266, 1.57 px FWHM)
@@ -249,6 +291,14 @@ impl KodoRenderer {
                 ..
             } => "Already up to date  ·  Open System for options",
             ConfirmKind::UsbUpdateConfirm { .. } => "Do not turn off ignition or remove USB",
+            ConfirmKind::UsbOsBundlePrompt { bundle } => {
+                if bundle.can_install {
+                    "Try runs from USB  ·  Install replaces Greenlight"
+                } else {
+                    "Try runs from USB  ·  Greenlight stays installed"
+                }
+            }
+            ConfirmKind::UsbOsBundleInstallConfirm { .. } => "Overwrites Greenlight.",
         };
         self.text.push_truncated(
             sub_prompt,
@@ -261,7 +311,75 @@ impl KodoRenderer {
             [0.680, 0.740, 0.820, a],
         );
 
-        // 6. Two spacious open-space actions (y=388; Left x=260, Right x=540)
+        // 6. Spacious open-space actions (y=388; 2-action x=260/540, or 3-action x=180/400/620)
+        if let ConfirmKind::UsbOsBundlePrompt { bundle } = kind
+            && bundle.can_install
+        {
+            let focus_idx = f.confirm_focus_idx.min(2);
+            let try_rgb = [0.655, 0.953, 0.816];
+            let install_rgb = [0.992, 0.902, 0.541];
+            let focus_beam_rgb = match focus_idx {
+                0 => [0.95, 0.97, 1.0],
+                1 => [0.525, 0.937, 0.760],
+                _ => [0.992, 0.840, 0.480],
+            };
+            self.ribbons.push_gaussian_aura(
+                f.confirm_focus_x,
+                390.0,
+                76.0,
+                34.0,
+                [
+                    focus_beam_rgb[0],
+                    focus_beam_rgb[1],
+                    focus_beam_rgb[2],
+                    0.14 * a,
+                ],
+            );
+            self.ribbons.push_tapered_h_beam(
+                f.confirm_focus_x,
+                414.0,
+                58.0,
+                1.4,
+                4.6,
+                1.25,
+                [
+                    focus_beam_rgb[0],
+                    focus_beam_rgb[1],
+                    focus_beam_rgb[2],
+                    0.86 * a * day_boost,
+                ],
+                28,
+            );
+
+            let actions: [(&str, f32, [f32; 3], bool); 3] = [
+                ("Cancel", CONFIRM_3_LEFT_X, RGB_WHITE, true),
+                ("Try", CONFIRM_3_CENTER_X, try_rgb, false),
+                ("Install", CONFIRM_3_RIGHT_X, install_rgb, false),
+            ];
+            for (idx, (label, x, rgb, is_cancel)) in actions.into_iter().enumerate() {
+                let focused = focus_idx as usize == idx;
+                let (w, sz, col) = if focused {
+                    (FontWeight::Medium, FONT_CTA, rgba(rgb, a))
+                } else if is_cancel {
+                    (
+                        FontWeight::Regular,
+                        FONT_ACTION,
+                        rgba(RGB_TEXT_SUB, 0.74 * a),
+                    )
+                } else {
+                    (FontWeight::Regular, FONT_SUBHEAD, rgba(rgb, 0.72 * a))
+                };
+                self.text
+                    .push_text(label, x, CONFIRM_ACTION_Y, w, sz, TextAlign::Center, col);
+            }
+
+            self.flush_ribbons(&ORTHO_800X480, false);
+            self.flush_text(&ORTHO_800X480, false);
+            self.last_stats.fullscreen_passes += 1;
+            self.last_stats.fullscreen_blended_passes += 1;
+            return;
+        }
+
         let left_label = match kind {
             ConfirmKind::UsbKeyPrompt {
                 kind: UsbKeyKind::Update,
@@ -295,6 +413,8 @@ impl KodoRenderer {
                 kind: UsbKeyKind::Reinstall,
                 ..
             } => "Reinstall",
+            ConfirmKind::UsbOsBundlePrompt { .. } => "Try",
+            ConfirmKind::UsbOsBundleInstallConfirm { .. } => "Install",
         };
         let foc_right = f.confirm_focus_right;
         let is_hold = kind == ConfirmKind::UninstallHold;
@@ -310,13 +430,16 @@ impl KodoRenderer {
                 kind: UsbKeyKind::Update,
                 ..
             }
-            | ConfirmKind::UsbUpdateConfirm { .. } => [0.655, 0.953, 0.816], // #A7F3D0
+            | ConfirmKind::UsbUpdateConfirm { .. }
+            | ConfirmKind::UsbOsBundlePrompt { .. } => [0.655, 0.953, 0.816], // #A7F3D0
             ConfirmKind::UsbKeyPrompt {
                 kind: UsbKeyKind::Reinstall,
                 ..
             } => [0.886, 0.910, 0.941], // #E2E8F0
             ConfirmKind::UninstallStep1 | ConfirmKind::UninstallHold => [0.988, 0.647, 0.647], // #FCA5A5
-            ConfirmKind::RebootToStock | ConfirmKind::ClearPairings => [0.992, 0.902, 0.541], // #FDE68A
+            ConfirmKind::RebootToStock
+            | ConfirmKind::ClearPairings
+            | ConfirmKind::UsbOsBundleInstallConfirm { .. } => [0.992, 0.902, 0.541], // #FDE68A
         };
         let right_beam_rgb = match kind {
             ConfirmKind::SspPasskey { .. }
@@ -324,13 +447,16 @@ impl KodoRenderer {
                 kind: UsbKeyKind::Update,
                 ..
             }
-            | ConfirmKind::UsbUpdateConfirm { .. } => [0.525, 0.937, 0.760],
+            | ConfirmKind::UsbUpdateConfirm { .. }
+            | ConfirmKind::UsbOsBundlePrompt { .. } => [0.525, 0.937, 0.760],
             ConfirmKind::UsbKeyPrompt {
                 kind: UsbKeyKind::Reinstall,
                 ..
             } => [0.760, 0.855, 0.960],
             ConfirmKind::UninstallStep1 | ConfirmKind::UninstallHold => [0.973, 0.443, 0.443],
-            ConfirmKind::RebootToStock | ConfirmKind::ClearPairings => [0.992, 0.840, 0.480],
+            ConfirmKind::RebootToStock
+            | ConfirmKind::ClearPairings
+            | ConfirmKind::UsbOsBundleInstallConfirm { .. } => [0.992, 0.840, 0.480],
         };
         let focus_beam_rgb = if !foc_right {
             [0.95, 0.97, 1.0]
@@ -346,7 +472,12 @@ impl KodoRenderer {
             390.0,
             aura_half_w,
             34.0,
-            [focus_beam_rgb[0], focus_beam_rgb[1], focus_beam_rgb[2], aura_alpha],
+            [
+                focus_beam_rgb[0],
+                focus_beam_rgb[1],
+                focus_beam_rgb[2],
+                aura_alpha,
+            ],
         );
 
         if is_hold {
@@ -427,7 +558,11 @@ impl KodoRenderer {
         let (lw, lsz, lcol) = if !foc_right {
             (FontWeight::Medium, FONT_CTA, rgba(RGB_WHITE, a))
         } else {
-            (FontWeight::Regular, FONT_ACTION, rgba(RGB_TEXT_SUB, 0.74 * a))
+            (
+                FontWeight::Regular,
+                FONT_ACTION,
+                rgba(RGB_TEXT_SUB, 0.74 * a),
+            )
         };
         self.text.push_text(
             left_label,
@@ -796,12 +931,8 @@ impl KodoRenderer {
                 );
             } else if f.carplay_status == CarPlayLinkStatus::Fault {
                 // Calm amber (#F59E0B) indicator on radio / MFi fault (#28)
-                self.ribbons.push_disc(
-                    HOME_STATUS_DOT_X,
-                    TOP_BAR_Y,
-                    5.8,
-                    rgba(RGB_AMBER_FOCUS, a),
-                );
+                self.ribbons
+                    .push_disc(HOME_STATUS_DOT_X, TOP_BAR_Y, 5.8, rgba(RGB_AMBER_FOCUS, a));
             } else {
                 self.ribbons.push_disc(
                     HOME_STATUS_DOT_X,
@@ -890,7 +1021,8 @@ impl KodoRenderer {
             } else {
                 rgba(RGB_WIFI_OFFLINE, day_mix(0.56, 0.76, f.day_w) * a)
             };
-            self.ribbons.push_wifi_icon(sub_wifi_x, TOP_BAR_Y, 1.10, wifi_col);
+            self.ribbons
+                .push_wifi_icon(sub_wifi_x, TOP_BAR_Y, 1.10, wifi_col);
 
             // Quiet emerald active-call timer centered at (400, 34) when visiting FM/Settings mid-call
             if let Some(call_secs) = f.active_call_secs {
@@ -933,7 +1065,11 @@ impl KodoRenderer {
                 "FM",
                 FM_TAB_TEXT_X,
                 TOP_BAR_Y,
-                if !is_usb { FontWeight::Medium } else { FontWeight::Regular },
+                if !is_usb {
+                    FontWeight::Medium
+                } else {
+                    FontWeight::Regular
+                },
                 FONT_BODY_LG,
                 TextAlign::Left,
                 rgba(RGB_WHITE, (if !is_usb { 1.0 } else { dim_src }) * a),
@@ -942,7 +1078,11 @@ impl KodoRenderer {
                 "USB",
                 USB_TAB_TEXT_X,
                 TOP_BAR_Y,
-                if is_usb { FontWeight::Medium } else { FontWeight::Regular },
+                if is_usb {
+                    FontWeight::Medium
+                } else {
+                    FontWeight::Regular
+                },
                 FONT_BODY_LG,
                 TextAlign::Left,
                 rgba(RGB_WHITE, (if is_usb { 1.0 } else { dim_src }) * a),
@@ -1067,7 +1207,8 @@ impl KodoRenderer {
             self.ribbons.push_volume_native_cushion(f, &m);
         }
         self.ribbons.push_volume_crescent_with_pearl(f, &m, pearl_w);
-        self.ribbons.push_volume_stream_icon_with_pearl(f, &m, pearl_w);
+        self.ribbons
+            .push_volume_stream_icon_with_pearl(f, &m, pearl_w);
         self.flush_ribbons(&ORTHO_800X480, false);
     }
 }

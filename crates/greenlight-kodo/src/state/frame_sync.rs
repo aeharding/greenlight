@@ -1,16 +1,16 @@
 //! Home backdrop weight targets and 0 ms immediate / 60 Hz frame snapshot synchronization.
 
-use greenlight_maps::{geo_to_fractional_tile, GeoCoord, PIXELS_PER_TILE};
+use greenlight_maps::{GeoCoord, PIXELS_PER_TILE, geo_to_fractional_tile};
 
-use super::data::{compute_map_scale_bar, HOME_ITEMS};
+use super::data::{HOME_ITEMS, compute_map_scale_bar};
 use super::glyph::morph_glyph_into;
 use super::pose::ComputedPoses;
 use super::{
-    ease_out_cubic, ease_out_quart, reverse_fade_ease_out, KodoEngine,
-    LifecycleOpState, MapFrameState, MapOrientation, ReverseExitPhase, Screen, CARPLAY_UNBLUR_SECS,
-    HOME_TO_CARPLAY_EXHALE_SECS, MAP_ZOOM_MAX, MAP_ZOOM_MIN, REVERSE_EXIT_BLUR_SECS,
+    CARPLAY_UNBLUR_SECS, HOME_TO_CARPLAY_EXHALE_SECS, KodoEngine, LifecycleOpState, MAP_ZOOM_MAX,
+    MAP_ZOOM_MIN, MapFrameState, MapOrientation, REVERSE_EXIT_BLUR_SECS,
     REVERSE_EXIT_CARPLAY_UNBLUR_SECS, REVERSE_EXIT_NATIVE_DISSOLVE_SECS,
-    REVERSE_WARMUP_TIMEOUT_SECS, SET_ROW_PITCH, SET_VISIBLE_ROWS, UNINSTALL_HOLD_SECS,
+    REVERSE_WARMUP_TIMEOUT_SECS, ReverseExitPhase, SET_ROW_PITCH, SET_VISIBLE_ROWS, Screen,
+    UNINSTALL_HOLD_SECS, ease_out_cubic, ease_out_quart, reverse_fade_ease_out,
 };
 
 impl KodoEngine {
@@ -91,12 +91,14 @@ impl KodoEngine {
                 ease_out_cubic(self.reverse_exit_elapsed_s, REVERSE_EXIT_BLUR_SECS)
             }
             ReverseExitPhase::HoldingCarPlay => 1.0,
-            ReverseExitPhase::UnblurringCarPlay => {
-                ease_out_quart(self.reverse_exit_elapsed_s, REVERSE_EXIT_CARPLAY_UNBLUR_SECS)
-            }
-            ReverseExitPhase::DissolvingToNative => {
-                ease_out_cubic(self.reverse_exit_elapsed_s, REVERSE_EXIT_NATIVE_DISSOLVE_SECS)
-            }
+            ReverseExitPhase::UnblurringCarPlay => ease_out_quart(
+                self.reverse_exit_elapsed_s,
+                REVERSE_EXIT_CARPLAY_UNBLUR_SECS,
+            ),
+            ReverseExitPhase::DissolvingToNative => ease_out_cubic(
+                self.reverse_exit_elapsed_s,
+                REVERSE_EXIT_NATIVE_DISSOLVE_SECS,
+            ),
         };
         self.frame.reverse_signal_unavailable =
             is_rev && !self.camera_signal_live && !warmup_active;
@@ -184,8 +186,13 @@ impl KodoEngine {
         // FMVSS 111: Confirmation overlay, 2.0s Hold progress, first-boot USB notice
         // & Step-3 op overlay are unconditionally suppressed at 0 ms during Reverse!
         self.frame.confirm_active = if is_rev { None } else { self.confirm };
-        self.frame.confirm_w = if is_rev { 0.0 } else { self.springs.confirm_w.v };
+        self.frame.confirm_w = if is_rev {
+            0.0
+        } else {
+            self.springs.confirm_w.v
+        };
         self.frame.confirm_focus_right = self.confirm_focus_right;
+        self.frame.confirm_focus_idx = self.confirm_focus_idx;
         self.frame.confirm_focus_x = self.springs.confirm_focus_x.v;
         self.frame.uninstall_hold_progress = if is_rev {
             0.0
@@ -399,14 +406,14 @@ impl KodoEngine {
 
         // Settings scroll metadata
         let row_count = self.settings[self.set_cat_idx].rows.len();
-        let max_scroll_px = ((row_count.saturating_sub(SET_VISIBLE_ROWS) as f32) * SET_ROW_PITCH)
-            .max(1.0);
+        let max_scroll_px =
+            ((row_count.saturating_sub(SET_VISIBLE_ROWS) as f32) * SET_ROW_PITCH).max(1.0);
         let scroll_frac = (self.springs.set_scroll_y.v / max_scroll_px).clamp(0.0, 1.0);
         let track_top = 166.0_f32;
         let track_span = 248.0_f32;
         let thumb_len = (track_span
             * ((SET_VISIBLE_ROWS as f32) / (row_count.max(1) as f32)).min(1.0))
-            .max(40.0);
+        .max(40.0);
         let thumb_top = track_top + scroll_frac * (track_span - thumb_len);
         let last_sep_max_y = (((row_count as isize - 1) as f32) * SET_ROW_PITCH - 14.0).max(0.0);
 

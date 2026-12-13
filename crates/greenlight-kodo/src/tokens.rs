@@ -66,9 +66,12 @@ pub const EDGE_MARGIN_LEFT_X: f32 = 34.0;
 pub const EDGE_MARGIN_RIGHT_X: f32 = 764.0;
 /// Right-edge scroll filament track X coordinate (`Settings`).
 pub const SCROLL_TRACK_X: f32 = 774.0;
-/// Confirm overlay dual-action left/right button X anchors & baseline Y.
+/// Confirm overlay dual-action left/right & tri-action (`Cancel` · `Try` · `Install`) X anchors & baseline Y.
 pub const CONFIRM_LEFT_X: f32 = 260.0;
 pub const CONFIRM_RIGHT_X: f32 = 540.0;
+pub const CONFIRM_3_LEFT_X: f32 = 180.0;
+pub const CONFIRM_3_CENTER_X: f32 = 400.0;
+pub const CONFIRM_3_RIGHT_X: f32 = 620.0;
 pub const CONFIRM_ACTION_Y: f32 = 388.0;
 /// Primary overlay / modal hero baseline Y coordinate.
 pub const OVERLAY_HERO_Y: f32 = 198.0;

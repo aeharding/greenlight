@@ -9,24 +9,25 @@
 //! Under Fork A/C:
 //! - `mzdd` strictly owns `/run/mzd/healthy` (created upon `CmdGuestReady`, unlinked on drop).
 //!   Guests NEVER write into `/run/mzd/`.
-//! - Guests declare `HalCommand::GuestReady { caps: GUEST_CAP_REVERSE_RENDER }` on live display
-//!   surfaces (`DrmKms` on Mazda Linux and `SimShm` under `mzd-vm`) to explicitly opt out of
-//!   `mzdd` Reverse DRM takeover (zero DRM interference while rendering Kodo Reverse from
-//!   `camera.sock` / `camera.shm`); headless sessions (`--mzd-smoke` / no display) send `caps: 0`
-//!   so safe-by-default cooperative DRM yield stays active.
+//! - Guests declare `HalCommand::GuestReady { caps: GUEST_CAP_REVERSE_RENDER | GUEST_CAP_BOOT_UI }`
+//!   on live display surfaces (`DrmKms` on Mazda Linux and `SimShm` under `mzd-vm`) to explicitly
+//!   opt out of `mzdd` Reverse DRM takeover and hosted `mzd-boot usb-prompt` overlays (rendering
+//!   Kodo Reverse from `camera.sock` / `camera.shm` and native Kodo USB OS modals from
+//!   `EvtUsbBundleReady`); headless sessions (`--mzd-smoke` / no display) send `caps: 0` so
+//!   safe-by-default cooperative DRM yield stays active.
 //! - Zero `Instant - Duration` subtractions (100% safe at `CLOCK_MONOTONIC == 0.000 s` on cold boot).
 
 use crate::guest_storage::GuestStorage;
 use greenlight_kodo::state::{
     AUDIO_EQ_UI_ORDER, AudioStream as KodoAudioStream, InterlockBlockReason, KodoInput,
     KodoVehicleState, LifecycleOpState, StorageMode as KodoStorageMode, SystemLifecycleUiState,
-    VEHICLE_BCM_UI_ORDER, audio_eq_param_slot, vehicle_setting_key_slot,
+    UsbOsBundleUi, VEHICLE_BCM_UI_ORDER, audio_eq_param_slot, vehicle_setting_key_slot,
 };
 use mzd_protocol::{
     AckStatus, AudioStream as MzdAudioStream, CapabilitySupport, GuestStorageBacking,
     HAL_SOCK_FILE, HEALTHY_FILE, HalClient, HalCommand, HalFrame, HalHello, INPUT_SOCK_FILE,
     InputClient, InterlockBlock, MzdInputEvent, STATE_SHM_FILE, StateShmReader, StateSnapshot,
-    VehicleSettingKey as MzdVehicleSettingKey, VolumeEventOrigin, VolumeUiEvent,
+    UsbBundleInfo, VehicleSettingKey as MzdVehicleSettingKey, VolumeEventOrigin, VolumeUiEvent,
 };
 use std::collections::VecDeque;
 use std::os::unix::io::RawFd;
@@ -467,6 +468,30 @@ pub fn mzd_lifecycle_to_kodo_ui(
     }
 }
 
+/// Map Layer-1 `EvtUsbBundleReady` (`0x0015`) into Kodo's zero-allocation [`UsbOsBundleUi`].
+pub fn mzd_usb_bundle_to_kodo_ui(info: &UsbBundleInfo) -> Option<UsbOsBundleUi> {
+    if !info.present {
+        return None;
+    }
+    let label = info.display_label();
+    let fp = if !info.sha256.trim().is_empty() {
+        info.sha256.trim().to_owned()
+    } else {
+        format!(
+            "{}|{}|{}",
+            info.bundle_dir.trim(),
+            label,
+            u8::from(info.can_install)
+        )
+    };
+    Some(UsbOsBundleUi::new(
+        &label,
+        &info.name,
+        &fp,
+        info.can_install,
+    ))
+}
+
 /// Headless `/run/mzd/*` smoke check (exercises live `mzd-vm` or `mzdd` without opening DRM).
 ///
 /// Sends `caps = 0` (safe-by-default cooperative Reverse failover) so running a headless smoke
@@ -702,5 +727,41 @@ mod tests {
             assert!(vehicle_setting_key_slot(mzd_k).is_some());
             assert_eq!(MzdVehicleSettingKey::from_key_str(mzd_k.as_str()), mzd_k);
         }
+    }
+
+    #[test]
+    fn usb_bundle_maps_present_unnamed_and_absent() {
+        assert_eq!(mzd_usb_bundle_to_kodo_ui(&UsbBundleInfo::absent()), None);
+
+        let named = UsbBundleInfo {
+            present: true,
+            can_install: true,
+            name: "Demo OS".into(),
+            version: "1.2.3".into(),
+            sha256: "abc123def456".into(),
+            bundle_dir: "/run/mzd/usb-bundle/sda1".into(),
+            ..Default::default()
+        };
+        let ui = mzd_usb_bundle_to_kodo_ui(&named).expect("present bundle");
+        assert_eq!(ui.label.as_str(), "Demo OS 1.2.3");
+        assert_eq!(ui.name.as_str(), "Demo OS");
+        assert_eq!(ui.fingerprint.as_str(), "abc123def456");
+        assert!(ui.can_install);
+
+        let unnamed = UsbBundleInfo {
+            present: true,
+            can_install: false,
+            bundle_dir: "/run/mzd/usb-bundle/sdb1".into(),
+            ..Default::default()
+        };
+        let ui_u = mzd_usb_bundle_to_kodo_ui(&unnamed).expect("unnamed bundle");
+        assert_eq!(ui_u.label.as_str(), "<unnamed>");
+        assert_eq!(ui_u.name.as_str(), "<unnamed>");
+        assert!(!ui_u.can_install);
+        assert!(
+            ui_u.fingerprint
+                .as_str()
+                .contains("/run/mzd/usb-bundle/sdb1")
+        );
     }
 }

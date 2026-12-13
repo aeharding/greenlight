@@ -1,7 +1,7 @@
 //! Public data types, inputs, actions, and frame snapshot structures for the Kodo state engine.
 
 use greenlight_compositor::HudManeuver;
-use mzd_protocol::{AudioEqParam, VehicleSettingKey, VehicleSettingValue};
+use mzd_protocol::{AudioEqParam, UsbUpdateMode, VehicleSettingKey, VehicleSettingValue};
 
 use super::data::{
     KodoVehicleState, SETTINGS_CATS, SettingCategoryId, SettingRowId, SliderFormat, StackStr,
@@ -544,6 +544,48 @@ impl SystemLifecycleUiState {
     }
 }
 
+/// Zero-allocation verified USB OS bundle descriptor from `EvtUsbBundleReady` (`0x0015`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UsbOsBundleUi {
+    /// Human-readable display label (`"<Name> <Version>"`, `"<Name>"`, or `"<unnamed>"`).
+    pub label: StackStr<48>,
+    /// Short OS name for 2-step install confirm (`"<Name>"` or `"<unnamed>"`).
+    pub name: StackStr<32>,
+    /// Stable bundle identity (SHA-256 or path+label fallback) so dismissing one stick stays
+    /// dismissed until unplugged (`present == false`) or swapped for a distinct bundle.
+    pub fingerprint: StackStr<64>,
+    /// True when permanent eMMC installation (`Install` action) is supported by this bundle.
+    pub can_install: bool,
+}
+
+impl UsbOsBundleUi {
+    pub fn new(label: &str, name: &str, fingerprint: &str, can_install: bool) -> Self {
+        let trimmed_label = label.trim();
+        let trimmed_name = name.trim();
+        let safe_label = if trimmed_label.is_empty() {
+            "<unnamed>"
+        } else {
+            trimmed_label
+        };
+        let safe_name = if trimmed_name.is_empty() {
+            "<unnamed>"
+        } else {
+            trimmed_name
+        };
+        let safe_fp = if fingerprint.trim().is_empty() {
+            safe_label
+        } else {
+            fingerprint.trim()
+        };
+        Self {
+            label: StackStr::from_str_trunc(safe_label),
+            name: StackStr::from_str_trunc(safe_name),
+            fingerprint: StackStr::from_str_trunc(safe_fp),
+            can_install,
+        }
+    }
+}
+
 /// Reusable Zero-Box Focus Confirmation Overlay mode (#28, #29, #55).
 /// Always preempted unconditionally at 0 ms by FMVSS 111 Reverse!
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -571,12 +613,35 @@ pub enum ConfirmKind {
         kind: UsbKeyKind,
         version: StackStr<16>,
     },
+    /// Native Kodo USB OS bundle modal (`GUEST_CAP_BOOT_UI` + `EvtUsbBundleReady`, `0x0015`).
+    /// Title: `"<Name> <Version> on USB"` / `"<unnamed> on USB"`.
+    /// Actions: `Cancel` (focused default, idx 0) · `Try` (idx 1) [· `Install` (idx 2, if `can_install`)].
+    UsbOsBundlePrompt { bundle: UsbOsBundleUi },
+    /// Standard `Cancel`-default 2-step confirmation before permanent USB OS installation.
+    /// Title: `"Install <Name>?"`, Subtitle: `"Overwrites Greenlight."`, Actions: `Cancel` · `Install`.
+    UsbOsBundleInstallConfirm { bundle: UsbOsBundleUi },
 }
 
 impl ConfirmKind {
+    /// Number of horizontal action stops rendered by this confirmation overlay (`2` or `3`).
+    pub const fn action_count(self) -> u8 {
+        match self {
+            Self::UsbOsBundlePrompt { bundle } if bundle.can_install => 3,
+            _ => 2,
+        }
+    }
+
+    /// Default focused action index when the overlay opens (`0` = leftmost `Cancel`, `1` = `Pair`).
+    pub const fn default_focus_idx(self) -> u8 {
+        match self {
+            Self::SspPasskey { .. } => 1,
+            _ => 0,
+        }
+    }
+
     /// Default action focus when the overlay opens (`true` = Right action, `false` = Left Cancel).
     pub const fn default_focus_right(self) -> bool {
-        matches!(self, Self::SspPasskey { .. })
+        self.default_focus_idx() > 0
     }
 }
 
@@ -767,6 +832,10 @@ pub enum KodoInput {
     /// Issue #54/#55: Zero-SD storage, first-boot USB notice, vehicle safety interlocks, verified USB Key,
     /// and Step-3 lifecycle operation status snapshot.
     SystemLifecycleUpdated(SystemLifecycleUiState),
+    /// Layer-1 `EvtUsbBundleReady` (`0x0015`) verified removable USB OS bundle presence/removal.
+    UsbOsBundleChanged(Option<UsbOsBundleUi>),
+    /// Live vehicle speed (`0.1 km/h`) from `/run/mzd/state.shm` / `EvtVehicle` for 0 ms motion hide.
+    VehicleSpeedChanged(u16),
     /// Drive #8: Authoritative sharp CarPlay DMABUF/SHM video frame readiness (`true` ONLY once a
     /// live sharp frame is bound on GPU; drives serene blur-hold until crisp frame arrives!).
     CarPlayVideoReady(bool),
@@ -876,6 +945,10 @@ pub enum KodoAction {
     RequestUninstall,
     /// Issue #55: Driver confirmed verified Ed25519 USB Key Update / Reinstall.
     RequestUsbUpdate,
+    /// Native Kodo USB OS Modal (`GUEST_CAP_BOOT_UI`): driver selected `Try` or confirmed `Install`.
+    RequestUsbOsUpdate {
+        mode: UsbUpdateMode,
+    },
     /// Issue #55: Driver dismissed first-boot removable-USB notice (also auto-clears on USB unplug).
     DismissFirstBootNotice,
     /// Issue #55: Driver dismissed Step-3 fail-closed `Failed` cancel screen (`[Done]`).
@@ -1105,6 +1178,7 @@ pub struct KodoFrameState {
     pub confirm_active: Option<ConfirmKind>,
     pub confirm_w: f32,
     pub confirm_focus_right: bool,
+    pub confirm_focus_idx: u8,
     pub confirm_focus_x: f32,
     /// Continuous 2.0 s Hold-to-Uninstall fill progress (`0.0..=1.0`; 0.0 in Reverse, #55).
     pub uninstall_hold_progress: f32,
@@ -1261,6 +1335,7 @@ impl Default for KodoFrameState {
             confirm_active: None,
             confirm_w: 0.0,
             confirm_focus_right: false,
+            confirm_focus_idx: 0,
             confirm_focus_x: 260.0,
             uninstall_hold_progress: 0.0,
             uninstall_holding: false,

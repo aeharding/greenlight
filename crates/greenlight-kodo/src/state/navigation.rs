@@ -1,10 +1,10 @@
 //! Screen transitions, FMVSS 111 Reverse preemption, wake/sleep exhale, telemetry, and FM/USB hydration.
 
 use super::{
-    freq_to_x, preset_center_x, AudioSource, ConfirmKind, FmMode, KodoAction, KodoEngine,
-    LiveRdsOverlay, ReverseExitPhase, RowText, Screen, SettingKind, SettingRowId, StackStr,
-    UsbDriveState, UsbTrack, FM_PRESETS, HOME_STOP_CARPLAY, HOME_STOP_MAPS,
-    REVERSE_ENTRY_TRANSITION_SECS, WAKE_REVEAL_D, WAKE_REVEAL_K, WAKE_SLEEP_D, WAKE_SLEEP_K,
+    AudioSource, ConfirmKind, FM_PRESETS, FmMode, HOME_STOP_CARPLAY, HOME_STOP_MAPS, KodoAction,
+    KodoEngine, LiveRdsOverlay, REVERSE_ENTRY_TRANSITION_SECS, ReverseExitPhase, RowText, Screen,
+    SettingKind, SettingRowId, StackStr, UsbDriveState, UsbTrack, WAKE_REVEAL_D, WAKE_REVEAL_K,
+    WAKE_SLEEP_D, WAKE_SLEEP_K, freq_to_x, preset_center_x,
 };
 
 impl KodoEngine {
@@ -113,9 +113,17 @@ impl KodoEngine {
         if awake {
             self.pending_sleep_after_reverse = false;
             self.deep_sleep_requested = false;
+            self.maybe_present_usb_os_bundle_prompt();
         } else {
             self.abort_uninstall_hold(true);
-            if matches!(self.confirm, Some(ConfirmKind::UsbKeyPrompt { .. })) {
+            if matches!(
+                self.confirm,
+                Some(
+                    ConfirmKind::UsbKeyPrompt { .. }
+                        | ConfirmKind::UsbOsBundlePrompt { .. }
+                        | ConfirmKind::UsbOsBundleInstallConfirm { .. }
+                )
+            ) {
                 self.confirm = None;
             }
             self.drag = None;
@@ -199,6 +207,8 @@ impl KodoEngine {
             if self.pending_sleep_after_reverse {
                 self.pending_sleep_after_reverse = false;
                 self.set_awake(false);
+            } else {
+                self.maybe_present_usb_os_bundle_prompt();
             }
         }
     }
@@ -272,6 +282,8 @@ impl KodoEngine {
                     | ConfirmKind::UninstallHold
                     | ConfirmKind::UsbKeyPrompt { .. }
                     | ConfirmKind::UsbUpdateConfirm { .. }
+                    | ConfirmKind::UsbOsBundlePrompt { .. }
+                    | ConfirmKind::UsbOsBundleInstallConfirm { .. }
             )
         ) {
             self.confirm = None;
@@ -336,9 +348,7 @@ impl KodoEngine {
         let changed = (self.tuned_freq - freq).abs() > 0.005;
         self.tuned_freq = freq;
         if changed {
-            self.push_action(KodoAction::SetFmFrequencyKhz(
-                (freq * 1000.0).round() as u32
-            ));
+            self.push_action(KodoAction::SetFmFrequencyKhz((freq * 1000.0).round() as u32));
         }
     }
 

@@ -24,7 +24,8 @@ use crate::maps::MapRuntime;
 use crate::media::{self, UsbAudioPlayer};
 use crate::mzd_adapter::{
     MzdGuestClient, kodo_stream_to_mzd, kodo_vol_to_mzd, mzd_hello_to_kodo_vehicle_state,
-    mzd_lifecycle_to_kodo_ui, mzd_stream_to_kodo, mzd_vol_to_kodo, mzd_volume_ui_to_kodo_input,
+    mzd_lifecycle_to_kodo_ui, mzd_stream_to_kodo, mzd_usb_bundle_to_kodo_ui, mzd_vol_to_kodo,
+    mzd_volume_ui_to_kodo_input,
 };
 use crate::pairing::{
     TimezoneChoice, apply_bt_event_to_kodo, apply_bt_ssp_to_kodo, clear_bt_ssp_in_kodo,
@@ -45,18 +46,18 @@ use greenlight_kodo::state::{
     CAT_DISPLAY, DISPLAY_ROW_AUDIO_BREATH, DISPLAY_ROW_AUTO_SCREEN_OFF, DISPLAY_ROW_ILLUMINATION,
     DISPLAY_ROW_NIGHT_TRIM, DISPLAY_ROW_TIME_FORMAT, DISPLAY_ROW_TIMEZONE,
     DISPLAY_ROW_WAKE_FOR_NAV, KodoAction, KodoEngine, KodoInput, KodoSettingValue,
-    KodoVehicleState, MapOrientation, ReverseExitPhase, Screen, SettingRowId, TouchEventKind,
-    VolHudPhase,
+    KodoVehicleState, LifecycleOpState, MapOrientation, ReverseExitPhase, Screen, SettingRowId,
+    TouchEventKind, VolHudPhase,
 };
 use greenlight_maps::{GeoCoord, GpsFix};
 use greenlight_recorder::{FlightEmitter, FlightEvent};
 use mzd_dmabuf_egl::{DmabufIpcEvent, resolve_camera_sock_path, resolve_video_sock_path};
 use mzd_protocol::{
-    AudioStream as MzdAudioStream, BluetoothDevice, CarKey as MzdCarKey, DrmYieldReason,
-    GUEST_CAP_REVERSE_RENDER, HalCommand, HalEvent, HalFrame, INPUT_FLAG_STEALTH_DARK,
-    INPUT_FLAG_WAKE_CONSUMED, InputKind, InputPhase, MzdFlags, MzdInputEvent, NightModePolicy,
-    RadioBand, RotaryId, StateSnapshot, UsbUpdateMode, VehicleSettingKey as MzdVehicleSettingKey,
-    VehicleSettingValue,
+    AckStatus, AudioStream as MzdAudioStream, BluetoothDevice, CarKey as MzdCarKey, DrmYieldReason,
+    GUEST_CAP_BOOT_UI, GUEST_CAP_REVERSE_RENDER, HalCommand, HalEvent, HalFrame,
+    INPUT_FLAG_STEALTH_DARK, INPUT_FLAG_WAKE_CONSUMED, InputKind, InputPhase, MzdFlags,
+    MzdInputEvent, NightModePolicy, RadioBand, RotaryId, StateSnapshot, UsbUpdateMode,
+    VehicleSettingKey as MzdVehicleSettingKey, VehicleSettingValue,
 };
 use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
@@ -121,7 +122,7 @@ fn should_skip_l1_input(flags: u8) -> bool {
 
 const fn guest_ready_caps_for_display(has_display: bool) -> u32 {
     if has_display {
-        GUEST_CAP_REVERSE_RENDER
+        GUEST_CAP_REVERSE_RENDER | GUEST_CAP_BOOT_UI
     } else {
         0
     }
@@ -817,9 +818,9 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
     }
 
     // Signal Layer 1 (`CmdGuestReady { caps }`) right before entering the 60 Hz compositor loop!
-    // Declare `GUEST_CAP_REVERSE_RENDER` (explicit zero-interference opt-out from `mzdd` Reverse
-    // DRM takeover) whenever we own a live display surface (`DrmKms` on Mazda Linux OR `SimShm`
-    // under `mzd-vm`, consuming `/run/mzd/camera.sock` / `/run/mzd/camera.shm`); truly headless
+    // Declare `GUEST_CAP_REVERSE_RENDER | GUEST_CAP_BOOT_UI` (explicit zero-interference opt-out
+    // from `mzdd` Reverse DRM takeover AND hosted `mzd-boot usb-prompt` overlays) whenever we own
+    // a live display surface (`DrmKms` on Mazda Linux OR `SimShm` under `mzd-vm`); truly headless
     // runs without a display surface send `caps = 0` so safe-by-default failover stays active.
     let init_caps = backend.as_ref().map_or(0, DisplayBackend::guest_ready_caps);
     let _ = mzd.signal_guest_ready(init_caps);
@@ -862,6 +863,8 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
     let mut last_night = init_snap.is_night_mode();
     let mut last_scrim: u8 = init_snap.scrim_alpha;
     let mut last_steer_x10: i16 = init_snap.steering_deg_x10;
+    let mut last_speed_kph_x10: u16 = init_snap.speed_kph_x10;
+    let mut pending_usb_update_cmd_id: Option<u32> = None;
     let mut last_hud_hold = false;
     let mut native_touch_down = false;
     let mut dmabuf_frames_presented: u64 = 0;
@@ -975,6 +978,13 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
         if snap.steering_deg_x10 != last_steer_x10 {
             last_steer_x10 = snap.steering_deg_x10;
             engine.handle_input(KodoInput::SteeringAngleDeg(snap.steering_deg()), elapsed_s);
+        }
+        if snap.speed_kph_x10 != last_speed_kph_x10 {
+            last_speed_kph_x10 = snap.speed_kph_x10;
+            engine.handle_input(
+                KodoInput::VehicleSpeedChanged(last_speed_kph_x10),
+                elapsed_s,
+            );
         }
 
         // 5c. Drain binary `/run/mzd/hal.sock` events (semantic VolumeUi, capabilities, BT, RDS, shutdown).
@@ -1211,6 +1221,15 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                         pending_ssp_addr = None;
                         clear_bt_ssp_in_kodo(&mut engine, elapsed_s);
                     }
+                    HalEvent::Vehicle { speed_kph_x10, .. } => {
+                        if speed_kph_x10 != last_speed_kph_x10 {
+                            last_speed_kph_x10 = speed_kph_x10;
+                            engine.handle_input(
+                                KodoInput::VehicleSpeedChanged(last_speed_kph_x10),
+                                elapsed_s,
+                            );
+                        }
+                    }
                     HalEvent::Lifecycle {
                         storage: backing,
                         can_uninstall,
@@ -1218,19 +1237,51 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                         interlock_block,
                         ..
                     } => {
-                        let ui = mzd_lifecycle_to_kodo_ui(
+                        let mut ui = mzd_lifecycle_to_kodo_ui(
                             &snap,
                             backing,
                             can_uninstall,
                             first_boot_notice,
                             interlock_block,
                         );
+                        if last_speed_kph_x10 > ui.speed_kph_x10 {
+                            ui.speed_kph_x10 = last_speed_kph_x10;
+                            ui.vehicle_parked = false;
+                        }
                         engine.handle_input(KodoInput::SystemLifecycleUpdated(ui), elapsed_s);
+                    }
+                    HalEvent::UsbBundleReady(info) => {
+                        let ui = mzd_usb_bundle_to_kodo_ui(&info);
+                        gl_log!(
+                            "MZD_USB_BUNDLE: present={} label='{}' can_install={}",
+                            info.present,
+                            info.display_label(),
+                            info.can_install
+                        );
+                        engine.handle_input(KodoInput::UsbOsBundleChanged(ui), elapsed_s);
                     }
                     _ => {}
                 },
-                HalFrame::Ack { id, .. } => {
+                HalFrame::Ack { id, ack } => {
                     drm_yield.on_hal_ack(id, &snap, now);
+                    if pending_usb_update_cmd_id == Some(id) {
+                        pending_usb_update_cmd_id = None;
+                        gl_log!(
+                            "MZD_USB_UPDATE_ACK: id={id} status={:?} detail={}",
+                            ack.status,
+                            ack.detail
+                        );
+                        if ack.status != AckStatus::Ok && !rev_hw {
+                            let msg = if ack.status == AckStatus::BlockedByInterlock {
+                                "Shift to Park to Update"
+                            } else if !ack.detail.is_empty() {
+                                ack.detail.as_str()
+                            } else {
+                                "USB action unavailable"
+                            };
+                            engine.set_status_notice_for(msg, 3.0);
+                        }
+                    }
                 }
                 HalFrame::Command { .. } => {}
             }
@@ -1440,8 +1491,14 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
 
         let screen_off =
             (snap.flags & MzdFlags::SCREEN_OFF) != 0 || (snap.flags & MzdFlags::STEALTH_DARK) != 0;
-        let in_live_carplay =
-            !rev_hw && engine.frame().screen == Screen::CarPlay && carplay_live && !screen_off;
+        let modal_overlay_active = !rev_hw
+            && (engine.frame().confirm_active.is_some()
+                || !matches!(engine.frame().lifecycle_op_visible, LifecycleOpState::Idle));
+        let in_live_carplay = !rev_hw
+            && !modal_overlay_active
+            && engine.frame().screen == Screen::CarPlay
+            && carplay_live
+            && !screen_off;
         if let Some(rel) = carplay_hid.set_live(in_live_carplay) {
             emit_carplay_hid_report(&hid_sender, &ui_rec, rel);
         }
@@ -2052,9 +2109,13 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                 }
                 KodoAction::RequestUsbUpdate => {
                     let _ = storage.flush();
-                    let _ = mzd.send_cmd_ack(HalCommand::UsbUpdate {
+                    pending_usb_update_cmd_id = mzd.send_cmd_ack(HalCommand::UsbUpdate {
                         mode: UsbUpdateMode::Install,
                     });
+                }
+                KodoAction::RequestUsbOsUpdate { mode } => {
+                    let _ = storage.flush();
+                    pending_usb_update_cmd_id = mzd.send_cmd_ack(HalCommand::UsbUpdate { mode });
                 }
                 KodoAction::RequestDeepSleep => {
                     if !engine.frame().awake && !rev_hw {
@@ -2621,7 +2682,7 @@ mod tests {
                             );
                         }
                         HalCommand::GuestReady { caps } => {
-                            assert_eq!(caps, GUEST_CAP_REVERSE_RENDER);
+                            assert_eq!(caps, GUEST_CAP_REVERSE_RENDER | GUEST_CAP_BOOT_UI);
                             order.push("guest_ready");
                             let _ = c.send_ack(
                                 id,
@@ -2689,7 +2750,10 @@ mod tests {
 
     #[test]
     fn p1_3_guest_ready_caps_fails_safe_without_display() {
-        assert_eq!(guest_ready_caps_for_display(true), GUEST_CAP_REVERSE_RENDER);
+        assert_eq!(
+            guest_ready_caps_for_display(true),
+            GUEST_CAP_REVERSE_RENDER | GUEST_CAP_BOOT_UI
+        );
         assert_eq!(guest_ready_caps_for_display(false), 0);
     }
 

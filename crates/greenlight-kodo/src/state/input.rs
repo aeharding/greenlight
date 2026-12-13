@@ -20,6 +20,7 @@ impl KodoEngine {
                     | KodoInput::Touch { .. }
                     | KodoInput::GoScreen(_)
                     | KodoInput::SspConfirmRequest { .. }
+                    | KodoInput::UsbOsBundleChanged(Some(_))
                     | KodoInput::CarPlayConnected(true)
             )
         {
@@ -270,6 +271,12 @@ impl KodoEngine {
             }
             KodoInput::SystemLifecycleUpdated(state) => {
                 self.set_system_lifecycle(state);
+            }
+            KodoInput::UsbOsBundleChanged(bundle) => {
+                self.set_usb_os_bundle(bundle);
+            }
+            KodoInput::VehicleSpeedChanged(speed_kph_x10) => {
+                self.set_vehicle_speed_kph_x10(speed_kph_x10);
             }
             KodoInput::CarPlayVideoReady(ready) => {
                 let prev = self.carplay_video_ready;

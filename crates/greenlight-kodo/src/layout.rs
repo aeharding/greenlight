@@ -7,7 +7,8 @@
 //! Zero heap allocations, zero GL dependencies, `const`-evaluable wherever possible.
 
 use crate::tokens::{
-    CONFIRM_LEFT_X, CONFIRM_RIGHT_X, DEVICE_DOT_PITCH, DEVICE_DOT_Y, SCREEN_CENTER_X, TOP_BAR_Y,
+    CONFIRM_3_CENTER_X, CONFIRM_3_LEFT_X, CONFIRM_3_RIGHT_X, CONFIRM_LEFT_X, CONFIRM_RIGHT_X,
+    DEVICE_DOT_PITCH, DEVICE_DOT_Y, SCREEN_CENTER_X, TOP_BAR_Y,
 };
 use crate::{SCREEN_H, SCREEN_W};
 
@@ -123,12 +124,8 @@ pub const HOME_WIFI_X: f32 = 68.0;
 pub const HIT_HOME_CARPLAY_STATUS: HitRect = HitRect::from_bounds(0.0, 0.0, 104.0, 64.0);
 
 /// Mid-call top-center emerald timer hit-rect (`140×64` centered on `SCREEN_CENTER_X`).
-pub const HIT_MID_CALL_TIMER: HitRect = HitRect::from_bounds(
-    SCREEN_CENTER_X - 70.0,
-    0.0,
-    SCREEN_CENTER_X + 70.0,
-    64.0,
-);
+pub const HIT_MID_CALL_TIMER: HitRect =
+    HitRect::from_bounds(SCREEN_CENTER_X - 70.0, 0.0, SCREEN_CENTER_X + 70.0, 64.0);
 
 /// Sub-screen (`Settings`, `FM/USB`) top-right CarPlay dot + Wi-Fi quick-return hit-rect.
 pub const HIT_SUB_CARPLAY_STATUS: HitRect = HitRect::from_bounds(624.0, 0.0, 718.0, 64.0);
@@ -186,18 +183,15 @@ pub const HORIZON_BREADCRUMB_Y: f32 = 38.0;
 pub const HORIZON_BREADCRUMB_CHEVRON_Y: f32 = 18.0;
 
 /// In-place bloomed Pairing Horizon bottom CTA (`Stop` / `Pair Again`, `y = 420..424`) hit-rect.
-pub const HIT_PAIRING_HORIZON_CTA: HitRect = HitRect::from_bounds(0.0, 365.0, SCREEN_W_F, SCREEN_H_F);
+pub const HIT_PAIRING_HORIZON_CTA: HitRect =
+    HitRect::from_bounds(0.0, 365.0, SCREEN_W_F, SCREEN_H_F);
 /// Pairing bottom CTA baseline Y coordinates (`Stop` at 420, `Pair Again` at 424).
 pub const PAIRING_CTA_STOP_Y: f32 = 420.0;
 pub const PAIRING_CTA_RETRY_Y: f32 = 424.0;
 
 /// Spatial Device Horizon pagination capsule dot band (`y = 406..=462`, centered on `DEVICE_DOT_Y`).
-pub const HIT_DEVICE_DOTS_BAND: HitRect = HitRect::from_bounds(
-    0.0,
-    DEVICE_DOT_Y - 28.0,
-    SCREEN_W_F,
-    DEVICE_DOT_Y + 28.0,
-);
+pub const HIT_DEVICE_DOTS_BAND: HitRect =
+    HitRect::from_bounds(0.0, DEVICE_DOT_Y - 28.0, SCREEN_W_F, DEVICE_DOT_Y + 28.0);
 /// Horizontal center of pagination capsule dot `idx` out of `total_stops` centered at `SCREEN_CENTER_X`.
 #[inline]
 pub fn device_dot_x(idx: usize, total_stops: usize) -> f32 {
@@ -224,8 +218,12 @@ pub fn device_dot_index_at(x: f32, y: f32, total_stops: usize) -> Option<usize> 
 /// Spatial Device Horizon flanking/center tap thresholds.
 pub const DEV_HORIZON_LEFT_MAX_X: f32 = 245.0;
 pub const DEV_HORIZON_RIGHT_MIN_X: f32 = 555.0;
-pub const HIT_DEV_HORIZON_CENTER: HitRect =
-    HitRect::from_bounds(DEV_HORIZON_LEFT_MAX_X, 105.0, DEV_HORIZON_RIGHT_MIN_X, 375.0);
+pub const HIT_DEV_HORIZON_CENTER: HitRect = HitRect::from_bounds(
+    DEV_HORIZON_LEFT_MAX_X,
+    105.0,
+    DEV_HORIZON_RIGHT_MIN_X,
+    375.0,
+);
 
 // ---------------------------------------------------------------------------
 // 3. Settings Horizon Ridge, Valley Rows, Sliders & Inline Phone Actions
@@ -238,7 +236,8 @@ pub const SET_VISIBLE_ROWS: usize = 4;
 /// Top boundary of the scrollable Settings Valley pane (`y >= 142`).
 pub const SETTINGS_PANE_TOP_Y: f32 = 142.0;
 /// Settings top category Horizon Ridge band (`y in 64..142`).
-pub const HIT_SETTINGS_RAIL: HitRect = HitRect::from_bounds(0.0, 64.0, SCREEN_W_F, SETTINGS_PANE_TOP_Y);
+pub const HIT_SETTINGS_RAIL: HitRect =
+    HitRect::from_bounds(0.0, 64.0, SCREEN_W_F, SETTINGS_PANE_TOP_Y);
 /// Half-height tolerance (`±34 px`) for tapping/dragging an active Settings row or inline strip.
 pub const SETTINGS_ROW_HALF_HIT_H: f32 = 34.0;
 
@@ -393,7 +392,8 @@ pub const HIT_CARPLAY_OEM_RETURN: HitRect = HitRect::from_bounds(0.0, 395.0, 84.
 pub const STANDBY_RIDGE_Y: f32 = 178.0;
 pub const STANDBY_ROW_TOP: f32 = 224.0;
 pub const STANDBY_ROW_PITCH: f32 = 68.0;
-pub const HIT_STANDBY_PAIRING_CTA: HitRect = HitRect::from_bounds(0.0, 360.0, SCREEN_W_F, SCREEN_H_F);
+pub const HIT_STANDBY_PAIRING_CTA: HitRect =
+    HitRect::from_bounds(0.0, 360.0, SCREEN_W_F, SCREEN_H_F);
 pub const HIT_STANDBY_FAULT_CTA: HitRect = HitRect::from_bounds(0.0, 330.0, SCREEN_W_F, SCREEN_H_F);
 pub const HIT_STANDBY_DEVICE_LIST: HitRect =
     HitRect::from_bounds(0.0, STANDBY_RIDGE_Y, SCREEN_W_F, SCREEN_H_F);
@@ -411,17 +411,21 @@ pub const VOL_VEIL_SCISSOR_W: i32 = 272;
 pub const VOL_TOUCH_Y_TOP: f32 = 44.0;
 pub const VOL_TOUCH_Y_BOT: f32 = 436.0;
 /// Active Macro Right Crescent direct-manipulation vertical drag zone (`x >= 680, y = 34..=446`).
-pub const HIT_VOL_CRESCENT: HitRect =
-    HitRect::from_bounds(680.0, VOL_TOUCH_Y_TOP - 10.0, SCREEN_W_F, VOL_TOUCH_Y_BOT + 10.0);
+pub const HIT_VOL_CRESCENT: HitRect = HitRect::from_bounds(
+    680.0,
+    VOL_TOUCH_Y_TOP - 10.0,
+    SCREEN_W_F,
+    VOL_TOUCH_Y_BOT + 10.0,
+);
 
 // ---------------------------------------------------------------------------
 // 8. Focus Confirmation & Step-3 Lifecycle Overlays (`overlays.rs`, `touch.rs`)
 // ---------------------------------------------------------------------------
 
 /// Spacious lower action band (`y >= 330`) for Confirmation left/right & Lifecycle `[Done]`.
-pub const HIT_OVERLAY_ACTION_BAND: HitRect = HitRect::from_bounds(0.0, 330.0, SCREEN_W_F, SCREEN_H_F);
-pub const HIT_CONFIRM_LEFT: HitRect =
-    HitRect::from_bounds(0.0, 330.0, SCREEN_CENTER_X, SCREEN_H_F);
+pub const HIT_OVERLAY_ACTION_BAND: HitRect =
+    HitRect::from_bounds(0.0, 330.0, SCREEN_W_F, SCREEN_H_F);
+pub const HIT_CONFIRM_LEFT: HitRect = HitRect::from_bounds(0.0, 330.0, SCREEN_CENTER_X, SCREEN_H_F);
 pub const HIT_CONFIRM_RIGHT: HitRect =
     HitRect::from_bounds(SCREEN_CENTER_X, 330.0, SCREEN_W_F, SCREEN_H_F);
 
@@ -441,6 +445,46 @@ pub const fn confirm_focus_target_x(focus_right: bool) -> f32 {
         CONFIRM_RIGHT_X
     } else {
         CONFIRM_LEFT_X
+    }
+}
+
+/// Canonical action center X for 2-action (`Cancel` · `Action`) and 3-action
+/// (`Cancel` · `Try` · `Install`) Confirm Overlays — shared by `overlays.rs`, `step.rs`, and `touch.rs`.
+#[inline]
+pub const fn confirm_action_x(action_count: u8, focus_idx: u8) -> f32 {
+    if action_count >= 3 {
+        match focus_idx {
+            0 => CONFIRM_3_LEFT_X,
+            1 => CONFIRM_3_CENTER_X,
+            _ => CONFIRM_3_RIGHT_X,
+        }
+    } else if focus_idx > 0 {
+        CONFIRM_RIGHT_X
+    } else {
+        CONFIRM_LEFT_X
+    }
+}
+
+/// Voronoi midpoint X split for 3-action Confirm Overlays (`Cancel` | `Try` | `Install`):
+/// `x < 290` -> `0`, `290 <= x < 510` -> `1`, `x >= 510` -> `2` (every zone >= 220 px wide!).
+pub const CONFIRM_3_SPLIT_01_X: f32 = (CONFIRM_3_LEFT_X + CONFIRM_3_CENTER_X) * 0.5;
+pub const CONFIRM_3_SPLIT_12_X: f32 = (CONFIRM_3_CENTER_X + CONFIRM_3_RIGHT_X) * 0.5;
+
+/// Map touchscreen X inside [`HIT_OVERLAY_ACTION_BAND`] to a 2-action or 3-action index.
+#[inline]
+pub const fn confirm_touch_action_idx(action_count: u8, x: f32) -> u8 {
+    if action_count >= 3 {
+        if x < CONFIRM_3_SPLIT_01_X {
+            0
+        } else if x < CONFIRM_3_SPLIT_12_X {
+            1
+        } else {
+            2
+        }
+    } else if x < SCREEN_CENTER_X {
+        0
+    } else {
+        1
     }
 }
 
@@ -501,16 +545,24 @@ mod tests {
         assert!(VOL_VEIL_QUAD.within_viewport());
         let slider_rect = slider_expanded_hit_rect(SET_ROW_TOP);
         let phone_band = phone_inline_action_band(SET_ROW_TOP);
-        let phone_left =
-            HitRect::from_bounds(0.0, phone_band.y0, SCREEN_CENTER_X, phone_band.y1);
+        let phone_left = HitRect::from_bounds(0.0, phone_band.y0, SCREEN_CENTER_X, phone_band.y1);
         let phone_right =
             HitRect::from_bounds(SCREEN_CENTER_X, phone_band.y0, SCREEN_W_F, phone_band.y1);
         let dynamic_rects: [(&str, HitRect); 11] = [
             ("HIT_CONFIRM_LEFT", HIT_CONFIRM_LEFT),
             ("HIT_CONFIRM_RIGHT", HIT_CONFIRM_RIGHT),
-            ("HIT_UNINSTALL_HOLD_START_LEFT", HIT_UNINSTALL_HOLD_START_LEFT),
-            ("HIT_UNINSTALL_HOLD_START_RIGHT", HIT_UNINSTALL_HOLD_START_RIGHT),
-            ("HIT_UNINSTALL_HOLD_DRIFT_GUARD", HIT_UNINSTALL_HOLD_DRIFT_GUARD),
+            (
+                "HIT_UNINSTALL_HOLD_START_LEFT",
+                HIT_UNINSTALL_HOLD_START_LEFT,
+            ),
+            (
+                "HIT_UNINSTALL_HOLD_START_RIGHT",
+                HIT_UNINSTALL_HOLD_START_RIGHT,
+            ),
+            (
+                "HIT_UNINSTALL_HOLD_DRIFT_GUARD",
+                HIT_UNINSTALL_HOLD_DRIFT_GUARD,
+            ),
             ("HIT_STANDBY_PAIRING_CTA", HIT_STANDBY_PAIRING_CTA),
             ("HIT_STANDBY_FAULT_CTA", HIT_STANDBY_FAULT_CTA),
             ("HIT_STANDBY_DEVICE_LIST", HIT_STANDBY_DEVICE_LIST),
@@ -567,9 +619,13 @@ mod tests {
             assert_eq!(home_bead_index_at_x(bx, 4), i);
         }
         assert!(HIT_HOME_DOWN_BUMP.contains(SCREEN_CENTER_X, HOME_DOWN_CHEVRON_Y));
-        assert!(HIT_HORIZON_BREADCRUMB.contains_x_incl_y_excl(SCREEN_CENTER_X, HORIZON_BREADCRUMB_Y));
-        assert!(HIT_HORIZON_BREADCRUMB
-            .contains_x_incl_y_excl(SCREEN_CENTER_X, HORIZON_BREADCRUMB_CHEVRON_Y));
+        assert!(
+            HIT_HORIZON_BREADCRUMB.contains_x_incl_y_excl(SCREEN_CENTER_X, HORIZON_BREADCRUMB_Y)
+        );
+        assert!(
+            HIT_HORIZON_BREADCRUMB
+                .contains_x_incl_y_excl(SCREEN_CENTER_X, HORIZON_BREADCRUMB_CHEVRON_Y)
+        );
         assert!(HIT_PAIRING_HORIZON_CTA.contains(SCREEN_CENTER_X, PAIRING_CTA_STOP_Y));
         assert!(HIT_PAIRING_HORIZON_CTA.contains(SCREEN_CENTER_X, PAIRING_CTA_RETRY_Y));
         for total in 1..=6 {
@@ -642,5 +698,20 @@ mod tests {
         assert!(HIT_OVERLAY_ACTION_BAND.contains(SCREEN_CENTER_X, CONFIRM_ACTION_Y));
         assert_eq!(confirm_focus_target_x(false), CONFIRM_LEFT_X);
         assert_eq!(confirm_focus_target_x(true), CONFIRM_RIGHT_X);
+        assert_eq!(confirm_action_x(2, 0), CONFIRM_LEFT_X);
+        assert_eq!(confirm_action_x(2, 1), CONFIRM_RIGHT_X);
+        assert_eq!(confirm_action_x(3, 0), CONFIRM_3_LEFT_X);
+        assert_eq!(confirm_action_x(3, 1), CONFIRM_3_CENTER_X);
+        assert_eq!(confirm_action_x(3, 2), CONFIRM_3_RIGHT_X);
+        assert_eq!(confirm_touch_action_idx(2, CONFIRM_LEFT_X), 0);
+        assert_eq!(confirm_touch_action_idx(2, CONFIRM_RIGHT_X), 1);
+        assert_eq!(confirm_touch_action_idx(3, CONFIRM_3_LEFT_X), 0);
+        assert_eq!(confirm_touch_action_idx(3, CONFIRM_3_CENTER_X), 1);
+        assert_eq!(confirm_touch_action_idx(3, CONFIRM_3_RIGHT_X), 2);
+        const {
+            assert!(CONFIRM_3_SPLIT_01_X >= 220.0);
+            assert!(CONFIRM_3_SPLIT_12_X - CONFIRM_3_SPLIT_01_X >= 220.0);
+            assert!(SCREEN_W_F - CONFIRM_3_SPLIT_12_X >= 220.0);
+        }
     }
 }

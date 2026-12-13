@@ -2,17 +2,17 @@
 
 use super::touch::DragMode;
 use super::{
-    acc_off_exhale_wake, compute_3d_poses_with_recede, ease_out_cubic, ease_out_cubic_01,
-    freq_to_x, get_vol_stream_colors, preset_center_x, settings_cat_x, station_for_freq,
-    AudioSource, AudioStream, ConfirmKind, FmMode, KodoAction, KodoEngine, KodoFrameState,
-    LifecycleOpKind, LifecycleOpState, MapOrientation, ReverseExitPhase, Screen, SettingsZone,
-    StandbyMode, VolHudPhase, ACC_OFF_EXHALE_SECS, CARPLAY_UNBLUR_SECS, HOME_STOP_CARPLAY,
-    HOME_TO_CARPLAY_EXHALE_SECS, REVERSE_ENTRY_TRANSITION_SECS, REVERSE_EXIT_BLUR_SECS,
-    REVERSE_EXIT_CARPLAY_UNBLUR_SECS, REVERSE_EXIT_HOLD_TIMEOUT_SECS,
-    REVERSE_EXIT_NATIVE_DISSOLVE_SECS, REVERSE_WARMUP_TIMEOUT_SECS, SET_ROW_PITCH, SET_ROW_TOP,
-    SET_VISIBLE_ROWS, STANDBY_ROW_PITCH, STANDBY_ROW_TOP, UNINSTALL_HOLD_DECAY_SECS,
-    UNINSTALL_HOLD_SECS, VOL_ENTER_SECS, VOL_EXIT_SECS, VOL_HOLD_ACTIVE_SECS, VOL_HOLD_MUTED_SECS,
-    VOL_PEARL_OFF_LUMA, VOL_PEARL_ON_LUMA,
+    ACC_OFF_EXHALE_SECS, AudioSource, AudioStream, CARPLAY_UNBLUR_SECS, ConfirmKind, FmMode,
+    HOME_STOP_CARPLAY, HOME_TO_CARPLAY_EXHALE_SECS, KodoAction, KodoEngine, KodoFrameState,
+    LifecycleOpKind, LifecycleOpState, MapOrientation, REVERSE_ENTRY_TRANSITION_SECS,
+    REVERSE_EXIT_BLUR_SECS, REVERSE_EXIT_CARPLAY_UNBLUR_SECS, REVERSE_EXIT_HOLD_TIMEOUT_SECS,
+    REVERSE_EXIT_NATIVE_DISSOLVE_SECS, REVERSE_WARMUP_TIMEOUT_SECS, ReverseExitPhase,
+    SET_ROW_PITCH, SET_ROW_TOP, SET_VISIBLE_ROWS, STANDBY_ROW_PITCH, STANDBY_ROW_TOP, Screen,
+    SettingsZone, StandbyMode, UNINSTALL_HOLD_DECAY_SECS, UNINSTALL_HOLD_SECS, VOL_ENTER_SECS,
+    VOL_EXIT_SECS, VOL_HOLD_ACTIVE_SECS, VOL_HOLD_MUTED_SECS, VOL_PEARL_OFF_LUMA,
+    VOL_PEARL_ON_LUMA, VolHudPhase, acc_off_exhale_wake, compute_3d_poses_with_recede,
+    ease_out_cubic, ease_out_cubic_01, freq_to_x, get_vol_stream_colors, preset_center_x,
+    settings_cat_x, station_for_freq,
 };
 
 impl KodoEngine {
@@ -143,8 +143,8 @@ impl KodoEngine {
                 }
                 ReverseExitPhase::DissolvingToNative => {
                     self.springs.rev_w.snap(0.0);
-                    self.reverse_exit_elapsed_s = (self.reverse_exit_elapsed_s + dt)
-                        .min(REVERSE_EXIT_NATIVE_DISSOLVE_SECS);
+                    self.reverse_exit_elapsed_s =
+                        (self.reverse_exit_elapsed_s + dt).min(REVERSE_EXIT_NATIVE_DISSOLVE_SECS);
                     if self.reverse_exit_elapsed_s >= REVERSE_EXIT_NATIVE_DISSOLVE_SECS {
                         self.reverse_exit_phase = ReverseExitPhase::Idle;
                         self.reverse_exit_elapsed_s = 0.0;
@@ -220,12 +220,28 @@ impl KodoEngine {
         }
 
         let is_rev = self.screen == Screen::Reverse;
-        let base_screen = if is_rev { self.prev_screen } else { self.screen };
+        let base_screen = if is_rev {
+            self.prev_screen
+        } else {
+            self.screen
+        };
 
-        self.springs.home_w.target = if base_screen == Screen::Home { 1.0 } else { 0.0 };
-        self.springs.set_w.target = if base_screen == Screen::Settings { 1.0 } else { 0.0 };
+        self.springs.home_w.target = if base_screen == Screen::Home {
+            1.0
+        } else {
+            0.0
+        };
+        self.springs.set_w.target = if base_screen == Screen::Settings {
+            1.0
+        } else {
+            0.0
+        };
         self.springs.fm_w.target = if base_screen == Screen::Fm { 1.0 } else { 0.0 };
-        self.springs.maps_w.target = if base_screen == Screen::Maps { 1.0 } else { 0.0 };
+        self.springs.maps_w.target = if base_screen == Screen::Maps {
+            1.0
+        } else {
+            0.0
+        };
         self.springs.map_recenter_w.target =
             if base_screen == Screen::Maps && self.map_pack_loaded && self.map_panned {
                 1.0
@@ -271,7 +287,11 @@ impl KodoEngine {
         }
         self.springs.standby_row_y.target =
             STANDBY_ROW_TOP + (self.standby_row_idx as f32) * STANDBY_ROW_PITCH;
-        self.springs.cp_w.target = if base_screen == Screen::CarPlay { 1.0 } else { 0.0 };
+        self.springs.cp_w.target = if base_screen == Screen::CarPlay {
+            1.0
+        } else {
+            0.0
+        };
         self.springs.day_w.target = if self.effective_day_mode() { 1.0 } else { 0.0 };
         self.springs.steer.target = if self.has_live_steering {
             self.steer_deg
@@ -306,8 +326,12 @@ impl KodoEngine {
         } else {
             0.0
         };
-        self.springs.confirm_focus_x.target =
-            crate::layout::confirm_focus_target_x(self.confirm_focus_right);
+        self.springs.confirm_focus_x.target = match self.confirm {
+            Some(kind) => {
+                crate::layout::confirm_action_x(kind.action_count(), self.confirm_focus_idx)
+            }
+            None => crate::layout::confirm_focus_target_x(self.confirm_focus_right),
+        };
 
         // Safety Rule (FMVSS 111): Reverse suppresses all modals/inline actions at 0 ms; `rev_w` is driven
         // cleanly by Reverse entry/exit state (0.0 during crisp WarmingUpPassthrough, 1.0 when locked/blurring).

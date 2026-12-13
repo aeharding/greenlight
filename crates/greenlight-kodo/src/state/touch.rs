@@ -35,8 +35,8 @@ use crate::layout::{
     HIT_UNINSTALL_HOLD_START_RIGHT, HIT_USB_TAB, HIT_VOL_CRESCENT, HOME_TAP_LEFT_MAX_X,
     HOME_TAP_RIGHT_MIN_X, PHONE_INLINE_DISMISS_BELOW_DY, SETTINGS_PANE_TOP_Y,
     SETTINGS_ROW_HALF_HIT_H, SLIDER_REST_HIT_X0, SLIDER_REST_HIT_X1, audio_wave_x_to_frac,
-    device_dot_index_at, home_bead_index_at_x, phone_inline_action_band, slider_expand_x_to_norm,
-    slider_expanded_hit_rect, slider_rest_x_to_norm, usb_track_index_at_x,
+    confirm_touch_action_idx, device_dot_index_at, home_bead_index_at_x, phone_inline_action_band,
+    slider_expand_x_to_norm, slider_expanded_hit_rect, slider_rest_x_to_norm, usb_track_index_at_x,
 };
 use crate::tokens::SCREEN_CENTER_X;
 
@@ -156,7 +156,7 @@ impl KodoEngine {
                     || (y >= HIT_UNINSTALL_HOLD_START_LEFT.y0 && x < SCREEN_CENTER_X)
                 {
                     self.abort_uninstall_hold(false);
-                    self.confirm_focus_right = false;
+                    self.set_confirm_focus_idx(0);
                 }
             }
             self.drag = Some(drag);
@@ -510,17 +510,25 @@ impl KodoEngine {
                     && HIT_CONFIRM_LEFT.contains(x, y)
                     && x < SCREEN_CENTER_X
                 {
-                    self.confirm_focus_right = false;
+                    self.set_confirm_focus_idx(0);
                     self.cancel_confirm();
                 }
                 return;
             }
             if HIT_OVERLAY_ACTION_BAND.contains(x, y) {
-                if x < SCREEN_CENTER_X {
-                    self.confirm_focus_right = false;
+                let is_usb_os_modal = matches!(
+                    kind,
+                    ConfirmKind::UsbOsBundlePrompt { .. }
+                        | ConfirmKind::UsbOsBundleInstallConfirm { .. }
+                );
+                if is_usb_os_modal && !HIT_OVERLAY_ACTION_BAND.contains(d.x0, d.y0) {
+                    return;
+                }
+                let idx = confirm_touch_action_idx(kind.action_count(), x);
+                self.set_confirm_focus_idx(idx);
+                if idx == 0 && !matches!(kind, ConfirmKind::UsbOsBundleInstallConfirm { .. }) {
                     self.cancel_confirm();
                 } else {
-                    self.confirm_focus_right = true;
                     self.confirm_focused_overlay();
                 }
             }

@@ -19,6 +19,12 @@
 //!    `CameraSignalState::NoSignal` cleanly without stale frames, and wakes immediately on
 //!    ACC Off -> On (`SCREEN_OFF` & `scrim_alpha` cleared, bright Kodo Home restored) with zero touch.
 
+//! 5. `mzd_vm_live_greenlightd_usb_os_bundle_modal_insert_motion_reverse_and_remove`: verifies
+//!    `greenlightd` opts into `GUEST_CAP_BOOT_UI = 1` under `mzd-vm`, renders the native Kodo USB
+//!    OS modal with zero L1 DRM failover on `SimInject::UsbBundle(present=true)`, hides cleanly on
+//!    moving vehicle (`speed > 0`) and Reverse, auto-dismisses on `usb_bundle remove`, and dispatches
+//!    Commander `Try` cleanly without leaking any child process.
+
 use greenlight_carplay::{
     ButtonRouterConfig, ContinuityCommand, ContinuityEnvelope, ContinuityEvent, ContinuityMessage,
     ContinuityUnixConn,
@@ -34,12 +40,13 @@ use greenlight_kodo::state::{
 };
 use mzd_protocol::{
     AckStatus, AudioEqDescriptor, AudioEqParam, AudioStream as MzdAudioStream, CAM_SHM_FILE,
-    CameraSignalState, CapabilitySupport, DISPLAY_SHM_FILE, DisplayShmHost,
-    GUEST_CAP_REVERSE_RENDER, GuestStorageBacking, GuestStorageInfo, HAL_SOCK_FILE, HEALTHY_FILE,
-    HalAck, HalCommand, HalEvent, HalFrame, HalHello, HalServer, INPUT_SOCK_FILE, IgnitionState,
-    InputServer, MzdFlags, MzdInputEvent, ReverseSource, RotaryId, STATE_SHM_FILE, SimInject,
-    StateShmWriter, StateSnapshot, VehicleRegion, VehicleSettingDescriptor, VehicleSettingKey,
-    VehicleSettingValue, VideoStandard, VolumeEventOrigin, VolumeUiEvent,
+    CameraSignalState, CapabilitySupport, CarKey, DISPLAY_SHM_FILE, DisplayShmHost,
+    GUEST_CAP_BOOT_UI, GUEST_CAP_REVERSE_RENDER, GuestStorageBacking, GuestStorageInfo,
+    HAL_SOCK_FILE, HEALTHY_FILE, HalAck, HalCommand, HalEvent, HalFrame, HalHello, HalServer,
+    INPUT_SOCK_FILE, IgnitionState, InputServer, MzdFlags, MzdInputEvent, ReverseSource, RotaryId,
+    STATE_SHM_FILE, SimInject, StateShmWriter, StateSnapshot, UsbBundleInfo, VehicleGear,
+    VehicleRegion, VehicleSettingDescriptor, VehicleSettingKey, VehicleSettingValue, VideoStandard,
+    VolumeEventOrigin, VolumeUiEvent,
 };
 use std::fs;
 use std::os::unix::net::{UnixDatagram, UnixListener};
@@ -581,12 +588,12 @@ fn fork_c_live_mzd_vm_loopback() {
     }
     assert!(got_hello, "mzd-vm must emit EvtHello on connect");
 
-    // 2. CmdGuestReady(GUEST_CAP_REVERSE_RENDER) -> mzd-vm sets GUEST_READY & creates `healthy`
+    // 2. CmdGuestReady(GUEST_CAP_REVERSE_RENDER | GUEST_CAP_BOOT_UI) -> mzd-vm sets GUEST_READY & creates `healthy`
     let mut events = Vec::new();
     send_cmd_expect_ack(
         &mut client,
         HalCommand::GuestReady {
-            caps: GUEST_CAP_REVERSE_RENDER,
+            caps: GUEST_CAP_REVERSE_RENDER | GUEST_CAP_BOOT_UI,
         },
         AckStatus::Ok,
         &mut events,
@@ -778,6 +785,16 @@ fn frame_xrgb_stats(pixels: &[u32]) -> (f64, f64, f64) {
         (nonblack as f64 * 100.0) / n,
         (colorful as f64 * 100.0) / n,
     )
+}
+
+/// Measure `(avg_luma, nonblack_pct)` in the Kodo confirm action band (`y = 365..420`, `800 px` wide),
+/// which stays quiet obsidian on Kodo Home and lights up cleanly when a Kodo confirmation modal renders.
+fn action_band_xrgb_stats(pixels: &[u32]) -> (f64, f64) {
+    let start = 365 * 800;
+    let end = (420 * 800).min(pixels.len());
+    let slice = &pixels[start..end];
+    let (luma, nonblack, _) = frame_xrgb_stats(slice);
+    (luma, nonblack)
 }
 
 fn capture_mzd_vm_png(vm_bin: &Path, run_dir: &Path, out_png: &Path) -> (String, Vec<u8>) {
@@ -1126,5 +1143,336 @@ fn mzd_vm_live_greenlightd_reverse_camera_shm_and_acc_off_on_wake() {
     assert!(
         wake_stderr.contains("source=guest("),
         "ACC On screenshot must come from live Guest Kodo frame, got:\n{wake_stderr}"
+    );
+}
+
+#[test]
+fn mzd_vm_live_greenlightd_usb_os_bundle_modal_insert_motion_reverse_and_remove() {
+    let Some((vm_bin, explicit_env)) = find_mzd_vm_bin() else {
+        eprintln!(
+            "skipping live greenlightd USB OS modal test (MZD_VM_BIN not set and host-native sibling mzd-vm absent)"
+        );
+        return;
+    };
+
+    let tmp = TempDirGuard::new("usb-os-modal");
+    let run_dir = tmp.path().join("run");
+    let data_dir = tmp.path().join("data");
+    fs::create_dir_all(&run_dir).unwrap();
+    fs::create_dir_all(&data_dir).unwrap();
+
+    let mut cmd = Command::new(&vm_bin);
+    cmd.args(["run", "--run-dir"])
+        .arg(&run_dir)
+        .arg("--data-dir")
+        .arg(&data_dir)
+        .args(["--guest-id", "greenlight", "--"])
+        .arg(env!("CARGO_BIN_EXE_greenlightd"))
+        .arg("--cmu")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let _guard = match ChildGuard::spawn_in_process_group(&mut cmd) {
+        Ok(g) => g,
+        Err(e) if !explicit_env && e.raw_os_error() == Some(libc::ENOEXEC) => {
+            eprintln!("skipping auto-discovered foreign-arch mzd-vm ({e})");
+            return;
+        }
+        Err(e) => panic!("spawn mzd-vm + greenlightd ({}): {e}", vm_bin.display()),
+    };
+
+    let mut injector = MzdGuestClient::new(&run_dir);
+    assert!(
+        injector.connect_with_wait(Duration::from_secs(3)),
+        "failed to connect injector to mzd-vm under {}",
+        run_dir.display()
+    );
+
+    // 1. Wait for `greenlightd` to signal GUEST_READY and settle on Home.
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < deadline && !injector.read_state().is_guest_ready() {
+        thread::sleep(Duration::from_millis(15));
+    }
+    assert!(
+        injector.read_state().is_guest_ready(),
+        "greenlightd did not signal GUEST_READY in time"
+    );
+    let dpy_shm = DisplayShmHost::open_readonly(&run_dir.join(DISPLAY_SHM_FILE))
+        .expect("open mzd-vm display.shm");
+
+    let mut pixels = vec![0u32; 800 * 480];
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline && dpy_shm.current_seq() < 5 {
+        thread::sleep(Duration::from_millis(15));
+    }
+    thread::sleep(Duration::from_millis(250));
+    assert!(dpy_shm.read_latest_xrgb(&mut pixels).is_some());
+    let (home_luma, home_nonblack, _) = frame_xrgb_stats(&pixels);
+    let (_, home_band_nonblack) = action_band_xrgb_stats(&pixels);
+    let has_gles_kodo = home_luma > 8.0 && home_nonblack > 10.0;
+
+    let sample_bundle = |sha: &str| UsbBundleInfo {
+        present: true,
+        can_install: true,
+        has_initramfs: true,
+        schema: 1,
+        kernel_bytes: 4 * 1024 * 1024,
+        initramfs_bytes: 2 * 1024 * 1024,
+        total_bytes: 6 * 1024 * 1024,
+        name: "Demo OS".into(),
+        version: "2.0.0".into(),
+        board: "mazda-gen1-imx6q".into(),
+        sha256: sha.into(),
+        bundle_dir: "/run/mzd/usb-bundle/sda1".into(),
+    };
+
+    // 2. Inject USB OS bundle while parked -> `greenlightd` opted into GUEST_CAP_BOOT_UI = 1,
+    //    so `mzd-vm` MUST stay off DRM failover and Kodo renders its native USB OS modal!
+    let mut events = Vec::new();
+    send_cmd_expect_ack(
+        &mut injector,
+        HalCommand::SimInject(SimInject::UsbBundle(sample_bundle("sha256-e2e-demo-1"))),
+        AckStatus::Ok,
+        &mut events,
+    );
+    if has_gles_kodo {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut band_nonblack = 0.0;
+        while Instant::now() < deadline {
+            if dpy_shm.read_latest_xrgb(&mut pixels).is_some() {
+                band_nonblack = action_band_xrgb_stats(&pixels).1;
+                if band_nonblack > home_band_nonblack + 3.0 {
+                    break;
+                }
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            band_nonblack > home_band_nonblack + 3.0,
+            "expected Kodo USB OS modal action band to render above Home baseline (home={home_band_nonblack:.1}%, modal={band_nonblack:.1}%)"
+        );
+    } else {
+        thread::sleep(Duration::from_millis(250));
+    }
+    assert!(
+        !injector.read_state().is_drm_failover(),
+        "greenlightd with GUEST_CAP_BOOT_UI=1 must handle EvtUsbBundleReady with ZERO L1 DRM failover"
+    );
+    let modal_png = tmp.path().join("usb-os-modal.png");
+    let (modal_out, modal_bytes) = capture_mzd_vm_png(&vm_bin, &run_dir, &modal_png);
+    assert!(
+        modal_out.contains("source=guest("),
+        "USB OS modal screenshot must come from live Guest Kodo frame, got:\n{modal_out}"
+    );
+    if has_gles_kodo {
+        assert!(
+            modal_bytes.len() > 8_000,
+            "expected non-empty Kodo USB OS modal PNG, got {} bytes",
+            modal_bytes.len()
+        );
+    }
+
+    // 3. Moving vehicle (`speed > 0`) MUST hide/clear the USB OS modal immediately!
+    send_cmd_expect_ack(
+        &mut injector,
+        HalCommand::SimInject(SimInject::Vehicle {
+            speed_kph_x10: 350,
+            steering_deg_x10: 0,
+            gear: VehicleGear::Drive,
+            parking_brake: false,
+        }),
+        AckStatus::Ok,
+        &mut events,
+    );
+    if has_gles_kodo {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut band_nonblack = 100.0;
+        while Instant::now() < deadline {
+            if dpy_shm.read_latest_xrgb(&mut pixels).is_some() {
+                band_nonblack = action_band_xrgb_stats(&pixels).1;
+                if band_nonblack <= home_band_nonblack + 1.5 {
+                    break;
+                }
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            band_nonblack <= home_band_nonblack + 1.5,
+            "moving vehicle (speed > 0) must hide USB OS modal cleanly (home={home_band_nonblack:.1}%, moving={band_nonblack:.1}%)"
+        );
+    }
+
+    // Returning to Park restores the un-dismissed USB OS modal cleanly.
+    send_cmd_expect_ack(
+        &mut injector,
+        HalCommand::SimInject(SimInject::Vehicle {
+            speed_kph_x10: 0,
+            steering_deg_x10: 0,
+            gear: VehicleGear::Park,
+            parking_brake: true,
+        }),
+        AckStatus::Ok,
+        &mut events,
+    );
+    if has_gles_kodo {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut band_nonblack = 0.0;
+        while Instant::now() < deadline {
+            if dpy_shm.read_latest_xrgb(&mut pixels).is_some() {
+                band_nonblack = action_band_xrgb_stats(&pixels).1;
+                if band_nonblack > home_band_nonblack + 3.0 {
+                    break;
+                }
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            band_nonblack > home_band_nonblack + 3.0,
+            "returning to Park with un-dismissed USB bundle must re-present modal (home={home_band_nonblack:.1}%, parked={band_nonblack:.1}%)"
+        );
+    }
+
+    // 4. Reverse gear MUST preempt the USB OS modal at 0 ms with live camera.shm!
+    send_cmd_expect_ack(
+        &mut injector,
+        HalCommand::SimInject(SimInject::Reverse {
+            engaged: true,
+            source: ReverseSource::Sim,
+        }),
+        AckStatus::Ok,
+        &mut events,
+    );
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut rev_stats = (0.0, 0.0, 0.0);
+    while Instant::now() < deadline {
+        if dpy_shm.read_latest_xrgb(&mut pixels).is_some() {
+            rev_stats = frame_xrgb_stats(&pixels);
+            if rev_stats.0 > 35.0 && rev_stats.2 > 10.0 {
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(injector.read_state().is_reverse());
+    assert!(!injector.read_state().is_drm_failover());
+    assert!(
+        rev_stats.0 > 35.0 && rev_stats.2 > 10.0,
+        "Reverse must preempt USB OS modal with live camera.shm, got avg_luma={:.1} colorful={:.1}%",
+        rev_stats.0,
+        rev_stats.2
+    );
+    send_cmd_expect_ack(
+        &mut injector,
+        HalCommand::SimInject(SimInject::Reverse {
+            engaged: false,
+            source: ReverseSource::Sim,
+        }),
+        AckStatus::Ok,
+        &mut events,
+    );
+
+    // 5. `usb_bundle remove` (`present: false`) MUST auto-dismiss the modal cleanly!
+    send_cmd_expect_ack(
+        &mut injector,
+        HalCommand::SimInject(SimInject::UsbBundle(UsbBundleInfo::absent())),
+        AckStatus::Ok,
+        &mut events,
+    );
+    if has_gles_kodo {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut band_nonblack = 100.0;
+        while Instant::now() < deadline {
+            if dpy_shm.read_latest_xrgb(&mut pixels).is_some() {
+                band_nonblack = action_band_xrgb_stats(&pixels).1;
+                if band_nonblack <= home_band_nonblack + 1.5 {
+                    break;
+                }
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            band_nonblack <= home_band_nonblack + 1.5,
+            "usb_bundle remove must auto-dismiss USB OS modal (home={home_band_nonblack:.1}%, after_remove={band_nonblack:.1}%)"
+        );
+    }
+    assert!(!injector.read_state().is_drm_failover());
+
+    // 6. Re-insert -> Commander Rotate CW (Cancel -> Try) + Commander Push dispatches `UsbUpdate(Try)`
+    //    and dismisses cleanly with zero DRM failover!
+    send_cmd_expect_ack(
+        &mut injector,
+        HalCommand::SimInject(SimInject::UsbBundle(sample_bundle("sha256-e2e-demo-2"))),
+        AckStatus::Ok,
+        &mut events,
+    );
+    if has_gles_kodo {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if dpy_shm.read_latest_xrgb(&mut pixels).is_some()
+                && action_band_xrgb_stats(&pixels).1 > home_band_nonblack + 3.0
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+    } else {
+        thread::sleep(Duration::from_millis(200));
+    }
+    send_cmd_expect_ack(
+        &mut injector,
+        HalCommand::SimInject(SimInject::Input(MzdInputEvent::rotary(
+            500,
+            RotaryId::Commander,
+            1,
+            0,
+        ))),
+        AckStatus::Ok,
+        &mut events,
+    );
+    thread::sleep(Duration::from_millis(40));
+    send_cmd_expect_ack(
+        &mut injector,
+        HalCommand::SimInject(SimInject::Input(MzdInputEvent::button(
+            540,
+            CarKey::CommanderPush,
+            true,
+            1,
+        ))),
+        AckStatus::Ok,
+        &mut events,
+    );
+    send_cmd_expect_ack(
+        &mut injector,
+        HalCommand::SimInject(SimInject::Input(MzdInputEvent::button(
+            580,
+            CarKey::CommanderPush,
+            false,
+            2,
+        ))),
+        AckStatus::Ok,
+        &mut events,
+    );
+    if has_gles_kodo {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut band_nonblack = 100.0;
+        while Instant::now() < deadline {
+            if dpy_shm.read_latest_xrgb(&mut pixels).is_some() {
+                band_nonblack = action_band_xrgb_stats(&pixels).1;
+                if band_nonblack <= home_band_nonblack + 1.5 {
+                    break;
+                }
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            band_nonblack <= home_band_nonblack + 1.5,
+            "Commander Push on Try must dismiss modal cleanly (home={home_band_nonblack:.1}%, post_try={band_nonblack:.1}%)"
+        );
+    }
+    assert!(!injector.read_state().is_drm_failover());
+    let done_png = tmp.path().join("usb-os-after-remove.png");
+    let (done_out, _) = capture_mzd_vm_png(&vm_bin, &run_dir, &done_png);
+    assert!(
+        done_out.contains("source=guest("),
+        "Post-dismiss screenshot must come from live Guest Kodo frame, got:\n{done_out}"
     );
 }
