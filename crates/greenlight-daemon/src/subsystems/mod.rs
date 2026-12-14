@@ -120,6 +120,11 @@ pub struct GuestSubsystems {
     continuity_session_active: bool,
     continuity_hid_peer: bool,
     bt_pairing_active: bool,
+    /// True when `cprxd` emitted `RadioPriority { wifi_priority: true }` while `bt_pairing_active`
+    /// was latched (e.g. `WifiCredentialsSent` racing slightly ahead of `HalEvent::Bluetooth`
+    /// reporting the new paired phone). Kept suppressed during pairing (`PAIR_COEX_1`) and flushed
+    /// immediately to `mzdd` when `on_set_pairing_mode(false)` closes the pairing window.
+    deferred_wifi_priority_during_pairing: bool,
     /// True once the user explicitly backs out of CarPlay to a native Greenlight screen
     /// (Commander Home/Back/Favorites/Music/Nav, OEM Return icon, `SetView`, or explicit
     /// disconnect). Prevents transient reconnects, renegotiations, or stray `ModesChanged`
@@ -190,6 +195,7 @@ impl GuestSubsystems {
             continuity_session_active: false,
             continuity_hid_peer: false,
             bt_pairing_active: false,
+            deferred_wifi_priority_during_pairing: false,
             carplay_user_backgrounded: false,
             explicit_connect_requested: false,
             resume_carplay_on_reconnect: false,
@@ -435,9 +441,17 @@ impl GuestSubsystems {
     pub fn on_set_pairing_mode(&mut self, active: bool) {
         self.bt_pairing_active = active;
         if active {
+            self.deferred_wifi_priority_during_pairing = false;
             self.suppress_stale_video_until_session = true;
-        } else if !self.continuity_hid_peer {
-            self.suppress_stale_video_until_session = false;
+        } else {
+            if !self.continuity_hid_peer {
+                self.suppress_stale_video_until_session = false;
+            }
+            if std::mem::take(&mut self.deferred_wifi_priority_during_pairing) {
+                self.push_hal(HalCommand::SetRadioCoex {
+                    wifi_priority: true,
+                });
+            }
         }
         self.push_continuity(ContinuityCommand::SetPairingMode { active });
     }
@@ -488,6 +502,7 @@ impl GuestSubsystems {
     pub fn on_continuity_disconnected(&mut self, now_ms: u64, engine: &mut KodoEngine, now_s: f64) {
         self.continuity_hid_peer = false;
         self.continuity_session_active = false;
+        self.deferred_wifi_priority_during_pairing = false;
         self.push_hal(HalCommand::SetRadioCoex {
             wifi_priority: false,
         });
@@ -894,7 +909,10 @@ impl GuestSubsystems {
                 self.location_mask = mask;
             }
             ContinuityEvent::RadioPriority { wifi_priority } => {
-                if !(self.bt_pairing_active && wifi_priority) {
+                if self.bt_pairing_active && wifi_priority {
+                    self.deferred_wifi_priority_during_pairing = true;
+                } else {
+                    self.deferred_wifi_priority_during_pairing = false;
                     self.push_hal(HalCommand::SetRadioCoex { wifi_priority });
                 }
             }
@@ -2420,5 +2438,95 @@ mod tests {
                 .any(|d| matches!(d, DaemonDirective::CarPlayHidHome { .. }))
         );
         assert_eq!(subsys.modes.screen_owner(), Entity::Controller);
+    }
+
+    #[test]
+    fn pair_coex_1_defers_wifi_priority_during_pairing_and_flushes_on_close() {
+        let mut engine = KodoEngine::new_live();
+        let mut subsys = GuestSubsystems::new(ButtonRouterConfig::default(), None);
+
+        // 1. Enter BT pairing -> RadioPriority(true) MUST stay blocked (`PAIR_COEX_1`)!
+        subsys.on_set_pairing_mode(true);
+        subsys.outbox_hal.clear();
+        subsys.outbox_continuity.clear();
+
+        subsys.on_continuity_event(
+            ContinuityEvent::RadioPriority {
+                wifi_priority: true,
+            },
+            1_000,
+            &mut engine,
+            1.0,
+        );
+        assert!(
+            subsys.outbox_hal.is_empty(),
+            "RadioPriority(true) MUST NOT emit SetRadioCoex(true) while BT pairing is active"
+        );
+
+        // 2. If RadioPriority(false) arrives before pairing ends, deferred latch clears cleanly.
+        subsys.on_continuity_event(
+            ContinuityEvent::RadioPriority {
+                wifi_priority: false,
+            },
+            1_100,
+            &mut engine,
+            1.1,
+        );
+        assert_eq!(
+            subsys.outbox_hal.drain(..).collect::<Vec<_>>(),
+            vec![HalCommand::SetRadioCoex {
+                wifi_priority: false,
+            }]
+        );
+        subsys.on_set_pairing_mode(false);
+        assert!(
+            subsys.outbox_hal.is_empty(),
+            "closing pairing after RadioPriority(false) must not spuriously emit wifi_priority=true"
+        );
+
+        // 3. Race case: cprxd WifiCredentialsSent -> RadioPriority(true) arrives right before
+        //    pairing closes -> stays suppressed during pairing, then flushes IMMEDIATELY when
+        //    on_set_pairing_mode(false) runs!
+        subsys.on_set_pairing_mode(true);
+        subsys.outbox_hal.clear();
+        subsys.outbox_continuity.clear();
+        subsys.on_continuity_event(
+            ContinuityEvent::RadioPriority {
+                wifi_priority: true,
+            },
+            2_000,
+            &mut engine,
+            2.0,
+        );
+        assert!(subsys.outbox_hal.is_empty());
+
+        subsys.on_set_pairing_mode(false);
+        assert_eq!(
+            subsys.outbox_hal.drain(..).collect::<Vec<_>>(),
+            vec![HalCommand::SetRadioCoex {
+                wifi_priority: true,
+            }],
+            "closing pairing must immediately flush deferred SetRadioCoex(wifi_priority=true)"
+        );
+        assert_eq!(
+            subsys.outbox_continuity.drain(..).collect::<Vec<_>>(),
+            vec![ContinuityCommand::SetPairingMode { active: false }]
+        );
+
+        // 4. Continuity disconnect clears any pending deferred latch.
+        subsys.on_set_pairing_mode(true);
+        subsys.outbox_hal.clear();
+        subsys.on_continuity_event(
+            ContinuityEvent::RadioPriority {
+                wifi_priority: true,
+            },
+            3_000,
+            &mut engine,
+            3.0,
+        );
+        subsys.on_continuity_disconnected(3_100, &mut engine, 3.1);
+        subsys.outbox_hal.clear();
+        subsys.on_set_pairing_mode(false);
+        assert!(subsys.outbox_hal.is_empty());
     }
 }

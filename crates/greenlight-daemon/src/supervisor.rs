@@ -39,7 +39,7 @@ use crate::subsystems::{
 use greenlight_carplay::{ContinuityCommand, ContinuityEvent, NightModeOverride};
 use greenlight_compositor::projection_shm::{self, ShmPixelFormat};
 use greenlight_compositor::ui::{HardwareStatus, SCREEN_H, SCREEN_W};
-use greenlight_daemon::multitouch::MultiTouchRouter;
+use greenlight_daemon::multitouch::{MultiTouchRouter, TouchTimestampClock};
 use greenlight_fastconnect::profiler::{BootProfiler, BootStage};
 use greenlight_kodo::state::{
     AudioSource, AudioStream as KodoAudioStream, CARPLAY_ROW_COMMANDER_HOME, CAT_CARPLAY,
@@ -125,6 +125,256 @@ const fn guest_ready_caps_for_display(has_display: bool) -> u32 {
         GUEST_CAP_REVERSE_RENDER | GUEST_CAP_BOOT_UI
     } else {
         0
+    }
+}
+
+fn sync_carplay_hid_live(
+    live: bool,
+    carplay_hid: &mut CarPlayHidState,
+    multitouch: &mut MultiTouchRouter,
+    hid_sender: &CarPlayHidSender,
+    ui_rec: &FlightEmitter,
+) {
+    if !live
+        && multitouch.any_down()
+        && let Some(lift_pkt) = multitouch.release_all_for_carplay()
+    {
+        hid_sender.send(&lift_pkt);
+    }
+    if let Some(rel) = carplay_hid.set_live(live) {
+        emit_carplay_hid_report(hid_sender, ui_rec, rel);
+    }
+}
+
+/// Dispatch one 16-byte Layer-1 `/run/mzd/input.sock` event into live CarPlay HID or Kodo.
+///
+/// Uses hardware event timestamps (`inp.ts_ms`) via `TouchTimestampClock` for CarPlay touch
+/// samples so multiple 100 Hz LVDS moves drained in one 60 Hz frame preserve true 10 ms spacing
+/// and never collapse under `TOUCH_MOVE_PACE_US`.
+#[allow(clippy::too_many_arguments)]
+fn dispatch_mzd_input_event<F>(
+    inp: MzdInputEvent,
+    now: Instant,
+    now_ms: u64,
+    elapsed_s: f64,
+    in_live_carplay: &mut bool,
+    touch_clock: &mut TouchTimestampClock,
+    multitouch: &mut MultiTouchRouter,
+    native_touch_down: &mut bool,
+    carplay_hid: &mut CarPlayHidState,
+    hid_sender: &CarPlayHidSender,
+    ui_rec: &FlightEmitter,
+    subsys: &mut GuestSubsystems,
+    audio_player: &mut UsbAudioPlayer,
+    engine: &mut KodoEngine,
+    compute_in_live_carplay: &F,
+) where
+    F: Fn(&KodoEngine) -> bool,
+{
+    // Skip wake-consumed / stealth-dark inputs; volume/mute arrive purely via `EvtVolumeUi`.
+    if should_skip_l1_input(inp.flags) {
+        return;
+    }
+    match InputKind::try_from(inp.kind) {
+        Ok(InputKind::Rotary) => match RotaryId::try_from(inp.code) {
+            Ok(RotaryId::Commander) => {
+                let d = inp.x.clamp(-127, 127) as i8;
+                if *in_live_carplay {
+                    if let Some((rep, cnt)) = carplay_hid.handle_rotary(i32::from(d)) {
+                        for _ in 0..cnt {
+                            emit_carplay_hid_report(hid_sender, ui_rec, rep);
+                        }
+                    }
+                } else {
+                    engine.handle_input(KodoInput::CommanderRotate(d), elapsed_s);
+                }
+            }
+            Ok(RotaryId::Volume) | Err(_) => {}
+        },
+        Ok(InputKind::Button) => {
+            if let Ok(key) = MzdCarKey::try_from(inp.code) {
+                let pressed = inp.phase == InputPhase::Down as u8;
+                if *in_live_carplay && CarPlayHidState::is_carplay_key(key) {
+                    if let CarPlayKeyResult::Send(rep) = carplay_hid.handle_key(key, pressed, now) {
+                        emit_carplay_hid_report(hid_sender, ui_rec, rep);
+                    }
+                } else {
+                    subsys.handle_button(key, pressed, now_ms, engine, elapsed_s);
+                    drain_subsys_directives(
+                        subsys,
+                        carplay_hid,
+                        hid_sender,
+                        ui_rec,
+                        audio_player,
+                        engine,
+                        elapsed_s,
+                    );
+                    *in_live_carplay = compute_in_live_carplay(engine);
+                    sync_carplay_hid_live(
+                        *in_live_carplay,
+                        carplay_hid,
+                        multitouch,
+                        hid_sender,
+                        ui_rec,
+                    );
+                }
+            }
+        }
+        Ok(InputKind::Touch) => {
+            let slot = inp.code;
+            let down = matches!(
+                InputPhase::try_from(inp.phase),
+                Ok(InputPhase::Down | InputPhase::Move)
+            );
+            let x = inp.x.clamp(0, 800) as u16;
+            let y = inp.y.clamp(0, 480) as u16;
+            let ev_us = touch_clock.resolve_us(inp.ts_ms, now_ms);
+            if *in_live_carplay {
+                *native_touch_down = false;
+                let mt = multitouch.process_single_slot(slot, down, x, y, ev_us, true, false);
+                if let Some(ref pre) = mt.pre_up_hid {
+                    hid_sender.send(pre);
+                }
+                if let Some(ref pkt) = mt.primary_hid {
+                    hid_sender.send(pkt);
+                }
+            } else {
+                if multitouch.any_down()
+                    && let Some(lift_pkt) = multitouch.release_all_for_carplay()
+                {
+                    hid_sender.send(&lift_pkt);
+                } else {
+                    multitouch.reset();
+                }
+                if slot == 0 {
+                    let kind = match (down, *native_touch_down) {
+                        (true, false) => Some(TouchEventKind::Down),
+                        (true, true) => Some(TouchEventKind::Move),
+                        (false, true) => Some(TouchEventKind::Up),
+                        (false, false) => None,
+                    };
+                    *native_touch_down = down;
+                    if let Some(kind) = kind {
+                        engine.handle_input(
+                            KodoInput::Touch {
+                                kind,
+                                x: f32::from(x),
+                                y: f32::from(y),
+                            },
+                            elapsed_s,
+                        );
+                        *in_live_carplay = compute_in_live_carplay(engine);
+                        sync_carplay_hid_live(
+                            *in_live_carplay,
+                            carplay_hid,
+                            multitouch,
+                            hid_sender,
+                            ui_rec,
+                        );
+                    }
+                }
+            }
+        }
+        Err(_) => {}
+    }
+}
+
+/// Synchronizes Layer-1 `HalEvent::Bluetooth` discoverability & brand-new paired phone detection
+/// with `GuestSubsystems` (`PAIR_COEX_1` + deferred `SetRadioCoex` flush) and `KodoEngine`.
+#[derive(Debug, Default)]
+struct BtPairingSync {
+    baseline_addrs: Option<HashSet<String>>,
+    requested_at: Option<Instant>,
+    cancel_grace_until: Option<Instant>,
+    last_discoverable: bool,
+}
+
+impl BtPairingSync {
+    fn on_start_pairing(&mut self, devices: &[BluetoothDevice], now: Instant) {
+        self.baseline_addrs = Some(snapshot_bt_addrs(devices));
+        self.requested_at = Some(now);
+        self.cancel_grace_until = None;
+    }
+
+    fn on_cancel_pairing(&mut self, now: Instant) {
+        self.baseline_addrs = None;
+        self.requested_at = None;
+        self.cancel_grace_until = Some(now + PAIRING_ACK_GRACE);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn on_bt_event(
+        &mut self,
+        adapter_name: &str,
+        discoverable: bool,
+        remaining_s: u16,
+        devices: &[BluetoothDevice],
+        fault: Option<&str>,
+        now: Instant,
+        elapsed_s: f64,
+        subsys: &mut GuestSubsystems,
+        engine: &mut KodoEngine,
+    ) -> bool {
+        if discoverable {
+            self.requested_at = None;
+        } else {
+            self.cancel_grace_until = None;
+        }
+        let new_phone_paired = self
+            .baseline_addrs
+            .as_ref()
+            .is_some_and(|base| pairing_has_new_device(base, devices));
+        let pre_ack_grace = !discoverable
+            && fault.is_none()
+            && !new_phone_paired
+            && subsys.is_bt_pairing_active()
+            && !self.last_discoverable
+            && self
+                .requested_at
+                .is_some_and(|t| now.saturating_duration_since(t) < PAIRING_ACK_GRACE);
+        if new_phone_paired
+            || (self.last_discoverable && !discoverable)
+            || (!discoverable && !pre_ack_grace && subsys.is_bt_pairing_active())
+        {
+            self.baseline_addrs = None;
+            self.requested_at = None;
+            if new_phone_paired && discoverable {
+                self.cancel_grace_until = Some(now + PAIRING_ACK_GRACE);
+                subsys.push_hal(HalCommand::BtCancelPairing);
+            }
+            if subsys.is_bt_pairing_active() {
+                subsys.on_set_pairing_mode(false);
+            }
+            if new_phone_paired {
+                subsys.on_explicit_carplay_connect_requested();
+            }
+        }
+        self.last_discoverable = discoverable;
+        let post_cancel_grace = discoverable
+            && !subsys.is_bt_pairing_active()
+            && self.cancel_grace_until.is_some_and(|until| now < until);
+        let eff_discoverable =
+            (discoverable && !new_phone_paired && !post_cancel_grace) || pre_ack_grace;
+        let eff_remaining = if pre_ack_grace && remaining_s == 0 {
+            120
+        } else if eff_discoverable {
+            remaining_s
+        } else {
+            0
+        };
+        apply_bt_event_to_kodo(
+            engine,
+            adapter_name,
+            eff_discoverable,
+            eff_remaining,
+            devices,
+            fault,
+            elapsed_s,
+        );
+        if new_phone_paired {
+            engine.on_new_bt_device_paired();
+        }
+        new_phone_paired
     }
 }
 
@@ -862,6 +1112,7 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
     let hid_sender = CarPlayHidSender::open();
     let mut carplay_hid = CarPlayHidState::default();
     let mut multitouch = MultiTouchRouter::new();
+    let mut touch_clock = TouchTimestampClock::new();
     let mut map_rt = MapRuntime::spawn_native();
     let mut audio_player = UsbAudioPlayer::new();
 
@@ -915,10 +1166,8 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
     let mut hal_batch: Vec<HalFrame> = Vec::with_capacity(32);
     let mut cont_batch: Vec<ContinuityEvent> = Vec::with_capacity(16);
     let mut bt_devices: Vec<BluetoothDevice> = Vec::new();
-    let mut pairing_baseline_addrs: Option<HashSet<String>> = None;
-    let mut pairing_requested_at: Option<Instant> = None;
+    let mut bt_pairing = BtPairingSync::default();
     let mut pending_ssp_addr: Option<String> = None;
-    let mut last_bt_discoverable = false;
     let mut drm_yield = DrmYieldTracker::default();
 
     let mut rev_hw = init_rev;
@@ -1014,8 +1263,14 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
             rev_hw = eff_rev;
             map_rt.set_reverse_engaged(rev_hw);
             subsys.on_reverse_changed(rev_hw, now_ms, &mut engine, elapsed_s);
-            if rev_hw && let Some(rel) = carplay_hid.set_live(false) {
-                emit_carplay_hid_report(&hid_sender, &ui_rec, rel);
+            if rev_hw {
+                sync_carplay_hid_live(
+                    false,
+                    &mut carplay_hid,
+                    &mut multitouch,
+                    &hid_sender,
+                    &ui_rec,
+                );
             }
         }
         if snap.is_night_mode() != last_night {
@@ -1237,47 +1492,24 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                         fault,
                         ..
                     } => {
-                        if discoverable {
-                            pairing_requested_at = None;
-                        }
-                        let new_phone_paired = pairing_baseline_addrs
-                            .as_ref()
-                            .is_some_and(|base| pairing_has_new_device(base, &devices));
-                        let pre_ack_grace = !discoverable
-                            && fault.is_none()
-                            && !new_phone_paired
-                            && subsys.is_bt_pairing_active()
-                            && !last_bt_discoverable
-                            && pairing_requested_at.is_some_and(|t| {
-                                now.saturating_duration_since(t) < PAIRING_ACK_GRACE
-                            });
-                        if new_phone_paired
-                            || (last_bt_discoverable && !discoverable)
-                            || (!discoverable && !pre_ack_grace && subsys.is_bt_pairing_active())
-                        {
-                            pairing_baseline_addrs = None;
-                            pairing_requested_at = None;
-                            if subsys.is_bt_pairing_active() {
-                                subsys.on_set_pairing_mode(false);
-                            }
-                        }
-                        last_bt_discoverable = discoverable;
-                        bt_devices = devices;
-                        let eff_discoverable = discoverable || pre_ack_grace;
-                        let eff_remaining = if pre_ack_grace && remaining_s == 0 {
-                            120
-                        } else {
-                            remaining_s
-                        };
-                        apply_bt_event_to_kodo(
-                            &mut engine,
+                        let new_phone_paired = bt_pairing.on_bt_event(
                             &adapter_name,
-                            eff_discoverable,
-                            eff_remaining,
-                            &bt_devices,
+                            discoverable,
+                            remaining_s,
+                            &devices,
                             fault.as_deref(),
+                            now,
                             elapsed_s,
+                            &mut subsys,
+                            &mut engine,
                         );
+                        if new_phone_paired {
+                            gl_log!(
+                                "BT_NEW_PHONE_PAIRED: devices={} discoverable={discoverable}",
+                                devices.len()
+                            );
+                        }
+                        bt_devices = devices;
                     }
                     HalEvent::BtSspRequest {
                         address,
@@ -1518,6 +1750,7 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
         let carplay_live = subsys.modes.carplay_connected();
         if carplay_live != last_carplay_live {
             last_carplay_live = carplay_live;
+            hid_sender.reset_session_log();
             if !carplay_live {
                 last_carplay_edge_luma = None;
                 if let Some(b) = backend.as_mut() {
@@ -1606,9 +1839,13 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                 && !screen_off
         };
         let mut in_live_carplay = compute_in_live_carplay(&engine);
-        if let Some(rel) = carplay_hid.set_live(in_live_carplay) {
-            emit_carplay_hid_report(&hid_sender, &ui_rec, rel);
-        }
+        sync_carplay_hid_live(
+            in_live_carplay,
+            &mut carplay_hid,
+            &mut multitouch,
+            &hid_sender,
+            &ui_rec,
+        );
 
         // 5g. Drain 16-byte binary `/run/mzd/input.sock` events (zero JSON, zero allocs!).
         // Flush button directives inline after each button event so a button press (e.g. Dismiss
@@ -1616,107 +1853,23 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
         // strict chronological arrival order!
         mzd.drain_input(&mut input_batch);
         for inp in input_batch.drain(..) {
-            // Skip wake-consumed / stealth-dark inputs; volume/mute arrive purely via `EvtVolumeUi`.
-            if should_skip_l1_input(inp.flags) {
-                continue;
-            }
-            match InputKind::try_from(inp.kind) {
-                Ok(InputKind::Rotary) => match RotaryId::try_from(inp.code) {
-                    Ok(RotaryId::Commander) => {
-                        let d = inp.x.clamp(-127, 127) as i8;
-                        if in_live_carplay {
-                            if let Some((rep, cnt)) = carplay_hid.handle_rotary(i32::from(d)) {
-                                for _ in 0..cnt {
-                                    emit_carplay_hid_report(&hid_sender, &ui_rec, rep);
-                                }
-                            }
-                        } else {
-                            engine.handle_input(KodoInput::CommanderRotate(d), elapsed_s);
-                        }
-                    }
-                    Ok(RotaryId::Volume) | Err(_) => {}
-                },
-                Ok(InputKind::Button) => {
-                    if let Ok(key) = MzdCarKey::try_from(inp.code) {
-                        let pressed = inp.phase == InputPhase::Down as u8;
-                        if in_live_carplay && CarPlayHidState::is_carplay_key(key) {
-                            if let CarPlayKeyResult::Send(rep) =
-                                carplay_hid.handle_key(key, pressed, now)
-                            {
-                                emit_carplay_hid_report(&hid_sender, &ui_rec, rep);
-                            }
-                        } else {
-                            subsys.handle_button(key, pressed, now_ms, &mut engine, elapsed_s);
-                            drain_subsys_directives(
-                                &mut subsys,
-                                &mut carplay_hid,
-                                &hid_sender,
-                                &ui_rec,
-                                &mut audio_player,
-                                &mut engine,
-                                elapsed_s,
-                            );
-                            in_live_carplay = compute_in_live_carplay(&engine);
-                            if let Some(rel) = carplay_hid.set_live(in_live_carplay) {
-                                emit_carplay_hid_report(&hid_sender, &ui_rec, rel);
-                            }
-                        }
-                    }
-                }
-                Ok(InputKind::Touch) => {
-                    let slot = inp.code;
-                    let down = matches!(
-                        InputPhase::try_from(inp.phase),
-                        Ok(InputPhase::Down | InputPhase::Move)
-                    );
-                    let x = inp.x.clamp(0, 800) as u16;
-                    let y = inp.y.clamp(0, 480) as u16;
-                    if in_live_carplay {
-                        native_touch_down = false;
-                        let mt = multitouch.process_single_slot(
-                            slot,
-                            down,
-                            x,
-                            y,
-                            now_ms.saturating_mul(1_000),
-                            true,
-                            false,
-                        );
-                        if let Some(ref pre) = mt.pre_up_hid {
-                            hid_sender.send(pre);
-                        }
-                        if let Some(ref pkt) = mt.primary_hid {
-                            hid_sender.send(pkt);
-                        }
-                    } else {
-                        multitouch.reset();
-                        if slot == 0 {
-                            let kind = match (down, native_touch_down) {
-                                (true, false) => Some(TouchEventKind::Down),
-                                (true, true) => Some(TouchEventKind::Move),
-                                (false, true) => Some(TouchEventKind::Up),
-                                (false, false) => None,
-                            };
-                            native_touch_down = down;
-                            if let Some(kind) = kind {
-                                engine.handle_input(
-                                    KodoInput::Touch {
-                                        kind,
-                                        x: f32::from(x),
-                                        y: f32::from(y),
-                                    },
-                                    elapsed_s,
-                                );
-                                in_live_carplay = compute_in_live_carplay(&engine);
-                                if let Some(rel) = carplay_hid.set_live(in_live_carplay) {
-                                    emit_carplay_hid_report(&hid_sender, &ui_rec, rel);
-                                }
-                            }
-                        }
-                    }
-                }
-                Err(_) => {}
-            }
+            dispatch_mzd_input_event(
+                inp,
+                now,
+                now_ms,
+                elapsed_s,
+                &mut in_live_carplay,
+                &mut touch_clock,
+                &mut multitouch,
+                &mut native_touch_down,
+                &mut carplay_hid,
+                &hid_sender,
+                &ui_rec,
+                &mut subsys,
+                &mut audio_player,
+                &mut engine,
+                &compute_in_live_carplay,
+            );
         }
 
         // 5h. Drain local UDP bench/HIL `glctl` events (`127.0.0.1:49875`).
@@ -1763,22 +1916,20 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                             elapsed_s,
                         );
                         in_live_carplay = compute_in_live_carplay(&engine);
-                        if let Some(rel) = carplay_hid.set_live(in_live_carplay) {
-                            emit_carplay_hid_report(&hid_sender, &ui_rec, rel);
-                        }
+                        sync_carplay_hid_live(
+                            in_live_carplay,
+                            &mut carplay_hid,
+                            &mut multitouch,
+                            &hid_sender,
+                            &ui_rec,
+                        );
                     }
                 }
                 UiEvent::Touch { slot, down, x, y } => {
+                    let ev_us = touch_clock.resolve_us(0, now_ms);
                     if in_live_carplay {
-                        let mt = multitouch.process_single_slot(
-                            slot,
-                            down,
-                            x,
-                            y,
-                            now_ms.saturating_mul(1_000),
-                            true,
-                            false,
-                        );
+                        let mt =
+                            multitouch.process_single_slot(slot, down, x, y, ev_us, true, false);
                         if let Some(ref pre) = mt.pre_up_hid {
                             hid_sender.send(pre);
                         }
@@ -1805,9 +1956,13 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                             elapsed_s,
                         );
                         in_live_carplay = compute_in_live_carplay(&engine);
-                        if let Some(rel) = carplay_hid.set_live(in_live_carplay) {
-                            emit_carplay_hid_report(&hid_sender, &ui_rec, rel);
-                        }
+                        sync_carplay_hid_live(
+                            in_live_carplay,
+                            &mut carplay_hid,
+                            &mut multitouch,
+                            &hid_sender,
+                            &ui_rec,
+                        );
                     }
                 }
                 UiEvent::SetView(v) => {
@@ -1817,6 +1972,14 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                         now_ms,
                         &mut engine,
                         elapsed_s,
+                    );
+                    in_live_carplay = compute_in_live_carplay(&engine);
+                    sync_carplay_hid_live(
+                        in_live_carplay,
+                        &mut carplay_hid,
+                        &mut multitouch,
+                        &hid_sender,
+                        &ui_rec,
                     );
                 }
                 UiEvent::SetBrightnessPct(pct) => {
@@ -1836,6 +1999,14 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                         now_ms,
                         &mut engine,
                         elapsed_s,
+                    );
+                    in_live_carplay = compute_in_live_carplay(&engine);
+                    sync_carplay_hid_live(
+                        in_live_carplay,
+                        &mut carplay_hid,
+                        &mut multitouch,
+                        &hid_sender,
+                        &ui_rec,
                     );
                 }
                 UiEvent::SetNightOverride(ov) => {
@@ -1903,8 +2074,7 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                 }
                 UiEvent::SetBtPairing(on) => {
                     if on {
-                        pairing_baseline_addrs = Some(snapshot_bt_addrs(&bt_devices));
-                        pairing_requested_at = Some(now);
+                        bt_pairing.on_start_pairing(&bt_devices, now);
                         let active_mac = connected_bt_mac(&bt_devices);
                         if carplay_live {
                             teardown_local_carplay_video(
@@ -1933,8 +2103,7 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                         engine.set_pairing_state(true, 120.0, false, "");
                         subsys.push_hal(HalCommand::BtStartPairing);
                     } else {
-                        pairing_baseline_addrs = None;
-                        pairing_requested_at = None;
+                        bt_pairing.on_cancel_pairing(now);
                         subsys.on_set_pairing_mode(false);
                         engine.set_pairing_state(false, 0.0, false, "");
                         subsys.push_hal(HalCommand::BtCancelPairing);
@@ -2085,8 +2254,7 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                     }
                 }
                 KodoAction::StartBtPairing => {
-                    pairing_baseline_addrs = Some(snapshot_bt_addrs(&bt_devices));
-                    pairing_requested_at = Some(now);
+                    bt_pairing.on_start_pairing(&bt_devices, now);
                     let active_mac = connected_bt_mac(&bt_devices);
                     if carplay_live {
                         teardown_local_carplay_video(
@@ -2113,8 +2281,7 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                     subsys.push_hal(HalCommand::BtStartPairing);
                 }
                 KodoAction::CancelBtPairing { .. } => {
-                    pairing_baseline_addrs = None;
-                    pairing_requested_at = None;
+                    bt_pairing.on_cancel_pairing(now);
                     subsys.on_set_pairing_mode(false);
                     subsys.push_hal(HalCommand::BtCancelPairing);
                 }
@@ -2153,8 +2320,7 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                     }
                 }
                 KodoAction::CancelBtConnect => {
-                    pairing_baseline_addrs = None;
-                    pairing_requested_at = None;
+                    bt_pairing.on_cancel_pairing(now);
                     subsys.on_cancel_carplay_connect();
                     subsys.on_set_pairing_mode(false);
                     subsys.push_hal(HalCommand::BtCancelPairing);
@@ -3030,5 +3196,467 @@ mod tests {
             reboot_stock_ack_error_notice(AckStatus::Unsupported, "", true),
             Some("Exit Try Mode unavailable")
         );
+    }
+
+    #[test]
+    fn carplay_hid_single_frame_fling_commander_knobs_and_mid_touch_exit_over_unix_sock() {
+        use std::os::unix::net::UnixDatagram;
+
+        let ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = PathBuf::from(format!("/tmp/gl-cp-hid-e2e-{}-{ns}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock_path = dir.join("hid.sock");
+        let rx = UnixDatagram::bind(&sock_path).unwrap();
+        rx.set_read_timeout(Some(Duration::from_millis(50)))
+            .unwrap();
+
+        let drain_rx = |rx: &UnixDatagram| -> Vec<String> {
+            let mut out = Vec::new();
+            let mut buf = [0u8; 128];
+            while let Ok(n) = rx.recv(&mut buf) {
+                out.push(String::from_utf8_lossy(&buf[..n]).into_owned());
+            }
+            out
+        };
+
+        let hid_sender = CarPlayHidSender::open_at(sock_path);
+        let ui_rec = FlightEmitter::new("test-cp-hid");
+        let mut carplay_hid = CarPlayHidState::default();
+        let mut multitouch = MultiTouchRouter::new();
+        let mut touch_clock = TouchTimestampClock::new();
+        let mut native_touch_down = false;
+        let mut subsys = GuestSubsystems::new(ButtonRouterConfig::default(), None);
+        let mut audio_player = UsbAudioPlayer::new();
+        let mut engine = KodoEngine::new_live();
+
+        // Enter live CarPlay foreground
+        subsys.on_continuity_event(
+            ContinuityEvent::SessionState {
+                connected: true,
+                device_name: Some("Test iPhone".into()),
+                wireless: true,
+            },
+            1_000,
+            &mut engine,
+            1.0,
+        );
+        assert_eq!(engine.frame().screen, Screen::CarPlay);
+
+        let compute_live = |eng: &KodoEngine| eng.frame().screen == Screen::CarPlay;
+        let mut in_live_carplay = compute_live(&engine);
+        assert!(in_live_carplay);
+        sync_carplay_hid_live(
+            in_live_carplay,
+            &mut carplay_hid,
+            &mut multitouch,
+            &hid_sender,
+            &ui_rec,
+        );
+
+        let now = Instant::now();
+        let frame_now_ms = 5_000u64;
+        let elapsed_s = 5.0;
+
+        // 1. Single-frame drain of 100 Hz LVDS fling (Down -> Move +10ms -> Move +20ms -> Up +30ms)
+        //    with CONSTANT `frame_now_ms`: hardware `inp.ts_ms` MUST forward EVERY move + T 0!
+        let fling_events = [
+            MzdInputEvent::touch(1_000, 0, InputPhase::Down, 200, 240, 1),
+            MzdInputEvent::touch(1_010, 0, InputPhase::Move, 260, 240, 2),
+            MzdInputEvent::touch(1_020, 0, InputPhase::Move, 340, 240, 3),
+            MzdInputEvent::touch(1_030, 0, InputPhase::Up, 420, 240, 4),
+        ];
+        for ev in fling_events {
+            dispatch_mzd_input_event(
+                ev,
+                now,
+                frame_now_ms,
+                elapsed_s,
+                &mut in_live_carplay,
+                &mut touch_clock,
+                &mut multitouch,
+                &mut native_touch_down,
+                &mut carplay_hid,
+                &hid_sender,
+                &ui_rec,
+                &mut subsys,
+                &mut audio_player,
+                &mut engine,
+                &compute_live,
+            );
+        }
+        assert_eq!(
+            drain_rx(&rx),
+            vec![
+                "T 1 200 240",
+                "T 1 260 240",
+                "T 1 340 240",
+                "T 1 420 240",
+                "T 0 420 240",
+            ],
+            "same-frame 100 Hz LVDS fling MUST NOT drop 2nd move"
+        );
+        assert!(hid_sender.logged_first_touch());
+
+        // 2. Commander Rotary (+1, -2) + CommanderPush + Back + D-pad emit exact `K ...` datagrams!
+        let commander_events = [
+            MzdInputEvent::rotary(1_040, RotaryId::Commander, 1, 5),
+            MzdInputEvent::rotary(1_050, RotaryId::Commander, -2, 6),
+            MzdInputEvent::button(1_060, MzdCarKey::CommanderPush, true, 7),
+            MzdInputEvent::button(1_070, MzdCarKey::CommanderPush, false, 8),
+            MzdInputEvent::button(1_080, MzdCarKey::Back, true, 9),
+            MzdInputEvent::button(1_090, MzdCarKey::Back, false, 10),
+            MzdInputEvent::button(1_100, MzdCarKey::CommanderLeft, true, 11),
+            MzdInputEvent::button(1_110, MzdCarKey::CommanderLeft, false, 12),
+            MzdInputEvent::button(1_120, MzdCarKey::CommanderRight, true, 13),
+            MzdInputEvent::button(1_130, MzdCarKey::CommanderRight, false, 14),
+            MzdInputEvent::button(1_140, MzdCarKey::CommanderUp, true, 15),
+            MzdInputEvent::button(1_150, MzdCarKey::CommanderUp, false, 16),
+            MzdInputEvent::button(1_160, MzdCarKey::CommanderDown, true, 17),
+            MzdInputEvent::button(1_170, MzdCarKey::CommanderDown, false, 18),
+        ];
+        let mut commander_rx = Vec::new();
+        for ev in commander_events {
+            dispatch_mzd_input_event(
+                ev,
+                now,
+                frame_now_ms,
+                elapsed_s,
+                &mut in_live_carplay,
+                &mut touch_clock,
+                &mut multitouch,
+                &mut native_touch_down,
+                &mut carplay_hid,
+                &hid_sender,
+                &ui_rec,
+                &mut subsys,
+                &mut audio_player,
+                &mut engine,
+                &compute_live,
+            );
+            // Drain inline so Linux's default `net.unix.max_dgram_qlen = 10` never drops queued test datagrams.
+            commander_rx.extend(drain_rx(&rx));
+        }
+        assert_eq!(
+            commander_rx,
+            vec![
+                "K 0 0 0 0 0 1",
+                "K 0 0 0 0 0 -1",
+                "K 0 0 0 0 0 -1",
+                "K 1 0 0 0 0 0",
+                "K 0 0 0 0 0 0",
+                "K 0 1 0 0 0 0",
+                "K 0 0 0 0 0 0",
+                "K 0 0 0 -127 0 0",
+                "K 0 0 0 0 0 0",
+                "K 0 0 0 127 0 0",
+                "K 0 0 0 0 0 0",
+                "K 0 0 0 0 -127 0",
+                "K 0 0 0 0 0 0",
+                "K 0 0 0 0 127 0",
+                "K 0 0 0 0 0 0",
+            ]
+        );
+        assert!(hid_sender.logged_first_key());
+
+        // 3. Leaving live CarPlay mid-touch (e.g. pressing Music while finger is down!) MUST emit
+        //    clean `T 0 x y` lift before resetting `multitouch` so cprxd never sees a stuck touch!
+        dispatch_mzd_input_event(
+            MzdInputEvent::touch(1_200, 0, InputPhase::Down, 310, 220, 19),
+            now,
+            frame_now_ms,
+            elapsed_s,
+            &mut in_live_carplay,
+            &mut touch_clock,
+            &mut multitouch,
+            &mut native_touch_down,
+            &mut carplay_hid,
+            &hid_sender,
+            &ui_rec,
+            &mut subsys,
+            &mut audio_player,
+            &mut engine,
+            &compute_live,
+        );
+        assert!(multitouch.any_down());
+        assert_eq!(drain_rx(&rx), vec!["T 1 310 220"]);
+
+        // Press Music hard key -> exits live CarPlay -> MUST send `T 0 310 220` cleanly!
+        dispatch_mzd_input_event(
+            MzdInputEvent::button(1_210, MzdCarKey::Music, true, 20),
+            now,
+            frame_now_ms + 50,
+            elapsed_s + 0.05,
+            &mut in_live_carplay,
+            &mut touch_clock,
+            &mut multitouch,
+            &mut native_touch_down,
+            &mut carplay_hid,
+            &hid_sender,
+            &ui_rec,
+            &mut subsys,
+            &mut audio_player,
+            &mut engine,
+            &compute_live,
+        );
+        assert!(!in_live_carplay);
+        assert!(!multitouch.any_down());
+        assert_eq!(drain_rx(&rx), vec!["T 0 310 220"]);
+
+        // 4. Multi-touch pinch active when focus drops (e.g. Reverse engaged) -> emits clean `MT 2` lift!
+        engine.handle_input(KodoInput::GoScreen(Screen::CarPlay), elapsed_s + 0.1);
+        in_live_carplay = compute_live(&engine);
+        sync_carplay_hid_live(
+            in_live_carplay,
+            &mut carplay_hid,
+            &mut multitouch,
+            &hid_sender,
+            &ui_rec,
+        );
+        for ev in [
+            MzdInputEvent::touch(1_300, 0, InputPhase::Down, 240, 240, 21),
+            MzdInputEvent::touch(1_310, 1, InputPhase::Down, 560, 240, 22),
+        ] {
+            dispatch_mzd_input_event(
+                ev,
+                now,
+                frame_now_ms + 100,
+                elapsed_s + 0.1,
+                &mut in_live_carplay,
+                &mut touch_clock,
+                &mut multitouch,
+                &mut native_touch_down,
+                &mut carplay_hid,
+                &hid_sender,
+                &ui_rec,
+                &mut subsys,
+                &mut audio_player,
+                &mut engine,
+                &compute_live,
+            );
+        }
+        assert!(multitouch.any_down());
+        let _ = drain_rx(&rx);
+        sync_carplay_hid_live(
+            false,
+            &mut carplay_hid,
+            &mut multitouch,
+            &hid_sender,
+            &ui_rec,
+        );
+        assert!(!multitouch.any_down());
+        assert_eq!(drain_rx(&rx), vec!["MT 2 0 0 240 240 1 0 560 240"]);
+        assert_eq!(hid_sender.send_err_count(), 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn post_pair_handoff_cancels_bt_flushes_deferred_coex_exits_kodo_and_preserves_pair_coex_1() {
+        let mut engine = KodoEngine::new_live();
+        let mut subsys = GuestSubsystems::new(ButtonRouterConfig::default(), None);
+        let mut bt_pairing = BtPairingSync::default();
+        let t0 = Instant::now();
+
+        let phone_a = BluetoothDevice {
+            address: "AA:BB:CC:DD:EE:01".into(),
+            name: "Driver iPhone".into(),
+            connected: true,
+            connecting: false,
+        };
+        let phone_prev = BluetoothDevice {
+            address: "AA:BB:CC:DD:EE:02".into(),
+            name: "Work iPhone".into(),
+            connected: false,
+            connecting: false,
+        };
+        let phone_b = BluetoothDevice {
+            address: "11:22:33:44:55:66".into(),
+            name: "Passenger iPhone".into(),
+            connected: false,
+            connecting: true,
+        };
+        let initial_phones = vec![phone_a.clone(), phone_prev.clone()];
+
+        // 1. Phone A is initially paired & live on CarPlay; driver opens Pair Phone from Home.
+        apply_bt_event_to_kodo(
+            &mut engine,
+            "Mazda Greenlight",
+            false,
+            0,
+            &initial_phones,
+            None,
+            0.5,
+        );
+        subsys.on_continuity_event(
+            ContinuityEvent::SessionState {
+                connected: true,
+                device_name: Some("Driver iPhone".into()),
+                wireless: true,
+            },
+            500,
+            &mut engine,
+            0.5,
+        );
+        assert_eq!(engine.frame().screen, Screen::CarPlay);
+
+        // Open Kodo Pairing Horizon via Device Horizon ("Pair Phone") & run StartBtPairing wiring
+        engine.handle_input(KodoInput::GoScreen(Screen::Home), 1.0);
+        engine.handle_input(
+            KodoInput::KeyPress(greenlight_kodo::state::HardKey::Down),
+            1.1,
+        );
+        engine.handle_input(
+            KodoInput::KeyPress(greenlight_kodo::state::HardKey::Right),
+            1.15,
+        );
+        engine.handle_input(
+            KodoInput::KeyPress(greenlight_kodo::state::HardKey::Right),
+            1.2,
+        );
+        engine.handle_input(
+            KodoInput::KeyPress(greenlight_kodo::state::HardKey::CommanderPush),
+            1.3,
+        );
+        assert!(engine.frame().pairing_horizon_open);
+        assert!(engine.frame().pairing_active);
+        let _ = engine.drain_actions().count();
+
+        bt_pairing.on_start_pairing(&initial_phones, t0);
+        subsys.on_set_pairing_mode(true);
+        subsys.on_disconnect_carplay_session(
+            Some(phone_a.address.clone()),
+            false,
+            true,
+            1_300,
+            &mut engine,
+            1.3,
+        );
+        subsys.push_hal(HalCommand::BtStartPairing);
+        subsys.outbox_hal.clear();
+        subsys.outbox_continuity.clear();
+
+        // mzdd confirms discoverable=true with existing phones only (not a new phone!).
+        assert!(!bt_pairing.on_bt_event(
+            "Mazda Greenlight",
+            true,
+            118,
+            &initial_phones,
+            None,
+            t0 + Duration::from_millis(200),
+            1.5,
+            &mut subsys,
+            &mut engine,
+        ));
+        assert!(subsys.is_bt_pairing_active());
+        assert!(engine.frame().pairing_active);
+        assert!(engine.frame().pairing_horizon_open);
+
+        // 2. PAIR_COEX_1: Already-paired Phone A tries to bounce back during pairing AND cprxd
+        //    emits RadioPriority(true) — MUST remain blocked while pairing is active!
+        subsys.on_continuity_event(
+            ContinuityEvent::SessionState {
+                connected: true,
+                device_name: Some("Driver iPhone".into()),
+                wireless: true,
+            },
+            2_000,
+            &mut engine,
+            2.0,
+        );
+        subsys.on_continuity_event(
+            ContinuityEvent::RadioPriority {
+                wifi_priority: true,
+            },
+            2_010,
+            &mut engine,
+            2.01,
+        );
+        assert!(subsys.is_bt_pairing_active());
+        assert!(
+            subsys.outbox_hal.is_empty(),
+            "PAIR_COEX_1: bouncing phone must NEVER emit SetRadioCoex(true) or BtCancelPairing during active pairing"
+        );
+        assert!(engine.frame().pairing_active);
+        assert!(engine.frame().pairing_horizon_open);
+        subsys.outbox_continuity.clear();
+
+        // 3. Brand-new Phone B pairs! cprxd sends WifiCredentialsSent -> RadioPriority(true)
+        //    slightly before HalEvent::Bluetooth arrives with discoverable STILL true!
+        subsys.on_continuity_event(
+            ContinuityEvent::RadioPriority {
+                wifi_priority: true,
+            },
+            3_000,
+            &mut engine,
+            3.0,
+        );
+        assert!(subsys.outbox_hal.is_empty());
+
+        let all_phones = vec![phone_a.clone(), phone_prev.clone(), phone_b.clone()];
+        assert!(bt_pairing.on_bt_event(
+            "Mazda Greenlight",
+            true,
+            95,
+            &all_phones,
+            None,
+            t0 + Duration::from_millis(3_050),
+            3.05,
+            &mut subsys,
+            &mut engine,
+        ));
+
+        // Verify exact wire handoff: BtCancelPairing -> deferred SetRadioCoex(true) + SetPairingMode(false)
+        assert!(!subsys.is_bt_pairing_active());
+        assert_eq!(
+            subsys.outbox_hal.drain(..).collect::<Vec<_>>(),
+            vec![
+                HalCommand::BtCancelPairing,
+                HalCommand::SetRadioCoex {
+                    wifi_priority: true,
+                },
+            ],
+            "new phone paired must cancel BT discoverability and immediately flush deferred SetRadioCoex(true)"
+        );
+        assert_eq!(
+            subsys.outbox_continuity.drain(..).collect::<Vec<_>>(),
+            vec![ContinuityCommand::SetPairingMode { active: false }]
+        );
+        assert!(!engine.frame().pairing_active);
+        assert!(!engine.frame().pairing_horizon_open);
+        assert!(!engine.frame().device_horizon_open);
+        assert_eq!(engine.frame().screen, Screen::Home);
+
+        // 4. Stale in-flight HalEvent::Bluetooth(discoverable=true) 50 ms later MUST NOT re-enable
+        //    Kodo pairing_active before mzdd finishes processing BtCancelPairing!
+        assert!(!bt_pairing.on_bt_event(
+            "Mazda Greenlight",
+            true,
+            94,
+            &all_phones,
+            None,
+            t0 + Duration::from_millis(3_100),
+            3.10,
+            &mut subsys,
+            &mut engine,
+        ));
+        assert!(!engine.frame().pairing_active);
+        assert!(!engine.frame().pairing_horizon_open);
+
+        // 5. CarPlay Wi-Fi session arrives -> IMMEDIATELY launches into Screen::CarPlay!
+        subsys.on_continuity_event(
+            ContinuityEvent::SessionState {
+                connected: true,
+                device_name: Some("Passenger iPhone".into()),
+                wireless: true,
+            },
+            3_500,
+            &mut engine,
+            3.5,
+        );
+        assert!(subsys.modes.carplay_connected());
+        assert_eq!(engine.frame().screen, Screen::CarPlay);
     }
 }

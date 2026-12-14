@@ -76,6 +76,62 @@ pub fn format_mt_datagram(entries: &[(u8, bool, u16, u16)]) -> Option<String> {
     Some(out)
 }
 
+/// Monotonic microsecond clock unwrapper for LVDS/VIP hardware touch timestamps (`inp.ts_ms`).
+///
+/// Preserves true 100 Hz (`10 ms`) hardware spacing when multiple touch samples are drained in a
+/// single 60 Hz compositor frame, handles `u32` wraparound (`~49.7 days`) and `mzdd` clock resets
+/// safely, and falls back monotonically to `fallback_now_ms` when `hw_ts_ms == 0`.
+#[derive(Debug, Clone, Default)]
+pub struct TouchTimestampClock {
+    last_hw_ts_ms: Option<u32>,
+    last_fallback_ms: Option<u64>,
+    last_us: u64,
+}
+
+impl TouchTimestampClock {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn resolve_us(&mut self, hw_ts_ms: u32, fallback_now_ms: u64) -> u64 {
+        if hw_ts_ms != 0 {
+            self.last_fallback_ms = None;
+            let hw_us = u64::from(hw_ts_ms).saturating_mul(1_000);
+            let next_us = match self.last_hw_ts_ms {
+                None => hw_us.max(self.last_us),
+                Some(prev_ms) => {
+                    let delta_ms = hw_ts_ms.wrapping_sub(prev_ms);
+                    if delta_ms < (1u32 << 31) {
+                        self.last_us
+                            .saturating_add(u64::from(delta_ms).saturating_mul(1_000))
+                    } else {
+                        // Out-of-order jitter or Layer-1 clock reset: preserve monotonic floor.
+                        self.last_us
+                    }
+                }
+            };
+            self.last_hw_ts_ms = Some(hw_ts_ms);
+            self.last_us = next_us;
+            next_us
+        } else {
+            self.last_hw_ts_ms = None;
+            let fb_us = fallback_now_ms.saturating_mul(1_000);
+            let next_us = match self.last_fallback_ms {
+                None => fb_us.max(self.last_us),
+                Some(prev_fb) => {
+                    let delta_ms = fallback_now_ms.saturating_sub(prev_fb);
+                    self.last_us
+                        .saturating_add(delta_ms.saturating_mul(1_000))
+                        .max(fb_us)
+                }
+            };
+            self.last_fallback_ms = Some(fallback_now_ms);
+            self.last_us = next_us;
+            next_us
+        }
+    }
+}
+
 /// Stateful 4-slot touch tracker & CarPlay HID / native Kodo UI router.
 #[derive(Debug, Clone)]
 pub struct MultiTouchRouter {
@@ -115,6 +171,30 @@ impl MultiTouchRouter {
 
     pub fn reset(&mut self) {
         *self = Self::new();
+    }
+
+    /// Release all currently-down touch contacts for CarPlay HID (`"T 0 x y"` or
+    /// `"MT <n> <slot> 0 <x> <y> ..."`) and reset the router cleanly.
+    ///
+    /// Called whenever live CarPlay focus ends while a finger is still touching the display so
+    /// `cprxd` never retains a stuck contact. Returns `None` if no contact is down or if the
+    /// active gesture was wake-swallowed / never transmitted to CarPlay.
+    pub fn release_all_for_carplay(&mut self) -> Option<String> {
+        if !self.any_down() {
+            self.reset();
+            return None;
+        }
+        let pkt = if self.wake_swallowing || !self.has_sent {
+            None
+        } else {
+            let mut next = self.slots;
+            for slot in &mut next {
+                slot.down = false;
+            }
+            self.format_carplay_packet(&next, false)
+        };
+        self.reset();
+        pkt
     }
 
     /// Process one complete valid LVDS UART1 touch poll frame (0..=4 simultaneous contacts).
@@ -469,5 +549,67 @@ mod tests {
         // Subsequent tap routes cleanly to CarPlay
         let o4 = r.process_lvds_frame(&[touch(0, 400, 240, InputPhase::Down)], 60_000, true, false);
         assert_eq!(o4.primary_hid.as_deref(), Some("T 1 400 240"));
+    }
+
+    #[test]
+    fn touch_timestamp_clock_preserves_10ms_same_frame_spacing_wrap_reset_and_fallback() {
+        let mut clk = TouchTimestampClock::new();
+
+        // 100 Hz hardware timestamps drained in a single 60 Hz frame (`fallback_now_ms = 5_000`)
+        // preserve true 10 ms spacing!
+        assert_eq!(clk.resolve_us(1_000, 5_000), 1_000_000);
+        assert_eq!(clk.resolve_us(1_010, 5_000), 1_010_000);
+        assert_eq!(clk.resolve_us(1_020, 5_000), 1_020_000);
+        assert_eq!(clk.resolve_us(1_030, 5_000), 1_030_000);
+
+        // u32::MAX -> wraparound across 49.7 days stays strictly monotonic and preserves delta!
+        let mut wrap_clk = TouchTimestampClock::new();
+        let before_wrap = wrap_clk.resolve_us(u32::MAX - 5, 100);
+        let after_wrap = wrap_clk.resolve_us(5, 100);
+        assert_eq!(after_wrap - before_wrap, 11_000);
+
+        // Layer-1 clock reset (e.g. daemon restart) preserves monotonic floor and re-anchors!
+        let mut rst_clk = TouchTimestampClock::new();
+        let t_hi = rst_clk.resolve_us(500_000, 100);
+        let t_rst = rst_clk.resolve_us(10, 100);
+        assert_eq!(t_rst, t_hi);
+        let t_next = rst_clk.resolve_us(20, 100);
+        assert_eq!(t_next - t_rst, 10_000);
+
+        // Fallback (`hw_ts_ms == 0`) advances monotonically even if fallback_now_ms < prior hw clock!
+        let fb1 = rst_clk.resolve_us(0, 50);
+        let fb2 = rst_clk.resolve_us(0, 66);
+        assert!(fb1 >= t_next);
+        assert_eq!(fb2 - fb1, 16_000);
+    }
+
+    #[test]
+    fn release_all_for_carplay_emits_clean_single_and_multitouch_lifts_and_respects_wake_swallow() {
+        let mut r = MultiTouchRouter::new();
+        assert_eq!(r.release_all_for_carplay(), None);
+
+        // Single-finger contact down -> clean `"T 0 x y"` lift + reset
+        let o1 = r.process_single_slot(0, true, 320, 210, 10_000, true, false);
+        assert_eq!(o1.primary_hid.as_deref(), Some("T 1 320 210"));
+        assert!(r.any_down());
+        assert_eq!(r.release_all_for_carplay().as_deref(), Some("T 0 320 210"));
+        assert!(!r.any_down());
+        assert_eq!(r.release_all_for_carplay(), None);
+
+        // Two-finger pinch down -> clean `"MT 2 ..."` lift for both slots + reset
+        let _ = r.process_single_slot(0, true, 240, 240, 20_000, true, false);
+        let _ = r.process_single_slot(1, true, 560, 240, 25_000, true, false);
+        assert!(r.any_down());
+        assert_eq!(
+            r.release_all_for_carplay().as_deref(),
+            Some("MT 2 0 0 240 240 1 0 560 240")
+        );
+        assert!(!r.any_down());
+
+        // Wake-swallowed contact never transmitted to CarPlay -> returns None (no bogus lift)
+        let _ = r.process_single_slot(0, true, 100, 100, 30_000, true, true);
+        assert!(r.any_down());
+        assert_eq!(r.release_all_for_carplay(), None);
+        assert!(!r.any_down());
     }
 }

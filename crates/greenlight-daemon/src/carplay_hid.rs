@@ -9,6 +9,8 @@
 use greenlight_carplay::DEFAULT_CPRXD_HID_SOCK;
 use greenlight_recorder::{FlightEmitter, FlightEvent};
 use mzd_protocol::CarKey;
+use std::cell::Cell;
+use std::io::ErrorKind;
 use std::os::unix::fs::FileTypeExt;
 use std::os::unix::net::UnixDatagram;
 use std::path::{Path, PathBuf};
@@ -16,6 +18,7 @@ use std::time::{Duration, Instant};
 
 const CARPLAY_DPAD_DEFLECTION: i8 = 127;
 const CARPLAY_KEY_DEBOUNCE: Duration = Duration::from_millis(35);
+const HID_ERR_LOG_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Resolve the `cprxd`-bound Unix `SOCK_DGRAM` HID socket path (`/run/cprxd/hid.sock`).
 pub fn resolve_cprxd_hid_sock_path() -> PathBuf {
@@ -32,6 +35,11 @@ pub fn resolve_cprxd_hid_sock_path() -> PathBuf {
 pub struct CarPlayHidSender {
     unix: Option<UnixDatagram>,
     unix_path: PathBuf,
+    last_err_log: Cell<Option<Instant>>,
+    suppressed_err_count: Cell<u64>,
+    send_err_count: Cell<u64>,
+    logged_first_key: Cell<bool>,
+    logged_first_touch: Cell<bool>,
 }
 
 impl CarPlayHidSender {
@@ -40,11 +48,33 @@ impl CarPlayHidSender {
     }
 
     pub fn open_at(unix_path: PathBuf) -> Self {
-        let unix = UnixDatagram::unbound().ok();
-        if let Some(ref u) = unix {
-            let _ = u.set_nonblocking(true);
+        let unix = match UnixDatagram::unbound() {
+            Ok(u) => {
+                if let Err(e) = u.set_nonblocking(true) {
+                    crate::gl_warn!(
+                        "CARPLAY_HID_NONBLOCK_ERR: path={} err={e}",
+                        unix_path.display()
+                    );
+                }
+                Some(u)
+            }
+            Err(e) => {
+                crate::gl_warn!(
+                    "CARPLAY_HID_UNBOUND_ERR: path={} err={e}",
+                    unix_path.display()
+                );
+                None
+            }
+        };
+        Self {
+            unix,
+            unix_path,
+            last_err_log: Cell::new(None),
+            suppressed_err_count: Cell::new(0),
+            send_err_count: Cell::new(0),
+            logged_first_key: Cell::new(false),
+            logged_first_touch: Cell::new(false),
         }
-        Self { unix, unix_path }
     }
 
     #[allow(dead_code)]
@@ -52,13 +82,99 @@ impl CarPlayHidSender {
         &self.unix_path
     }
 
-    pub fn send(&self, msg: &str) {
-        if let Some(ref u) = self.unix
-            && let Ok(meta) = std::fs::symlink_metadata(&self.unix_path)
-            && !meta.file_type().is_symlink()
-            && meta.file_type().is_socket()
+    /// Reset once-per-session first-TX diagnostic latches when a CarPlay session starts or ends.
+    pub fn reset_session_log(&self) {
+        self.logged_first_key.set(false);
+        self.logged_first_touch.set(false);
+    }
+
+    #[allow(dead_code)]
+    pub fn send_err_count(&self) -> u64 {
+        self.send_err_count.get()
+    }
+
+    #[allow(dead_code)]
+    pub fn suppressed_err_count(&self) -> u64 {
+        self.suppressed_err_count.get()
+    }
+
+    #[allow(dead_code)]
+    pub fn logged_first_key(&self) -> bool {
+        self.logged_first_key.get()
+    }
+
+    #[allow(dead_code)]
+    pub fn logged_first_touch(&self) -> bool {
+        self.logged_first_touch.get()
+    }
+
+    fn log_err_rate_limited(&self, kind: &str, detail: &str) {
+        self.send_err_count
+            .set(self.send_err_count.get().saturating_add(1));
+        let now = Instant::now();
+        if self
+            .last_err_log
+            .get()
+            .is_none_or(|prev| now.saturating_duration_since(prev) >= HID_ERR_LOG_INTERVAL)
         {
-            let _ = u.send_to(msg.as_bytes(), &self.unix_path);
+            let suppressed = self.suppressed_err_count.replace(0);
+            self.last_err_log.set(Some(now));
+            crate::gl_warn!(
+                "CARPLAY_HID_SEND_ERR: kind={kind} path={} err={detail} suppressed={suppressed}",
+                self.unix_path.display()
+            );
+        } else {
+            self.suppressed_err_count
+                .set(self.suppressed_err_count.get().saturating_add(1));
+        }
+    }
+
+    pub fn send(&self, msg: &str) -> bool {
+        let Some(ref u) = self.unix else {
+            self.log_err_rate_limited("unbound", "unix datagram socket unavailable");
+            return false;
+        };
+        let meta = match std::fs::symlink_metadata(&self.unix_path) {
+            Ok(m) => m,
+            Err(e) => {
+                self.log_err_rate_limited("missing_sock", &e.to_string());
+                return false;
+            }
+        };
+        if meta.file_type().is_symlink() {
+            self.log_err_rate_limited("symlink_refused", "refusing symlink hid.sock target");
+            return false;
+        }
+        if !meta.file_type().is_socket() {
+            self.log_err_rate_limited("not_socket", "target path is not a unix socket");
+            return false;
+        }
+        match u.send_to(msg.as_bytes(), &self.unix_path) {
+            Ok(n) if n == msg.len() => {
+                if msg.starts_with("K ") && !self.logged_first_key.replace(true) {
+                    crate::gl_log!(
+                        "CARPLAY_HID_FIRST_KEY_TX: path={} msg='{msg}'",
+                        self.unix_path.display()
+                    );
+                } else if (msg.starts_with("T ") || msg.starts_with("MT "))
+                    && !self.logged_first_touch.replace(true)
+                {
+                    crate::gl_log!(
+                        "CARPLAY_HID_FIRST_TOUCH_TX: path={} msg='{msg}'",
+                        self.unix_path.display()
+                    );
+                }
+                true
+            }
+            Ok(n) => {
+                self.log_err_rate_limited("short_send", &format!("wrote {n}/{} bytes", msg.len()));
+                false
+            }
+            Err(e) if e.kind() == ErrorKind::WouldBlock => false,
+            Err(e) => {
+                self.log_err_rate_limited("send_to", &e.to_string());
+                false
+            }
         }
     }
 }
@@ -280,20 +396,53 @@ mod tests {
 
         let tx = CarPlayHidSender::open_at(sock_path.clone());
         assert_eq!(tx.unix_path(), sock_path.as_path());
+        assert!(!tx.logged_first_key());
+        assert!(!tx.logged_first_touch());
 
-        tx.send("K 1 0 0 0 0 2");
+        assert!(tx.send("K 1 0 0 0 0 2"));
+        assert!(tx.logged_first_key());
+        assert!(!tx.logged_first_touch());
         let mut buf = [0u8; 64];
         let n = rx.recv(&mut buf).unwrap();
         assert_eq!(&buf[..n], b"K 1 0 0 0 0 2");
 
-        // Refuses symlink targets fail-closed
+        assert!(tx.send("T 1 200 240"));
+        assert!(tx.logged_first_touch());
+        let n = rx.recv(&mut buf).unwrap();
+        assert_eq!(&buf[..n], b"T 1 200 240");
+        assert_eq!(tx.send_err_count(), 0);
+
+        // Session reset clears once-per-session first-TX diagnostic latches cleanly
+        tx.reset_session_log();
+        assert!(!tx.logged_first_key());
+        assert!(!tx.logged_first_touch());
+        assert!(tx.send("MT 2 0 1 240 240 1 1 560 240"));
+        assert!(tx.logged_first_touch());
+        let n = rx.recv(&mut buf).unwrap();
+        assert_eq!(&buf[..n], b"MT 2 0 1 240 240 1 1 560 240");
+
+        // Refuses symlink targets fail-closed and counts/rate-limits errors loudly
         let link_path = dir.join("hid-link.sock");
         std::os::unix::fs::symlink(&sock_path, &link_path).unwrap();
         let bad_tx = CarPlayHidSender::open_at(link_path);
-        bad_tx.send("K 0 0 0 0 0 0");
+        assert!(!bad_tx.send("K 0 0 0 0 0 0"));
+        assert!(!bad_tx.send("K 0 0 0 0 0 0"));
+        assert_eq!(bad_tx.send_err_count(), 2);
+        assert_eq!(bad_tx.suppressed_err_count(), 1);
         rx.set_read_timeout(Some(Duration::from_millis(20)))
             .unwrap();
         assert!(rx.recv(&mut buf).is_err());
+
+        // Missing socket & regular non-socket file fail loudly (never silently swallowed)
+        let missing_tx = CarPlayHidSender::open_at(dir.join("does-not-exist.sock"));
+        assert!(!missing_tx.send("T 1 10 20"));
+        assert_eq!(missing_tx.send_err_count(), 1);
+
+        let reg_path = dir.join("not-a-sock.txt");
+        std::fs::write(&reg_path, b"nope").unwrap();
+        let reg_tx = CarPlayHidSender::open_at(reg_path);
+        assert!(!reg_tx.send("K 0 0 0 0 0 1"));
+        assert_eq!(reg_tx.send_err_count(), 1);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

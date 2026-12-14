@@ -82,6 +82,29 @@ impl KodoEngine {
         self.sync_frame_immediate();
     }
 
+    /// Exit active Bluetooth pairing UI cleanly after a brand-new phone completes pairing,
+    /// without emitting a duplicate `CancelBtPairing` action or interrupting active Reverse.
+    /// Arms `explicit_launch_pending` so the arriving CarPlay session launches into foreground
+    /// immediately once Wi-Fi handoff completes.
+    pub fn on_new_bt_device_paired(&mut self) {
+        self.pairing_active = false;
+        self.pairing_remaining_s = 0.0;
+        self.pairing_expired = false;
+        self.standby_wait_elapsed_s = 0.0;
+        self.explicit_launch_pending = true;
+        if matches!(self.confirm, Some(ConfirmKind::SspPasskey { .. })) {
+            self.confirm = None;
+        }
+        if self.pairing_horizon_open {
+            self.home_idx = HOME_STOP_CARPLAY;
+            self.close_device_horizon(false);
+        }
+        if self.standby_mode == StandbyMode::Pairing && !self.paired_devices.is_empty() {
+            self.standby_mode = StandbyMode::DeviceList;
+        }
+        self.sync_frame_immediate();
+    }
+
     /// Index of the primary displayed phone on Home Stop 0: Connected -> Connecting -> First paired.
     pub fn primary_display_device_index(&self) -> Option<usize> {
         self.paired_devices

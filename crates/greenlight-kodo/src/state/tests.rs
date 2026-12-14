@@ -5163,3 +5163,47 @@ fn walkup_bug1_and_bug4_live_usb_try_mode_suppresses_usb_popup_and_uses_exit_try
     assert_eq!(reboot_label(&eng), "Exit Try Mode");
     let _ = t;
 }
+
+#[test]
+fn new_bt_device_paired_exits_pairing_ui_and_arms_instant_carplay_launch() {
+    // 1. In-Place Home Pairing Horizon: brand-new phone paired closes horizon cleanly (zero
+    //    duplicate CancelBtPairing action) and arms instant CarPlay foreground launch!
+    let mut eng = KodoEngine::new_live();
+    let mut t = 0.0;
+    t = step_frames(&mut eng, 60, 1.0 / 60.0, t);
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t);
+    assert!(eng.frame().pairing_horizon_open);
+    assert!(eng.frame().pairing_active);
+    let _ = eng.drain_actions().count();
+
+    eng.set_paired_devices(&[PairedDeviceUi::new("New iPhone", false, true)]);
+    eng.on_new_bt_device_paired();
+    assert!(!eng.frame().pairing_active);
+    assert!(!eng.frame().pairing_expired);
+    assert!(!eng.frame().pairing_horizon_open);
+    assert!(!eng.frame().device_horizon_open);
+    assert_eq!(eng.frame().screen, Screen::Home);
+    assert!(
+        eng.drain_actions().next().is_none(),
+        "on_new_bt_device_paired must not emit a duplicate CancelBtPairing action"
+    );
+
+    // Arriving CarPlay session launches into foreground immediately!
+    eng.handle_input(KodoInput::CarPlayConnected(true), t + 0.5);
+    assert_eq!(eng.frame().screen, Screen::CarPlay);
+
+    // 2. CarPlayStandby::Pairing: switches cleanly to StandbyMode::DeviceList without interrupting Reverse.
+    let mut standby = KodoEngine::new_live();
+    standby.handle_input(KodoInput::GoScreen(Screen::CarPlayStandby), 0.1);
+    standby.set_pairing_state(true, 110.0, false, "Mazda Greenlight");
+    assert_eq!(standby.frame().standby_mode, StandbyMode::Pairing);
+    standby.handle_input(KodoInput::ReverseChanged { engaged: true }, 0.2);
+    assert_eq!(standby.frame().screen, Screen::Reverse);
+    standby.set_paired_devices(&[PairedDeviceUi::new("Passenger iPhone", false, true)]);
+    standby.on_new_bt_device_paired();
+    assert_eq!(standby.frame().screen, Screen::Reverse);
+    assert!(!standby.frame().pairing_active);
+    standby.handle_input(KodoInput::ReverseChanged { engaged: false }, 0.3);
+    assert_eq!(standby.frame().screen, Screen::CarPlayStandby);
+    assert_eq!(standby.frame().standby_mode, StandbyMode::DeviceList);
+}
