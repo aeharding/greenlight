@@ -1,6 +1,5 @@
 //! Exhaustive unit tests for `greenlight-carplay` (`modes`, `ipc`, `location`).
 
-use crate::hid::*;
 use crate::ipc::*;
 use crate::location::*;
 use crate::modes::*;
@@ -1005,86 +1004,19 @@ fn png_validator_handles_multi_chunk_png_with_idat() {
 }
 
 #[test]
-fn hid_descriptors_byte_alignment_and_mixed_touch_knob_focus_issue_12() {
-    // Both clean-room Commander descriptors MUST be exactly 4-byte aligned (32 input bits)
-    assert_eq!(
-        validate_hid_descriptor_byte_aligned(&CommanderKnobProfile::MazdaFull.hid_descriptor()),
-        Ok(4)
-    );
-    assert_eq!(
-        validate_hid_descriptor_byte_aligned(&CommanderKnobProfile::AppleSpecDial.hid_descriptor()),
-        Ok(4)
-    );
-
-    // Verify validator catches the 9-bit non-byte-aligned Report Count(3) bug (like KnobBasicReport)
-    let mut bad_desc = CommanderKnobProfile::MazdaFull.hid_descriptor();
-    // Corrupt Consumer Report Count (offset 28: 0x95, 0x02 -> 0x95, 0x03 => 33 bits!)
-    assert_eq!(bad_desc[28], 0x95);
-    assert_eq!(bad_desc[29], 0x02);
-    bad_desc[29] = 0x03;
-    assert_eq!(
-        validate_hid_descriptor_byte_aligned(&bad_desc),
-        Err(HidDescriptorError::NotByteAligned {
-            total_input_bits: 33
-        })
-    );
-
-    // PrimaryInputDevice & HidInputMode wire code roundtrips
-    assert_eq!(PrimaryInputDevice::default(), PrimaryInputDevice::Knob);
-    assert_eq!(
-        PrimaryInputDevice::from_u8(3),
-        Some(PrimaryInputDevice::Knob)
-    );
-    assert_eq!(HidInputMode::from_u8(2), Some(HidInputMode::Scrolling));
-
-    // MixedInputFocusTracker: full +-127 deflection, held button preservation, stale D-pad clear on rotate, neutral reset
-    let mut tracker = MixedInputFocusTracker::default();
-    assert_eq!(tracker.primary_input(), PrimaryInputDevice::Knob);
-
-    let left_down = tracker
-        .on_commander_key(CarKey::CommanderLeft, true)
-        .expect("dpad left down");
-    assert_eq!(left_down.dpad_x, -127);
-    assert_eq!(left_down.to_legacy_udp_line(), "K 0 0 0 -127 0 0");
-
-    // Duplicate down is suppressed
-    assert_eq!(tracker.on_commander_key(CarKey::CommanderLeft, true), None);
-
-    // Holding Select while rotating clears stale D-pad X/Y and preserves Select bit
-    tracker.on_commander_key(CarKey::CommanderPush, true);
-    let ticks = tracker.on_commander_rotate(2);
-    assert_eq!(ticks.len(), 2);
-    assert!(ticks[0].select);
-    assert_eq!(ticks[0].dpad_x, 0);
-    assert_eq!(ticks[0].dpad_y, 0);
-    assert_eq!(ticks[0].rotary, 1);
-    assert_eq!(ticks[0].to_bytes(), [0x01, 0x00, 0x00, 0x01]);
-
-    // Touch switches active source to Touch; HidSetInputMode tracks Scrolling mode
-    tracker.on_touch(true, 1_000);
-    assert_eq!(tracker.active_source(), ActiveInputSource::Touch);
-    assert!(tracker.recently_touched(1_050, 200));
-    tracker.on_touch(false, 1_050);
-    tracker.on_hid_set_input_mode(HidInputMode::Scrolling);
-    assert_eq!(tracker.knob_input_mode(), HidInputMode::Scrolling);
-
-    // Resetting held state (e.g. Reverse / screen switch) emits neutral K 0 0 0 0 0 0 once
-    let reset = tracker
-        .reset_held_state()
-        .expect("must release held Select");
-    assert!(reset.is_neutral());
-    assert_eq!(reset.to_legacy_udp_line(), "K 0 0 0 0 0 0");
-    assert_eq!(tracker.reset_held_state(), None);
-
-    // AppleSpecDial profile uses zero-deadzone +-1 D-pad
-    let mut dial_tracker = MixedInputFocusTracker::new(
-        CommanderKnobProfile::AppleSpecDial,
-        PrimaryInputDevice::Knob,
-    );
-    let up = dial_tracker
-        .on_commander_key(CarKey::CommanderUp, true)
-        .unwrap();
-    assert_eq!(up.dpad_y, -1);
+fn hid_input_mode_wire_roundtrip() {
+    assert_eq!(HidInputMode::default(), HidInputMode::Default);
+    for (raw, expected) in [
+        (0u8, HidInputMode::Default),
+        (1, HidInputMode::Character),
+        (2, HidInputMode::Scrolling),
+        (3, HidInputMode::ScrollingWithCharacters),
+        (4, HidInputMode::DialPad),
+    ] {
+        assert_eq!(HidInputMode::from_u8(raw), Some(expected));
+        assert_eq!(expected.as_u8(), raw);
+    }
+    assert_eq!(HidInputMode::from_u8(5), None);
 }
 
 #[test]
@@ -1556,21 +1488,6 @@ fn p1_5_and_p1_8_call_timer_hygiene_and_hid_touch_and_opposite_dpad_reset() {
         6_000,
     );
     assert!(!t.muted());
-
-    // P1-8 & P2-2: reset_held_state clears touch_down; opposite D-pad release preserves held direction
-    let mut hid = MixedInputFocusTracker::default();
-    hid.on_touch(true, 100);
-    assert!(hid.touch_down());
-    assert_eq!(hid.reset_held_state(), None);
-    assert!(!hid.touch_down(), "reset_held_state must clear touch_down");
-
-    hid.on_commander_key(CarKey::CommanderLeft, true);
-    hid.on_commander_key(CarKey::CommanderRight, true);
-    // Releasing Left while Right is still held MUST resolve dpad_x to +127!
-    let rep = hid
-        .on_commander_key(CarKey::CommanderLeft, false)
-        .expect("releasing Left while Right held emits +127");
-    assert_eq!(rep.dpad_x, 127);
 }
 
 #[test]

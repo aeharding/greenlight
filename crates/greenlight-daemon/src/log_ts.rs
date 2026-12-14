@@ -69,7 +69,9 @@ macro_rules! gl_warn {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct UiFpsReport {
     pub fps: f32,
+    pub avg_render_us: u64,
     pub avg_gpu_us: u64,
+    pub kawase_runs: u32,
     pub missed_vsync: u32,
     pub anomaly: bool,
 }
@@ -81,11 +83,15 @@ pub struct UiFpsReport {
 pub struct UiFpsLogTracker {
     window_start_ms: u64,
     window_frames: u32,
+    window_render_us: u64,
     window_gpu_us: u64,
+    window_kawase_runs: u32,
     window_missed_vsync: u32,
     summary_start_ms: u64,
     summary_frames: u32,
+    summary_render_us: u64,
     summary_gpu_us: u64,
+    summary_kawase_runs: u32,
     summary_missed_vsync: u32,
     first_report_emitted: bool,
 }
@@ -95,19 +101,33 @@ impl UiFpsLogTracker {
         Self {
             window_start_ms: now_ms,
             window_frames: 0,
+            window_render_us: 0,
             window_gpu_us: 0,
+            window_kawase_runs: 0,
             window_missed_vsync: 0,
             summary_start_ms: now_ms,
             summary_frames: 0,
+            summary_render_us: 0,
             summary_gpu_us: 0,
+            summary_kawase_runs: 0,
             summary_missed_vsync: 0,
             first_report_emitted: false,
         }
     }
 
-    pub fn record_frame(&mut self, gpu_wait_us: u64, missed_vsync: bool) {
+    pub fn record_frame(
+        &mut self,
+        render_us: u64,
+        gpu_wait_us: u64,
+        kawase_ran: bool,
+        missed_vsync: bool,
+    ) {
         self.window_frames = self.window_frames.saturating_add(1);
+        self.window_render_us = self.window_render_us.saturating_add(render_us);
         self.window_gpu_us = self.window_gpu_us.saturating_add(gpu_wait_us);
+        if kawase_ran {
+            self.window_kawase_runs = self.window_kawase_runs.saturating_add(1);
+        }
         if missed_vsync {
             self.window_missed_vsync = self.window_missed_vsync.saturating_add(1);
         }
@@ -130,6 +150,11 @@ impl UiFpsLogTracker {
         let is_anomaly = win_fps < UI_FPS_HEALTHY_MIN || self.window_missed_vsync > 0;
 
         if is_anomaly || !self.first_report_emitted {
+            let avg_render_us = if self.window_frames > 0 {
+                self.window_render_us / u64::from(self.window_frames)
+            } else {
+                0
+            };
             let avg_gpu_us = if self.window_frames > 0 {
                 self.window_gpu_us / u64::from(self.window_frames)
             } else {
@@ -137,7 +162,9 @@ impl UiFpsLogTracker {
             };
             let report = UiFpsReport {
                 fps: win_fps,
+                avg_render_us,
                 avg_gpu_us,
+                kawase_runs: self.window_kawase_runs,
                 missed_vsync: self.window_missed_vsync,
                 anomaly: is_anomaly,
             };
@@ -148,19 +175,30 @@ impl UiFpsLogTracker {
 
         // Healthy window: roll into the 30 s summary bucket.
         self.summary_frames = self.summary_frames.saturating_add(self.window_frames);
+        self.summary_render_us = self.summary_render_us.saturating_add(self.window_render_us);
         self.summary_gpu_us = self.summary_gpu_us.saturating_add(self.window_gpu_us);
+        self.summary_kawase_runs = self
+            .summary_kawase_runs
+            .saturating_add(self.window_kawase_runs);
         self.summary_missed_vsync = self
             .summary_missed_vsync
             .saturating_add(self.window_missed_vsync);
         self.window_start_ms = now_ms;
         self.window_frames = 0;
+        self.window_render_us = 0;
         self.window_gpu_us = 0;
+        self.window_kawase_runs = 0;
         self.window_missed_vsync = 0;
 
         let sum_elapsed_ms = now_ms.saturating_sub(self.summary_start_ms);
         if sum_elapsed_ms >= HEALTHY_SUMMARY_INTERVAL_MS {
             let sum_secs = (sum_elapsed_ms as f32 / 1_000.0).max(0.001);
             let sum_fps = self.summary_frames as f32 / sum_secs;
+            let avg_render_us = if self.summary_frames > 0 {
+                self.summary_render_us / u64::from(self.summary_frames)
+            } else {
+                0
+            };
             let avg_gpu_us = if self.summary_frames > 0 {
                 self.summary_gpu_us / u64::from(self.summary_frames)
             } else {
@@ -168,7 +206,9 @@ impl UiFpsLogTracker {
             };
             let report = UiFpsReport {
                 fps: sum_fps,
+                avg_render_us,
                 avg_gpu_us,
+                kawase_runs: self.summary_kawase_runs,
                 missed_vsync: self.summary_missed_vsync,
                 anomaly: sum_fps < UI_FPS_HEALTHY_MIN || self.summary_missed_vsync > 0,
             };
@@ -182,11 +222,15 @@ impl UiFpsLogTracker {
     fn reset_all(&mut self, now_ms: u64) {
         self.window_start_ms = now_ms;
         self.window_frames = 0;
+        self.window_render_us = 0;
         self.window_gpu_us = 0;
+        self.window_kawase_runs = 0;
         self.window_missed_vsync = 0;
         self.summary_start_ms = now_ms;
         self.summary_frames = 0;
+        self.summary_render_us = 0;
         self.summary_gpu_us = 0;
+        self.summary_kawase_runs = 0;
         self.summary_missed_vsync = 0;
     }
 }
@@ -212,7 +256,7 @@ mod tests {
         // Initial boot confirmation emits once at 5 s so fast boot checks see locked 60.0 fps
         for sec in 1..=5 {
             for _ in 0..60 {
-                t.record_frame(1_200, false);
+                t.record_frame(450, 1_200, false, false);
             }
             let r = t.evaluate(sec * 1_000);
             if sec < 5 {
@@ -221,43 +265,49 @@ mod tests {
                 let rep = r.expect("initial 5s boot health report must emit once");
                 assert!(!rep.anomaly);
                 assert!((rep.fps - 60.0).abs() < 0.2);
+                assert_eq!(rep.avg_render_us, 450);
+                assert_eq!(rep.kawase_runs, 0);
             }
         }
         // Next 25 s of locked 60.0 fps with 0 missed_vsync -> suppressed until +30 s (t=35 s)!
         for sec in 6..=34 {
             for _ in 0..60 {
-                t.record_frame(1_200, false);
+                t.record_frame(500, 1_200, false, false);
             }
             assert!(
                 t.evaluate(sec * 1_000).is_none(),
                 "healthy 60 fps should not log at {sec}s"
             );
         }
-        for _ in 0..60 {
-            t.record_frame(1_200, false);
+        for i in 0..60 {
+            t.record_frame(500, 1_200, i == 0, false);
         }
         let rep = t
             .evaluate(35_000)
             .expect("30s healthy summary must emit at 35s");
         assert!(!rep.anomaly);
         assert!((rep.fps - 60.0).abs() < 0.2);
+        assert_eq!(rep.avg_render_us, 500);
         assert_eq!(rep.avg_gpu_us, 1_200);
+        assert_eq!(rep.kawase_runs, 1);
         assert_eq!(rep.missed_vsync, 0);
 
         // Immediate anomaly on missed_vsync after 1 s!
         for _ in 0..59 {
-            t.record_frame(1_300, false);
+            t.record_frame(400, 1_300, false, false);
         }
-        t.record_frame(19_000, true);
+        t.record_frame(6_400, 19_000, true, true);
         let anom = t
             .evaluate(36_000)
             .expect("missed_vsync must trigger immediate anomaly report");
         assert!(anom.anomaly);
+        assert_eq!(anom.avg_render_us, 500);
+        assert_eq!(anom.kawase_runs, 1);
         assert_eq!(anom.missed_vsync, 1);
 
         // Immediate anomaly on fps < 58.0 over 5 s check window!
         for _ in 0..250 {
-            t.record_frame(2_000, false);
+            t.record_frame(700, 2_000, false, false);
         }
         let low_fps = t
             .evaluate(41_000)

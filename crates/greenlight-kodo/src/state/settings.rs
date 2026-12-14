@@ -219,6 +219,18 @@ impl KodoEngine {
     }
 
     pub(super) fn rebuild_carplay_settings_rows(&mut self) {
+        let mut cp_statuses = [(false, false); super::MAX_PAIRED_DEVICES_UI];
+        for (i, slot) in cp_statuses
+            .iter_mut()
+            .enumerate()
+            .take(self.paired_devices.len())
+        {
+            *slot = (
+                self.is_device_carplay_connected(i),
+                self.is_device_carplay_connecting(i),
+            );
+        }
+
         let Some(cp_cat_idx) = self.category_index(SettingCategoryId::CarPlay) else {
             return;
         };
@@ -236,9 +248,10 @@ impl KodoEngine {
         cat.rows.push(pair_new_row);
 
         for (i, dev) in self.paired_devices.iter().enumerate() {
-            let hint = if dev.connected {
+            let (is_cp_conn, is_cp_connecting) = cp_statuses[i];
+            let hint = if is_cp_conn {
                 RowText::Static("Connected  ›")
-            } else if dev.connecting {
+            } else if is_cp_connecting {
                 RowText::Static("Connecting…")
             } else {
                 RowText::Static("CarPlay  ›")

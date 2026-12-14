@@ -2605,7 +2605,9 @@ fn gc2000_fillrate_pass_budget_hard_gate_all_views_and_transitions() {
         "CarPlay -> Home entry must capture fresh 28px bokeh snapshot EXACTLY ONCE (got {entry_kawase_runs})"
     );
     // Now settled on Home with `blur_valid == true`: pump 60 consecutive hot-screen background
-    // CarPlay DMABUF frames (simulating 60 fps Maps behind Home!) -> ZERO Kawase passes!
+    // CarPlay DMABUF frames (simulating 60 fps Maps behind Home!) -> ZERO Kawase passes &
+    // throttled ~20 Hz mist FBO resolves!
+    let mut settled_mist_runs = 0u32;
     for k in 0..60u32 {
         renderer.set_external_carplay_texture(Some((100 + k, true)));
         now += dt as f64;
@@ -2622,13 +2624,20 @@ fn gc2000_fillrate_pass_budget_hard_gate_all_views_and_transitions() {
             "frame {k}: settled_home must stay <= 1 full-screen pass (got {})",
             st.fullscreen_passes
         );
+        if st.mist_ran {
+            settled_mist_runs += 1;
+        }
         assert!(
-            st.mist_ran && st.draw_calls <= 10,
+            st.draw_calls <= 10,
             "frame {k}: settled_home mist+composite+home must stay within GC2000 draw budget (mist={}, draws={})",
             st.mist_ran,
             st.draw_calls
         );
     }
+    assert!(
+        (15..=25).contains(&settled_mist_runs),
+        "settled Home mist should run throttled at ~15-20 Hz (got {settled_mist_runs}/60 frames)"
+    );
     // Re-enter live CarPlay with a new frame -> return to Home -> captures fresh bokeh ONCE again!
     engine.handle_input(KodoInput::GoScreen(Screen::CarPlay), now);
     for k in 0..35u32 {
@@ -3508,5 +3517,334 @@ fn bt_pairing_emblem_hides_wireless_waves_when_expired() {
     assert!(
         standby_expired.ribbon_verts > 0 && standby_expired.text_verts > 0,
         "expired CarPlayStandby::Pairing must keep calm BT rune, expired copy, and Pair Again CTA"
+    );
+}
+
+#[test]
+fn walkup3_home_scroll_with_carplay_blur_zero_kawase_skips_mist_and_gates_deferred_warm() {
+    use crate::state::KodoInput;
+
+    let _guard = mock_gl::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut renderer = KodoRenderer::new(
+        mock_gl::make_gl(mock_gl::MODE_GLES2_GC2000),
+        MsdfAtlas::builtin(),
+    )
+    .expect("KodoRenderer::new");
+    let mut engine = KodoEngine::new_live();
+    let dt = 1.0 / 60.0;
+    let mut now = 0.0f64;
+
+    // 1. Reveal Home completely (populates `mist_valid = true`).
+    for _ in 0..110 {
+        now += dt as f64;
+        engine.step(dt, now);
+        renderer.render_frame(&engine, 0);
+    }
+    assert!(engine.frame().wake >= 0.999);
+
+    // 2. Connect live external CarPlay -> render crisp CarPlay -> return to Home to capture 1-shot bokeh.
+    engine.handle_input(KodoInput::CarPlayConnected(true), now);
+    engine.handle_input(KodoInput::CarPlayVideoReady(true), now);
+    renderer.set_external_carplay_texture(Some((77, true)));
+    for _ in 0..40 {
+        now += dt as f64;
+        engine.step(dt, now);
+        renderer.render_frame(&engine, 0);
+    }
+    assert_eq!(engine.frame().screen, Screen::CarPlay);
+
+    engine.handle_input(KodoInput::GoScreen(Screen::Home), now);
+    let mut entry_kawase = 0u32;
+    for _ in 0..45 {
+        now += dt as f64;
+        engine.step(dt, now);
+        renderer.render_frame(&engine, 0);
+        if renderer.last_stats().kawase_ran {
+            entry_kawase += 1;
+        }
+    }
+    assert_eq!(
+        entry_kawase, 1,
+        "CarPlay -> Home must capture bokeh exactly once"
+    );
+    assert!(
+        renderer.should_skip_bg_carplay_bind(),
+        "settled Home with valid frozen bokeh must skip background CarPlay DMABUF rebinds"
+    );
+
+    // 3. Scroll Home across ALL 4 stops (0 -> 1 -> 2 -> 3 -> 0) and back again while live CarPlay
+    //    stays connected in background:
+    //    - ZERO Kawase re-triggers on returning to Stop 0!
+    //    - ZERO mist FBO resolves during active scroll frames!
+    //    - ZERO deferred shader compiles mid-scroll!
+    let mut scroll_kawase = 0u32;
+    let mut scroll_mist_during_motion = 0u32;
+    let mut scroll_warm_during_motion = 0u32;
+    for step_delta in [1i8, 1, 1, -1, -1, -1, 3, -3] {
+        engine.handle_input(KodoInput::CommanderRotate(step_delta), now);
+        for _ in 0..18 {
+            renderer.set_external_carplay_texture(Some((88, true)));
+            now += dt as f64;
+            engine.step(dt, now);
+            let f = engine.frame().clone();
+            let mid_scroll = (f.home_scroll - f.home_scroll.round()).abs() > 0.01
+                || f.home_scroll_vel.abs() > 0.1;
+            renderer.render_frame(&engine, 0);
+            let st = renderer.last_stats();
+            if st.kawase_ran {
+                scroll_kawase += 1;
+            }
+            if mid_scroll {
+                if st.mist_ran {
+                    scroll_mist_during_motion += 1;
+                }
+                if renderer.warm_next_deferred() {
+                    scroll_warm_during_motion += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(
+        scroll_kawase, 0,
+        "Home scrolling onto Stop 0 with CarPlay blur MUST run 0 Kawase passes"
+    );
+    assert_eq!(
+        scroll_mist_during_motion, 0,
+        "Active Home scrolling MUST skip offscreen 160x96 mist FBO passes once mist_valid"
+    );
+    assert_eq!(
+        scroll_warm_during_motion, 0,
+        "warm_next_deferred() MUST NOT compile shaders during active Home scrolling"
+    );
+
+    // 4. Enter Settings & FM while CarPlay stays backgrounded: `should_skip_bg_carplay_bind()`
+    //    must stay true on non-CarPlay native screens, and returning to Home runs 0 Kawase!
+    for native_screen in [Screen::Settings, Screen::Fm, Screen::Home] {
+        engine.handle_input(KodoInput::GoScreen(native_screen), now);
+        for _ in 0..35 {
+            now += dt as f64;
+            engine.step(dt, now);
+            renderer.render_frame(&engine, 0);
+            assert!(
+                !renderer.last_stats().kawase_ran,
+                "switching to {native_screen:?} with valid frozen bokeh must run 0 Kawase passes"
+            );
+        }
+        assert!(
+            renderer.should_skip_bg_carplay_bind(),
+            "{native_screen:?} with valid frozen bokeh must skip background CarPlay DMABUF binds"
+        );
+    }
+
+    // 5. After settling calmly on Home past the spring decay + 12-frame post-scroll hold,
+    //    `warm_next_deferred()` resumes cleanly!
+    for _ in 0..45 {
+        now += dt as f64;
+        engine.step(dt, now);
+        renderer.render_frame(&engine, 0);
+    }
+    assert!(
+        renderer.warm_next_deferred() || renderer.is_all_warmed(),
+        "warm_next_deferred() must resume cleanly once Home scroll has settled"
+    );
+}
+
+#[test]
+fn walkup3_stop_pairing_never_flashes_discoverability_paused_while_timeout_does() {
+    use crate::state::{HardKey, KodoInput};
+
+    let _guard = mock_gl::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut renderer = KodoRenderer::new(
+        mock_gl::make_gl(mock_gl::MODE_GLES2_GC2000),
+        MsdfAtlas::builtin(),
+    )
+    .expect("KodoRenderer::new");
+    let dt = 1.0 / 60.0;
+
+    let make_settled_pairing_home = || {
+        let mut eng = KodoEngine::new_live();
+        let mut now = 0.0f64;
+        for _ in 0..90 {
+            now += dt as f64;
+            eng.step(dt, now);
+        }
+        eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), now);
+        for _ in 0..90 {
+            now += dt as f64;
+            eng.step(dt, now);
+        }
+        assert!(eng.frame().pairing_horizon_open);
+        assert!(eng.frame().pairing_active);
+        (eng, now)
+    };
+
+    // Branch A: real 120 s timeout expiry -> MUST render "Discoverability Paused" + "Pair Again"!
+    let (mut eng_expired, _) = make_settled_pairing_home();
+    eng_expired.set_pairing_state(false, 0.0, true, "Mazda Greenlight");
+    assert!(eng_expired.frame().pairing_expired);
+    renderer.render_frame(&eng_expired, 0);
+    let expired_stats = renderer.last_stats();
+
+    // Branch B: user presses Stop -> pairing_active=false, pairing_expired=false!
+    // During the entire ~250 ms fade-out (while pair_vis > 0.01), "Discoverability Paused" +
+    // "Pair Again" (32 glyphs = 192 text verts) MUST NEVER render!
+    let (mut eng_stop, mut now) = make_settled_pairing_home();
+    eng_stop.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), now);
+    assert!(!eng_stop.frame().pairing_active);
+    assert!(!eng_stop.frame().pairing_expired);
+    assert!(!eng_stop.frame().pairing_horizon_open);
+
+    // Frame 0 right after Stop (pairing_morph_s is still ~0.99 -> full pairing layer visible,
+    // underlying Home still faded out):
+    renderer.render_frame(&eng_stop, 0);
+    let stop_f0 = renderer.last_stats();
+    assert!(
+        expired_stats.text_verts >= stop_f0.text_verts + 150,
+        "Stop fade-out must omit 'Discoverability Paused' + 'Pair Again' (expired={} vs stop_f0={})",
+        expired_stats.text_verts,
+        stop_f0.text_verts
+    );
+    // Across the entire ~250 ms fade-out: pairing_expired stays false, and on every frame while
+    // Home is still hidden (dive_s >= 0.75) text_verts stays strictly below expired_stats!
+    for _ in 0..25 {
+        now += dt as f64;
+        eng_stop.step(dt, now);
+        assert!(
+            !eng_stop.frame().pairing_expired,
+            "Stop fade-out must never flip pairing_expired=true"
+        );
+        renderer.render_frame(&eng_stop, 0);
+        let st = renderer.last_stats();
+        if eng_stop.frame().dive_s >= 0.75 {
+            assert!(
+                st.text_verts <= stop_f0.text_verts
+                    && st.text_verts + 150 <= expired_stats.text_verts,
+                "Stop fade-out frame must never flash expired copy (st={} vs expired={})",
+                st.text_verts,
+                expired_stats.text_verts
+            );
+        }
+    }
+
+    // 2. CarPlayStandby::Pairing: same invariant on Stop vs timeout expiry!
+    let make_settled_standby = || {
+        let mut sb = KodoEngine::new_live();
+        let mut s_now = 0.0f64;
+        for _ in 0..90 {
+            s_now += dt as f64;
+            sb.step(dt, s_now);
+        }
+        sb.handle_input(KodoInput::GoScreen(Screen::CarPlayStandby), s_now);
+        sb.set_pairing_state(true, 120.0, false, "Mazda Greenlight");
+        for _ in 0..90 {
+            s_now += dt as f64;
+            sb.step(dt, s_now);
+        }
+        sb
+    };
+    let mut sb = make_settled_standby();
+    sb.set_pairing_state(false, 0.0, true, "Mazda Greenlight");
+    renderer.render_frame(&sb, 0);
+    let sb_expired = renderer.last_stats();
+
+    let mut sb_stop = make_settled_standby();
+    sb_stop.set_pairing_state(false, 0.0, false, "Mazda Greenlight");
+    renderer.render_frame(&sb_stop, 0);
+    let sb_stopped = renderer.last_stats();
+    assert!(
+        sb_expired.text_verts >= sb_stopped.text_verts + 150,
+        "CarPlayStandby Stop must omit 'Discoverability Paused' + 'Pair Again' (expired={} vs stopped={})",
+        sb_expired.text_verts,
+        sb_stopped.text_verts
+    );
+}
+
+#[test]
+fn walkup3_bt_acl_shows_connecting_with_wifi_hint_and_connected_strictly_on_carplay_live() {
+    use crate::state::{
+        CARPLAY_PAIRED_START, KodoInput, PairedDeviceUi, SettingCategoryId, SettingKind,
+    };
+
+    let _guard = mock_gl::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut renderer = KodoRenderer::new(
+        mock_gl::make_gl(mock_gl::MODE_GLES2_GC2000),
+        MsdfAtlas::builtin(),
+    )
+    .expect("KodoRenderer::new");
+    let mut eng = KodoEngine::new_live();
+    let dt = 1.0 / 60.0;
+    let mut now = 0.0f64;
+    for _ in 0..100 {
+        now += dt as f64;
+        eng.step(dt, now);
+    }
+
+    // 1. Raw BlueZ ACL up (`connected=true`) while `!carplay_live` (pre-CarPlay iPhone popup phase):
+    //    MUST show Connecting (NOT Connected!), and render the calm Wi-Fi handoff hint!
+    eng.set_paired_devices(&[PairedDeviceUi::new("Alex's iPhone", true, false)]);
+    assert!(!eng.frame().carplay_live);
+    assert!(
+        !eng.is_device_carplay_connected(0),
+        "raw BT ACL without carplay_live must NEVER report Connected"
+    );
+    assert!(
+        eng.is_device_carplay_connecting(0),
+        "raw BT ACL without carplay_live must report Connecting"
+    );
+    let cp_cat = eng
+        .settings_cats()
+        .iter()
+        .find(|c| c.id == SettingCategoryId::CarPlay)
+        .expect("Phones category");
+    match cp_cat.rows[CARPLAY_PAIRED_START].kind {
+        SettingKind::Action { hint, .. } => assert_eq!(hint.as_str(), "Connecting…"),
+        other => panic!("expected Action row, got {other:?}"),
+    }
+    renderer.render_frame(&eng, 0);
+    let bt_acl_connecting_verts = renderer.last_stats().text_verts;
+
+    // 2. BT ACL drops while user taps "Use CarPlay" on iPhone (`connected=false`, `connecting=true`):
+    //    Home Stop 0 stays cleanly on "Connecting…" + Wi-Fi handoff hint (zero bounce!).
+    eng.set_paired_devices(&[PairedDeviceUi::new("Alex's iPhone", false, true)]);
+    assert!(!eng.is_device_carplay_connected(0));
+    assert!(eng.is_device_carplay_connecting(0));
+    renderer.render_frame(&eng, 0);
+    let bt_drop_connecting_verts = renderer.last_stats().text_verts;
+    assert_eq!(
+        bt_acl_connecting_verts, bt_drop_connecting_verts,
+        "BT ACL drop during iPhone popup must NOT bounce Connected <-> Connecting"
+    );
+
+    // 3. Live CarPlay comes up (`carplay_live=true`), then Apple sends DISABLE_BLUETOOTH (`connected=false`):
+    //    MUST report Connected cleanly AND drop the pre-CarPlay Wi-Fi hint!
+    eng.disarm_boot_auto_launch();
+    eng.handle_input(
+        KodoInput::CarPlayDeviceName(crate::state::StackStr::from_str_trunc("Alex's iPhone")),
+        now,
+    );
+    eng.handle_input(KodoInput::CarPlayConnected(true), now);
+    eng.set_paired_devices(&[PairedDeviceUi::new("Alex's iPhone", false, false)]);
+    assert!(eng.frame().carplay_live);
+    assert!(
+        eng.is_device_carplay_connected(0),
+        "live CarPlay must remain Connected even after iOS DISABLE_BLUETOOTH drops BT ACL"
+    );
+    assert!(!eng.is_device_carplay_connecting(0));
+    let cp_cat2 = eng
+        .settings_cats()
+        .iter()
+        .find(|c| c.id == SettingCategoryId::CarPlay)
+        .expect("Phones category");
+    match cp_cat2.rows[CARPLAY_PAIRED_START].kind {
+        SettingKind::Action { hint, .. } => assert_eq!(hint.as_str(), "Connected  ›"),
+        other => panic!("expected Action row, got {other:?}"),
+    }
+    renderer.render_frame(&eng, 0);
+    let live_connected_verts = renderer.last_stats().text_verts;
+    assert!(
+        bt_acl_connecting_verts > live_connected_verts + 150,
+        "Connecting state must render the calm Wi-Fi handoff hint (connecting={} vs connected={})",
+        bt_acl_connecting_verts,
+        live_connected_verts
     );
 }

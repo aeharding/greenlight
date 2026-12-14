@@ -186,11 +186,13 @@ pub fn format_local_clock_and_date(unix_secs: i64, tz: TimezoneChoice) -> LocalC
 }
 
 /// Mirror `HalEvent::Bluetooth` from `mzdd` into `KodoEngine`.
+#[allow(clippy::too_many_arguments)]
 pub fn apply_bt_event_to_kodo(
     engine: &mut KodoEngine,
     adapter_name: &str,
     discoverable: bool,
     remaining_s: u16,
+    expired: bool,
     devices: &[BluetoothDevice],
     fault: Option<&str>,
     now_s: f64,
@@ -198,7 +200,7 @@ pub fn apply_bt_event_to_kodo(
     engine.set_pairing_state(
         discoverable,
         f32::from(remaining_s),
-        false,
+        expired,
         adapter_name.trim(),
     );
     let fault_val = fault.map(StackStr::from_str_trunc);
@@ -248,13 +250,36 @@ mod tests {
         let mut engine = KodoEngine::new_live();
         assert_eq!(engine.frame().bt_adapter_name.as_str(), "Mazda Greenlight");
 
-        apply_bt_event_to_kodo(&mut engine, "", true, 120, &[], None, 1.0);
+        apply_bt_event_to_kodo(&mut engine, "", true, 120, false, &[], None, 1.0);
         assert_eq!(engine.frame().bt_adapter_name.as_str(), "Mazda Greenlight");
 
-        apply_bt_event_to_kodo(&mut engine, "   \t\n ", true, 115, &[], None, 2.0);
+        apply_bt_event_to_kodo(&mut engine, "   \t\n ", true, 115, false, &[], None, 2.0);
         assert_eq!(engine.frame().bt_adapter_name.as_str(), "Mazda Greenlight");
 
-        apply_bt_event_to_kodo(&mut engine, " Mazda Greenlight ", true, 110, &[], None, 3.0);
+        apply_bt_event_to_kodo(
+            &mut engine,
+            " Mazda Greenlight ",
+            true,
+            110,
+            false,
+            &[],
+            None,
+            3.0,
+        );
         assert_eq!(engine.frame().bt_adapter_name.as_str(), "Mazda Greenlight");
+
+        // Real timeout expiry must set `pairing_expired = true` without being wiped.
+        apply_bt_event_to_kodo(
+            &mut engine,
+            "Mazda Greenlight",
+            false,
+            0,
+            true,
+            &[],
+            None,
+            4.0,
+        );
+        assert!(!engine.frame().pairing_active);
+        assert!(engine.frame().pairing_expired);
     }
 }

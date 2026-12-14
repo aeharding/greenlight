@@ -7,4 +7,5 @@ pub mod carplay_hid;
 pub mod guest_storage;
 pub mod multitouch;
 pub mod mzd_adapter;
+pub mod profiler;
 pub mod subsystems;

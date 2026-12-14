@@ -71,7 +71,7 @@ impl KodoEngine {
     ) {
         self.pairing_active = active;
         self.pairing_remaining_s = remaining_s.clamp(0.0, PAIRING_WINDOW_SECS);
-        self.pairing_expired = expired;
+        self.pairing_expired = !active && expired;
         if active && self.screen == Screen::CarPlayStandby {
             self.standby_mode = StandbyMode::Pairing;
         }
@@ -105,12 +105,56 @@ impl KodoEngine {
         self.sync_frame_immediate();
     }
 
-    /// Index of the primary displayed phone on Home Stop 0: Connected -> Connecting -> First paired.
-    pub fn primary_display_device_index(&self) -> Option<usize> {
+    /// Returns `true` iff paired phone `idx` is the active **live CarPlay** phone.
+    ///
+    /// Apple iOS sends `DISABLE_BLUETOOTH` once Wireless CarPlay brings up Wi-Fi RTSP, dropping
+    /// BlueZ ACL (`dev.connected == false`) while `carplay_live == true`. Conversely, raw BlueZ ACL
+    /// (`dev.connected == true`) while `!carplay_live` is only the pre-CarPlay BT handoff phase
+    /// and MUST NEVER be labelled `"Connected"`!
+    pub fn is_device_carplay_connected(&self, idx: usize) -> bool {
+        if !self.carplay_live {
+            return false;
+        }
+        let Some(dev) = self.paired_devices.get(idx) else {
+            return false;
+        };
+        let cp_name = self.carplay_device_name.as_str().trim();
+        if !cp_name.is_empty()
+            && self
+                .paired_devices
+                .iter()
+                .any(|d| d.name.as_str().trim().eq_ignore_ascii_case(cp_name))
+        {
+            return dev.name.as_str().trim().eq_ignore_ascii_case(cp_name);
+        }
+        if self.paired_devices.len() == 1 {
+            return true;
+        }
+        if let Some(bt_idx) = self.paired_devices.iter().position(|d| d.connected) {
+            return idx == bt_idx;
+        }
+        idx == 0
+    }
+
+    /// Returns `true` iff paired phone `idx` is actively negotiating BT -> Wi-Fi CarPlay handoff
+    /// (`dev.connecting` OR raw BlueZ ACL `dev.connected` while `!carplay_live`).
+    pub fn is_device_carplay_connecting(&self, idx: usize) -> bool {
+        if self.carplay_live {
+            return false;
+        }
         self.paired_devices
-            .iter()
-            .position(|d| d.connected)
-            .or_else(|| self.paired_devices.iter().position(|d| d.connecting))
+            .get(idx)
+            .is_some_and(|d| d.connecting || d.connected)
+    }
+
+    /// Index of the primary displayed phone on Home Stop 0:
+    /// Live CarPlay Connected -> Connecting / BT handoff -> First paired.
+    pub fn primary_display_device_index(&self) -> Option<usize> {
+        (0..self.paired_devices.len())
+            .find(|&i| self.is_device_carplay_connected(i))
+            .or_else(|| {
+                (0..self.paired_devices.len()).find(|&i| self.is_device_carplay_connecting(i))
+            })
             .or_else(|| (!self.paired_devices.is_empty()).then_some(0))
     }
 
@@ -192,6 +236,7 @@ impl KodoEngine {
     /// or Home Stop 0, stopping 120 s Bluetooth discoverability immediately (WL1285Q coex #11).
     pub(crate) fn exit_pairing_horizon(&mut self) {
         self.stop_pairing_if_active();
+        self.pairing_expired = false;
         self.pairing_horizon_open = false;
         self.springs.pairing_morph_s.target = 0.0;
         if self.pairing_origin_screen == Screen::Settings {
@@ -339,7 +384,7 @@ impl KodoEngine {
             return;
         }
         if self.phone_inline_action == 0 {
-            if dev.connected {
+            if self.is_device_carplay_connected(dev_idx) || dev.connected {
                 self.disconnect_paired_device(dev_idx);
             } else if dev.connecting {
                 self.cancel_connecting_device();
@@ -389,6 +434,7 @@ impl KodoEngine {
     /// Exit the `Screen::CarPlayStandby` Pairing view cleanly back to its origin screen.
     pub(crate) fn exit_pairing_screen(&mut self) {
         self.stop_pairing_if_active();
+        self.pairing_expired = false;
         if self.pairing_origin_screen == Screen::Settings {
             self.go_screen(Screen::Settings);
         } else {
@@ -461,5 +507,6 @@ impl KodoEngine {
                 self.home_idx = 0;
             }
         }
+        self.rebuild_carplay_settings_rows();
     }
 }

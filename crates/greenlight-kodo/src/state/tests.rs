@@ -466,7 +466,8 @@ fn hard_keys_nav_home_back_music_and_clock_temp_omission() {
             deep_link_maps: false
         }));
 
-    // Home toggles CarPlay <-> Home
+    // Home from CarPlay returns to Greenlight Home; pressing Home again on Home stays calmly
+    // on Home (`ButtonRouter` owns long-press Home <-> CarPlay toggle).
     eng.handle_input(KodoInput::KeyPress(HardKey::Home), 2.10);
     assert_eq!(eng.frame().screen, Screen::Home);
     assert!(
@@ -475,8 +476,11 @@ fn hard_keys_nav_home_back_music_and_clock_temp_omission() {
     );
 
     eng.handle_input(KodoInput::KeyPress(HardKey::Home), 2.15);
-    assert_eq!(eng.frame().screen, Screen::CarPlay);
-    let _ = eng.drain_actions().count();
+    assert_eq!(eng.frame().screen, Screen::Home);
+    assert!(
+        eng.drain_actions().next().is_none(),
+        "short Home on Home must not steal focus back to CarPlay"
+    );
 
     // Music jumps to active audio (FM/USB)
     eng.handle_input(KodoInput::KeyPress(HardKey::Music), 2.20);
@@ -1364,8 +1368,13 @@ fn hard_key_music_fm_usb_toggle_and_home_z2_stop_mapping() {
     assert_eq!(eng.frame().screen, Screen::Home);
     assert_eq!(eng.frame().home_idx, 1);
 
-    // Home from any Home stop (stop 1) -> CarPlay when carplay_live
+    // Home on Home stays calmly on Home even when carplay_live (long-press toggle is owned by
+    // ButtonRouter); Back/Push enters CarPlay explicitly.
     eng.handle_input(KodoInput::KeyPress(HardKey::Home), 2.20);
+    assert_eq!(eng.frame().screen, Screen::Home);
+    assert_eq!(eng.frame().home_idx, 1);
+
+    eng.handle_input(KodoInput::KeyPress(HardKey::Back), 2.22);
     assert_eq!(eng.frame().screen, Screen::CarPlay);
 
     // Home from CarPlay always lands on home_idx = 0 for blurred rack-focus

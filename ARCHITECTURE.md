@@ -47,9 +47,9 @@ Greenlight OS is a pure-Rust **Layer-2 automotive infotainment Guest** running o
 |---|---|---|
 | **UI & Compositor** | `crates/greenlight-kodo`, `crates/greenlight-compositor` | 60 fps Vivante GC2000 GLES2 Kodo Obsidian UI + fallback CPU DRM compositor |
 | **CarPlay & Media** | `crates/greenlight-carplay`, `crates/greenlight-media`, `crates/greenlight-maps` | CarPlay Continuity/ModeArbitrator/ButtonRouter, native USB audio, offline `.glmap` maps |
-| **Guest Daemon** | `crates/greenlight-daemon` | `greenlightd` (`/run/mzd/*` client, `mzd-display` host, DMABUF video/camera client, `$MZD_GUEST_DIR` store) + `glctl` |
-| **Telemetry & Sync** | `crates/greenlight-recorder`, `crates/greenlight-fastconnect`, `crates/greenlight-sync` | `.glrec` flight recorder, boot waterfall profiler, and Guest storage/Wi-Fi/OTA helpers |
-| **Packaging & Tools** | `mzd-guest.toml`, `mzd-kit.lock`, `tools/{kodo-atlas-baker,bench-probes}`, `scripts/` | `mzd-pack` manifests, offline MSDF/icon bakers, HIL smoke & Guest safety gate |
+| **Guest Daemon** | `crates/greenlight-daemon` | `greenlightd` (`/run/mzd/*` client, `mzd-display` host, DMABUF video/camera client, `BOOT_STAGE` profiler, `$MZD_GUEST_DIR` store) + `glctl` |
+| **Telemetry & Sync** | `crates/greenlight-recorder`, `crates/greenlight-sync` | `.glrec` flight recorder and Guest storage/Wi-Fi/OTA helpers |
+| **Packaging & Tools** | `mzd-guest.toml`, `mzd-kit.lock`, `assets/carplay-oem/`, `tools/{kodo-atlas-baker,bench-probes}`, `scripts/` | `mzd-pack` manifests & OEM CarPlay icons, offline MSDF/icon bakers, HIL smoke & Guest safety gate |
 
 ## 4. Technical Documentation
 

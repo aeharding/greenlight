@@ -3,25 +3,25 @@
 use core::fmt::Write;
 use std::f32::consts::PI;
 
-use super::{day_mix, KodoRenderer};
+use super::{KodoRenderer, day_mix};
+use crate::layout::{
+    HOME_DOWN_CHEVRON_Y, HORIZON_BREADCRUMB_CHEVRON_Y, HORIZON_BREADCRUMB_Y, PAIRING_CTA_RETRY_Y,
+    PAIRING_CTA_STOP_Y, device_dot_x,
+};
 use crate::msdf::{FontWeight, TextAlign};
-use crate::renderer::geometry::{smoothstep, StackStr};
+use crate::renderer::geometry::{StackStr, smoothstep};
 use crate::renderer::gl::*;
 use crate::state::{
-    ease_out_cubic_01, ease_out_quart_01, format_map_distance_imperial, AudioSource,
-    CarPlayLinkStatus, KodoEngine, KodoFrameState, MapGuidanceUiState, UsbDriveState,
-    HOME_STOP_CARPLAY, HOME_STOP_FM, HOME_STOP_MAPS, HOME_STOP_SETTINGS, PAIRING_WINDOW_SECS,
-};
-use crate::layout::{
-    device_dot_x, HOME_DOWN_CHEVRON_Y, HORIZON_BREADCRUMB_CHEVRON_Y, HORIZON_BREADCRUMB_Y,
-    PAIRING_CTA_RETRY_Y, PAIRING_CTA_STOP_Y,
+    AudioSource, CarPlayLinkStatus, HOME_STOP_CARPLAY, HOME_STOP_FM, HOME_STOP_MAPS,
+    HOME_STOP_SETTINGS, KodoEngine, KodoFrameState, MapGuidanceUiState, PAIRING_WINDOW_SECS,
+    UsbDriveState, ease_out_cubic_01, ease_out_quart_01, format_map_distance_imperial,
 };
 use crate::tokens::{
-    rgba, DEVICE_DOT_HEIGHT, DEVICE_DOT_Y, FONT_ACTION, FONT_BODY_LG, FONT_CAPTION,
-    FONT_HERO_PAIR, FONT_HOME_HERO, FONT_MICRO, FONT_ROW_TITLE, FONT_SUBHEAD, HINGE_HOME_Y,
-    RGB_AMBER_FOCUS, RGB_AMBER_WARM, RGB_ICE_CYAN, RGB_MINT_CONNECTED, RGB_MINT_GLOW,
-    RGB_SLATE_LIGHT, RGB_TEXT_BODY, RGB_TEXT_HINT, RGB_TEXT_SUB, RGB_WHITE, SCREEN_CENTER_X,
-    STROKE_HAIRLINE, STROKE_STANDARD, SUB_HORIZON_Y,
+    DEVICE_DOT_HEIGHT, DEVICE_DOT_Y, FONT_ACTION, FONT_BODY_LG, FONT_CAPTION, FONT_HERO_PAIR,
+    FONT_HOME_HERO, FONT_MICRO, FONT_ROW_TITLE, FONT_SUBHEAD, HINGE_HOME_Y, RGB_AMBER_FOCUS,
+    RGB_AMBER_WARM, RGB_ICE_CYAN, RGB_MINT_CONNECTED, RGB_MINT_GLOW, RGB_SLATE_LIGHT,
+    RGB_TEXT_BODY, RGB_TEXT_HINT, RGB_TEXT_SUB, RGB_WHITE, SCREEN_CENTER_X, STROKE_HAIRLINE,
+    STROKE_STANDARD, SUB_HORIZON_Y, rgba,
 };
 
 impl KodoRenderer {
@@ -41,8 +41,10 @@ impl KodoRenderer {
         let home_fade = 1.0 - smoothstep(0.0, 0.75, dive);
         let home_a = home_fade * text_alpha;
         let devices = engine.paired_devices();
-        let any_connected = f.carplay_live || devices.iter().any(|d| d.connected);
-        let any_connecting = devices.iter().any(|d| d.connecting);
+        let any_connected = f.carplay_live;
+        let any_connecting = !f.carplay_live
+            && (devices.iter().any(|d| d.connecting || d.connected)
+                || f.carplay_status == CarPlayLinkStatus::Connecting);
 
         self.ribbons.clear();
         self.text.clear();
@@ -199,9 +201,7 @@ impl KodoRenderer {
             if i == HOME_STOP_CARPLAY && dive > 0.005 {
                 let y = 217.0 + (HORIZON_BREADCRUMB_Y - 217.0) * dive_e;
                 let sz = (FONT_HOME_HERO + (FONT_MICRO - FONT_HOME_HERO) * dive_e).round();
-                let a = (1.0 + (0.72 - 1.0) * dive_e)
-                    * (0.28 + 0.72 * smooth_f)
-                    * text_alpha;
+                let a = (1.0 + (0.72 - 1.0) * dive_e) * (0.28 + 0.72 * smooth_f) * text_alpha;
                 self.text.push_text(
                     label,
                     x,
@@ -334,31 +334,58 @@ impl KodoRenderer {
                             TextAlign::Center,
                             rgba(RGB_WHITE, 0.94 * home_sub_a),
                         );
-                        let (st_txt, st_w, st_col) = if p_dev.connected || f.carplay_live {
-                            ("Connected", FontWeight::Medium, rgba(RGB_MINT_CONNECTED, home_sub_a))
-                        } else if p_dev.connecting
-                            || f.carplay_status == CarPlayLinkStatus::Connecting
-                        {
-                            ("Connecting…", FontWeight::Medium, rgba(RGB_MINT_GLOW, home_sub_a))
+                        let is_cp_connected =
+                            engine.is_device_carplay_connected(p_idx) || f.carplay_live;
+                        let is_cp_connecting = !is_cp_connected
+                            && (engine.is_device_carplay_connecting(p_idx)
+                                || f.carplay_status == CarPlayLinkStatus::Connecting);
+                        let (st_txt, st_w, st_col) = if is_cp_connected {
+                            (
+                                "Connected",
+                                FontWeight::Medium,
+                                rgba(RGB_MINT_CONNECTED, home_sub_a),
+                            )
+                        } else if is_cp_connecting {
+                            (
+                                "Connecting…",
+                                FontWeight::Medium,
+                                rgba(RGB_MINT_GLOW, home_sub_a),
+                            )
                         } else {
                             (
                                 "Paired",
                                 FontWeight::Regular,
-                                [0.660, 0.720, 0.800, day_mix(0.88, 0.98, f.day_w) * home_sub_a],
+                                [
+                                    0.660,
+                                    0.720,
+                                    0.800,
+                                    day_mix(0.88, 0.98, f.day_w) * home_sub_a,
+                                ],
                             )
                         };
                         self.text.push_text(
                             st_txt,
                             SCREEN_CENTER_X,
-                            356.0 + sub_lift,
+                            354.0 + sub_lift,
                             st_w,
                             FONT_MICRO,
                             TextAlign::Center,
                             st_col,
                         );
-                        // Whisper-subtle animated downward chevron STRICTLY when 2+ phones are paired!
-                        // (0 or 1 phone collapses cleanly — zero unnecessary chevron!)
-                        if f.can_down_bump_devices {
+                        if is_cp_connecting {
+                            self.text.push_truncated(
+                                "Tap \"Use CarPlay\" on iPhone  ·  Hands off to Wi-Fi",
+                                740.0,
+                                SCREEN_CENTER_X,
+                                384.0 + sub_lift,
+                                FontWeight::Regular,
+                                FONT_MICRO,
+                                TextAlign::Center,
+                                rgba(RGB_TEXT_HINT, day_mix(0.84, 0.96, f.day_w) * home_sub_a),
+                            );
+                        } else if f.can_down_bump_devices {
+                            // Whisper-subtle animated downward chevron STRICTLY when 2+ phones are paired!
+                            // (0 or 1 phone collapses cleanly — zero unnecessary chevron!)
                             let bob = (f.time_s * 2.2).sin() * 1.4;
                             self.ribbons.push_small_chevron_v(
                                 SCREEN_CENTER_X,
@@ -458,7 +485,12 @@ impl KodoRenderer {
                         FontWeight::Regular,
                         22.0,
                         TextAlign::Center,
-                        [0.835, 0.871, 0.914, day_mix(0.82, 0.94, f.day_w) * home_sub_a],
+                        [
+                            0.835,
+                            0.871,
+                            0.914,
+                            day_mix(0.82, 0.94, f.day_w) * home_sub_a,
+                        ],
                     );
                 }
                 HOME_STOP_MAPS => {
@@ -516,7 +548,12 @@ impl KodoRenderer {
                         FontWeight::Regular,
                         22.0,
                         TextAlign::Center,
-                        [0.835, 0.871, 0.914, day_mix(0.82, 0.94, f.day_w) * home_sub_a],
+                        [
+                            0.835,
+                            0.871,
+                            0.914,
+                            day_mix(0.82, 0.94, f.day_w) * home_sub_a,
+                        ],
                     );
                 }
                 _ => {
@@ -536,7 +573,12 @@ impl KodoRenderer {
                         FontWeight::Regular,
                         22.0,
                         TextAlign::Center,
-                        [0.835, 0.871, 0.914, day_mix(0.82, 0.94, f.day_w) * home_sub_a],
+                        [
+                            0.835,
+                            0.871,
+                            0.914,
+                            day_mix(0.82, 0.94, f.day_w) * home_sub_a,
+                        ],
                     );
                 }
             }
@@ -573,14 +615,14 @@ impl KodoRenderer {
                             [0.490, 0.827, 0.988],
                             glyph_a * day_boost,
                         );
-                    } else if let Some(dev) = devices.get(idx) {
+                    } else if devices.get(idx).is_some() {
                         self.ribbons.push_phone_glyph(
                             x,
                             gy,
                             1.14,
                             [1.0, 1.0, 1.0, glyph_a],
-                            dev.connected,
-                            dev.connecting,
+                            engine.is_device_carplay_connected(idx),
+                            engine.is_device_carplay_connecting(idx),
                             f.time_s,
                         );
                     }
@@ -628,7 +670,7 @@ impl KodoRenderer {
                     rgba(RGB_TEXT_HINT, 0.88 * carousel_a),
                 );
             } else if let Some(dev) = devices.get(foc_idx) {
-                if dev.connected {
+                if engine.is_device_carplay_connected(foc_idx) {
                     self.text.push_text(
                         "Connected  ·  CarPlay",
                         SCREEN_CENTER_X,
@@ -638,25 +680,37 @@ impl KodoRenderer {
                         TextAlign::Center,
                         rgba(RGB_MINT_CONNECTED, carousel_a),
                     );
-                } else if dev.connecting {
+                } else if engine.is_device_carplay_connecting(foc_idx) {
                     self.text.push_text(
                         "Connecting…",
                         SCREEN_CENTER_X,
-                        322.0 + rise_y * 0.35,
+                        316.0 + rise_y * 0.35,
                         FontWeight::Medium,
                         FONT_BODY_LG,
                         TextAlign::Center,
                         rgba(RGB_MINT_GLOW, carousel_a),
                     );
-                    self.text.push_text(
-                        "Cancel",
+                    self.text.push_truncated(
+                        "Tap \"Use CarPlay\" on iPhone  ·  Hands off to Wi-Fi",
+                        740.0,
                         SCREEN_CENTER_X,
-                        360.0 + rise_y * 0.35,
+                        348.0 + rise_y * 0.35,
                         FontWeight::Regular,
                         FONT_MICRO,
                         TextAlign::Center,
-                        rgba(RGB_SLATE_LIGHT, 0.84 * carousel_a),
+                        rgba(RGB_TEXT_HINT, day_mix(0.84, 0.96, f.day_w) * carousel_a),
                     );
+                    if dev.connecting {
+                        self.text.push_text(
+                            "Cancel",
+                            SCREEN_CENTER_X,
+                            382.0 + rise_y * 0.35,
+                            FontWeight::Regular,
+                            FONT_MICRO,
+                            TextAlign::Center,
+                            rgba(RGB_SLATE_LIGHT, 0.84 * carousel_a),
+                        );
+                    }
                 } else {
                     self.text.push_text(
                         "CarPlay",
@@ -776,7 +830,7 @@ impl KodoRenderer {
                     [0.94, 0.97, 1.0, 0.82 * pair_vis * day_boost],
                     24,
                 );
-            } else {
+            } else if f.pairing_expired {
                 self.text.push_text(
                     "Discoverability Paused",
                     SCREEN_CENTER_X,

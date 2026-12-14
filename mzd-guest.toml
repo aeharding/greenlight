@@ -9,6 +9,7 @@ license = "GPL-3.0-or-later"
 board = "mazda-gen1"
 entrypoint = "/usr/bin/greenlightd"
 args = ["--cmu"]
+assets = ["assets/carplay-oem"]
 
 [runtime]
 protocol_version = 1

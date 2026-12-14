@@ -23,12 +23,14 @@ use greenlight_kodo::state::{
 };
 use mzd_protocol::{AudioStream as MzdAudioStream, CarKey, HalCommand, HudGuidanceSource};
 use std::collections::VecDeque;
-use std::path::Path;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const BUTTON_DEBOUNCE_MS: u64 = 40;
 pub const AC_HOME_PULSE_MS: u64 = 100;
-pub const CARPLAY_FOCUS_GRACE_MS: u64 = 500;
+pub const CARPLAY_FOCUS_GRACE_MS: u64 = 1_500;
 pub const VIDEO_DISCONNECT_GRACE_MS: u64 = 750;
 pub const DEFAULT_NAV_MAZDA_STEP: u8 = 28;
 const MAX_OUTBOX_LEN: usize = 64;
@@ -92,10 +94,179 @@ pub fn button_router_config_from_env() -> ButtonRouterConfig {
     cfg
 }
 
+pub const CANONICAL_OEM_ICON_DIR: &str = "/usr/share/mzd/guest/greenlight/assets/carplay-oem";
+pub const LEGACY_OEM_ICON_DIR: &str = "/usr/share/greenlight/assets";
+const EMBEDDED_OEM_ICONS: [(&str, &[u8]); 3] = [
+    (
+        "carplay-mazda-oem-120.png",
+        include_bytes!("../../../../assets/carplay-oem/carplay-mazda-oem-120.png"),
+    ),
+    (
+        "carplay-mazda-oem-180.png",
+        include_bytes!("../../../../assets/carplay-oem/carplay-mazda-oem-180.png"),
+    ),
+    (
+        "carplay-mazda-oem-256.png",
+        include_bytes!("../../../../assets/carplay-oem/carplay-mazda-oem-256.png"),
+    ),
+];
+
+fn ensure_dir_0755_no_symlink(dir: &Path) -> Result<(), String> {
+    match fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(format!("refusing symlink oem icon dir: {}", dir.display()));
+            }
+            if !meta.is_dir() {
+                return Err(format!("oem icon path is not a dir: {}", dir.display()));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            fs::create_dir_all(dir)
+                .map_err(|err| format!("create_dir_all({}): {err}", dir.display()))?;
+        }
+        Err(e) => {
+            return Err(format!("symlink_metadata({}): {e}", dir.display()));
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o755))
+            .map_err(|e| format!("chmod 0755 {}: {e}", dir.display()))?;
+    }
+    Ok(())
+}
+
+fn write_file_atomic_0644_nofollow(dir: &Path, fname: &str, bytes: &[u8]) -> Result<(), String> {
+    let dest = dir.join(fname);
+    if let Ok(meta) = fs::symlink_metadata(&dest)
+        && meta.file_type().is_symlink()
+    {
+        return Err(format!(
+            "refusing to overwrite symlink oem icon: {}",
+            dest.display()
+        ));
+    }
+    let tmp = dir.join(format!(".{fname}.tmp.{}", std::process::id()));
+    let _ = fs::remove_file(&tmp);
+
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o644).custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut file = opts
+        .open(&tmp)
+        .map_err(|e| format!("open tmp {}: {e}", tmp.display()))?;
+    if let Err(e) = file.write_all(bytes) {
+        drop(file);
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("write tmp {}: {e}", tmp.display()));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(e) = file.set_permissions(fs::Permissions::from_mode(0o644)) {
+            drop(file);
+            let _ = fs::remove_file(&tmp);
+            return Err(format!("chmod 0644 {}: {e}", tmp.display()));
+        }
+    }
+    drop(file);
+
+    if let Ok(meta) = fs::symlink_metadata(&dest)
+        && meta.file_type().is_symlink()
+    {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!(
+            "refusing to rename over symlink oem icon: {}",
+            dest.display()
+        ));
+    }
+    fs::rename(&tmp, &dest).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("rename {} -> {}: {e}", tmp.display(), dest.display())
+    })
+}
+
+pub fn materialize_embedded_oem_icons(dir: &Path) -> Result<OemIconSet, String> {
+    ensure_dir_0755_no_symlink(dir)?;
+    for (fname, bytes) in EMBEDDED_OEM_ICONS {
+        write_file_atomic_0644_nofollow(dir, fname, bytes)?;
+    }
+    OemIconSet::load_from_dir(dir)
+        .map_err(|e| format!("validate embedded oem icons in {}: {e}", dir.display()))
+}
+
+pub fn load_oem_icons_with_search(
+    env_dir: Option<&Path>,
+    disk_dirs: &[&Path],
+    fallback_dir: &Path,
+) -> Result<(OemIconSet, PathBuf, &'static str), String> {
+    if let Some(dir) = env_dir {
+        match OemIconSet::load_from_dir(dir) {
+            Ok(set) => return Ok((set, dir.to_path_buf(), "env")),
+            Err(e) => {
+                gl_warn!(
+                    "CARPLAY_OEM_ICONS_ERR: explicit GL_OEM_ICON_DIR={} failed: {e}",
+                    dir.display()
+                );
+            }
+        }
+    }
+    for dir in disk_dirs {
+        if let Ok(set) = OemIconSet::load_from_dir(dir) {
+            return Ok((set, (*dir).to_path_buf(), "disk"));
+        }
+    }
+    match materialize_embedded_oem_icons(fallback_dir) {
+        Ok(set) => Ok((set, fallback_dir.to_path_buf(), "embedded")),
+        Err(e) => Err(format!(
+            "all disk dirs ({}) absent/invalid and embedded fallback {} failed: {e}",
+            disk_dirs
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", "),
+            fallback_dir.display()
+        )),
+    }
+}
+
+pub fn try_load_oem_icons_in(run_dir: &Path) -> Option<OemIconSet> {
+    let env_dir = std::env::var_os("GL_OEM_ICON_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let fallback_dir = run_dir.join("greenlight-oem-icons");
+    let disk_dirs = [
+        Path::new(CANONICAL_OEM_ICON_DIR),
+        Path::new(LEGACY_OEM_ICON_DIR),
+    ];
+    match load_oem_icons_with_search(env_dir.as_deref(), &disk_dirs, &fallback_dir) {
+        Ok((set, dir, source)) => {
+            gl_log!(
+                "CARPLAY_OEM_ICONS_READY: source={source} dir={} sizes=120,180,256",
+                dir.display()
+            );
+            Some(set)
+        }
+        Err(e) => {
+            gl_warn!("CARPLAY_OEM_ICONS_ERR: {e}");
+            None
+        }
+    }
+}
+
+#[allow(dead_code)]
 pub fn try_load_oem_icons() -> Option<OemIconSet> {
-    let dir = std::env::var("GL_OEM_ICON_DIR")
-        .unwrap_or_else(|_| "/usr/share/greenlight/assets".to_string());
-    OemIconSet::load_from_dir(Path::new(&dir)).ok()
+    let run_dir = std::env::var_os("MZD_RUN_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/run/mzd"));
+    try_load_oem_icons_in(&run_dir)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -107,6 +278,85 @@ pub enum DaemonDirective {
     ResumeNativeUsbAudio,
     ForwardToKodo(HardKey),
     ForwardKeyReleaseToKodo(HardKey),
+}
+
+/// Authoritative Layer-2 CarPlay screen-focus state machine (`#33 #2`, `greenlight#73`).
+///
+/// Replaces overlapping focus booleans so mutually exclusive states (e.g. simultaneously
+/// foreground + backgrounded + borrowed) are impossible to represent at compile time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CarPlayFocus {
+    /// No active CarPlay session.
+    Disconnected {
+        /// True when the user explicitly backed out (or disconnected/forgot) so a same-phone
+        /// reconnect stays quietly in the background without stealing focus.
+        user_backgrounded: bool,
+        /// True after an explicit user connect/pair action so the next arriving session enters
+        /// foreground CarPlay immediately.
+        explicit_connect: bool,
+        /// True only when an active foreground CarPlay session dropped involuntarily so reconnect
+        /// can resume CarPlay if the driver is still idle on Home Stop 0.
+        resume_on_reconnect: bool,
+    },
+    /// Active CarPlay session owns the screen in foreground.
+    Foreground {
+        /// Monotonic grace deadline (`ms`) after sending `Take(Controller)` so stale in-flight
+        /// `ModesChanged(Accessory)` snapshots cannot bounce a freshly focused CarPlay session
+        /// back to Greenlight Home. Cleared immediately (`0`) once `ModesChanged` confirms
+        /// permanent `Entity::Controller` ownership.
+        entering_until_ms: u64,
+    },
+    /// Active CarPlay session is intentionally backgrounded on a native Greenlight screen.
+    Backgrounded {
+        /// True if a backgrounded session reconnected (or asserted permanent `Controller`
+        /// ownership) while hardware Reverse was active; flushes `Take(Accessory)` on Reverse exit.
+        pending_accessory_sync: bool,
+        /// Monotonic throttle deadline (`ms`) preventing duplicate `Take(Accessory)` bursts.
+        reassert_until_ms: u64,
+        /// True when the user explicitly requested connecting/switching to a phone while another
+        /// session was backgrounded so the incoming session foregrounds cleanly after disconnect.
+        explicit_connect: bool,
+    },
+    /// Active CarPlay session transiently borrowed the screen (e.g. fresh Siri / incoming Phone
+    /// Call) while the user was on a native screen; Unborrow restores `prev_screen` cleanly.
+    BorrowedByController {
+        prev_screen: Screen,
+        was_backgrounded: bool,
+    },
+}
+
+impl Default for CarPlayFocus {
+    fn default() -> Self {
+        Self::Disconnected {
+            user_backgrounded: false,
+            explicit_connect: false,
+            resume_on_reconnect: false,
+        }
+    }
+}
+
+impl CarPlayFocus {
+    pub const fn is_backgrounded(self) -> bool {
+        matches!(
+            self,
+            Self::Disconnected {
+                user_backgrounded: true,
+                ..
+            } | Self::Backgrounded { .. }
+                | Self::BorrowedByController {
+                    was_backgrounded: true,
+                    ..
+                }
+        )
+    }
+
+    pub const fn is_borrowed_by_controller(self) -> bool {
+        matches!(self, Self::BorrowedByController { .. })
+    }
+
+    pub const fn in_focus_grace(self, now_ms: u64) -> bool {
+        matches!(self, Self::Foreground { entering_until_ms } if now_ms < entering_until_ms)
+    }
 }
 
 /// Pure Layer-2 CarPlay & Button Coordinator emitting `mzd_protocol::HalCommand`s.
@@ -125,25 +375,11 @@ pub struct GuestSubsystems {
     /// reporting the new paired phone). Kept suppressed during pairing (`PAIR_COEX_1`) and flushed
     /// immediately to `mzdd` when `on_set_pairing_mode(false)` closes the pairing window.
     deferred_wifi_priority_during_pairing: bool,
-    /// True once the user explicitly backs out of CarPlay to a native Greenlight screen
-    /// (Commander Home/Back/Favorites/Music/Nav, OEM Return icon, `SetView`, or explicit
-    /// disconnect). Prevents transient reconnects, renegotiations, or stray `ModesChanged`
-    /// replays from stealing screen focus or stopping native audio until the user explicitly
-    /// re-enters CarPlay or a newly connected distinct device arrives (`greenlight#73`).
-    carplay_user_backgrounded: bool,
-    /// True after an explicit user connect/standby action (`focus_carplay` while disconnected
-    /// or `ConnectPairedDevice`) so the next arriving session enters CarPlay immediately.
-    explicit_connect_requested: bool,
-    /// True only when an active foreground CarPlay session drops involuntarily (without explicit
-    /// user back-out) so reconnect can resume CarPlay if the driver is still idle on Home Stop 0.
-    resume_carplay_on_reconnect: bool,
+    /// Single-source-of-truth CarPlay screen focus state (`#33 #2`).
+    carplay_focus: CarPlayFocus,
     /// Last non-empty device name reported by `ContinuityEvent::SessionState { connected: true }`,
     /// used to distinguish same-phone reconnects from a newly connected distinct device.
     last_carplay_device: Option<String>,
-    /// Tracks an active transient Controller screen Borrow (e.g. Siri / incoming Phone Call)
-    /// while the user is on a native screen so Unborrow restores `pre_borrow_screen` cleanly.
-    screen_borrowed_by_controller: bool,
-    pre_borrow_screen: Option<Screen>,
     /// True when the user explicitly backed out while an existing Controller phone call or Siri
     /// session was already active, suppressing re-steals until that call/speech ends and a fresh
     /// one begins.
@@ -155,15 +391,9 @@ pub struct GuestSubsystems {
     /// True iff `on_reverse_changed(true)` sent a CarPlay `Borrow(Accessory)` so `Unborrow`
     /// is always paired 1-to-1 and never emitted to a backgrounded CarPlay session.
     reverse_sent_carplay_borrow: bool,
-    /// True if a backgrounded CarPlay session reconnected (or asserted permanent `Controller`
-    /// screen ownership) while hardware Reverse was active; flushes `Take(Accessory)` on Reverse
-    /// exit so `cprxd` stays synchronized (`P2-1`).
-    pending_accessory_screen_sync: bool,
     suppress_stale_video_until_session: bool,
     prev_video_live: bool,
     video_drop_since_ms: Option<u64>,
-    carplay_focus_grace_until_ms: u64,
-    accessory_screen_reassert_until_ms: u64,
     ac_home_release_at_ms: Option<u64>,
     last_button_press: Option<(CarKey, u64)>,
     call_active: bool,
@@ -196,22 +426,15 @@ impl GuestSubsystems {
             continuity_hid_peer: false,
             bt_pairing_active: false,
             deferred_wifi_priority_during_pairing: false,
-            carplay_user_backgrounded: false,
-            explicit_connect_requested: false,
-            resume_carplay_on_reconnect: false,
+            carplay_focus: CarPlayFocus::default(),
             last_carplay_device: None,
-            screen_borrowed_by_controller: false,
-            pre_borrow_screen: None,
             suppress_call_borrow: false,
             suppress_speech_borrow: false,
             last_remote_screen_borrowed: false,
             reverse_sent_carplay_borrow: false,
-            pending_accessory_screen_sync: false,
             suppress_stale_video_until_session: false,
             prev_video_live: false,
             video_drop_since_ms: None,
-            carplay_focus_grace_until_ms: 0,
-            accessory_screen_reassert_until_ms: 0,
             ac_home_release_at_ms: None,
             last_button_press: None,
             call_active: false,
@@ -247,22 +470,60 @@ impl GuestSubsystems {
         self.bt_pairing_active
     }
 
+    pub const fn carplay_focus(&self) -> CarPlayFocus {
+        self.carplay_focus
+    }
+
     pub const fn is_carplay_backgrounded(&self) -> bool {
-        self.carplay_user_backgrounded
+        self.carplay_focus.is_backgrounded()
     }
 
     /// Re-arm foreground CarPlay focus after an explicit user connect request (e.g. selecting a
     /// paired phone from Home Device Horizon or Settings -> Connectivity).
     pub fn on_explicit_carplay_connect_requested(&mut self) {
-        self.carplay_user_backgrounded = false;
-        self.explicit_connect_requested = true;
+        match &mut self.carplay_focus {
+            CarPlayFocus::Disconnected {
+                user_backgrounded,
+                explicit_connect,
+                ..
+            } => {
+                *user_backgrounded = false;
+                *explicit_connect = true;
+            }
+            CarPlayFocus::Backgrounded {
+                explicit_connect, ..
+            } => {
+                *explicit_connect = true;
+            }
+            CarPlayFocus::Foreground { .. } | CarPlayFocus::BorrowedByController { .. } => {}
+        }
     }
 
     /// Disarm pending explicit connect launch if the user cancels connecting.
     pub fn on_cancel_carplay_connect(&mut self) {
-        self.explicit_connect_requested = false;
-        self.resume_carplay_on_reconnect = false;
-        self.carplay_user_backgrounded = true;
+        match &mut self.carplay_focus {
+            CarPlayFocus::Disconnected {
+                user_backgrounded,
+                explicit_connect,
+                resume_on_reconnect,
+            } => {
+                *user_backgrounded = true;
+                *explicit_connect = false;
+                *resume_on_reconnect = false;
+            }
+            CarPlayFocus::Backgrounded {
+                explicit_connect, ..
+            } => {
+                *explicit_connect = false;
+            }
+            CarPlayFocus::Foreground { .. } | CarPlayFocus::BorrowedByController { .. } => {
+                self.carplay_focus = CarPlayFocus::Backgrounded {
+                    pending_accessory_sync: false,
+                    reassert_until_ms: 0,
+                    explicit_connect: false,
+                };
+            }
+        }
     }
 
     fn set_local_mode_screen_owner(&mut self, entity: Entity) {
@@ -294,15 +555,42 @@ impl GuestSubsystems {
     }
 
     fn reassert_accessory_screen_if_due(&mut self, now_ms: u64) {
-        if now_ms < self.accessory_screen_reassert_until_ms {
+        let CarPlayFocus::Backgrounded {
+            reassert_until_ms, ..
+        } = &mut self.carplay_focus
+        else {
+            return;
+        };
+        if now_ms < *reassert_until_ms {
             return;
         }
-        self.accessory_screen_reassert_until_ms = now_ms.saturating_add(CARPLAY_FOCUS_GRACE_MS);
+        *reassert_until_ms = now_ms.saturating_add(CARPLAY_FOCUS_GRACE_MS);
         let req = ModeChangeRequest {
             screen: Some(take_anytime(Entity::Accessory)),
             ..Default::default()
         };
         self.push_continuity(ContinuityCommand::ChangeModes { request: req });
+    }
+
+    fn mark_backgrounded_after_disconnect_intent(&mut self, keep_boot_armed_if_disconnected: bool) {
+        if self.modes.carplay_connected() {
+            self.carplay_focus = CarPlayFocus::Backgrounded {
+                pending_accessory_sync: false,
+                reassert_until_ms: 0,
+                explicit_connect: false,
+            };
+        } else {
+            let prev_bg = self.carplay_focus.is_backgrounded();
+            self.carplay_focus = CarPlayFocus::Disconnected {
+                user_backgrounded: if keep_boot_armed_if_disconnected {
+                    prev_bg
+                } else {
+                    true
+                },
+                explicit_connect: false,
+                resume_on_reconnect: false,
+            };
+        }
     }
 
     pub fn on_night_mode_changed(&mut self, night_mode: bool) {
@@ -329,7 +617,7 @@ impl GuestSubsystems {
             let _ = self.modes.set_reverse_engaged(true);
             let carplay_owns_screen = self.modes.carplay_connected()
                 && (self.modes.screen_permanent_owner() == Entity::Controller
-                    || self.screen_borrowed_by_controller);
+                    || self.carplay_focus.is_borrowed_by_controller());
             if carplay_owns_screen {
                 self.reverse_sent_carplay_borrow = true;
                 let req = ModeChangeRequest {
@@ -360,9 +648,14 @@ impl GuestSubsystems {
                     self.push_continuity(ContinuityCommand::ChangeModes { request: req });
                     self.push_continuity(ContinuityCommand::RequestKeyframe);
                 }
-            } else if self.pending_accessory_screen_sync {
-                self.pending_accessory_screen_sync = false;
-                if self.carplay_user_backgrounded && self.modes.carplay_connected() {
+            } else if let CarPlayFocus::Backgrounded {
+                pending_accessory_sync,
+                ..
+            } = &mut self.carplay_focus
+                && *pending_accessory_sync
+            {
+                *pending_accessory_sync = false;
+                if self.modes.carplay_connected() {
                     self.clear_local_controller_screen_borrow();
                     self.set_local_mode_screen_owner(Entity::Accessory);
                     self.reassert_accessory_screen_if_due(now_ms);
@@ -420,12 +713,12 @@ impl GuestSubsystems {
         engine: &mut KodoEngine,
         now_s: f64,
     ) {
-        self.explicit_connect_requested = false;
-        self.resume_carplay_on_reconnect = false;
         // Mark backgrounded when explicitly disconnecting a live/prior session (or any direct
         // non-pairing disconnect), while leaving first-time pairing on a fresh boot armed.
-        if force_local_teardown || self.modes.carplay_connected() || !self.bt_pairing_active {
-            self.carplay_user_backgrounded = true;
+        let mark_bg =
+            force_local_teardown || self.modes.carplay_connected() || !self.bt_pairing_active;
+        self.mark_backgrounded_after_disconnect_intent(!mark_bg);
+        if mark_bg {
             engine.disarm_boot_auto_launch();
         }
         self.push_continuity(ContinuityCommand::DisconnectSession {
@@ -466,9 +759,7 @@ impl GuestSubsystems {
         engine: &mut KodoEngine,
         now_s: f64,
     ) {
-        self.carplay_user_backgrounded = true;
-        self.explicit_connect_requested = false;
-        self.resume_carplay_on_reconnect = false;
+        self.mark_backgrounded_after_disconnect_intent(false);
         engine.disarm_boot_auto_launch();
         self.push_continuity(ContinuityCommand::ForgetDevice {
             bt_mac,
@@ -487,13 +778,29 @@ impl GuestSubsystems {
         engine: &mut KodoEngine,
         now_s: f64,
     ) {
-        self.carplay_user_backgrounded = true;
-        self.explicit_connect_requested = false;
-        self.resume_carplay_on_reconnect = false;
+        self.mark_backgrounded_after_disconnect_intent(false);
         engine.disarm_boot_auto_launch();
         self.push_continuity(ContinuityCommand::ClearPairings);
         if force_local_teardown {
             self.force_local_carplay_teardown(now_ms, engine, now_s);
+        }
+    }
+
+    /// Synchronize initial Continuity commands immediately upon connecting (or reconnecting)
+    /// to `/run/cprxd/control.sock` so `cprxd` receives Mazda OEM icons, night mode, and pairing
+    /// state BEFORE the first CarPlay RTSP `/info` exchange.
+    pub fn on_continuity_connected(&mut self) {
+        self.continuity_hid_peer = true;
+        self.push_continuity(ContinuityCommand::SetNightMode {
+            enabled: self.night_sync.effective_night_mode(),
+        });
+        if self.bt_pairing_active {
+            self.push_continuity(ContinuityCommand::SetPairingMode { active: true });
+        }
+        if let Some(ref icons) = self.oem_icons {
+            self.push_continuity(icons.to_set_oem_icons_command());
+        } else {
+            gl_warn!("CARPLAY_OEM_ICONS_ERR: continuity connected with oem_icons=None");
         }
     }
 
@@ -541,26 +848,49 @@ impl GuestSubsystems {
             return;
         }
         let was = self.modes.carplay_connected();
+        let prev_focus = self.carplay_focus;
+        let was_backgrounded = prev_focus.is_backgrounded() && !distinct_device;
         let was_foreground_carplay = was
-            && !self.carplay_user_backgrounded
-            && (engine.frame().screen == Screen::CarPlay
+            && !prev_focus.is_backgrounded()
+            && (matches!(prev_focus, CarPlayFocus::Foreground { .. })
+                || engine.frame().screen == Screen::CarPlay
                 || self.modes.screen_permanent_owner() == Entity::Controller);
+        let (explicit_connect_requested, resume_on_reconnect) = match prev_focus {
+            CarPlayFocus::Disconnected {
+                explicit_connect,
+                resume_on_reconnect,
+                ..
+            } => (explicit_connect, resume_on_reconnect),
+            CarPlayFocus::Backgrounded {
+                explicit_connect, ..
+            } => (explicit_connect, false),
+            CarPlayFocus::Foreground { .. } | CarPlayFocus::BorrowedByController { .. } => {
+                (false, false)
+            }
+        };
+        let restore_after_borrow = if !connected {
+            match prev_focus {
+                CarPlayFocus::BorrowedByController { prev_screen, .. } => Some(prev_screen),
+                _ => None,
+            }
+        } else {
+            None
+        };
+
         let effects = if connected {
             self.modes.on_carplay_connected()
         } else {
             self.modes.on_carplay_disconnected()
         };
-        let restore_after_borrow = if !connected && self.screen_borrowed_by_controller {
-            self.screen_borrowed_by_controller = false;
-            self.pre_borrow_screen.take()
-        } else {
-            if !connected {
-                self.pre_borrow_screen = None;
-            }
-            None
-        };
+        if !connected {
+            self.carplay_focus = CarPlayFocus::Disconnected {
+                user_backgrounded: prev_focus.is_backgrounded() && !explicit_connect_requested,
+                explicit_connect: explicit_connect_requested,
+                resume_on_reconnect: was_foreground_carplay && !explicit_connect_requested,
+            };
+        }
         self.apply_mode_effects(&effects, now_ms, engine, now_s);
-        if connected && self.carplay_user_backgrounded {
+        if connected && was_backgrounded {
             // Ensure Kodo updates the CarPlay tile/status silently without launching CarPlay.
             engine.disarm_boot_auto_launch();
         }
@@ -585,25 +915,22 @@ impl GuestSubsystems {
                 && !frame.pairing_active
                 && frame.confirm_active.is_none()
                 && matches!(frame.lifecycle_op_visible, LifecycleOpState::Idle);
-            let can_resume_dropped_active = self.resume_carplay_on_reconnect
+            let can_resume_dropped_active = resume_on_reconnect
                 && frame.screen == Screen::Home
                 && frame.home_idx == HOME_STOP_CARPLAY
                 && !frame.device_horizon_open;
             let can_foreground_new_or_explicit =
-                (distinct_device || self.explicit_connect_requested) && !frame.device_horizon_open;
-            let should_foreground = !self.carplay_user_backgrounded
+                (distinct_device || explicit_connect_requested) && !frame.device_horizon_open;
+            let should_foreground = !was_backgrounded
                 && kodo_allows_foreground
                 && (kodo_launched
                     || frame.screen == Screen::CarPlayStandby
                     || can_resume_dropped_active
                     || can_foreground_new_or_explicit);
-            self.resume_carplay_on_reconnect = false;
             if should_foreground {
-                self.explicit_connect_requested = false;
-                self.screen_borrowed_by_controller = false;
-                self.pre_borrow_screen = None;
-                self.pending_accessory_screen_sync = false;
-                self.carplay_focus_grace_until_ms = now_ms.saturating_add(CARPLAY_FOCUS_GRACE_MS);
+                self.carplay_focus = CarPlayFocus::Foreground {
+                    entering_until_ms: now_ms.saturating_add(CARPLAY_FOCUS_GRACE_MS),
+                };
                 self.set_local_mode_screen_owner(Entity::Controller);
                 engine.handle_input(KodoInput::GoScreen(Screen::CarPlay), now_s);
                 self.push_continuity(ContinuityCommand::RequestKeyframe);
@@ -612,26 +939,34 @@ impl GuestSubsystems {
                 // Keep CarPlay connected in the background without stealing screen focus or
                 // disturbing native audio; mark backgrounded so handshake `ModesChanged` replays
                 // also stay out of the foreground, and inform receiver that Accessory keeps screen.
-                self.carplay_user_backgrounded = true;
-                self.explicit_connect_requested = false;
+                self.carplay_focus = CarPlayFocus::Backgrounded {
+                    pending_accessory_sync: false,
+                    reassert_until_ms: now_ms.saturating_add(CARPLAY_FOCUS_GRACE_MS),
+                    explicit_connect: false,
+                };
                 self.clear_local_controller_screen_borrow();
                 self.set_local_mode_screen_owner(Entity::Accessory);
-                self.accessory_screen_reassert_until_ms =
-                    now_ms.saturating_add(CARPLAY_FOCUS_GRACE_MS);
                 let req = ModeChangeRequest {
                     screen: Some(take_anytime(Entity::Accessory)),
                     ..Default::default()
                 };
                 self.push_continuity(ContinuityCommand::ChangeModes { request: req });
-            } else if self.carplay_user_backgrounded {
+            } else if was_backgrounded {
                 // Reconnected while backgrounded during hardware Reverse: defer `Take(Accessory)`
                 // until Reverse disengages so `cprxd` stays synchronized (`P2-1`).
-                self.pending_accessory_screen_sync = true;
+                self.carplay_focus = CarPlayFocus::Backgrounded {
+                    pending_accessory_sync: true,
+                    reassert_until_ms: 0,
+                    explicit_connect: false,
+                };
                 self.clear_local_controller_screen_borrow();
                 self.set_local_mode_screen_owner(Entity::Accessory);
+            } else {
+                self.carplay_focus = CarPlayFocus::Foreground {
+                    entering_until_ms: 0,
+                };
             }
         } else if !connected && was {
-            self.resume_carplay_on_reconnect = was_foreground_carplay;
             self.night_sync.on_carplay_disconnected();
             self.call_active = false;
             self.speech_active = false;
@@ -641,7 +976,6 @@ impl GuestSubsystems {
             self.suppress_speech_borrow = false;
             self.last_remote_screen_borrowed = false;
             self.reverse_sent_carplay_borrow = false;
-            self.pending_accessory_screen_sync = false;
             self.call_timer.clear();
             engine.handle_input(KodoInput::CallTimerSync(None), now_s);
             self.push_hal(HalCommand::SetAudioFocus {
@@ -713,7 +1047,6 @@ impl GuestSubsystems {
                             && prev != trimmed
                         {
                             distinct_device = true;
-                            self.carplay_user_backgrounded = false;
                         }
                         self.last_carplay_device = Some(trimmed.to_string());
                     }
@@ -727,7 +1060,16 @@ impl GuestSubsystems {
                 self.on_carplay_connected_inner(connected, distinct_device, now_ms, engine, now_s);
             }
             ContinuityEvent::ModesChanged { snapshot } => {
-                let in_focus_grace = now_ms < self.carplay_focus_grace_until_ms;
+                // Once `cprxd` confirms permanent `Controller` ownership after `focus_carplay()`,
+                // clear focus grace immediately so a subsequent Mazda OEM Return icon responds in 0 ms!
+                if let CarPlayFocus::Foreground { entering_until_ms } = &mut self.carplay_focus
+                    && snapshot.carplay_connected
+                    && snapshot.screen_permanent_owner == Entity::Controller
+                    && !snapshot.screen_borrowed
+                {
+                    *entering_until_ms = 0;
+                }
+                let in_focus_grace = self.carplay_focus.in_focus_grace(now_ms);
                 let speech_now = snapshot.speech.is_some();
                 if speech_now != self.speech_active {
                     self.speech_active = speech_now;
@@ -755,19 +1097,19 @@ impl GuestSubsystems {
                     snapshot.screen_owner == Entity::Controller && snapshot.screen_borrowed;
                 self.last_remote_screen_borrowed = remote_borrowed_now;
 
+                let is_bg = self.carplay_focus.is_backgrounded();
+                let is_borrowed = self.carplay_focus.is_borrowed_by_controller();
                 let unsuppressed_call_borrow = call_ctrl_now && !self.suppress_call_borrow;
                 let unsuppressed_speech_borrow = speech_ctrl_now && !self.suppress_speech_borrow;
                 let pure_transient_borrow = snapshot.screen_borrowed
                     && !call_ctrl_now
                     && !speech_ctrl_now
-                    && (!self.carplay_user_backgrounded
-                        || !prev_remote_borrowed
-                        || self.screen_borrowed_by_controller);
+                    && (!is_bg || !prev_remote_borrowed || is_borrowed);
                 let controller_borrowing_screen = snapshot.screen_owner == Entity::Controller
                     && (snapshot.screen_borrowed
                         || new_call_borrow
                         || new_speech_borrow
-                        || self.screen_borrowed_by_controller)
+                        || is_borrowed)
                     && (unsuppressed_call_borrow
                         || unsuppressed_speech_borrow
                         || pure_transient_borrow);
@@ -777,27 +1119,42 @@ impl GuestSubsystems {
                 let _ = self.modes.set_speech(snapshot.speech);
 
                 if self.reverse_borrowed {
-                    if self.carplay_user_backgrounded
+                    if let CarPlayFocus::Backgrounded {
+                        pending_accessory_sync,
+                        ..
+                    } = &mut self.carplay_focus
                         && self.modes.carplay_connected()
                         && snapshot.carplay_connected
                         && snapshot.screen_owner == Entity::Controller
                         && !controller_borrowing_screen
                     {
-                        self.pending_accessory_screen_sync = true;
+                        *pending_accessory_sync = true;
                         self.clear_local_controller_screen_borrow();
                         self.set_local_mode_screen_owner(Entity::Accessory);
                     }
                 } else if !self.bt_pairing_active && self.modes.carplay_connected() {
                     if snapshot.carplay_connected && controller_borrowing_screen {
                         // Honest transient screen Borrow (fresh Siri / Phone Call / TransientUi):
-                        // temporarily display CarPlay without clearing `carplay_user_backgrounded`
-                        // or stopping native audio; restore `pre_borrow_screen` on Unborrow.
-                        if !self.screen_borrowed_by_controller
-                            && engine.frame().screen != Screen::CarPlay
-                        {
-                            self.pre_borrow_screen = Some(engine.frame().screen);
-                        }
-                        self.screen_borrowed_by_controller = true;
+                        // temporarily display CarPlay while preserving `was_backgrounded` &
+                        // `prev_screen` so Unborrow restores the exact native screen cleanly.
+                        let (prev_screen, was_backgrounded) = match self.carplay_focus {
+                            CarPlayFocus::BorrowedByController {
+                                prev_screen,
+                                was_backgrounded,
+                            } => (prev_screen, was_backgrounded),
+                            other => (
+                                if engine.frame().screen != Screen::CarPlay {
+                                    engine.frame().screen
+                                } else {
+                                    Screen::Home
+                                },
+                                other.is_backgrounded(),
+                            ),
+                        };
+                        self.carplay_focus = CarPlayFocus::BorrowedByController {
+                            prev_screen,
+                            was_backgrounded,
+                        };
                         if !unsuppressed_call_borrow && !unsuppressed_speech_borrow {
                             let _ = self.modes.apply_remote_mode_change(&ModeChangeRequest {
                                 screen: Some(transient_transfer(
@@ -809,36 +1166,44 @@ impl GuestSubsystems {
                         }
                         engine.handle_input(KodoInput::GoScreen(Screen::CarPlay), now_s);
                         self.push_continuity(ContinuityCommand::RequestKeyframe);
-                    } else if self.screen_borrowed_by_controller {
+                    } else if let CarPlayFocus::BorrowedByController {
+                        prev_screen,
+                        was_backgrounded,
+                    } = self.carplay_focus
+                    {
                         // Transient Controller screen Borrow ended (Unborrow).
-                        self.screen_borrowed_by_controller = false;
                         self.clear_local_controller_screen_borrow();
-                        if self.carplay_user_backgrounded
-                            || snapshot.screen_owner == Entity::Accessory
-                        {
-                            let restore = self.pre_borrow_screen.take().unwrap_or(Screen::Home);
+                        if was_backgrounded || snapshot.screen_owner == Entity::Accessory {
+                            self.carplay_focus = CarPlayFocus::Backgrounded {
+                                pending_accessory_sync: false,
+                                reassert_until_ms: 0,
+                                explicit_connect: false,
+                            };
                             self.set_local_mode_screen_owner(Entity::Accessory);
                             if engine.frame().screen == Screen::CarPlay {
-                                engine.handle_input(KodoInput::GoScreen(restore), now_s);
+                                engine.handle_input(KodoInput::GoScreen(prev_screen), now_s);
                             }
-                            if self.carplay_user_backgrounded
-                                && snapshot.screen_owner == Entity::Controller
-                            {
+                            if was_backgrounded && snapshot.screen_owner == Entity::Controller {
                                 self.reassert_accessory_screen_if_due(now_ms);
                             }
                         } else {
-                            self.pre_borrow_screen = None;
+                            self.carplay_focus = CarPlayFocus::Foreground {
+                                entering_until_ms: 0,
+                            };
                         }
                     } else if snapshot.carplay_connected
                         && snapshot.screen_owner == Entity::Controller
                     {
                         // Permanent screen Take / handshake status replay / ongoing backed-out
                         // call replay: NEVER steal focus if the user explicitly backed out.
-                        if self.carplay_user_backgrounded {
+                        if self.carplay_focus.is_backgrounded() {
                             self.clear_local_controller_screen_borrow();
                             self.set_local_mode_screen_owner(Entity::Accessory);
                             self.reassert_accessory_screen_if_due(now_ms);
                         } else if engine.frame().awake {
+                            self.carplay_focus = CarPlayFocus::Foreground {
+                                entering_until_ms: 0,
+                            };
                             self.set_local_mode_screen_owner(Entity::Controller);
                             engine.handle_input(KodoInput::GoScreen(Screen::CarPlay), now_s);
                             self.push_continuity(ContinuityCommand::RequestKeyframe);
@@ -849,8 +1214,11 @@ impl GuestSubsystems {
                         if !snapshot.screen_borrowed
                             && snapshot.screen_permanent_owner == Entity::Accessory
                         {
-                            self.carplay_user_backgrounded = true;
-                            self.resume_carplay_on_reconnect = false;
+                            self.carplay_focus = CarPlayFocus::Backgrounded {
+                                pending_accessory_sync: false,
+                                reassert_until_ms: 0,
+                                explicit_connect: false,
+                            };
                             self.suppress_call_borrow = call_ctrl_now;
                             self.suppress_speech_borrow = speech_ctrl_now;
                             engine.disarm_boot_auto_launch();
@@ -961,18 +1329,19 @@ impl GuestSubsystems {
         _now_s: f64,
     ) {
         if screen == Screen::CarPlay {
-            self.carplay_user_backgrounded = false;
-            self.explicit_connect_requested = false;
-            self.resume_carplay_on_reconnect = false;
-            self.screen_borrowed_by_controller = false;
-            self.pre_borrow_screen = None;
             self.suppress_call_borrow = false;
             self.suppress_speech_borrow = false;
-            self.pending_accessory_screen_sync = false;
             if !self.modes.carplay_connected() {
+                self.carplay_focus = CarPlayFocus::Disconnected {
+                    user_backgrounded: false,
+                    explicit_connect: false,
+                    resume_on_reconnect: false,
+                };
                 return;
             }
-            self.carplay_focus_grace_until_ms = now_ms.saturating_add(CARPLAY_FOCUS_GRACE_MS);
+            self.carplay_focus = CarPlayFocus::Foreground {
+                entering_until_ms: now_ms.saturating_add(CARPLAY_FOCUS_GRACE_MS),
+            };
             self.set_local_mode_screen_owner(Entity::Controller);
             let req = ModeChangeRequest {
                 screen: Some(take_anytime(Entity::Controller)),
@@ -981,20 +1350,23 @@ impl GuestSubsystems {
             self.push_continuity(ContinuityCommand::ChangeModes { request: req });
             self.push_continuity(ContinuityCommand::RequestKeyframe);
         } else if screen != Screen::Reverse && screen != Screen::CarPlayStandby {
-            self.carplay_user_backgrounded = true;
-            self.explicit_connect_requested = false;
-            self.resume_carplay_on_reconnect = false;
-            self.screen_borrowed_by_controller = false;
-            self.pre_borrow_screen = None;
             self.suppress_call_borrow = self.modes.phone_call_owner() == Some(Entity::Controller);
             self.suppress_speech_borrow =
                 self.modes.speech_state().map(|s| s.entity) == Some(Entity::Controller);
-            self.pending_accessory_screen_sync = false;
             engine.disarm_boot_auto_launch();
-            self.accessory_screen_reassert_until_ms = now_ms.saturating_add(CARPLAY_FOCUS_GRACE_MS);
             if !self.modes.carplay_connected() {
+                self.carplay_focus = CarPlayFocus::Disconnected {
+                    user_backgrounded: true,
+                    explicit_connect: false,
+                    resume_on_reconnect: false,
+                };
                 return;
             }
+            self.carplay_focus = CarPlayFocus::Backgrounded {
+                pending_accessory_sync: false,
+                reassert_until_ms: now_ms.saturating_add(CARPLAY_FOCUS_GRACE_MS),
+                explicit_connect: false,
+            };
             self.clear_local_controller_screen_borrow();
             self.set_local_mode_screen_owner(Entity::Accessory);
             let req = ModeChangeRequest {
@@ -1012,20 +1384,20 @@ impl GuestSubsystems {
         engine: &mut KodoEngine,
         now_s: f64,
     ) {
-        self.carplay_user_backgrounded = false;
-        self.resume_carplay_on_reconnect = false;
-        self.screen_borrowed_by_controller = false;
-        self.pre_borrow_screen = None;
         self.suppress_call_borrow = false;
         self.suppress_speech_borrow = false;
-        self.pending_accessory_screen_sync = false;
         if !self.modes.carplay_connected() {
-            self.explicit_connect_requested = true;
+            self.carplay_focus = CarPlayFocus::Disconnected {
+                user_backgrounded: false,
+                explicit_connect: true,
+                resume_on_reconnect: false,
+            };
             engine.handle_input(KodoInput::GoScreen(Screen::CarPlayStandby), now_s);
             return;
         }
-        self.explicit_connect_requested = false;
-        self.carplay_focus_grace_until_ms = now_ms.saturating_add(CARPLAY_FOCUS_GRACE_MS);
+        self.carplay_focus = CarPlayFocus::Foreground {
+            entering_until_ms: now_ms.saturating_add(CARPLAY_FOCUS_GRACE_MS),
+        };
         self.set_local_mode_screen_owner(Entity::Controller);
         let req = ModeChangeRequest {
             screen: Some(take_anytime(Entity::Controller)),
@@ -1098,14 +1470,13 @@ impl GuestSubsystems {
             return;
         }
 
-        let in_carplay =
-            self.modes.carplay_connected() && self.modes.screen_owner() == Entity::Controller;
         let act = self.buttons.handle_button(key, true, now_ms, &self.modes);
         if matches!(act, RouteAction::None) {
-            // While CarPlay owns the screen, `CarKey::Home` is resolved by `ButtonRouter`
-            // (short press -> AC Home pulse or exit; long press -> exit to Greenlight Home)
-            // and must not leak as a raw `HardKey::Home` press to Kodo on key-down.
-            if !(key == CarKey::Home && in_carplay)
+            // `ButtonRouter` is the SINGLE owner of `CarKey::Home` press/hold/release across
+            // both CarPlay and native Greenlight screens (short press -> native Home or CarPlay
+            // AC Home pulse; 600 ms long press -> CarPlay <-> Greenlight Home toggle). Never leak
+            // raw `HardKey::Home` key-down to Kodo while `ButtonRouter` is timing the press!
+            if key != CarKey::Home
                 && let Some(hk) = car_key_to_hard_key(key)
             {
                 self.push_directive(DaemonDirective::ForwardToKodo(hk));
@@ -1130,7 +1501,13 @@ impl GuestSubsystems {
                     NativeDestination::Navigation => Screen::Maps,
                     NativeDestination::Settings => Screen::Settings,
                 };
-                engine.handle_input(KodoInput::GoScreen(target), now_s);
+                if target == Screen::Home && engine.frame().confirm_active.is_none() {
+                    // Preserves Pairing/Device Horizon dismissal, wake, and Home-stop matching
+                    // without ever jumping back into CarPlay.
+                    engine.handle_input(KodoInput::KeyPress(HardKey::Home), now_s);
+                } else {
+                    engine.handle_input(KodoInput::GoScreen(target), now_s);
+                }
                 self.sync_local_screen_owner(target, now_ms, engine, now_s);
             }
             RouteAction::EnterCarPlay { request_ui } => {
@@ -1177,7 +1554,8 @@ impl GuestSubsystems {
                 ModeEffect::FocusCarPlayScreen => {
                     if !self.reverse_borrowed
                         && !self.bt_pairing_active
-                        && (!self.carplay_user_backgrounded || self.screen_borrowed_by_controller)
+                        && (!self.carplay_focus.is_backgrounded()
+                            || self.carplay_focus.is_borrowed_by_controller())
                     {
                         engine.handle_input(KodoInput::GoScreen(Screen::CarPlay), now_s);
                         self.push_continuity(ContinuityCommand::RequestKeyframe);
@@ -1705,13 +2083,14 @@ mod tests {
         //     (ModesChanged permanent screen_owner = Accessory after focus grace expires)
         subsys.focus_carplay(false, 5_000, &mut engine, 5.0);
         assert_eq!(engine.frame().screen, Screen::CarPlay);
+        let after_grace_ms = 5_000 + CARPLAY_FOCUS_GRACE_MS + 100;
         subsys.on_continuity_event(
             ContinuityEvent::ModesChanged {
                 snapshot: mode_snapshot(Entity::Accessory, Entity::Accessory, false),
             },
-            6_000,
+            after_grace_ms,
             &mut engine,
-            6.0,
+            after_grace_ms as f64 / 1000.0,
         );
         assert_eq!(engine.frame().screen, Screen::Home);
         assert!(subsys.is_carplay_backgrounded());
@@ -1723,9 +2102,9 @@ mod tests {
                 device_name: Some("Driver iPhone".into()),
                 wireless: true,
             },
-            6_500,
+            after_grace_ms + 500,
             &mut engine,
-            6.5,
+            (after_grace_ms + 500) as f64 / 1000.0,
         );
         subsys.on_continuity_event(
             ContinuityEvent::SessionState {
@@ -1733,14 +2112,14 @@ mod tests {
                 device_name: Some("Driver iPhone".into()),
                 wireless: true,
             },
-            7_000,
+            after_grace_ms + 1_000,
             &mut engine,
-            7.0,
+            (after_grace_ms + 1_000) as f64 / 1000.0,
         );
         assert_eq!(engine.frame().screen, Screen::Home);
 
         // (d) Explicit Disconnect -> same phone bounces back -> stays on Settings (no focus steal)
-        subsys.focus_carplay(false, 8_000, &mut engine, 8.0);
+        subsys.focus_carplay(false, after_grace_ms + 2_000, &mut engine, 9.0);
         assert_eq!(engine.frame().screen, Screen::CarPlay);
         subsys.on_disconnect_carplay_session(
             Some("AA:BB:CC:DD:EE:FF".into()),
@@ -2528,5 +2907,222 @@ mod tests {
         subsys.outbox_hal.clear();
         subsys.on_set_pairing_mode(false);
         assert!(subsys.outbox_hal.is_empty());
+    }
+
+    #[test]
+    fn walkup3_hold_home_on_greenlight_home_enters_and_stays_in_carplay_and_hold_returns_home() {
+        let mut engine = KodoEngine::new_live();
+        let mut subsys = GuestSubsystems::new(ButtonRouterConfig::default(), None);
+
+        // 1. CarPlay connects live in foreground, then user backs out to Greenlight Home.
+        subsys.on_continuity_event(
+            ContinuityEvent::SessionState {
+                connected: true,
+                device_name: Some("Alex's iPhone".into()),
+                wireless: true,
+            },
+            1_000,
+            &mut engine,
+            1.0,
+        );
+        assert_eq!(engine.frame().screen, Screen::CarPlay);
+        assert!(matches!(
+            subsys.carplay_focus(),
+            CarPlayFocus::Foreground { .. }
+        ));
+
+        // Hold Home inside CarPlay for 600 ms -> cleanly exits to Greenlight Home (Backgrounded).
+        subsys.outbox_directives.clear();
+        subsys.handle_button(CarKey::Home, true, 2_000, &mut engine, 2.0);
+        assert!(
+            !subsys
+                .outbox_directives
+                .contains(&DaemonDirective::ForwardToKodo(HardKey::Home)),
+            "Home key-down in CarPlay must not leak ForwardToKodo(Home)"
+        );
+        subsys.tick(2_600, &mut engine, 2.6);
+        assert_eq!(engine.frame().screen, Screen::Home);
+        assert!(matches!(
+            subsys.carplay_focus(),
+            CarPlayFocus::Backgrounded { .. }
+        ));
+        subsys.handle_button(CarKey::Home, false, 2_800, &mut engine, 2.8);
+        assert_eq!(engine.frame().screen, Screen::Home);
+
+        // 2. Walk-Up #3 bug repro: HOLD Home on Greenlight Home with background CarPlay!
+        //    - Key-down at t=4000 MUST NOT leak HardKey::Home to Kodo (which used to jump into
+        //      CarPlay at t=0 so ButtonRouter::tick(600) bounced back to Home!).
+        //    - Tick at t=4600 MUST enter CarPlay smoothly and STAY in CarPlay!
+        //    - Release at t=4900 MUST keep Screen::CarPlay!
+        subsys.outbox_directives.clear();
+        subsys.outbox_continuity.clear();
+        subsys.handle_button(CarKey::Home, true, 4_000, &mut engine, 4.0);
+        assert!(
+            !subsys
+                .outbox_directives
+                .contains(&DaemonDirective::ForwardToKodo(HardKey::Home)),
+            "Home key-down on Greenlight Home must be owned exclusively by ButtonRouter"
+        );
+        assert_eq!(
+            engine.frame().screen,
+            Screen::Home,
+            "Home key-down must wait for hold/release rather than jumping prematurely"
+        );
+
+        subsys.tick(4_600, &mut engine, 4.6);
+        assert_eq!(
+            engine.frame().screen,
+            Screen::CarPlay,
+            "Holding Home on Greenlight Home for 600 ms must focus background CarPlay"
+        );
+        assert_eq!(subsys.modes.screen_owner(), Entity::Controller);
+        assert!(matches!(
+            subsys.carplay_focus(),
+            CarPlayFocus::Foreground { entering_until_ms } if entering_until_ms == 4_600 + CARPLAY_FOCUS_GRACE_MS
+        ));
+
+        subsys.handle_button(CarKey::Home, false, 4_900, &mut engine, 4.9);
+        subsys.tick(5_100, &mut engine, 5.1);
+        assert_eq!(
+            engine.frame().screen,
+            Screen::CarPlay,
+            "Releasing Home after 600 ms hold MUST STAY in CarPlay (zero ~1 s bounceback!)"
+        );
+
+        // 3. Stale pre-ACK ModesChanged(Accessory) arriving at +900 ms (within 1500 ms grace)
+        //    MUST NOT bounce CarPlay back to Home!
+        subsys.on_continuity_event(
+            ContinuityEvent::ModesChanged {
+                snapshot: mode_snapshot(Entity::Accessory, Entity::Accessory, false),
+            },
+            5_500,
+            &mut engine,
+            5.5,
+        );
+        assert_eq!(
+            engine.frame().screen,
+            Screen::CarPlay,
+            "stale pre-ACK ModesChanged(Accessory) within 1500 ms grace must not bounce back"
+        );
+
+        // 4. ModesChanged confirming permanent Controller clears grace immediately so a subsequent
+        //    Mazda OEM Return icon (Accessory) responds right away!
+        subsys.on_continuity_event(
+            ContinuityEvent::ModesChanged {
+                snapshot: mode_snapshot(Entity::Controller, Entity::Controller, false),
+            },
+            5_600,
+            &mut engine,
+            5.6,
+        );
+        assert_eq!(
+            subsys.carplay_focus(),
+            CarPlayFocus::Foreground {
+                entering_until_ms: 0
+            }
+        );
+        subsys.on_continuity_event(
+            ContinuityEvent::ModesChanged {
+                snapshot: mode_snapshot(Entity::Accessory, Entity::Accessory, false),
+            },
+            5_700,
+            &mut engine,
+            5.7,
+        );
+        assert_eq!(
+            engine.frame().screen,
+            Screen::Home,
+            "OEM Return icon must exit CarPlay immediately once Controller ACK cleared grace"
+        );
+        assert!(matches!(
+            subsys.carplay_focus(),
+            CarPlayFocus::Backgrounded { .. }
+        ));
+    }
+
+    #[test]
+    fn walkup3_oem_icons_fallback_atomic_0644_nofollow_and_immediate_connect_push() {
+        let base =
+            std::env::temp_dir().join(format!("gl-walkup3-oem-icons-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        // 1. Missing disk paths -> materializes embedded 120/180/256 PNGs atomically with 0755/0644!
+        let missing = base.join("does-not-exist");
+        let fallback = base.join("greenlight-oem-icons");
+        let (set, dir, source) =
+            load_oem_icons_with_search(None, &[missing.as_path()], &fallback).unwrap();
+        assert_eq!(source, "embedded");
+        assert_eq!(dir, fallback);
+        assert_eq!(set.get(120).unwrap().width_px, 120);
+        assert_eq!(set.get(180).unwrap().width_px, 180);
+        assert_eq!(set.get(256).unwrap().width_px, 256);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&fallback).unwrap().permissions().mode() & 0o777,
+                0o755
+            );
+            for fname in [
+                "carplay-mazda-oem-120.png",
+                "carplay-mazda-oem-180.png",
+                "carplay-mazda-oem-256.png",
+            ] {
+                let p = fallback.join(fname);
+                assert_eq!(
+                    fs::metadata(&p).unwrap().permissions().mode() & 0o777,
+                    0o644
+                );
+            }
+        }
+
+        // 2. Symlink refusal (`O_NOFOLLOW` / symlink_metadata): refuses symlink dir AND symlink file!
+        #[cfg(unix)]
+        {
+            let real_dir = base.join("real-target");
+            fs::create_dir_all(&real_dir).unwrap();
+            let sym_dir = base.join("sym-dir");
+            std::os::unix::fs::symlink(&real_dir, &sym_dir).unwrap();
+            assert!(
+                materialize_embedded_oem_icons(&sym_dir).is_err(),
+                "must refuse symlink oem icon directory"
+            );
+
+            let file_sym_dir = base.join("file-sym-dir");
+            fs::create_dir_all(&file_sym_dir).unwrap();
+            std::os::unix::fs::symlink(
+                fallback.join("carplay-mazda-oem-120.png"),
+                file_sym_dir.join("carplay-mazda-oem-120.png"),
+            )
+            .unwrap();
+            assert!(
+                materialize_embedded_oem_icons(&file_sym_dir).is_err(),
+                "must refuse symlink oem icon file"
+            );
+        }
+
+        // 3. Explicit env dir overrides disk & embedded cleanly!
+        let (env_set, env_dir, env_src) =
+            load_oem_icons_with_search(Some(&fallback), &[missing.as_path()], &base.join("unused"))
+                .unwrap();
+        assert_eq!(env_src, "env");
+        assert_eq!(env_dir, fallback);
+        assert_eq!(env_set.icons.len(), 3);
+
+        // 4. `on_continuity_connected()` pushes `SetOemIcons` IMMEDIATELY before any Hello/SessionState!
+        let mut subsys = GuestSubsystems::new(ButtonRouterConfig::default(), Some(set));
+        subsys.on_continuity_connected();
+        let cmds: Vec<ContinuityCommand> = subsys.outbox_continuity.drain(..).collect();
+        assert!(
+            cmds.iter().any(|c| matches!(
+                c,
+                ContinuityCommand::SetOemIcons { icons, .. }
+                    if icons.len() == 3 && icons.iter().all(|i| i.path.is_some())
+            )),
+            "on_continuity_connected() must immediately push SetOemIcons with on-disk paths: {cmds:?}"
+        );
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

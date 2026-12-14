@@ -22,7 +22,6 @@ greenlight-carplay.workspace = true
 greenlight-maps.workspace = true
 greenlight-media.workspace = true
 greenlight-recorder.workspace = true
-greenlight-fastconnect.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 

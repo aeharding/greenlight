@@ -2,18 +2,18 @@
 
 use core::fmt::Write;
 
-use super::{day_mix, KodoRenderer};
+use super::{KodoRenderer, day_mix};
 use crate::layout::{PAIRING_CTA_RETRY_Y, PAIRING_CTA_STOP_Y, STANDBY_RIDGE_Y};
 use crate::msdf::{FontWeight, TextAlign};
 use crate::renderer::geometry::smoothstep;
 use crate::state::{
-    CarPlayLinkStatus, KodoEngine, KodoFrameState, StandbyMode, PAIRING_WINDOW_SECS,
-    STANDBY_ROW_PITCH, STANDBY_ROW_TOP,
+    CarPlayLinkStatus, KodoEngine, KodoFrameState, PAIRING_WINDOW_SECS, STANDBY_ROW_PITCH,
+    STANDBY_ROW_TOP, StandbyMode,
 };
 use crate::tokens::{
-    rgba, FONT_ACTION, FONT_BODY_LG, FONT_HERO_PAIR, FONT_MICRO, FONT_SUBHEAD, HINGE_HOME_Y,
+    FONT_ACTION, FONT_BODY_LG, FONT_HERO_PAIR, FONT_MICRO, FONT_SUBHEAD, HINGE_HOME_Y,
     RGB_ICE_CYAN, RGB_MINT_GLOW, RGB_TEXT_BODY, RGB_TEXT_HINT, RGB_TEXT_SUB, RGB_WHITE,
-    SCREEN_CENTER_X, STROKE_HAIRLINE,
+    SCREEN_CENTER_X, STROKE_HAIRLINE, rgba,
 };
 
 impl KodoRenderer {
@@ -143,7 +143,7 @@ impl KodoRenderer {
                         [0.94, 0.97, 1.0, 0.82 * standby_vis * day_boost],
                         24,
                     );
-                } else {
+                } else if f.pairing_expired {
                     self.text.push_text(
                         "Discoverability Paused",
                         SCREEN_CENTER_X,
@@ -177,25 +177,40 @@ impl KodoRenderer {
             StandbyMode::DeviceList => {
                 // Mode 2: Standby with 1+ Paired Phones
                 let devices = engine.paired_devices();
-                let connecting_dev = devices.iter().find(|d| d.connecting);
+                let connected_dev = devices
+                    .iter()
+                    .enumerate()
+                    .find(|(i, _)| engine.is_device_carplay_connected(*i))
+                    .map(|(_, d)| d);
+                let connecting_dev = devices
+                    .iter()
+                    .enumerate()
+                    .find(|(i, _)| engine.is_device_carplay_connecting(*i))
+                    .map(|(_, d)| d);
                 self.ribbons.push_pairing_emblem(
                     400.0,
                     104.0,
                     0.92,
                     f.time_s,
-                    connecting_dev.is_some(),
+                    connecting_dev.is_some()
+                        || (!f.carplay_live && f.carplay_status == CarPlayLinkStatus::Connecting),
                     [0.655, 0.953, 0.816],
                     0.88 * standby_vis * day_boost,
                 );
                 self.str_buf.clear();
-                if let Some(dev) = connecting_dev {
-                    let _ = write!(self.str_buf, "Connecting to {}…", dev.name.as_str());
-                } else if let Some(conn) = devices.iter().find(|d| d.connected) {
+                if let Some(conn) = connected_dev {
                     let _ = write!(self.str_buf, "Connected · {}", conn.name.as_str());
-                } else if f.carplay_status == CarPlayLinkStatus::Connecting
+                } else if let Some(dev) = connecting_dev {
+                    let _ = write!(self.str_buf, "Connecting to {}…", dev.name.as_str());
+                } else if !f.carplay_live
+                    && f.carplay_status == CarPlayLinkStatus::Connecting
                     && !f.carplay_device_name.is_empty()
                 {
-                    let _ = write!(self.str_buf, "Connecting to {}…", f.carplay_device_name.as_str());
+                    let _ = write!(
+                        self.str_buf,
+                        "Connecting to {}…",
+                        f.carplay_device_name.as_str()
+                    );
                 } else {
                     let _ = write!(self.str_buf, "CarPlay Standby");
                 }
@@ -269,7 +284,9 @@ impl KodoRenderer {
                         )
                     };
                     if let Some(dev) = devices.get(i) {
-                        let name_max_w = if dev.connecting { 390.0 } else { 470.0 };
+                        let is_cp_connected = engine.is_device_carplay_connected(i);
+                        let is_cp_connecting = engine.is_device_carplay_connecting(i);
+                        let name_max_w = if is_cp_connecting { 390.0 } else { 470.0 };
                         self.text.push_truncated(
                             dev.name.as_str(),
                             name_max_w,
@@ -326,8 +343,18 @@ impl KodoRenderer {
                                     16,
                                 );
                             }
-                        } else if dev.connected {
-                            // Clean Commander-first paired row: emerald "Connected ›" (Push opens Device Action Overlay)
+                        } else if is_cp_connecting {
+                            self.text.push_text(
+                                "Connecting…",
+                                736.0,
+                                y,
+                                FontWeight::Medium,
+                                22.0,
+                                TextAlign::Right,
+                                [0.655, 0.953, 0.816, alpha],
+                            );
+                        } else if is_cp_connected {
+                            // Clean Commander-first paired row: emerald "Connected ›" (Push opens CarPlay)
                             self.text.push_text(
                                 "Connected  ›",
                                 736.0,

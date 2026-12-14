@@ -39,6 +39,8 @@ impl KodoRenderer {
             (gl.uniform_1f)(mist.u_ripple, f.ripple);
             self.draw_static_2d_strip(self.vbo_fs_quad);
         }
+        self.mist_valid = true;
+        self.last_mist_day_w = f.day_w;
         self.last_stats.draw_calls += 1;
         self.last_stats.mist_ran = true;
     }

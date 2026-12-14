@@ -2,23 +2,23 @@
 
 use core::fmt::Write;
 
-use super::{day_mix, KodoRenderer};
+use super::{KodoRenderer, day_mix};
 use crate::layout::{
-    slider_track_bounds, PHONE_INLINE_ACTION_DY, PHONE_INLINE_FORGET_X, PHONE_INLINE_PRIMARY_X,
+    PHONE_INLINE_ACTION_DY, PHONE_INLINE_FORGET_X, PHONE_INLINE_PRIMARY_X, slider_track_bounds,
 };
 use crate::msdf::{FontWeight, TextAlign};
 use crate::renderer::geometry::smoothstep;
 use crate::state::{
-    ease_out_cubic_01, settings_cat_x, settings_cat_y, settings_row_screen_y, KodoEngine,
-    KodoFrameState, SettingKind, SettingRowId, SettingsZone,
+    KodoEngine, KodoFrameState, SettingKind, SettingRowId, SettingsZone, ease_out_cubic_01,
+    settings_cat_x, settings_cat_y, settings_row_screen_y,
 };
 use crate::tokens::{
-    rgba, ALPHA_NEIGHBOR_DIM, ALPHA_SECONDARY_MIN, FONT_BODY, FONT_BODY_LG, FONT_CAPTION, FONT_CTA,
+    ALPHA_NEIGHBOR_DIM, ALPHA_SECONDARY_MIN, FONT_BODY, FONT_BODY_LG, FONT_CAPTION, FONT_CTA,
     FONT_ROW_TITLE, FONT_SUBHEAD, RADIUS_SLIDER_KNOB, RADIUS_TOGGLE_KNOB, RGB_AMBER_WARM,
     RGB_FILAMENT_ICE, RGB_ICE_CYAN, RGB_MINT_BRIGHT, RGB_MINT_CONNECTED, RGB_MINT_GLOW,
     RGB_SILVER_COOL, RGB_TEXT_BODY, RGB_TEXT_HINT, RGB_TEXT_ROW, RGB_WHITE, ROW_MARGIN_LEFT_X,
     ROW_VALUE_RIGHT_X, SCREEN_CENTER_X, SCROLL_TRACK_X, STROKE_HAIRLINE, STROKE_SCROLL_THUMB,
-    STROKE_SLIDER_FILL, STROKE_SLIDER_TRACK, STROKE_STANDARD, STROKE_TOGGLE_TRACK,
+    STROKE_SLIDER_FILL, STROKE_SLIDER_TRACK, STROKE_STANDARD, STROKE_TOGGLE_TRACK, rgba,
 };
 
 /// Real 7-inch Mazda backlit TN-LVDS floor for safety-inhibited Settings rows (`#55`).
@@ -119,7 +119,12 @@ impl KodoRenderer {
                     (
                         FontWeight::Regular,
                         23.0,
-                        [0.863, 0.902, 0.941, (if in_rail { dim_in } else { dim_out }) * ridge_alpha],
+                        [
+                            0.863,
+                            0.902,
+                            0.941,
+                            (if in_rail { dim_in } else { dim_out }) * ridge_alpha,
+                        ],
                     )
                 };
                 self.text
@@ -143,10 +148,8 @@ impl KodoRenderer {
         self.text.clear();
 
         // 1. Scrolling horizon depth hairlines between rows (following inline expansion geometry)
-        let hair_a = (0.042 + (0.090 - 0.042) * f.rail_act)
-            * (1.0 - 0.55 * adj_w)
-            * set_vis
-            * day_boost;
+        let hair_a =
+            (0.042 + (0.090 - 0.042) * f.rail_act) * (1.0 - 0.55 * adj_w) * set_vis * day_boost;
         for i in 0..cat.rows.len().saturating_sub(1) {
             let is_exp = f.expanded_phone_idx.is_some()
                 && matches!(cat.rows[i].id, SettingRowId::CarPlayPairedDevice(di) if Some(di) == f.expanded_phone_idx);
@@ -286,14 +289,22 @@ impl KodoRenderer {
             let is_pair_new = row.id == SettingRowId::CarPlayPairNew;
             let (lw, lsz, lcol) = if is_pair_new {
                 (
-                    if is_foc { FontWeight::Medium } else { FontWeight::Regular },
+                    if is_foc {
+                        FontWeight::Medium
+                    } else {
+                        FontWeight::Regular
+                    },
                     if is_foc { FONT_CTA } else { FONT_BODY_LG },
                     rgba(RGB_ICE_CYAN, row_alpha),
                 )
             } else if is_foc || is_adj || is_exp {
                 (FontWeight::Medium, FONT_CTA, rgba(RGB_WHITE, label_alpha))
             } else {
-                (FontWeight::Regular, FONT_BODY_LG, rgba(RGB_TEXT_ROW, label_alpha))
+                (
+                    FontWeight::Regular,
+                    FONT_BODY_LG,
+                    rgba(RGB_TEXT_ROW, label_alpha),
+                )
             };
             self.text.push_truncated(
                 row.label_str(),
@@ -341,8 +352,12 @@ impl KodoRenderer {
                     } else {
                         rgba(RGB_SILVER_COOL, day_mix(0.74, 0.88, f.day_w) * row_alpha)
                     };
-                    self.ribbons
-                        .push_disc(if on { 730.0 } else { 684.0 }, y, RADIUS_TOGGLE_KNOB, knob_col);
+                    self.ribbons.push_disc(
+                        if on { 730.0 } else { 684.0 },
+                        y,
+                        RADIUS_TOGGLE_KNOB,
+                        knob_col,
+                    );
                 }
                 SettingKind::Slider {
                     val,
@@ -458,7 +473,11 @@ impl KodoRenderer {
                         write!(self.str_buf, "{opt}  ›")
                     };
                     let (cw, csz, ccol) = if is_adj {
-                        (FontWeight::Medium, FONT_SUBHEAD, rgba(RGB_MINT_BRIGHT, row_alpha))
+                        (
+                            FontWeight::Medium,
+                            FONT_SUBHEAD,
+                            rgba(RGB_MINT_BRIGHT, row_alpha),
+                        )
                     } else {
                         (
                             FontWeight::Regular,
@@ -490,11 +509,17 @@ impl KodoRenderer {
                             [0.82, 0.88, 0.94, row_alpha],
                         );
                     } else if let SettingRowId::CarPlayPairedDevice(dev_idx) = row.id
-                        && let Some(dev) = engine.paired_devices().get(dev_idx)
+                        && engine.paired_devices().get(dev_idx).is_some()
                     {
-                        if dev.connected {
+                        let is_cp_connected = engine.is_device_carplay_connected(dev_idx);
+                        let is_cp_connecting = engine.is_device_carplay_connecting(dev_idx);
+                        if is_cp_connected {
                             self.text.push_text(
-                                if is_exp { "Connected" } else { "Connected  ›" },
+                                if is_exp {
+                                    "Connected"
+                                } else {
+                                    "Connected  ›"
+                                },
                                 ROW_VALUE_RIGHT_X,
                                 y,
                                 FontWeight::Medium,
@@ -502,7 +527,7 @@ impl KodoRenderer {
                                 TextAlign::Right,
                                 rgba(RGB_MINT_CONNECTED, row_alpha),
                             );
-                        } else if dev.connecting {
+                        } else if is_cp_connecting {
                             self.text.push_text(
                                 "Connecting…",
                                 ROW_VALUE_RIGHT_X,
@@ -530,9 +555,9 @@ impl KodoRenderer {
                         if is_exp && exp_e > 0.02 {
                             let act_y = y + PHONE_INLINE_ACTION_DY;
                             let exp_a = exp_e * browse_alpha;
-                            let pri_label = if dev.connected {
+                            let pri_label = if is_cp_connected {
                                 "Disconnect"
-                            } else if dev.connecting {
+                            } else if is_cp_connecting {
                                 "Cancel Connection"
                             } else {
                                 "Connect"
@@ -563,7 +588,7 @@ impl KodoRenderer {
                             };
                             let beam_hw = if is_fgt_foc {
                                 58.0
-                            } else if dev.connecting {
+                            } else if is_cp_connecting {
                                 106.0
                             } else {
                                 82.0
@@ -581,7 +606,7 @@ impl KodoRenderer {
 
                             // Left action (Connect / Disconnect / Cancel Connection)
                             let (pri_w, pri_col) = if !is_fgt_foc {
-                                let col = if dev.connected {
+                                let col = if is_cp_connected {
                                     rgba(RGB_WHITE, exp_a)
                                 } else {
                                     rgba(RGB_MINT_CONNECTED, exp_a)
@@ -636,7 +661,11 @@ impl KodoRenderer {
                             hint.as_str(),
                             ROW_VALUE_RIGHT_X,
                             y,
-                            if is_foc { FontWeight::Medium } else { FontWeight::Regular },
+                            if is_foc {
+                                FontWeight::Medium
+                            } else {
+                                FontWeight::Regular
+                            },
                             FONT_BODY,
                             TextAlign::Right,
                             hcol,
@@ -652,7 +681,12 @@ impl KodoRenderer {
                         FontWeight::Regular,
                         FONT_CAPTION,
                         TextAlign::Right,
-                        [0.835, 0.875, 0.922, day_mix(0.82, 0.94, f.day_w) * row_alpha],
+                        [
+                            0.835,
+                            0.875,
+                            0.922,
+                            day_mix(0.82, 0.94, f.day_w) * row_alpha,
+                        ],
                     );
                 }
             }

@@ -34,13 +34,13 @@ use crate::pairing::{
 use crate::subsystems::unix_ipc::ContinuityIpcBridge;
 use crate::subsystems::{
     DaemonDirective, GuestSubsystems, button_router_config_from_env, mazda_nav_step_to_gain_db,
-    try_load_oem_icons,
+    try_load_oem_icons_in,
 };
 use greenlight_carplay::{ContinuityCommand, ContinuityEvent, NightModeOverride};
 use greenlight_compositor::projection_shm::{self, ShmPixelFormat};
 use greenlight_compositor::ui::{HardwareStatus, SCREEN_H, SCREEN_W};
 use greenlight_daemon::multitouch::{MultiTouchRouter, TouchTimestampClock};
-use greenlight_fastconnect::profiler::{BootProfiler, BootStage};
+use greenlight_daemon::profiler::{BootProfiler, BootStage};
 use greenlight_kodo::state::{
     AudioSource, AudioStream as KodoAudioStream, CARPLAY_ROW_COMMANDER_HOME, CAT_CARPLAY,
     CAT_DISPLAY, DISPLAY_ROW_AUDIO_BREATH, DISPLAY_ROW_AUTO_SCREEN_OFF, DISPLAY_ROW_ILLUMINATION,
@@ -287,6 +287,7 @@ struct BtPairingSync {
     requested_at: Option<Instant>,
     cancel_grace_until: Option<Instant>,
     last_discoverable: bool,
+    explicit_cancel: bool,
 }
 
 impl BtPairingSync {
@@ -294,12 +295,14 @@ impl BtPairingSync {
         self.baseline_addrs = Some(snapshot_bt_addrs(devices));
         self.requested_at = Some(now);
         self.cancel_grace_until = None;
+        self.explicit_cancel = false;
     }
 
-    fn on_cancel_pairing(&mut self, now: Instant) {
+    fn on_cancel_pairing(&mut self, expired: bool, now: Instant) {
         self.baseline_addrs = None;
         self.requested_at = None;
         self.cancel_grace_until = Some(now + PAIRING_ACK_GRACE);
+        self.explicit_cancel = !expired;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -349,6 +352,12 @@ impl BtPairingSync {
                 subsys.on_explicit_carplay_connect_requested();
             }
         }
+        let timed_out_now = self.last_discoverable
+            && !discoverable
+            && !new_phone_paired
+            && !self.explicit_cancel
+            && fault.is_none()
+            && remaining_s == 0;
         self.last_discoverable = discoverable;
         let post_cancel_grace = discoverable
             && !subsys.is_bt_pairing_active()
@@ -362,11 +371,16 @@ impl BtPairingSync {
         } else {
             0
         };
+        let eff_expired = !eff_discoverable
+            && !new_phone_paired
+            && !self.explicit_cancel
+            && (timed_out_now || engine.frame().pairing_expired);
         apply_bt_event_to_kodo(
             engine,
             adapter_name,
             eff_discoverable,
             eff_remaining,
+            eff_expired,
             devices,
             fault,
             elapsed_s,
@@ -1035,7 +1049,10 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
         mzd.is_connected()
     );
     let mut engine = KodoEngine::new_live();
-    let mut subsys = GuestSubsystems::new(button_router_config_from_env(), try_load_oem_icons());
+    let mut subsys = GuestSubsystems::new(
+        button_router_config_from_env(),
+        try_load_oem_icons_in(mzd.run_dir()),
+    );
     hydrate_kodo_and_subsys_from_settings(storage.settings(), &mut engine, &mut subsys);
     let mut vehicle_state = KodoVehicleState::default();
     let mut last_max_vol: u8 = init_snap.max_volume.max(1);
@@ -1109,6 +1126,9 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
     let mut last_cam_shm_retry: Option<Instant> = None;
 
     let mut continuity_bridge = ContinuityIpcBridge::connect_default();
+    if continuity_bridge.is_connected() {
+        subsys.on_continuity_connected();
+    }
     let hid_sender = CarPlayHidSender::open();
     let mut carplay_hid = CarPlayHidState::default();
     let mut multitouch = MultiTouchRouter::new();
@@ -1626,6 +1646,9 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
         // 5d. Poll CarPlay Continuity Unix client IPC (`cprxd` `/run/cprxd/control.sock`).
         cont_batch.clear();
         let cont_poll = continuity_bridge.poll_events(&mut cont_batch, 32);
+        if cont_poll.connected {
+            subsys.on_continuity_connected();
+        }
         if cont_poll.unix_disconnected {
             if last_carplay_live {
                 teardown_local_carplay_video(
@@ -2103,7 +2126,7 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                         engine.set_pairing_state(true, 120.0, false, "");
                         subsys.push_hal(HalCommand::BtStartPairing);
                     } else {
-                        bt_pairing.on_cancel_pairing(now);
+                        bt_pairing.on_cancel_pairing(false, now);
                         subsys.on_set_pairing_mode(false);
                         engine.set_pairing_state(false, 0.0, false, "");
                         subsys.push_hal(HalCommand::BtCancelPairing);
@@ -2280,8 +2303,8 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                     );
                     subsys.push_hal(HalCommand::BtStartPairing);
                 }
-                KodoAction::CancelBtPairing { .. } => {
-                    bt_pairing.on_cancel_pairing(now);
+                KodoAction::CancelBtPairing { expired } => {
+                    bt_pairing.on_cancel_pairing(expired, now);
                     subsys.on_set_pairing_mode(false);
                     subsys.push_hal(HalCommand::BtCancelPairing);
                 }
@@ -2320,7 +2343,7 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                     }
                 }
                 KodoAction::CancelBtConnect => {
-                    bt_pairing.on_cancel_pairing(now);
+                    bt_pairing.on_cancel_pairing(false, now);
                     subsys.on_cancel_carplay_connect();
                     subsys.on_set_pairing_mode(false);
                     subsys.push_hal(HalCommand::BtCancelPairing);
@@ -2619,9 +2642,12 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                         camera_ipc.as_ref(),
                         map_frame,
                     ) {
-                        Ok(telem) => {
+                        Ok(metrics) => {
+                            let telem = metrics.telem;
                             fps_tracker.record_frame(
+                                metrics.render_us,
                                 telem.gpu_wait_us,
+                                metrics.kawase_ran,
                                 host.is_drm_kms() && telem.missed_vsync,
                             );
                             if let Some(buf_idx) = bound_dmabuf_idx {
@@ -2678,7 +2704,7 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                         frame_start: now,
                     });
                     if presented {
-                        fps_tracker.record_frame(0, false);
+                        fps_tracker.record_frame(0, 0, false, false);
                         if proj_frame_updated && !rev_hw && in_live_carplay {
                             waterfall.emit_stage(BootStage::FirstIdrOnGlass, Some("cpu_shm"));
                         }
@@ -2694,13 +2720,15 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
             match &backend {
                 Some(DisplayBackend::KodoGles(_)) => {
                     gl_log!(
-                        "UI_FPS: {:.1} fps (view={:?} carplay_live={} dmabuf={} overlay_frames={} kodo_gles2=true gpu_avg_us={} missed_vsync={}{})",
+                        "UI_FPS: {:.1} fps (view={:?} carplay_live={} dmabuf={} overlay_frames={} kodo_gles2=true render_avg_us={} gpu_avg_us={} kawase_runs={} missed_vsync={}{})",
                         rep.fps,
                         screen_now,
                         carplay_live,
                         dmabuf_live,
                         dmabuf_frames_presented,
+                        rep.avg_render_us,
                         rep.avg_gpu_us,
+                        rep.kawase_runs,
                         rep.missed_vsync,
                         if rep.anomaly { " anomaly=1" } else { "" }
                     );
@@ -3486,6 +3514,7 @@ mod tests {
             "Mazda Greenlight",
             false,
             0,
+            false,
             &initial_phones,
             None,
             0.5,
@@ -3658,5 +3687,122 @@ mod tests {
         );
         assert!(subsys.modes.carplay_connected());
         assert_eq!(engine.frame().screen, Screen::CarPlay);
+    }
+
+    #[test]
+    fn bt_pairing_sync_preserves_timeout_expiry_and_never_expires_on_manual_stop() {
+        let mut engine = KodoEngine::new_live();
+        let mut subsys = GuestSubsystems::new(ButtonRouterConfig::default(), None);
+        let mut bt_pairing = BtPairingSync::default();
+        let t0 = Instant::now();
+
+        // 1. Start pairing -> active discoverable from mzdd -> user presses Stop (expired=false).
+        bt_pairing.on_start_pairing(&[], t0);
+        subsys.on_set_pairing_mode(true);
+        bt_pairing.on_bt_event(
+            "Mazda Greenlight",
+            true,
+            120,
+            &[],
+            None,
+            t0 + Duration::from_millis(100),
+            0.1,
+            &mut subsys,
+            &mut engine,
+        );
+        assert!(engine.frame().pairing_active);
+        assert!(!engine.frame().pairing_expired);
+
+        bt_pairing.on_cancel_pairing(false, t0 + Duration::from_millis(500));
+        subsys.on_set_pairing_mode(false);
+        bt_pairing.on_bt_event(
+            "Mazda Greenlight",
+            false,
+            0,
+            &[],
+            None,
+            t0 + Duration::from_millis(600),
+            0.6,
+            &mut subsys,
+            &mut engine,
+        );
+        assert!(!engine.frame().pairing_active);
+        assert!(
+            !engine.frame().pairing_expired,
+            "manual Stop must NEVER set pairing_expired=true"
+        );
+
+        // 2. Restart pairing -> Layer-1 mzdd times out first (discoverable: true -> false, rem=0)
+        //    -> MUST set pairing_expired = true and keep it across subsequent polls!
+        bt_pairing.on_start_pairing(&[], t0 + Duration::from_secs(2));
+        subsys.on_set_pairing_mode(true);
+        bt_pairing.on_bt_event(
+            "Mazda Greenlight",
+            true,
+            120,
+            &[],
+            None,
+            t0 + Duration::from_millis(2_100),
+            2.1,
+            &mut subsys,
+            &mut engine,
+        );
+        bt_pairing.on_bt_event(
+            "Mazda Greenlight",
+            false,
+            0,
+            &[],
+            None,
+            t0 + Duration::from_secs(122),
+            122.0,
+            &mut subsys,
+            &mut engine,
+        );
+        assert!(!engine.frame().pairing_active);
+        assert!(
+            engine.frame().pairing_expired,
+            "real 120 s timeout from mzdd must set pairing_expired=true"
+        );
+
+        // Subsequent idle HalEvent::Bluetooth(false, 0) poll MUST preserve pairing_expired=true!
+        bt_pairing.on_bt_event(
+            "Mazda Greenlight",
+            false,
+            0,
+            &[],
+            None,
+            t0 + Duration::from_secs(123),
+            123.0,
+            &mut subsys,
+            &mut engine,
+        );
+        assert!(
+            engine.frame().pairing_expired,
+            "subsequent BT polls must NOT wipe pairing_expired after real timeout"
+        );
+
+        // 3. Kodo times out first (expired=true) -> CancelBtPairing { expired: true } -> mzdd poll
+        //    MUST ALSO preserve pairing_expired=true!
+        bt_pairing.on_start_pairing(&[], t0 + Duration::from_secs(130));
+        subsys.on_set_pairing_mode(true);
+        engine.set_pairing_state(false, 0.0, true, "Mazda Greenlight");
+        bt_pairing.on_cancel_pairing(true, t0 + Duration::from_secs(250));
+        subsys.on_set_pairing_mode(false);
+        bt_pairing.on_bt_event(
+            "Mazda Greenlight",
+            false,
+            0,
+            &[],
+            None,
+            t0 + Duration::from_secs(251),
+            251.0,
+            &mut subsys,
+            &mut engine,
+        );
+        assert!(!engine.frame().pairing_active);
+        assert!(
+            engine.frame().pairing_expired,
+            "Kodo-first timeout must stay pairing_expired=true after mzdd poll"
+        );
     }
 }

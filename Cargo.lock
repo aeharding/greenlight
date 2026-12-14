@@ -27,7 +27,6 @@ version = "2.0.0"
 dependencies = [
  "greenlight-carplay",
  "greenlight-compositor",
- "greenlight-fastconnect",
  "greenlight-kodo",
  "greenlight-maps",
  "greenlight-media",
@@ -38,14 +37,6 @@ dependencies = [
  "mzd-protocol",
  "serde",
  "serde_json",
-]
-
-[[package]]
-name = "greenlight-fastconnect"
-version = "2.0.0"
-dependencies = [
- "mzd-protocol",
- "serde",
 ]
 
 [[package]]

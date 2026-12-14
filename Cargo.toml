@@ -7,7 +7,6 @@ members = [
     "crates/greenlight-media",
     "crates/greenlight-maps",
     "crates/greenlight-recorder",
-    "crates/greenlight-fastconnect",
     "crates/greenlight-sync",
     "crates/greenlight-daemon",
 ]
@@ -32,7 +31,6 @@ greenlight-carplay = { path = "crates/greenlight-carplay" }
 greenlight-maps = { path = "crates/greenlight-maps" }
 greenlight-media = { path = "crates/greenlight-media" }
 greenlight-recorder = { path = "crates/greenlight-recorder" }
-greenlight-fastconnect = { path = "crates/greenlight-fastconnect" }
 
 [profile.release]
 opt-level = "z"

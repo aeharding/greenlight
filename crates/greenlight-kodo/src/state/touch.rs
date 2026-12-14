@@ -529,9 +529,7 @@ impl KodoEngine {
                                     if idx < self.paired_devices.len() {
                                         if self.paired_devices[idx].connecting {
                                             self.cancel_connecting_device();
-                                        } else if self.paired_devices[idx].connected
-                                            && self.carplay_live
-                                        {
+                                        } else if self.is_device_carplay_connected(idx) {
                                             self.go_screen(Screen::CarPlay);
                                         } else {
                                             self.initiate_connect_device(idx, true);

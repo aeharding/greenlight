@@ -10,7 +10,6 @@
 //! 5. Active phone-call state + monotonic start timestamp -> `MM:SS` duration feed for Kodo's
 //!    centered `(400, 34)` top-bar mid-call timer.
 
-use crate::hid::HidInputMode;
 use crate::location::{GnssFix, NmeaSentenceMask};
 use crate::modes::{CarPlayHidAction, ModeChangeRequest, ModeStateSnapshot};
 use greenlight_compositor::{HudCommand, HudManeuver};
@@ -35,6 +34,36 @@ pub const DEFAULT_CPRXD_RUN_DIR: &str = "/run/cprxd";
 pub const DEFAULT_CPRXD_CONTROL_SOCK: &str = "/run/cprxd/control.sock";
 /// Default `cprxd`-bound Unix `SOCK_DGRAM` (`0660`) low-latency ASCII HID socket.
 pub const DEFAULT_CPRXD_HID_SOCK: &str = "/run/cprxd/hid.sock";
+
+/// AirPlay `/command hidSetInputMode` input-mode hint sent by iPhone to a HID device UUID.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[repr(u8)]
+pub enum HidInputMode {
+    #[default]
+    Default = 0,
+    Character = 1,
+    Scrolling = 2,
+    ScrollingWithCharacters = 3,
+    DialPad = 4,
+}
+
+impl HidInputMode {
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::Default),
+            1 => Some(Self::Character),
+            2 => Some(Self::Scrolling),
+            3 => Some(Self::ScrollingWithCharacters),
+            4 => Some(Self::DialPad),
+            _ => None,
+        }
+    }
+}
 
 /// Hard upper bound on a single NDJSON Continuity IPC frame (prevents OOM DoS on 1 GiB CMU).
 pub const MAX_IPC_LINE_BYTES: usize = 16 * 1024;

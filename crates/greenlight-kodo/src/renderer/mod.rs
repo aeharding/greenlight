@@ -460,8 +460,15 @@ pub struct KodoRenderer {
     blur_valid: bool,
     retained_cp_blur: bool,
     blur_vib_q: i32,
-    prev_cp_underlay_vis: bool,
     carplay_dirty: bool,
+    /// True once `fbo_mist` has rendered at least one valid frame so active Home/Settings scroll
+    /// frames can skip the 160x96 offscreen FBO resolve and calm frames can throttle to ~20 Hz.
+    mist_valid: bool,
+    mist_frame_skip: u8,
+    last_mist_day_w: f32,
+    /// Previous-frame `(home_scroll, set_scroll_y, cat_x, row_screen_y, dev_pos_s)` sample for
+    /// active-scroll detection (zero allocations, gates `run_mist_pass` and `warm_next_deferred`).
+    prev_scroll_sample: Option<(f32, f32, f32, f32, f32)>,
     /// 1-shot Kawase guards guaranteeing <=1 Kawase run per transition (zero per-frame stalls!).
     reverse_entry_blur_captured: bool,
     reverse_exit_blur_captured: bool,
@@ -471,15 +478,19 @@ pub struct KodoRenderer {
     vol_frost_valid: bool,
     vol_frost_skip: u8,
     /// True only when the most recently rendered frame is calm & settled (`wake >= 0.999`,
-    /// post-reveal settle window complete, no active transition / Volume HUD / Reverse) so
-    /// `warm_next_deferred()` never compiles shaders during the visible startup reveal animation.
+    /// post-reveal and post-scroll settle windows complete, no active transition / scroll /
+    /// Volume HUD / modal / Reverse) so `warm_next_deferred()` never compiles cold shaders
+    /// during startup reveal or interactive scrolling.
     deferred_warm_allowed: bool,
     /// Post-reveal settle frames remaining before `warm_next_deferred()` may run after `wake < 0.999`.
     wake_settle_hold_frames: u8,
-    /// True only when the last rendered frame was settled on `Home` with a valid frozen bokeh
-    /// snapshot (`blur_valid && !blur_holds_reverse`), allowing the GL host to skip redundant
-    /// background CarPlay DMABUF `GL_TEXTURE_EXTERNAL_OES` rebinds without losing `< 16 ms` resume.
-    settled_home_skip_cp_bind: bool,
+    /// Post-scroll settle frames remaining before `warm_next_deferred()` may run after scroll/motion.
+    scroll_settle_hold_frames: u8,
+    /// True when the last rendered frame was on a non-CarPlay native screen with a valid frozen
+    /// bokeh snapshot (`blur_valid && !blur_holds_reverse && f.cp_w <= 0.001`), allowing the GL
+    /// host to skip redundant background CarPlay DMABUF `GL_TEXTURE_EXTERNAL_OES` rebinds while
+    /// keeping `< 16 ms` hot-screen CarPlay resume.
+    skip_bg_cp_bind: bool,
 
     ribbons: RibbonBatcher,
     text: TextBatcher,
@@ -581,8 +592,11 @@ impl KodoRenderer {
             blur_valid: false,
             retained_cp_blur: false,
             blur_vib_q: -1,
-            prev_cp_underlay_vis: false,
             carplay_dirty: false,
+            mist_valid: false,
+            mist_frame_skip: 0,
+            last_mist_day_w: -1.0,
+            prev_scroll_sample: None,
             reverse_entry_blur_captured: false,
             reverse_exit_blur_captured: false,
             blur_holds_reverse: false,
@@ -590,7 +604,8 @@ impl KodoRenderer {
             vol_frost_skip: 0,
             deferred_warm_allowed: true,
             wake_settle_hold_frames: 0,
-            settled_home_skip_cp_bind: false,
+            scroll_settle_hold_frames: 0,
+            skip_bg_cp_bind: false,
             ribbons: RibbonBatcher::new(MAX_RIBBON_VERTS),
             text: TextBatcher::new(atlas, MAX_TEXT_GLYPHS),
             str_buf: StackStr::new(),
@@ -608,12 +623,13 @@ impl KodoRenderer {
         self.last_stats
     }
 
-    /// Returns `true` when the renderer is settled on `Home` with a valid frozen CarPlay bokeh
-    /// snapshot (`blur_valid && !blur_holds_reverse`) so the GL host can skip redundant background
-    /// `GL_TEXTURE_EXTERNAL_OES` DMABUF rebinds while keeping `< 16 ms` hot-screen CarPlay resume.
+    /// Returns `true` when the renderer is on a non-CarPlay native screen with a valid frozen
+    /// CarPlay bokeh snapshot (`blur_valid && !blur_holds_reverse`) so the GL host can skip
+    /// redundant background `GL_TEXTURE_EXTERNAL_OES` DMABUF rebinds while keeping `< 16 ms`
+    /// hot-screen CarPlay resume.
     #[inline]
     pub fn should_skip_bg_carplay_bind(&self) -> bool {
-        self.settled_home_skip_cp_bind && self.blur_valid && !self.blur_holds_reverse
+        self.skip_bg_cp_bind && self.blur_valid && !self.blur_holds_reverse
     }
 
     #[inline]
@@ -770,7 +786,7 @@ impl KodoRenderer {
         self.retained_cp_blur = false;
         self.carplay_dirty = false;
         self.vol_frost_valid = false;
-        self.settled_home_skip_cp_bind = false;
+        self.skip_bg_cp_bind = false;
         if self.tex_carplay_storage != TextureStorage::Black1x1 {
             let black_px: [u8; 4] = [0, 0, 0, 255];
             unsafe {
@@ -1074,7 +1090,7 @@ impl KodoRenderer {
             self.retained_cp_blur = false;
             self.carplay_dirty = true;
         } else {
-            self.settled_home_skip_cp_bind = false;
+            self.skip_bg_cp_bind = false;
             if !self.retained_cp_blur {
                 self.blur_valid = false;
             }
@@ -1118,17 +1134,44 @@ impl KodoRenderer {
     ) {
         let f = engine.frame();
         self.last_stats = FrameDrawStats::default();
-        self.settled_home_skip_cp_bind = false;
+        self.skip_bg_cp_bind = false;
         self.begin_frame_vbos();
 
-        // Gate `warm_next_deferred()` cleanly off the visible startup/wake reveal animation:
-        // - Any frame with `wake < 0.999` (cold-boot Frame 0 pure black, First Breath reveal
-        //   ramping 0 -> 1, or sleep exhale) arms a 12-frame (~200 ms) post-reveal settle hold.
-        // - Once `wake >= 0.999`, count down ONLY on calm settled frames (settled Home with
-        //   resting horizontal scroll, or settled crisp CarPlay — zero active transition,
-        //   zero Volume HUD, zero Reverse).
-        // - `warm_next_deferred()` stays strictly blocked until the reveal finishes and settles!
+        let (prev_hs, prev_ss, prev_cx, prev_ry, prev_dp) = self.prev_scroll_sample.unwrap_or((
+            f.home_scroll,
+            f.set_scroll_y,
+            f.cat_x,
+            f.row_screen_y,
+            f.dev_pos_s,
+        ));
+        self.prev_scroll_sample = Some((
+            f.home_scroll,
+            f.set_scroll_y,
+            f.cat_x,
+            f.row_screen_y,
+            f.dev_pos_s,
+        ));
+        let home_scroll_active = f.screen == Screen::Home
+            && ((f.home_scroll - f.home_scroll.round()).abs() > 0.005
+                || f.home_scroll_vel.abs() > 0.05
+                || (f.home_scroll - prev_hs).abs() > 0.001
+                || (f.dev_pos_s - prev_dp).abs() > 0.002);
+        let settings_scroll_active = f.screen == Screen::Settings
+            && ((f.set_scroll_y - prev_ss).abs() > 0.05
+                || (f.cat_x - prev_cx).abs() > 0.05
+                || (f.row_screen_y - prev_ry).abs() > 0.05);
+        let active_scroll = home_scroll_active || settings_scroll_active;
+        let modal_animating =
+            f.confirm_active.is_some() || f.confirm_visual.is_some() || f.confirm_w > 0.005;
+        let any_motion_for_warm = active_scroll || modal_animating || f.cam_vel.abs() > 0.01;
+
+        // Gate `warm_next_deferred()` cleanly off startup/wake reveal AND interactive scrolling:
+        // - Any frame with `wake < 0.999` arms a 12-frame (~200 ms) post-reveal settle hold.
+        // - Any active Home/Settings scroll, camera motion, or modal animation arms a 12-frame
+        //   post-scroll settle hold so rapid multi-detent knob spins never hit cold shader compiles.
+        // - `warm_next_deferred()` runs ONLY on genuinely calm settled idle frames!
         const WAKE_SETTLE_HOLD_FRAMES: u8 = 12;
+        const SCROLL_SETTLE_HOLD_FRAMES: u8 = 12;
         let vol_visible_now =
             f.vol_phase != crate::state::VolHudPhase::Hidden || f.vol_alpha > 0.015;
         let in_rev_now = f.screen == Screen::Reverse
@@ -1139,17 +1182,26 @@ impl KodoRenderer {
             && f.cp_w <= 0.005
             && f.dive_s <= 0.005
             && f.pairing_morph_s <= 0.005
-            && (f.home_scroll - f.home_scroll.round()).abs() < 0.01;
-        let settled_cp_for_warm =
-            f.screen == Screen::CarPlay && f.cp_w >= 0.995 && f.cp_unblur >= 0.999;
+            && !f.device_horizon_open
+            && !f.pairing_horizon_open
+            && !any_motion_for_warm;
+        let settled_cp_for_warm = f.screen == Screen::CarPlay
+            && f.cp_w >= 0.995
+            && f.cp_unblur >= 0.999
+            && !modal_animating;
         let calm_settled_frame =
             !in_rev_now && !vol_visible_now && (settled_home_for_warm || settled_cp_for_warm);
+        if any_motion_for_warm {
+            self.scroll_settle_hold_frames = SCROLL_SETTLE_HOLD_FRAMES;
+        }
         if f.wake < 0.999 {
             self.wake_settle_hold_frames = WAKE_SETTLE_HOLD_FRAMES;
             self.deferred_warm_allowed = false;
         } else if calm_settled_frame {
             self.wake_settle_hold_frames = self.wake_settle_hold_frames.saturating_sub(1);
-            self.deferred_warm_allowed = self.wake_settle_hold_frames == 0;
+            self.scroll_settle_hold_frames = self.scroll_settle_hold_frames.saturating_sub(1);
+            self.deferred_warm_allowed =
+                self.wake_settle_hold_frames == 0 && self.scroll_settle_hold_frames == 0;
         } else {
             self.deferred_warm_allowed = false;
         }
@@ -1437,11 +1489,6 @@ impl KodoRenderer {
             0.0
         };
         let cp_underlay_now = cp_underlay_vis > 0.015;
-        if cp_underlay_now && !self.prev_cp_underlay_vis && has_sharp_cp && !self.blur_holds_reverse
-        {
-            self.blur_valid = false;
-        }
-        self.prev_cp_underlay_vis = cp_underlay_now;
 
         let vol_visible = f.vol_phase != crate::state::VolHudPhase::Hidden || f.vol_alpha > 0.015;
         if !vol_visible {
@@ -1532,14 +1579,28 @@ impl KodoRenderer {
             && ((!modal_active && f.cp_w > 0.65) || (modal_blur_cp && modal_w < 0.50))
             && self.external_carplay_tex.is_some();
 
-        if !direct_crisp_cp
+        let mist_eligible = !direct_crisp_cp
             && !direct_cp_unblur
             && !kawase_capture_fast_blit
             && !settled_opaque_maps
             && !pure_black_backdrop
-            && !reverse_unblur_cp
-        {
-            self.run_mist_pass(f);
+            && !reverse_unblur_cp;
+        if mist_eligible {
+            let day_w_changed = (f.day_w - self.last_mist_day_w).abs() > 0.005;
+            let mist_force_now = !self.mist_valid || f.wake < 0.999 || day_w_changed;
+            if mist_force_now {
+                self.run_mist_pass(f);
+                self.mist_frame_skip = 2;
+            } else if active_scroll {
+                // Skip offscreen 160x96 mist FBO switch/resolve mid-scroll on Vivante GC2000;
+                // arm skip=0 so the first calm post-scroll frame refreshes the palette cleanly.
+                self.mist_frame_skip = 0;
+            } else if self.mist_frame_skip == 0 {
+                self.run_mist_pass(f);
+                self.mist_frame_skip = 2;
+            } else {
+                self.mist_frame_skip -= 1;
+            }
         }
 
         if need_cp_blur {
@@ -1579,8 +1640,8 @@ impl KodoRenderer {
                 self.vol_frost_skip = self.vol_frost_skip.saturating_sub(1);
             }
         }
-        self.settled_home_skip_cp_bind = !in_rev_now
-            && f.screen == Screen::Home
+        self.skip_bg_cp_bind = !in_rev_now
+            && f.screen != Screen::CarPlay
             && f.cp_w <= 0.001
             && f.cp_unblur <= 0.001
             && !direct_cp_unblur

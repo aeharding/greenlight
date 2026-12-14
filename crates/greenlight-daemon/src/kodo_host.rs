@@ -230,6 +230,14 @@ pub mod linux_gles {
     #[cfg(target_os = "linux")]
     const ETNAVIV_RENDER_NODE: &str = "/dev/dri/renderD128";
 
+    /// Per-frame render + swap telemetry returned by [`KodoGlesHost::render_and_swap_with_camera`].
+    #[derive(Debug, Clone, Copy)]
+    pub struct KodoSwapMetrics {
+        pub telem: SwapTelemetry,
+        pub render_us: u64,
+        pub kawase_ran: bool,
+    }
+
     /// Self-contained Kodo Obsidian v1.3 GLES2/GL compositor host backed by `mzd-display::GlDisplay`.
     ///
     /// Runs identically on:
@@ -716,7 +724,7 @@ pub mod linux_gles {
             ipc: Option<&PacedDmabufClient>,
             cam_ipc: Option<&PacedDmabufClient>,
             map_frame: Option<&greenlight_maps::ViewportFrame>,
-        ) -> Result<SwapTelemetry, String> {
+        ) -> Result<KodoSwapMetrics, String> {
             let t_ren = Instant::now();
             self.renderer.render_frame_with_map(
                 engine,
@@ -724,11 +732,12 @@ pub mod linux_gles {
                 map_frame,
             );
             let t_swap = Instant::now();
+            let render_us = t_swap.duration_since(t_ren).as_micros() as u64;
+            let st = self.renderer.last_stats();
             let telem = self.display.swap_buffers().map_err(|e| e.to_string())?;
             if self.profile_init && self.profile_frames_logged < 3 {
-                let ren_ms = t_swap.duration_since(t_ren).as_secs_f64() * 1000.0;
+                let ren_ms = render_us as f64 / 1000.0;
                 let swap_ms = t_swap.elapsed().as_secs_f64() * 1000.0;
-                let st = self.renderer.last_stats();
                 gl_log!(
                     "KODO_PROFILE_FRAME[{}]: render={ren_ms:.2}ms swap={swap_ms:.2}ms draws={} rib_v={} txt_v={} kawase={} rev={rev_hw}",
                     self.profile_frames_logged,
@@ -768,7 +777,11 @@ pub mod linux_gles {
                     self.renderer.warm_next_external_nv12_variant();
                 }
             }
-            Ok(telem)
+            Ok(KodoSwapMetrics {
+                telem,
+                render_us,
+                kawase_ran: st.kawase_ran,
+            })
         }
     }
 

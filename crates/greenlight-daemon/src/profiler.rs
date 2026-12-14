@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Canonical `BOOT_STAGE` monotonic waterfall milestone definitions & formatter.
 
 use serde::{Deserialize, Serialize};
@@ -103,11 +104,7 @@ mod tests {
             "BOOT_STAGE stage=vpu_first_idr_presented ts_us=9000"
         );
         assert_eq!(
-            BootProfiler::format_log_line(
-                BootStage::DrmReady,
-                42,
-                Some("  kodo gles2\nframe 0  ")
-            ),
+            BootProfiler::format_log_line(BootStage::DrmReady, 42, Some("  kodo gles2\nframe 0  ")),
             "BOOT_STAGE stage=drm_ready ts_us=42 detail=kodo_gles2_frame_0"
         );
         assert_eq!(

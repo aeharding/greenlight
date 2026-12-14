@@ -56,6 +56,7 @@ impl KodoEngine {
             KodoInput::CarPlayDeviceName(name) => {
                 if !name.is_empty() {
                     self.carplay_device_name = name;
+                    self.rebuild_carplay_settings_rows();
                 }
             }
             KodoInput::CarPlayFault(fault) => {

@@ -223,7 +223,7 @@ impl KodoEngine {
                         self.start_pairing_horizon(Screen::Home, true);
                     } else {
                         let dev = self.paired_devices[self.dev_idx];
-                        if dev.connected && self.carplay_live {
+                        if self.is_device_carplay_connected(self.dev_idx) {
                             self.close_device_horizon(false);
                             self.go_screen(Screen::CarPlay);
                         } else if dev.connecting {
@@ -248,7 +248,7 @@ impl KodoEngine {
                             // 1+ phones paired -> ALWAYS connects primary displayed phone directly!
                             // (NEVER opens submenu — ONLY Mazda physical Down-Bump opens Device Horizon!)
                             let idx = self.primary_display_device_index().unwrap_or(0);
-                            if self.paired_devices[idx].connecting {
+                            if self.is_device_carplay_connecting(idx) {
                                 self.explicit_launch_pending = true;
                             } else {
                                 self.initiate_connect_device(idx, true);
@@ -297,7 +297,7 @@ impl KodoEngine {
                     if row_i < self.paired_devices.len() {
                         if self.paired_devices[row_i].connecting {
                             self.cancel_connecting_device();
-                        } else if self.paired_devices[row_i].connected && self.carplay_live {
+                        } else if self.is_device_carplay_connected(row_i) {
                             self.go_screen(Screen::CarPlay);
                         } else {
                             self.initiate_connect_device(row_i, true);
@@ -488,8 +488,6 @@ impl KodoEngine {
                             self.stop_pairing_if_active();
                             self.close_device_horizon(false);
                             self.home_idx = HOME_STOP_CARPLAY;
-                        } else if self.carplay_live {
-                            self.go_screen(Screen::CarPlay);
                         }
                     }
                     Screen::Fm => {
