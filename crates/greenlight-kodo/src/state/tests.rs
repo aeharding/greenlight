@@ -2744,6 +2744,7 @@ fn issue_55_first_boot_usb_notice_storage_and_optional_sd_maps() {
         storage_mode: StorageMode::InternalPersistent,
         sd_card_present: false,
         direct_ibc_installed: true,
+        live_usb_try: false,
         first_boot_usb_notice: true,
         vehicle_parked: true,
         speed_kph_x10: 0,
@@ -4947,4 +4948,218 @@ fn b3_z_depth_inhale_exhale_velocity_danger_and_reverse_preempt_springs() {
     assert_eq!(eng.frame().confirm_danger, 0.0);
     assert!(eng.frame().confirm_active.is_none());
     assert!(eng.frame().confirm_visual.is_none());
+}
+
+#[test]
+fn walkup_bug2_multi_detent_rotary_clamps_and_post_usb_dismiss_scrolls_all_stops() {
+    let mut eng = KodoEngine::new_live();
+    eng.set_paired_devices(&[
+        PairedDeviceUi::new("Phone A", false, false),
+        PairedDeviceUi::new("Phone B", false, false),
+    ]);
+    let mut t = step_frames(&mut eng, 25, 1.0 / 60.0, 0.0);
+    assert_eq!(eng.frame().screen, Screen::Home);
+    assert_eq!(eng.frame().home_idx, 0);
+
+    // 1. Multi-detent spins on Home clamp cleanly to [0, 3] instead of dropping overshoot!
+    eng.handle_input(KodoInput::CommanderRotate(4), t);
+    assert_eq!(eng.frame().home_idx, 3, "+4 from 0 must clamp to stop 3");
+    // Already at boundary -> tactile bounce only, stays on 3
+    eng.handle_input(KodoInput::CommanderRotate(2), t + 0.02);
+    assert_eq!(eng.frame().home_idx, 3);
+    assert!(eng.springs.home_scroll.vel > 0.0);
+    eng.handle_input(KodoInput::CommanderRotate(-6), t + 0.04);
+    assert_eq!(eng.frame().home_idx, 0, "-6 from 3 must clamp to stop 0");
+    eng.handle_input(KodoInput::CommanderRotate(1), t + 0.06);
+    assert_eq!(eng.frame().home_idx, 1);
+    eng.handle_input(KodoInput::CommanderRotate(3), t + 0.08);
+    assert_eq!(eng.frame().home_idx, 3, "+3 from 1 must clamp to stop 3");
+    eng.handle_input(KodoInput::CommanderRotate(-2), t + 0.10);
+    assert_eq!(eng.frame().home_idx, 1);
+    eng.handle_input(KodoInput::CommanderRotate(-4), t + 0.12);
+    assert_eq!(eng.frame().home_idx, 0);
+
+    // 2. Device Horizon multi-detent clamp (2 phones + "Pair Phone" => max_idx = 2)
+    eng.handle_input(KodoInput::KeyPress(HardKey::Down), t + 0.14);
+    assert!(eng.frame().device_horizon_open);
+    eng.handle_input(KodoInput::CommanderRotate(5), t + 0.16);
+    assert_eq!(eng.frame().dev_idx, 2);
+    eng.handle_input(KodoInput::CommanderRotate(-5), t + 0.18);
+    assert_eq!(eng.frame().dev_idx, 0);
+    eng.handle_input(KodoInput::KeyPress(HardKey::Up), t + 0.20);
+    assert!(!eng.frame().device_horizon_open);
+
+    // 3. CarPlayStandby DeviceList multi-detent clamp (2 phones + "Pair New iPhone" => max_idx = 2)
+    eng.standby_mode = StandbyMode::DeviceList;
+    eng.handle_input(KodoInput::GoScreen(Screen::CarPlayStandby), t + 0.21);
+    assert_eq!(eng.frame().screen, Screen::CarPlayStandby);
+    eng.handle_input(KodoInput::CommanderRotate(5), t + 0.22);
+    assert_eq!(eng.frame().standby_row_idx, 2);
+    eng.handle_input(KodoInput::CommanderRotate(-5), t + 0.24);
+    assert_eq!(eng.frame().standby_row_idx, 0);
+    eng.handle_input(KodoInput::GoScreen(Screen::Home), t + 0.26);
+
+    // 4. Settings Rail & Pane multi-detent clamp
+    eng.handle_input(KodoInput::GoScreen(Screen::Settings), t + 0.28);
+    let last_cat = eng.settings.len() - 1;
+    eng.handle_input(KodoInput::CommanderRotate(8), t + 0.30);
+    assert_eq!(eng.frame().set_cat_idx, last_cat);
+    eng.handle_input(KodoInput::CommanderRotate(-8), t + 0.32);
+    assert_eq!(eng.frame().set_cat_idx, 0);
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.34);
+    assert_eq!(eng.frame().set_zone, SettingsZone::Pane);
+    let last_row = eng.settings[0].rows.len() - 1;
+    eng.handle_input(KodoInput::CommanderRotate(10), t + 0.36);
+    assert_eq!(eng.frame().set_row_idx, last_row);
+    eng.handle_input(KodoInput::CommanderRotate(-10), t + 0.38);
+    assert_eq!(eng.frame().set_row_idx, 0);
+    eng.handle_input(KodoInput::GoScreen(Screen::Home), t + 0.40);
+
+    // 5. Post-UsbOsBundlePrompt dismissal via Cancel Push, Back, Home, and Touch (including
+    //    async popup opening mid-Home finger drag!) -> immediate single- & multi-tick Home scroll!
+    eng.set_system_lifecycle(SystemLifecycleUiState::default());
+    let dismiss_modes: [(&str, u8); 4] = [
+        ("push-cancel", 0),
+        ("back", 1),
+        ("home", 2),
+        ("touch-cancel", 3),
+    ];
+    for (tag, mode) in dismiss_modes {
+        let bundle = UsbOsBundleUi::new("Greenlight", "2.1.0", tag, true);
+        // Simulate an active Home drag interrupted by USB insertion on the first pass.
+        if mode == 0 {
+            eng.handle_input(
+                KodoInput::Touch {
+                    kind: TouchEventKind::Down,
+                    x: 400.0,
+                    y: 260.0,
+                },
+                t,
+            );
+            eng.handle_input(
+                KodoInput::Touch {
+                    kind: TouchEventKind::Move,
+                    x: 340.0,
+                    y: 260.0,
+                },
+                t + 0.016,
+            );
+            assert!(eng.home_dragging);
+        }
+        eng.handle_input(KodoInput::UsbOsBundleChanged(Some(bundle)), t + 0.02);
+        assert_eq!(
+            eng.frame().confirm_active,
+            Some(ConfirmKind::UsbOsBundlePrompt { bundle })
+        );
+        assert!(
+            !eng.home_dragging,
+            "open_confirm must clear any in-flight Home finger drag"
+        );
+        t = step_frames(&mut eng, 10, 1.0 / 60.0, t + 0.03);
+        match mode {
+            0 => eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t),
+            1 => eng.handle_input(KodoInput::KeyPress(HardKey::Back), t),
+            2 => eng.handle_input(KodoInput::KeyPress(HardKey::Home), t),
+            _ => {
+                eng.handle_input(
+                    KodoInput::Touch {
+                        kind: TouchEventKind::Down,
+                        x: 560.0,
+                        y: 162.0,
+                    },
+                    t,
+                );
+                eng.handle_input(
+                    KodoInput::Touch {
+                        kind: TouchEventKind::Up,
+                        x: 560.0,
+                        y: 162.0,
+                    },
+                    t + 0.02,
+                );
+            }
+        }
+        assert!(
+            eng.frame().confirm_active.is_none(),
+            "mode={tag} must dismiss UsbOsBundlePrompt"
+        );
+        // Immediately rotate across all 4 stops with single- and multi-detent deltas!
+        eng.handle_input(KodoInput::CommanderRotate(1), t + 0.03);
+        assert_eq!(eng.frame().home_idx, 1, "mode={tag} +1");
+        eng.handle_input(KodoInput::CommanderRotate(1), t + 0.05);
+        assert_eq!(eng.frame().home_idx, 2, "mode={tag} +1 -> 2");
+        eng.handle_input(KodoInput::CommanderRotate(1), t + 0.07);
+        assert_eq!(eng.frame().home_idx, 3, "mode={tag} +1 -> 3");
+        eng.handle_input(KodoInput::CommanderRotate(-4), t + 0.09);
+        assert_eq!(eng.frame().home_idx, 0, "mode={tag} -4 -> 0");
+        eng.handle_input(KodoInput::CommanderRotate(6), t + 0.11);
+        assert_eq!(eng.frame().home_idx, 3, "mode={tag} +6 -> 3");
+        eng.handle_input(KodoInput::CommanderRotate(-3), t + 0.13);
+        assert_eq!(eng.frame().home_idx, 0, "mode={tag} -3 -> 0");
+        t = step_frames(&mut eng, 40, 1.0 / 60.0, t + 0.15);
+        assert!((eng.frame().home_scroll - 0.0).abs() < 0.05);
+        eng.handle_input(KodoInput::UsbOsBundleChanged(None), t);
+    }
+}
+
+#[test]
+fn walkup_bug1_and_bug4_live_usb_try_mode_suppresses_usb_popup_and_uses_exit_try_mode() {
+    let mut eng = KodoEngine::new_live();
+    let t = step_frames(&mut eng, 20, 1.0 / 60.0, 0.0);
+
+    // 1. Default installed/normal mode shows "Reboot to Stock Mazda"
+    let sys_idx = eng.category_index(SettingCategoryId::System).unwrap();
+    let reboot_label = |e: &KodoEngine| -> String {
+        e.settings[sys_idx]
+            .rows
+            .iter()
+            .find(|r| r.id == SettingRowId::SystemRebootStock)
+            .unwrap()
+            .label_str()
+            .to_owned()
+    };
+    assert_eq!(reboot_label(&eng), "Reboot to Stock Mazda");
+
+    // 2. Enabling live-USB Try mode switches Settings -> System row to "Exit Try Mode"
+    //    AND suppresses UsbOsBundlePrompt (Bug #1 defense-in-depth)!
+    let bundle = UsbOsBundleUi::new("Greenlight", "2.1.0", "fp-try-stick", true);
+    eng.set_system_lifecycle(SystemLifecycleUiState {
+        live_usb_try: true,
+        vehicle_parked: true,
+        ..SystemLifecycleUiState::default()
+    });
+    assert_eq!(reboot_label(&eng), "Exit Try Mode");
+    eng.handle_input(KodoInput::UsbOsBundleChanged(Some(bundle)), t);
+    assert!(
+        eng.frame().confirm_active.is_none(),
+        "live_usb_try must suppress UsbOsBundlePrompt"
+    );
+
+    // 3. Activating Exit Try Mode opens ConfirmKind::RebootToStock and emits RequestRebootToStock
+    //    with calm "Exiting Try Mode…" status notice!
+    let _ = eng.drain_actions().count();
+    eng.activate_settings_action(SettingsRowAction::RebootToStock);
+    assert_eq!(eng.frame().confirm_active, Some(ConfirmKind::RebootToStock));
+    eng.handle_input(KodoInput::CommanderRotate(1), t + 0.02);
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.04);
+    assert!(eng.frame().confirm_active.is_none());
+    assert_eq!(eng.frame().status_notice.as_str(), "Exiting Try Mode…");
+    assert_eq!(
+        eng.drain_actions().collect::<Vec<_>>(),
+        vec![KodoAction::RequestRebootToStock]
+    );
+
+    // 4. Turning live_usb_try off restores "Reboot to Stock Mazda" and allows UsbOsBundlePrompt;
+    //    flipping set_live_usb_try(true) while UsbOsBundlePrompt is open auto-dismisses it!
+    eng.set_live_usb_try(false);
+    assert_eq!(reboot_label(&eng), "Reboot to Stock Mazda");
+    eng.handle_input(KodoInput::UsbOsBundleChanged(Some(bundle)), t + 0.10);
+    assert_eq!(
+        eng.frame().confirm_active,
+        Some(ConfirmKind::UsbOsBundlePrompt { bundle })
+    );
+    eng.set_live_usb_try(true);
+    assert!(eng.frame().confirm_active.is_none());
+    assert_eq!(reboot_label(&eng), "Exit Try Mode");
+    let _ = t;
 }

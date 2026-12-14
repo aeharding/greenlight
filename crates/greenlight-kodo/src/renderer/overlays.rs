@@ -237,9 +237,14 @@ impl KodoRenderer {
                 );
             }
             ConfirmKind::RebootToStock => {
-                let title_px = fit_title_px(&self.text, "Reboot to Stock?");
+                let (title, sub) = if f.lifecycle.live_usb_try {
+                    ("Exit Try Mode?", "Restarts into Mazda Connect.")
+                } else {
+                    ("Reboot to Stock?", "One-time boot")
+                };
+                let title_px = fit_title_px(&self.text, title);
                 self.text.push_truncated(
-                    "Reboot to Stock?",
+                    title,
                     CONFIRM_B3_LEFT_MAX_W,
                     CONFIRM_B3_LEFT_X,
                     CONFIRM_B3_TITLE_Y,
@@ -248,13 +253,23 @@ impl KodoRenderer {
                     TextAlign::Left,
                     rgba(RGB_WHITE, a),
                 );
+                let sub_max_w = CONFIRM_B3_LEFT_MAX_W + 16.0; // x=56..392 (20 px clear of x=412 divider)
+                let sub_px = if self
+                    .text
+                    .measure_width(sub, FontWeight::Regular, FONT_CAPTION)
+                    <= sub_max_w
+                {
+                    FONT_CAPTION
+                } else {
+                    FONT_MICRO
+                };
                 self.text.push_truncated(
-                    "One-time boot",
-                    CONFIRM_B3_LEFT_MAX_W,
+                    sub,
+                    sub_max_w,
                     CONFIRM_B3_LEFT_X,
                     CONFIRM_B3_META_Y,
                     FontWeight::Regular,
-                    FONT_CAPTION,
+                    sub_px,
                     TextAlign::Left,
                     meta_col,
                 );
@@ -374,6 +389,9 @@ impl KodoRenderer {
             }
             ConfirmKind::UsbOsBundlePrompt { .. } => ["Cancel", "Try", ""],
             ConfirmKind::ClearPairings => ["Cancel", "Clear All", ""],
+            ConfirmKind::RebootToStock if f.lifecycle.live_usb_try => {
+                ["Cancel", "Exit Try Mode", ""]
+            }
             ConfirmKind::RebootToStock => ["Cancel", "Reboot", ""],
             ConfirmKind::SspPasskey { .. } => ["Cancel", "Pair", ""],
             ConfirmKind::UsbKeyPrompt {
@@ -459,6 +477,12 @@ impl KodoRenderer {
                         "Updating Greenlight…",
                         "Do not turn off ignition or remove USB",
                         [0.52, 0.88, 0.96],
+                    ),
+                    LifecycleOpKind::RebootToStock if f.lifecycle.live_usb_try => (
+                        "Try Mode",
+                        "Exiting Try Mode…",
+                        "Restarts into Mazda Connect.",
+                        [0.98, 0.84, 0.56],
                     ),
                     LifecycleOpKind::RebootToStock => (
                         "Dual-Boot  ·  Stock Mazda",
@@ -559,6 +583,9 @@ impl KodoRenderer {
                         "Greenlight Updated",
                         "Restarting Greenlight…",
                     ),
+                    LifecycleOpKind::RebootToStock if f.lifecycle.live_usb_try => {
+                        ("Try Mode", "Exiting Try Mode", "Restarting Mazda Connect…")
+                    }
                     LifecycleOpKind::RebootToStock => (
                         "Dual-Boot  ·  Stock Mazda",
                         "Switching to Stock Mazda",
@@ -606,6 +633,9 @@ impl KodoRenderer {
                 let ctx = match op {
                     LifecycleOpKind::Uninstall => "Restore Canceled",
                     LifecycleOpKind::UsbUpdate => "Update Canceled",
+                    LifecycleOpKind::RebootToStock if f.lifecycle.live_usb_try => {
+                        "Exit Try Mode Canceled"
+                    }
                     LifecycleOpKind::RebootToStock => "Reboot Canceled",
                 };
                 let sub = if !detail.is_empty() {

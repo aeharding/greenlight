@@ -459,6 +459,7 @@ pub fn mzd_lifecycle_to_kodo_ui(
         },
         sd_card_present: false,
         direct_ibc_installed: can_uninstall,
+        live_usb_try: snap.is_live_usb(),
         first_boot_usb_notice: first_boot_notice,
         vehicle_parked,
         speed_kph_x10: snap.speed_kph_x10,
@@ -779,5 +780,30 @@ mod tests {
                 .as_str()
                 .contains("/run/mzd/usb-bundle/sdb1")
         );
+    }
+
+    #[test]
+    fn lifecycle_ui_maps_live_usb_flag_bit_21() {
+        let mut snap = StateSnapshot::default();
+        let normal = mzd_lifecycle_to_kodo_ui(
+            &snap,
+            GuestStorageBacking::Boot1,
+            true,
+            false,
+            InterlockBlock::None,
+        );
+        assert!(!normal.live_usb_try);
+        assert!(!snap.is_live_usb());
+
+        snap.flags |= MzdFlags::LIVE_USB;
+        let live_usb = mzd_lifecycle_to_kodo_ui(
+            &snap,
+            GuestStorageBacking::Memory,
+            false,
+            false,
+            InterlockBlock::None,
+        );
+        assert!(live_usb.live_usb_try);
+        assert!(snap.is_live_usb());
     }
 }

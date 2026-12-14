@@ -128,6 +128,65 @@ const fn guest_ready_caps_for_display(has_display: bool) -> u32 {
     }
 }
 
+fn drain_subsys_directives(
+    subsys: &mut GuestSubsystems,
+    carplay_hid: &mut CarPlayHidState,
+    hid_sender: &CarPlayHidSender,
+    ui_rec: &FlightEmitter,
+    audio_player: &mut UsbAudioPlayer,
+    engine: &mut KodoEngine,
+    elapsed_s: f64,
+) {
+    while let Some(dir) = subsys.outbox_directives.pop_front() {
+        match dir {
+            DaemonDirective::CarPlayHidHome { pressed } => {
+                if let Some(rep) = carplay_hid.set_home(pressed) {
+                    emit_carplay_hid_report(hid_sender, ui_rec, rep);
+                }
+            }
+            DaemonDirective::CarPlayHidBack { pressed } => {
+                if let Some(rep) = carplay_hid.set_back(pressed) {
+                    emit_carplay_hid_report(hid_sender, ui_rec, rep);
+                }
+            }
+            DaemonDirective::StopNativeUsbAudio => audio_player.yield_to_projection(),
+            DaemonDirective::PauseNativeUsbAudio => audio_player.on_transient_focus_lost(),
+            DaemonDirective::ResumeNativeUsbAudio => audio_player.on_transient_focus_regained(),
+            DaemonDirective::ForwardToKodo(hk) => {
+                engine.handle_input(KodoInput::KeyPress(hk), elapsed_s);
+            }
+            DaemonDirective::ForwardKeyReleaseToKodo(hk) => {
+                engine.handle_input(KodoInput::KeyRelease(hk), elapsed_s);
+            }
+        }
+    }
+}
+
+fn reboot_stock_ack_error_notice(
+    status: AckStatus,
+    detail: &str,
+    live_usb_try: bool,
+) -> Option<&str> {
+    if status == AckStatus::Ok {
+        return None;
+    }
+    if status == AckStatus::BlockedByInterlock {
+        return Some(if live_usb_try {
+            "Shift to Park to Exit Try Mode"
+        } else {
+            "Shift to Park to Reboot"
+        });
+    }
+    let trimmed = detail.trim();
+    if !trimmed.is_empty() {
+        Some(trimmed)
+    } else if live_usb_try {
+        Some("Exit Try Mode unavailable")
+    } else {
+        Some("Reboot to Stock unavailable")
+    }
+}
+
 /// Edge-tracked Display `SCREEN_OFF` and Power (`acc_on && !stealth_dark`) wake synchronizer.
 ///
 /// Prevents unrelated `HalEvent::Power` / `HalEvent::Display` updates from aborting a manual
@@ -760,6 +819,10 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
             0.0,
         );
     }
+    let mut last_live_usb_try = init_snap.is_live_usb();
+    if last_live_usb_try {
+        engine.set_live_usb_try(true);
+    }
 
     // 3. Open Vivante GC2000 GLES2 (`$MZD_DRM_DEVICE`) or CPU DRM fallback and paint Frame 0.
     //    When `init_rev == true`, `DisplayBackend::open()` pre-warms ONLY the single-pass Reverse
@@ -866,6 +929,7 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
     let mut last_speed_kph_x10: u16 = init_snap.speed_kph_x10;
     let mut pending_usb_update_cmd_id: Option<u32> = None;
     let mut pending_uninstall_cmd_id: Option<u32> = None;
+    let mut pending_reboot_stock_cmd_id: Option<u32> = None;
     let mut last_hud_hold = false;
     let mut native_touch_down = false;
     let mut dmabuf_frames_presented: u64 = 0;
@@ -986,6 +1050,11 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                 KodoInput::VehicleSpeedChanged(last_speed_kph_x10),
                 elapsed_s,
             );
+        }
+        let live_usb_try_now = snap.is_live_usb();
+        if live_usb_try_now != last_live_usb_try {
+            last_live_usb_try = live_usb_try_now;
+            engine.set_live_usb_try(last_live_usb_try);
         }
 
         // 5c. Drain binary `/run/mzd/hal.sock` events (semantic VolumeUi, capabilities, BT, RDS, shutdown).
@@ -1301,6 +1370,22 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                             engine.set_status_notice_for(msg, 3.0);
                         }
                     }
+                    if pending_reboot_stock_cmd_id == Some(id) {
+                        pending_reboot_stock_cmd_id = None;
+                        gl_log!(
+                            "MZD_REBOOT_STOCK_ACK: id={id} status={:?} detail={}",
+                            ack.status,
+                            ack.detail
+                        );
+                        if let Some(msg) = reboot_stock_ack_error_notice(
+                            ack.status,
+                            &ack.detail,
+                            engine.system_lifecycle().live_usb_try,
+                        ) && !rev_hw
+                        {
+                            engine.set_status_notice_for(msg, 3.0);
+                        }
+                    }
                 }
                 HalFrame::Command { .. } => {}
             }
@@ -1510,19 +1595,25 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
 
         let screen_off =
             (snap.flags & MzdFlags::SCREEN_OFF) != 0 || (snap.flags & MzdFlags::STEALTH_DARK) != 0;
-        let modal_overlay_active = !rev_hw
-            && (engine.frame().confirm_active.is_some()
-                || !matches!(engine.frame().lifecycle_op_visible, LifecycleOpState::Idle));
-        let in_live_carplay = !rev_hw
-            && !modal_overlay_active
-            && engine.frame().screen == Screen::CarPlay
-            && carplay_live
-            && !screen_off;
+        let compute_in_live_carplay = |eng: &KodoEngine| -> bool {
+            let modal_overlay_active = !rev_hw
+                && (eng.frame().confirm_active.is_some()
+                    || !matches!(eng.frame().lifecycle_op_visible, LifecycleOpState::Idle));
+            !rev_hw
+                && !modal_overlay_active
+                && eng.frame().screen == Screen::CarPlay
+                && carplay_live
+                && !screen_off
+        };
+        let mut in_live_carplay = compute_in_live_carplay(&engine);
         if let Some(rel) = carplay_hid.set_live(in_live_carplay) {
             emit_carplay_hid_report(&hid_sender, &ui_rec, rel);
         }
 
         // 5g. Drain 16-byte binary `/run/mzd/input.sock` events (zero JSON, zero allocs!).
+        // Flush button directives inline after each button event so a button press (e.g. Dismiss
+        // Cancel / Back on a modal) and a rotary spin arriving in the same 16 ms frame execute in
+        // strict chronological arrival order!
         mzd.drain_input(&mut input_batch);
         for inp in input_batch.drain(..) {
             // Skip wake-consumed / stealth-dark inputs; volume/mute arrive purely via `EvtVolumeUi`.
@@ -1556,6 +1647,19 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                             }
                         } else {
                             subsys.handle_button(key, pressed, now_ms, &mut engine, elapsed_s);
+                            drain_subsys_directives(
+                                &mut subsys,
+                                &mut carplay_hid,
+                                &hid_sender,
+                                &ui_rec,
+                                &mut audio_player,
+                                &mut engine,
+                                elapsed_s,
+                            );
+                            in_live_carplay = compute_in_live_carplay(&engine);
+                            if let Some(rel) = carplay_hid.set_live(in_live_carplay) {
+                                emit_carplay_hid_report(&hid_sender, &ui_rec, rel);
+                            }
                         }
                     }
                 }
@@ -1603,6 +1707,10 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                                     },
                                     elapsed_s,
                                 );
+                                in_live_carplay = compute_in_live_carplay(&engine);
+                                if let Some(rel) = carplay_hid.set_live(in_live_carplay) {
+                                    emit_carplay_hid_report(&hid_sender, &ui_rec, rel);
+                                }
                             }
                         }
                     }
@@ -1645,6 +1753,19 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                         }
                     } else {
                         subsys.handle_button(key, pressed, now_ms, &mut engine, elapsed_s);
+                        drain_subsys_directives(
+                            &mut subsys,
+                            &mut carplay_hid,
+                            &hid_sender,
+                            &ui_rec,
+                            &mut audio_player,
+                            &mut engine,
+                            elapsed_s,
+                        );
+                        in_live_carplay = compute_in_live_carplay(&engine);
+                        if let Some(rel) = carplay_hid.set_live(in_live_carplay) {
+                            emit_carplay_hid_report(&hid_sender, &ui_rec, rel);
+                        }
                     }
                 }
                 UiEvent::Touch { slot, down, x, y } => {
@@ -1683,6 +1804,10 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                             },
                             elapsed_s,
                         );
+                        in_live_carplay = compute_in_live_carplay(&engine);
+                        if let Some(rel) = carplay_hid.set_live(in_live_carplay) {
+                            emit_carplay_hid_report(&hid_sender, &ui_rec, rel);
+                        }
                     }
                 }
                 UiEvent::SetView(v) => {
@@ -1875,30 +2000,16 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
             }
         }
 
-        // 5i. Drain subsystem directives, Continuity outbound commands, and HAL outbound commands.
-        while let Some(dir) = subsys.outbox_directives.pop_front() {
-            match dir {
-                DaemonDirective::CarPlayHidHome { pressed } => {
-                    if let Some(rep) = carplay_hid.set_home(pressed) {
-                        emit_carplay_hid_report(&hid_sender, &ui_rec, rep);
-                    }
-                }
-                DaemonDirective::CarPlayHidBack { pressed } => {
-                    if let Some(rep) = carplay_hid.set_back(pressed) {
-                        emit_carplay_hid_report(&hid_sender, &ui_rec, rep);
-                    }
-                }
-                DaemonDirective::StopNativeUsbAudio => audio_player.yield_to_projection(),
-                DaemonDirective::PauseNativeUsbAudio => audio_player.on_transient_focus_lost(),
-                DaemonDirective::ResumeNativeUsbAudio => audio_player.on_transient_focus_regained(),
-                DaemonDirective::ForwardToKodo(hk) => {
-                    engine.handle_input(KodoInput::KeyPress(hk), elapsed_s);
-                }
-                DaemonDirective::ForwardKeyReleaseToKodo(hk) => {
-                    engine.handle_input(KodoInput::KeyRelease(hk), elapsed_s);
-                }
-            }
-        }
+        // 5i. Drain any remaining subsystem directives, Continuity outbound commands, and HAL commands.
+        drain_subsys_directives(
+            &mut subsys,
+            &mut carplay_hid,
+            &hid_sender,
+            &ui_rec,
+            &mut audio_player,
+            &mut engine,
+            elapsed_s,
+        );
 
         // 5j. Step 60 Hz Kodo spring physics & dispatch semantic KodoActions to `mzdd`.
         engine.step(dt, elapsed_s);
@@ -2087,7 +2198,15 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                 }
                 KodoAction::RequestRebootToStock => {
                     let _ = storage.flush();
-                    let _ = mzd.send_cmd_ack(HalCommand::RebootStock);
+                    pending_reboot_stock_cmd_id = mzd.send_cmd_ack(HalCommand::RebootStock);
+                    gl_log!(
+                        "MZD_REBOOT_STOCK_REQ: id={:?} live_usb_try={}",
+                        pending_reboot_stock_cmd_id,
+                        engine.system_lifecycle().live_usb_try
+                    );
+                    if pending_reboot_stock_cmd_id.is_none() && !rev_hw {
+                        engine.set_status_notice_for("Mazda HAL unavailable", 3.0);
+                    }
                 }
                 KodoAction::RequestClearPairings => {
                     if carplay_live {
@@ -2879,5 +2998,37 @@ mod tests {
             },
         ];
         assert!(pairing_has_new_device(&baseline, &with_new));
+    }
+
+    #[test]
+    fn reboot_stock_ack_error_notice_maps_ok_interlock_detail_and_try_mode() {
+        assert_eq!(
+            reboot_stock_ack_error_notice(AckStatus::Ok, "", false),
+            None
+        );
+        assert_eq!(
+            reboot_stock_ack_error_notice(AckStatus::Ok, "rebooting", true),
+            None
+        );
+        assert_eq!(
+            reboot_stock_ack_error_notice(AckStatus::BlockedByInterlock, "", false),
+            Some("Shift to Park to Reboot")
+        );
+        assert_eq!(
+            reboot_stock_ack_error_notice(AckStatus::BlockedByInterlock, "", true),
+            Some("Shift to Park to Exit Try Mode")
+        );
+        assert_eq!(
+            reboot_stock_ack_error_notice(AckStatus::BadRequest, "kexec helper missing", true),
+            Some("kexec helper missing")
+        );
+        assert_eq!(
+            reboot_stock_ack_error_notice(AckStatus::Unsupported, "   ", false),
+            Some("Reboot to Stock unavailable")
+        );
+        assert_eq!(
+            reboot_stock_ack_error_notice(AckStatus::Unsupported, "", true),
+            Some("Exit Try Mode unavailable")
+        );
     }
 }

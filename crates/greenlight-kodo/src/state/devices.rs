@@ -1,9 +1,9 @@
 //! Paired phones, Spatial Device Horizon, In-Place Bluetooth Pairing, and CarPlay auto-launch latch (#28, Drive #8).
 
 use super::{
-    ConfirmKind, KodoAction, KodoEngine, PairedDeviceUi, Screen, SettingCategoryId, SettingsZone,
-    StackStr, StandbyMode, CARPLAY_PAIRED_START, HOME_STOP_CARPLAY, MAX_PAIRED_DEVICES_UI,
-    PAIRING_WINDOW_SECS, STANDBY_RECONNECT_HINT_SECS,
+    CARPLAY_PAIRED_START, ConfirmKind, HOME_STOP_CARPLAY, KodoAction, KodoEngine,
+    MAX_PAIRED_DEVICES_UI, PAIRING_WINDOW_SECS, PairedDeviceUi, STANDBY_RECONNECT_HINT_SECS,
+    Screen, SettingCategoryId, SettingsZone, StackStr, StandbyMode,
 };
 
 impl KodoEngine {
@@ -75,8 +75,9 @@ impl KodoEngine {
         if active && self.screen == Screen::CarPlayStandby {
             self.standby_mode = StandbyMode::Pairing;
         }
-        if !bt_name.is_empty() {
-            self.bt_adapter_name.set_trunc(bt_name);
+        let trimmed = bt_name.trim();
+        if !trimmed.is_empty() {
+            self.bt_adapter_name.set_trunc(trimmed);
         }
         self.sync_frame_immediate();
     }

@@ -281,7 +281,10 @@ impl KodoEngine {
     /// 7. Greenlight (Info)
     /// 8. MCU / VIP Link (Info)
     pub(super) fn rebuild_system_settings_rows_inner(&mut self) {
-        let reboot_row = SETTINGS_CATS[CAT_SYSTEM].rows[SYSTEM_ROW_REBOOT_STOCK];
+        let mut reboot_row = SETTINGS_CATS[CAT_SYSTEM].rows[SYSTEM_ROW_REBOOT_STOCK];
+        if self.lifecycle.live_usb_try {
+            reboot_row.label = RowText::Static("Exit Try Mode");
+        }
         let clear_pairings_row = SETTINGS_CATS[CAT_SYSTEM].rows[SYSTEM_ROW_CLEAR_PAIRINGS];
         let Some(sys_idx) = self.category_index(SettingCategoryId::System) else {
             return;

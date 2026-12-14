@@ -484,6 +484,8 @@ pub struct SystemLifecycleUiState {
     pub sd_card_present: bool,
     /// True on internal Zero-SD Direct-IBC installs (hides `Restore Factory` on SD-only boots).
     pub direct_ibc_installed: bool,
+    /// True when booted from a live USB stick in RAM-only Try mode (`MzdFlags::LIVE_USB`, bit 21).
+    pub live_usb_try: bool,
     /// True on first boot after USB install while installer USB stick remains plugged in.
     pub first_boot_usb_notice: bool,
     /// True when vehicle is safely parked (fail-closed false when moving or VIP telemetry stale).
@@ -507,6 +509,7 @@ impl Default for SystemLifecycleUiState {
             storage_mode: StorageMode::RamOnly,
             sd_card_present: true,
             direct_ibc_installed: false,
+            live_usb_try: false,
             first_boot_usb_notice: false,
             vehicle_parked: true,
             speed_kph_x10: 0,
@@ -525,6 +528,7 @@ impl SystemLifecycleUiState {
             storage_mode: StorageMode::RamOnly,
             sd_card_present: false,
             direct_ibc_installed: false,
+            live_usb_try: false,
             first_boot_usb_notice: false,
             vehicle_parked: false,
             speed_kph_x10: 0,

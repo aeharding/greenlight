@@ -130,9 +130,12 @@ impl KodoEngine {
     }
 
     /// Open the native Kodo USB OS bundle modal when a verified bundle is plugged in, not yet
-    /// dismissed, vehicle is safely stationary/parked, not in Reverse, awake, and no higher-priority
-    /// confirm or lifecycle operation is active.
+    /// dismissed, not already running in live-USB Try mode, vehicle is safely stationary/parked,
+    /// not in Reverse, awake, and no higher-priority confirm or lifecycle operation is active.
     pub(crate) fn maybe_present_usb_os_bundle_prompt(&mut self) {
+        if self.lifecycle.live_usb_try {
+            return;
+        }
         let Some(bundle) = self.usb_os_bundle else {
             return;
         };
@@ -177,6 +180,21 @@ impl KodoEngine {
         }
     }
 
+    /// Update live-USB Try mode immediately from `StateSnapshot.flags` (`MzdFlags::LIVE_USB`, bit 21)
+    /// so Settings -> System (`"Exit Try Mode"`) and USB popup suppression stay coherent even before
+    /// the first `HalEvent::Lifecycle` frame arrives.
+    pub fn set_live_usb_try(&mut self, live_usb_try: bool) {
+        if self.lifecycle.live_usb_try == live_usb_try {
+            return;
+        }
+        self.lifecycle.live_usb_try = live_usb_try;
+        self.rebuild_system_settings_rows_preserving_focus();
+        if live_usb_try && matches!(self.confirm, Some(ConfirmKind::UsbOsBundlePrompt { .. })) {
+            self.confirm = None;
+        }
+        self.sync_frame_immediate();
+    }
+
     /// Update Zero-SD storage mode, optional SD card presence, first-boot removable-USB notice,
     /// vehicle safety interlocks, verified Ed25519 USB Key, and Step-3 lifecycle op state (#54, #55).
     pub fn set_system_lifecycle(&mut self, next: SystemLifecycleUiState) {
@@ -194,11 +212,18 @@ impl KodoEngine {
         self.system_storage_text
             .set_trunc(next.storage_mode.label());
         if prev.direct_ibc_installed != next.direct_ibc_installed
+            || prev.live_usb_try != next.live_usb_try
             || prev.usb_key != next.usb_key
             || prev.storage_mode != next.storage_mode
             || storage_changed
         {
             self.rebuild_system_settings_rows_preserving_focus();
+        }
+
+        // Defense-in-depth: live-USB Try mode never keeps a USB OS bundle modal open.
+        if next.live_usb_try && matches!(self.confirm, Some(ConfirmKind::UsbOsBundlePrompt { .. }))
+        {
+            self.confirm = None;
         }
 
         // Auto-dismiss passive USB Key prompt / USB Update confirm at 0 ms on unplug or motion!
@@ -323,6 +348,10 @@ impl KodoEngine {
             return;
         }
         let default_idx = kind.default_focus_idx();
+        // Cancel any in-flight Home/Map finger drag cleanly so async modals never pin scroll springs.
+        self.home_dragging = false;
+        self.map_dragging = false;
+        self.drag = None;
         self.confirm = Some(kind);
         self.confirm_visual = Some(kind);
         self.set_confirm_focus_idx(default_idx);
@@ -383,6 +412,12 @@ impl KodoEngine {
                     } else {
                         // Track 3 drives Step-3 `InProgress { RebootToStock }` authoritatively when
                         // executing `kexec-stock`, keeping bench/sim (no CMUBOOT) non-wedged.
+                        let notice = if self.lifecycle.live_usb_try {
+                            "Exiting Try Mode…"
+                        } else {
+                            "Restarting to Mazda Connect…"
+                        };
+                        self.set_status_notice_for(notice, 3.0);
                         self.push_action(KodoAction::RequestRebootToStock);
                     }
                 }

@@ -195,7 +195,12 @@ pub fn apply_bt_event_to_kodo(
     fault: Option<&str>,
     now_s: f64,
 ) {
-    engine.set_pairing_state(discoverable, f32::from(remaining_s), false, adapter_name);
+    engine.set_pairing_state(
+        discoverable,
+        f32::from(remaining_s),
+        false,
+        adapter_name.trim(),
+    );
     let fault_val = fault.map(StackStr::from_str_trunc);
     engine.handle_input(KodoInput::CarPlayFault(fault_val), now_s);
     let ui_devs: Vec<PairedDeviceUi> = devices
@@ -236,5 +241,20 @@ mod tests {
 
         let invalid = format_local_clock_and_date(100, TimezoneChoice::Central);
         assert!(!invalid.valid);
+    }
+
+    #[test]
+    fn bt_event_ignores_empty_or_blank_adapter_name_and_preserves_default() {
+        let mut engine = KodoEngine::new_live();
+        assert_eq!(engine.frame().bt_adapter_name.as_str(), "Mazda Greenlight");
+
+        apply_bt_event_to_kodo(&mut engine, "", true, 120, &[], None, 1.0);
+        assert_eq!(engine.frame().bt_adapter_name.as_str(), "Mazda Greenlight");
+
+        apply_bt_event_to_kodo(&mut engine, "   \t\n ", true, 115, &[], None, 2.0);
+        assert_eq!(engine.frame().bt_adapter_name.as_str(), "Mazda Greenlight");
+
+        apply_bt_event_to_kodo(&mut engine, " Mazda Greenlight ", true, 110, &[], None, 3.0);
+        assert_eq!(engine.frame().bt_adapter_name.as_str(), "Mazda Greenlight");
     }
 }

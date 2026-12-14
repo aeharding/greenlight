@@ -1128,6 +1128,7 @@ mod macos_preview {
             storage_mode: StorageMode::InternalPersistent,
             sd_card_present: false,
             direct_ibc_installed: true,
+            live_usb_try: false,
             first_boot_usb_notice: true,
             vehicle_parked: true,
             speed_kph_x10: 0,
@@ -1156,6 +1157,7 @@ mod macos_preview {
             storage_mode: StorageMode::InternalPersistent,
             sd_card_present: false,
             direct_ibc_installed: true,
+            live_usb_try: false,
             first_boot_usb_notice: false,
             vehicle_parked: true,
             speed_kph_x10: 0,
@@ -2059,6 +2061,15 @@ mod macos_preview {
             renderer.render_frame(&b3_cp, target_fbo);
         }
         shot("95-b3-ssp-confirm-carplay-day", &b3_cp, &mut renderer)?;
+
+        // 96. B3 Exit Try Mode Confirm ("Exit Try Mode?" / "Restarts into Mazda Connect." / Cancel · Exit Try Mode)
+        let mut b3_try = KodoEngine::new_live();
+        b3_try.set_live_usb_try(true);
+        step_settled(&mut b3_try, 25, &mut b3_t);
+        b3_try.open_confirm(ConfirmKind::RebootToStock);
+        b3_try.handle_input(KodoInput::CommanderRotate(1), b3_t); // focus "Exit Try Mode"
+        step_settled(&mut b3_try, 40, &mut b3_t);
+        shot("96-b3-confirm-exit-try-mode", &b3_try, &mut renderer)?;
 
         // Benchmark 120 frames of Home + Kawase + Ribbons + MSDF for frame-time report
         let b0 = Instant::now();

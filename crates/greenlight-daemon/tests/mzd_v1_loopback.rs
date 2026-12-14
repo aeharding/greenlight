@@ -673,7 +673,8 @@ fn fork_c_live_mzd_vm_loopback() {
 
     // Confirm volume knob was NOT echoed onto input.sock (L1-only volume handling in v0.4.0).
     let mut inputs = Vec::new();
-    thread::sleep(Duration::from_millis(40));
+    // Space past `BUTTON_DEBOUNCE_MS` (40 ms) before sending the next `CommanderPush`.
+    thread::sleep(Duration::from_millis(120));
     client.drain_input(&mut inputs);
     assert!(
         !inputs.iter().any(|ev| ev.code == RotaryId::Volume as u8),
@@ -1451,7 +1452,8 @@ fn mzd_vm_live_greenlightd_usb_os_bundle_modal_insert_motion_reverse_and_remove(
         AckStatus::Ok,
         &mut events,
     );
-    thread::sleep(Duration::from_millis(40));
+    // Space past `BUTTON_DEBOUNCE_MS` (40 ms) before sending the next `CommanderPush`.
+    thread::sleep(Duration::from_millis(120));
     send_cmd_expect_ack(
         &mut injector,
         HalCommand::SimInject(SimInject::Input(MzdInputEvent::button(
@@ -1526,7 +1528,8 @@ fn mzd_vm_live_greenlightd_usb_os_bundle_modal_insert_motion_reverse_and_remove(
         AckStatus::Ok,
         &mut events,
     );
-    thread::sleep(Duration::from_millis(40));
+    // Space past `BUTTON_DEBOUNCE_MS` (40 ms) before sending the next `CommanderPush`.
+    thread::sleep(Duration::from_millis(120));
     send_cmd_expect_ack(
         &mut injector,
         HalCommand::SimInject(SimInject::Input(MzdInputEvent::button(
@@ -1573,4 +1576,322 @@ fn mzd_vm_live_greenlightd_usb_os_bundle_modal_insert_motion_reverse_and_remove(
         done_out.contains("source=guest("),
         "Post-dismiss screenshot must come from live Guest Kodo frame, got:\n{done_out}"
     );
+}
+
+#[test]
+fn mzd_vm_live_greenlightd_post_usb_dismiss_multi_detent_home_and_settings_scroll() {
+    let Some((vm_bin, explicit_env)) = find_mzd_vm_bin() else {
+        eprintln!(
+            "skipping live greenlightd walkup scroll test (MZD_VM_BIN not set and host-native sibling mzd-vm absent)"
+        );
+        return;
+    };
+    let tmp = TempDirGuard::new("walkup-scroll");
+    let run_dir = tmp.path().join("run");
+    let data_dir = tmp.path().join("data");
+    fs::create_dir_all(&run_dir).unwrap();
+    fs::create_dir_all(&data_dir).unwrap();
+    let log_path = tmp.path().join("guest-stdout.log");
+    let log_out = fs::File::create(&log_path).expect("create guest log");
+    let log_err = log_out.try_clone().expect("clone guest log");
+
+    let mut cmd = Command::new(&vm_bin);
+    cmd.args(["run", "--run-dir"])
+        .arg(&run_dir)
+        .arg("--data-dir")
+        .arg(&data_dir)
+        .args(["--guest-id", "greenlight", "--"])
+        .arg(env!("CARGO_BIN_EXE_greenlightd"))
+        .arg("--cmu")
+        .stdout(Stdio::from(log_out))
+        .stderr(Stdio::from(log_err));
+    let _vm = match ChildGuard::spawn_in_process_group(&mut cmd) {
+        Ok(g) => g,
+        Err(e) if !explicit_env && e.raw_os_error() == Some(libc::ENOEXEC) => {
+            eprintln!("skipping auto-discovered foreign-arch mzd-vm ({e})");
+            return;
+        }
+        Err(e) => panic!("spawn mzd-vm + greenlightd ({}): {e}", vm_bin.display()),
+    };
+
+    let mut injector = MzdGuestClient::new(&run_dir);
+    assert!(
+        injector.connect_with_wait(Duration::from_secs(3)),
+        "mzd-vm failed to expose /run/mzd/* within 3s"
+    );
+    let ready_deadline = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < ready_deadline && !injector.read_state().is_guest_ready() {
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        injector.read_state().is_guest_ready(),
+        "greenlightd did not become guest_ready under mzd-vm"
+    );
+
+    let wait_log_contains = |needle: &str| {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if let Ok(txt) = fs::read_to_string(&log_path)
+                && txt.contains(needle)
+            {
+                return;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        let txt = fs::read_to_string(&log_path).unwrap_or_default();
+        panic!("expected log to contain {needle:?}, got:\n{txt}");
+    };
+
+    wait_log_contains("UI_SCREEN: None -> Home");
+
+    let mut events = Vec::new();
+    let sample_bundle = |sha: &str| UsbBundleInfo {
+        present: true,
+        can_install: true,
+        has_initramfs: true,
+        schema: 1,
+        kernel_bytes: 4 * 1024 * 1024,
+        initramfs_bytes: 8 * 1024 * 1024,
+        name: "Greenlight".into(),
+        version: "2.1.0".into(),
+        sha256: sha.into(),
+        bundle_dir: "/run/mzd/usb-bundle/sda1".into(),
+        ..Default::default()
+    };
+
+    // 1. Open UsbOsBundlePrompt -> dismiss via CommanderPush on Cancel (default focus 0).
+    send_cmd_expect_ack(
+        &mut injector,
+        HalCommand::SimInject(SimInject::UsbBundle(sample_bundle("sha256-walkup-1"))),
+        AckStatus::Ok,
+        &mut events,
+    );
+    wait_log_contains("MZD_USB_BUNDLE: present=true");
+    thread::sleep(Duration::from_millis(120));
+    send_cmd_expect_ack(
+        &mut injector,
+        HalCommand::SimInject(SimInject::Input(MzdInputEvent::button(
+            100,
+            CarKey::CommanderPush,
+            true,
+            1,
+        ))),
+        AckStatus::Ok,
+        &mut events,
+    );
+    send_cmd_expect_ack(
+        &mut injector,
+        HalCommand::SimInject(SimInject::Input(MzdInputEvent::button(
+            120,
+            CarKey::CommanderPush,
+            false,
+            2,
+        ))),
+        AckStatus::Ok,
+        &mut events,
+    );
+
+    // 2. Immediately send a fast multi-detent +4 Commander spin (overshoots len=4; must clamp to
+    //    Stop 3 = Settings instead of dropping the spin!) + Push -> must enter Settings!
+    send_cmd_expect_ack(
+        &mut injector,
+        HalCommand::SimInject(SimInject::Input(MzdInputEvent::rotary(
+            140,
+            RotaryId::Commander,
+            4,
+            3,
+        ))),
+        AckStatus::Ok,
+        &mut events,
+    );
+    // Space past `BUTTON_DEBOUNCE_MS` (40 ms) before sending the next `CommanderPush`.
+    thread::sleep(Duration::from_millis(120));
+    send_cmd_expect_ack(
+        &mut injector,
+        HalCommand::SimInject(SimInject::Input(MzdInputEvent::button(
+            180,
+            CarKey::CommanderPush,
+            true,
+            4,
+        ))),
+        AckStatus::Ok,
+        &mut events,
+    );
+    send_cmd_expect_ack(
+        &mut injector,
+        HalCommand::SimInject(SimInject::Input(MzdInputEvent::button(
+            200,
+            CarKey::CommanderPush,
+            false,
+            5,
+        ))),
+        AckStatus::Ok,
+        &mut events,
+    );
+    wait_log_contains("UI_SCREEN: Some(Home) -> Settings");
+
+    // 3. Back to Home, fast multi-detent -6 spin (clamps to Stop 0) + +1 (Stop 1 = Fm) + Push -> Fm!
+    send_cmd_expect_ack(
+        &mut injector,
+        HalCommand::SimInject(SimInject::Input(MzdInputEvent::button(
+            240,
+            CarKey::Back,
+            true,
+            6,
+        ))),
+        AckStatus::Ok,
+        &mut events,
+    );
+    send_cmd_expect_ack(
+        &mut injector,
+        HalCommand::SimInject(SimInject::Input(MzdInputEvent::button(
+            260,
+            CarKey::Back,
+            false,
+            7,
+        ))),
+        AckStatus::Ok,
+        &mut events,
+    );
+    wait_log_contains("UI_SCREEN: Some(Settings) -> Home");
+    send_cmd_expect_ack(
+        &mut injector,
+        HalCommand::SimInject(SimInject::Input(MzdInputEvent::rotary(
+            300,
+            RotaryId::Commander,
+            -6,
+            8,
+        ))),
+        AckStatus::Ok,
+        &mut events,
+    );
+    send_cmd_expect_ack(
+        &mut injector,
+        HalCommand::SimInject(SimInject::Input(MzdInputEvent::rotary(
+            320,
+            RotaryId::Commander,
+            1,
+            9,
+        ))),
+        AckStatus::Ok,
+        &mut events,
+    );
+    // Space past `BUTTON_DEBOUNCE_MS` (40 ms) before sending the next `CommanderPush`.
+    thread::sleep(Duration::from_millis(120));
+    send_cmd_expect_ack(
+        &mut injector,
+        HalCommand::SimInject(SimInject::Input(MzdInputEvent::button(
+            360,
+            CarKey::CommanderPush,
+            true,
+            10,
+        ))),
+        AckStatus::Ok,
+        &mut events,
+    );
+    send_cmd_expect_ack(
+        &mut injector,
+        HalCommand::SimInject(SimInject::Input(MzdInputEvent::button(
+            380,
+            CarKey::CommanderPush,
+            false,
+            11,
+        ))),
+        AckStatus::Ok,
+        &mut events,
+    );
+    wait_log_contains("UI_SCREEN: Some(Home) -> Fm");
+
+    // 4. Back to Home, insert second USB bundle, dismiss via Back, immediately spin +1 (Stop 1 ->
+    //    Stop 2 = Maps) + Push -> must enter Maps cleanly!
+    send_cmd_expect_ack(
+        &mut injector,
+        HalCommand::SimInject(SimInject::Input(MzdInputEvent::button(
+            420,
+            CarKey::Back,
+            true,
+            12,
+        ))),
+        AckStatus::Ok,
+        &mut events,
+    );
+    send_cmd_expect_ack(
+        &mut injector,
+        HalCommand::SimInject(SimInject::Input(MzdInputEvent::button(
+            440,
+            CarKey::Back,
+            false,
+            13,
+        ))),
+        AckStatus::Ok,
+        &mut events,
+    );
+    wait_log_contains("UI_SCREEN: Some(Fm) -> Home");
+
+    send_cmd_expect_ack(
+        &mut injector,
+        HalCommand::SimInject(SimInject::UsbBundle(sample_bundle("sha256-walkup-2"))),
+        AckStatus::Ok,
+        &mut events,
+    );
+    thread::sleep(Duration::from_millis(120));
+    send_cmd_expect_ack(
+        &mut injector,
+        HalCommand::SimInject(SimInject::Input(MzdInputEvent::button(
+            520,
+            CarKey::Back,
+            true,
+            14,
+        ))),
+        AckStatus::Ok,
+        &mut events,
+    );
+    send_cmd_expect_ack(
+        &mut injector,
+        HalCommand::SimInject(SimInject::Input(MzdInputEvent::button(
+            540,
+            CarKey::Back,
+            false,
+            15,
+        ))),
+        AckStatus::Ok,
+        &mut events,
+    );
+    send_cmd_expect_ack(
+        &mut injector,
+        HalCommand::SimInject(SimInject::Input(MzdInputEvent::rotary(
+            560,
+            RotaryId::Commander,
+            1,
+            16,
+        ))),
+        AckStatus::Ok,
+        &mut events,
+    );
+    // Space past `BUTTON_DEBOUNCE_MS` (40 ms) before sending the next `CommanderPush`.
+    thread::sleep(Duration::from_millis(120));
+    send_cmd_expect_ack(
+        &mut injector,
+        HalCommand::SimInject(SimInject::Input(MzdInputEvent::button(
+            600,
+            CarKey::CommanderPush,
+            true,
+            17,
+        ))),
+        AckStatus::Ok,
+        &mut events,
+    );
+    send_cmd_expect_ack(
+        &mut injector,
+        HalCommand::SimInject(SimInject::Input(MzdInputEvent::button(
+            620,
+            CarKey::CommanderPush,
+            false,
+            18,
+        ))),
+        AckStatus::Ok,
+        &mut events,
+    );
+    wait_log_contains("UI_SCREEN: Some(Home) -> Maps");
+    assert!(!injector.read_state().is_drm_failover());
 }

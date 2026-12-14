@@ -40,26 +40,28 @@ impl KodoEngine {
         match self.screen {
             Screen::Reverse | Screen::CarPlay => {}
             Screen::Home => {
+                self.home_dragging = false;
                 if self.pairing_horizon_open {
                     return;
                 }
                 if self.device_horizon_open {
                     self.disarm_boot_auto_launch();
                     let max_idx = self.paired_devices.len() as i32; // includes "Pair Phone" stop
-                    let next = (self.dev_idx as i32) + delta;
-                    if next < 0 || next > max_idx {
+                    let clamped = ((self.dev_idx as i32) + delta).clamp(0, max_idx) as usize;
+                    if clamped == self.dev_idx {
                         self.springs.dev_pos_s.vel += (delta as f32) * 2.2;
                     } else {
-                        self.dev_idx = next as usize;
+                        self.dev_idx = clamped;
                     }
                     return;
                 }
-                let next = (self.home_idx as i32) + delta;
-                if next < 0 || next >= HOME_ITEMS.len() as i32 {
+                let max_idx = HOME_ITEMS.len().saturating_sub(1) as i32;
+                let clamped = ((self.home_idx as i32) + delta).clamp(0, max_idx) as usize;
+                if clamped == self.home_idx {
                     self.springs.home_scroll.vel += (delta as f32) * 2.4;
                     self.springs.dot_lead.vel += (delta as f32) * 3.2;
                 } else {
-                    self.home_idx = next as usize;
+                    self.home_idx = clamped;
                     if self.home_idx != 0 {
                         self.disarm_boot_auto_launch();
                     }
@@ -72,12 +74,13 @@ impl KodoEngine {
             }
             Screen::CarPlayStandby => {
                 if self.standby_mode == StandbyMode::DeviceList {
-                    let row_len = (self.paired_devices.len() + 1) as i32; // paired phones + "Pair New iPhone"
-                    let next = (self.standby_row_idx as i32) + delta;
-                    if next < 0 || next >= row_len {
+                    let max_idx = self.paired_devices.len() as i32; // paired phones + "Pair New iPhone"
+                    let clamped =
+                        ((self.standby_row_idx as i32) + delta).clamp(0, max_idx) as usize;
+                    if clamped == self.standby_row_idx {
                         self.springs.standby_row_y.vel += (delta as f32) * 145.0;
                     } else {
-                        self.standby_row_idx = next as usize;
+                        self.standby_row_idx = clamped;
                     }
                 }
             }
@@ -85,12 +88,17 @@ impl KodoEngine {
                 self.disarm_boot_auto_launch();
                 match self.set_zone {
                     SettingsZone::Rail => {
-                        let next_cat = (self.set_cat_idx as i32) + delta;
-                        if next_cat < 0 || next_cat >= self.settings.len() as i32 {
+                        if self.settings.is_empty() {
+                            return;
+                        }
+                        let max_cat = (self.settings.len() - 1) as i32;
+                        let clamped =
+                            ((self.set_cat_idx as i32) + delta).clamp(0, max_cat) as usize;
+                        if clamped == self.set_cat_idx {
                             self.springs.cat_x.vel += (delta as f32) * 320.0;
                         } else {
                             self.collapse_expanded_phone(true);
-                            self.set_cat_idx = next_cat as usize;
+                            self.set_cat_idx = clamped;
                             self.set_row_idx = 0;
                             self.set_scroll_idx = 0;
                             self.sync_settings_scroll(true);
@@ -102,12 +110,17 @@ impl KodoEngine {
                                 ((self.phone_inline_action as i32) + delta).clamp(0, 1) as usize;
                             return;
                         }
-                        let row_len = self.settings[self.set_cat_idx].rows.len() as i32;
-                        let next_row = (self.set_row_idx as i32) + delta;
-                        if next_row < 0 || next_row >= row_len {
+                        let row_len = self.settings[self.set_cat_idx].rows.len();
+                        if row_len == 0 {
+                            return;
+                        }
+                        let max_row = (row_len - 1) as i32;
+                        let clamped =
+                            ((self.set_row_idx as i32) + delta).clamp(0, max_row) as usize;
+                        if clamped == self.set_row_idx {
                             self.springs.set_scroll_y.vel += (delta as f32) * 145.0;
                         } else {
-                            self.set_row_idx = next_row as usize;
+                            self.set_row_idx = clamped;
                             self.sync_settings_scroll(false);
                         }
                     }
