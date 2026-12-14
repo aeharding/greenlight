@@ -466,6 +466,12 @@ impl KodoRenderer {
             LifecycleOpState::Idle => return,
             LifecycleOpState::InProgress { op, progress_pct } => {
                 let (ctx, hero, sub, rgb) = match op {
+                    LifecycleOpKind::BootOptions => (
+                        "Boot Options",
+                        "Opening Boot Options…",
+                        "Starting Mazda Boot Menu…",
+                        [0.52, 0.88, 0.96],
+                    ),
                     LifecycleOpKind::Uninstall => (
                         "Restore Factory",
                         "Restoring Factory Mazda…",
@@ -573,6 +579,11 @@ impl KodoRenderer {
             }
             LifecycleOpState::Complete { op } => {
                 let (ctx, hero, sub) = match op {
+                    LifecycleOpKind::BootOptions => (
+                        "Boot Options",
+                        "Boot Options Ready",
+                        "Restarting into Boot Menu…",
+                    ),
                     LifecycleOpKind::Uninstall => (
                         "Restore Factory",
                         "Factory Mazda Restored",
@@ -631,6 +642,7 @@ impl KodoRenderer {
             }
             LifecycleOpState::Failed { op, reason, detail } => {
                 let ctx = match op {
+                    LifecycleOpKind::BootOptions => "Boot Options Canceled",
                     LifecycleOpKind::Uninstall => "Restore Canceled",
                     LifecycleOpKind::UsbUpdate => "Update Canceled",
                     LifecycleOpKind::RebootToStock if f.lifecycle.live_usb_try => {

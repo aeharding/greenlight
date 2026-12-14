@@ -7,6 +7,7 @@ name = "greenlight-carplay"
 version = "2.0.0"
 dependencies = [
  "greenlight-compositor",
+ "libc",
  "mzd-protocol",
  "serde",
  "serde_json",

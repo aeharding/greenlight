@@ -425,6 +425,7 @@ impl InterlockBlockReason {
             | Self::VipTelemetryStale => match op {
                 LifecycleOpKind::UsbUpdate => "Shift to Park to Update",
                 LifecycleOpKind::RebootToStock => "Shift to Park to Reboot",
+                LifecycleOpKind::BootOptions => "Shift to Park for Boot Options",
                 LifecycleOpKind::Uninstall => "Shift to Park to Restore Factory",
             },
             Self::AccOff => "Turn ignition ON to continue",
@@ -453,6 +454,7 @@ impl InterlockBlockReason {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LifecycleOpKind {
     RebootToStock,
+    BootOptions,
     Uninstall,
     UsbUpdate,
 }
@@ -482,7 +484,7 @@ pub struct SystemLifecycleUiState {
     pub storage_mode: StorageMode,
     /// True when an optional SD card is present in the Mazda CMU SD slot.
     pub sd_card_present: bool,
-    /// True on internal Zero-SD Direct-IBC installs (hides `Restore Factory` on SD-only boots).
+    /// True on internal Zero-SD Direct-IBC installs.
     pub direct_ibc_installed: bool,
     /// True when booted from a live USB stick in RAM-only Try mode (`MzdFlags::LIVE_USB`, bit 21).
     pub live_usb_try: bool,
@@ -636,7 +638,7 @@ pub enum ConfirmKind {
         passkey: u32,
         device_name: StackStr<32>,
     },
-    /// One-shot safety confirmation for `Reboot to Stock Mazda`. Default focus: Left (`"Cancel"`).
+    /// One-shot safety confirmation for `Exit Try Mode` (Live-USB) / `Reboot to Stock Mazda`. Default focus: Left (`"Cancel"`).
     RebootToStock,
     /// 2-step safety confirmation for `Clear All Pairings`. Default focus: Left (`"Cancel"`).
     ClearPairings,
@@ -733,9 +735,9 @@ pub enum SettingsRowAction {
     PairNewIphone,
     ConnectPairedDevice(usize),
     UsbKey,
+    BootOptions,
     RebootToStock,
     ClearPairings,
-    UninstallGreenlight,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -764,7 +766,7 @@ pub enum TouchEventKind {
 pub enum KodoInput {
     CommanderRotate(i8),
     KeyPress(HardKey),
-    /// Key release edge (used for true 2.0 s continuous Commander push-hold on Uninstall, #55).
+    /// Key release edge (dispatched by Commander/button router).
     KeyRelease(HardKey),
     Touch {
         kind: TouchEventKind,
@@ -981,8 +983,8 @@ pub enum KodoAction {
     SetHudBrightness {
         percent: u8,
     },
-    /// Driver selected `Restore Factory` in Settings -> System (hands off directly to `mzd-boot`).
-    RequestUninstall,
+    /// Driver selected `Boot Options…` in Settings -> System (hands off directly to standalone `mzd-boot`).
+    RequestEnterBootMenu,
     /// Issue #55: Driver confirmed verified Ed25519 USB Key Update / Reinstall.
     RequestUsbUpdate,
     /// Native Kodo USB modal (`GUEST_CAP_BOOT_UI`): driver selected `Try` or `Install` (hands off directly to `mzd-boot`).

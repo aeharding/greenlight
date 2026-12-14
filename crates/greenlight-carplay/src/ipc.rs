@@ -15,7 +15,6 @@ use crate::modes::{CarPlayHidAction, ModeChangeRequest, ModeStateSnapshot};
 use greenlight_compositor::{HudCommand, HudManeuver};
 use serde::{Deserialize, Serialize};
 use std::fmt;
-use std::fs::File;
 use std::io::{self, Read, Write};
 use std::path::Path;
 use std::time::Duration;
@@ -1039,9 +1038,9 @@ pub struct OemIconSet {
 }
 
 fn read_regular_file_bounded(path: &Path, max_bytes: usize) -> Result<Vec<u8>, OemIconError> {
-    let meta = std::fs::metadata(path)
+    let meta = std::fs::symlink_metadata(path)
         .map_err(|e| OemIconError::Io(format!("{}: {e}", path.display())))?;
-    if !meta.is_file() {
+    if meta.file_type().is_symlink() || !meta.is_file() {
         return Err(OemIconError::NotRegularFile(path.display().to_string()));
     }
     if meta.len() > max_bytes as u64 {
@@ -1050,9 +1049,29 @@ fn read_regular_file_bounded(path: &Path, max_bytes: usize) -> Result<Vec<u8>, O
             actual: usize::try_from(meta.len()).unwrap_or(usize::MAX),
         });
     }
-    let file =
-        File::open(path).map_err(|e| OemIconError::Io(format!("{}: {e}", path.display())))?;
-    let mut bytes = Vec::with_capacity((meta.len() as usize).min(max_bytes));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = opts
+        .open(path)
+        .map_err(|e| OemIconError::Io(format!("{}: {e}", path.display())))?;
+    let fmeta = file
+        .metadata()
+        .map_err(|e| OemIconError::Io(format!("{}: {e}", path.display())))?;
+    if !fmeta.is_file() {
+        return Err(OemIconError::NotRegularFile(path.display().to_string()));
+    }
+    if fmeta.len() > max_bytes as u64 {
+        return Err(OemIconError::FileTooLarge {
+            max: max_bytes,
+            actual: usize::try_from(fmeta.len()).unwrap_or(usize::MAX),
+        });
+    }
+    let mut bytes = Vec::with_capacity((fmeta.len() as usize).min(max_bytes));
     file.take((max_bytes as u64) + 1)
         .read_to_end(&mut bytes)
         .map_err(|e| OemIconError::Io(format!("{}: {e}", path.display())))?;

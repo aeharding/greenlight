@@ -5,10 +5,10 @@ use mzd_protocol::{VehicleSettingKey, VehicleSettingValue};
 use super::data::{
     AUDIO_EQ_UI_ORDER, AUDIO_ROW_NAV_DUCKING, AUDIO_ROW_STARTUP_VOL_CAP,
     CARPLAY_ROW_COMMANDER_HOME, CARPLAY_ROW_PAIR_NEW, CARPLAY_STANDBY_PALETTE, CAT_AUDIO,
-    CAT_CARPLAY, CAT_SYSTEM, HOME_ITEMS, KodoVehicleState, SETTINGS_CATS,
-    SYSTEM_ROW_CLEAR_PAIRINGS, SYSTEM_ROW_REBOOT_STOCK, SettingCategoryId, SettingRowId, StackStr,
-    TonePalette, USB_AUDIO_PALETTE, VEHICLE_BCM_UI_ORDER, audio_eq_param_slot, settings_cat_x,
-    tone_palette, vehicle_setting_cycle_to_value, vehicle_setting_key_slot,
+    CAT_CARPLAY, CAT_SYSTEM, HOME_ITEMS, KodoVehicleState, SETTINGS_CATS, SYSTEM_ROW_BOOT_OPTIONS,
+    SYSTEM_ROW_CLEAR_PAIRINGS, SettingCategoryId, SettingRowId, StackStr, TonePalette,
+    USB_AUDIO_PALETTE, VEHICLE_BCM_UI_ORDER, audio_eq_param_slot, settings_cat_x, tone_palette,
+    vehicle_setting_cycle_to_value, vehicle_setting_key_slot,
 };
 use super::{
     AudioSource, CarPlayLinkStatus, ConfirmKind, HOME_STOP_FM, HOME_STOP_MAPS, HOME_STOP_SETTINGS,
@@ -171,7 +171,7 @@ impl KodoEngine {
             self.vehicle_rows_scratch.clear();
         }
 
-        // 3. Rebuild System tab (capability-gated USB Key, Uninstall & Amplifier rows, #31/#55)
+        // 3. Rebuild System tab (capability-gated USB Key, Boot Options / Exit Try Mode & Amplifier rows)
         self.rebuild_system_settings_rows_inner();
 
         // 4. Restore focused category & row identity safely
@@ -286,18 +286,25 @@ impl KodoEngine {
 
     /// Rebuild `Settings -> System` in exact capability-gated order (#31, #55) with zero heap alloc:
     /// 1. [if verified Ed25519 USB Key] Update Greenlight (`vX.Y · USB ›`) / Reinstall from USB (`›`)
-    /// 2. Reboot to Stock Mazda (`›`) — one-shot only
+    /// 2. Boot Options… (`›`, installed mode -> `mzd-boot` menu) OR Exit Try Mode (`›`, Live-USB Try)
     /// 3. Clear Pairings (`›`)
-    /// 4. [if internal Direct-IBC install] Restore Factory (`›` or 0.46 alpha `Park Required`)
-    /// 5. [if VBS_AM verified] Amplifier (Info)
-    /// 6. Storage (Info)
-    /// 7. Greenlight (Info)
-    /// 8. MCU / VIP Link (Info)
+    /// 4. [if VBS_AM verified] Amplifier (Info)
+    /// 5. Storage (Info)
+    /// 6. Greenlight (Info)
+    /// 7. MCU / VIP Link (Info)
     pub(super) fn rebuild_system_settings_rows_inner(&mut self) {
-        let mut reboot_row = SETTINGS_CATS[CAT_SYSTEM].rows[SYSTEM_ROW_REBOOT_STOCK];
-        if self.lifecycle.live_usb_try {
-            reboot_row.label = RowText::Static("Exit Try Mode");
-        }
+        let boot_row = if self.lifecycle.live_usb_try {
+            SettingRow {
+                id: SettingRowId::SystemRebootStock,
+                label: RowText::Static("Exit Try Mode"),
+                kind: SettingKind::Action {
+                    hint: RowText::Static("›"),
+                    action: SettingsRowAction::RebootToStock,
+                },
+            }
+        } else {
+            SETTINGS_CATS[CAT_SYSTEM].rows[SYSTEM_ROW_BOOT_OPTIONS]
+        };
         let clear_pairings_row = SETTINGS_CATS[CAT_SYSTEM].rows[SYSTEM_ROW_CLEAR_PAIRINGS];
         let Some(sys_idx) = self.category_index(SettingCategoryId::System) else {
             return;
@@ -331,19 +338,8 @@ impl KodoEngine {
             });
         }
 
-        rows.push(reboot_row);
+        rows.push(boot_row);
         rows.push(clear_pairings_row);
-
-        if self.lifecycle.direct_ibc_installed {
-            rows.push(SettingRow {
-                id: SettingRowId::SystemUninstall,
-                label: RowText::Static("Restore Factory"),
-                kind: SettingKind::Action {
-                    hint: RowText::Static("›"),
-                    action: SettingsRowAction::UninstallGreenlight,
-                },
-            });
-        }
 
         if self.vehicle_state.has_any_eq() {
             rows.push(SettingRow {
@@ -442,6 +438,19 @@ impl KodoEngine {
                     version: usb.version,
                 });
             }
+            SettingsRowAction::BootOptions => {
+                if let Some(reason) = self.effective_interlock_block(LifecycleOpKind::BootOptions) {
+                    self.set_status_notice_for(
+                        reason.notice_text(LifecycleOpKind::BootOptions),
+                        3.0,
+                    );
+                    return;
+                }
+                // Hand off directly to standalone `mzd-boot`'s interactive menu (Stock Mazda
+                // Connect, Restore Factory, USB boot — zero double-confirm inside Greenlight).
+                self.set_status_notice_for("Opening Boot Options…", 3.0);
+                self.push_action(KodoAction::RequestEnterBootMenu);
+            }
             SettingsRowAction::RebootToStock => {
                 if let Some(reason) = self.effective_interlock_block(LifecycleOpKind::RebootToStock)
                 {
@@ -455,19 +464,6 @@ impl KodoEngine {
             }
             SettingsRowAction::ClearPairings => {
                 self.open_confirm(ConfirmKind::ClearPairings);
-            }
-            SettingsRowAction::UninstallGreenlight => {
-                if !self.lifecycle.direct_ibc_installed {
-                    return;
-                }
-                if let Some(reason) = self.effective_interlock_block(LifecycleOpKind::Uninstall) {
-                    self.set_status_notice_for(reason.notice_text(LifecycleOpKind::Uninstall), 3.0);
-                    return;
-                }
-                // Hand off directly to standalone `mzd-boot`'s `Restore Factory?` confirm screen
-                // (zero double-confirm inside Greenlight; Cancel there returns right back here).
-                self.set_status_notice_for("Restarting to Restore Factory…", 3.0);
-                self.push_action(KodoAction::RequestUninstall);
             }
         }
     }

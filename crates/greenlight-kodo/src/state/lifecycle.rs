@@ -20,14 +20,18 @@ impl KodoEngine {
         if let Some(reason) = self.lifecycle.interlock_block {
             let applies = match reason {
                 // BackupUnverified blocks Uninstall unconditionally and RebootToStock on Direct-IBC
-                // (never blocks USB Update recovery!).
+                // (never blocks USB Update recovery or entering standalone `mzd-boot` Boot Options).
                 InterlockBlockReason::BackupUnverified => {
                     op == LifecycleOpKind::Uninstall
                         || (op == LifecycleOpKind::RebootToStock
                             && self.lifecycle.direct_ibc_installed)
                 }
-                // LowBattery blocks flash-writing ops (Uninstall / USB Update); one-shot reboot allowed.
-                InterlockBlockReason::LowBattery => op != LifecycleOpKind::RebootToStock,
+                // LowBattery blocks flash-writing ops (Uninstall / USB Update); one-shot reboot
+                // and entering standalone `mzd-boot` Boot Options do not write eMMC.
+                InterlockBlockReason::LowBattery => !matches!(
+                    op,
+                    LifecycleOpKind::RebootToStock | LifecycleOpKind::BootOptions
+                ),
                 _ => true,
             };
             if applies {
@@ -158,11 +162,11 @@ impl KodoEngine {
     /// `"Ignition Required"`, `"Busy"`) for safety-gated `Settings -> System` action rows when blocked (#55).
     pub fn setting_row_disabled_badge(&self, id: SettingRowId) -> Option<&'static str> {
         match id {
+            SettingRowId::SystemBootOptions => self
+                .effective_interlock_block(LifecycleOpKind::BootOptions)
+                .map(InterlockBlockReason::row_badge),
             SettingRowId::SystemRebootStock => self
                 .effective_interlock_block(LifecycleOpKind::RebootToStock)
-                .map(InterlockBlockReason::row_badge),
-            SettingRowId::SystemUninstall => self
-                .effective_interlock_block(LifecycleOpKind::Uninstall)
                 .map(InterlockBlockReason::row_badge),
             SettingRowId::SystemUsbKey => self
                 .effective_interlock_block(LifecycleOpKind::UsbUpdate)

@@ -281,11 +281,11 @@ pub enum SettingRowId {
     CarPlayPairNew,
     CarPlayPairedDevice(usize),
     CarPlayStatus,
-    // System (core v1.0 + capability-gated USB Key, Uninstall & Amplifier rows, #31/#55)
+    // System (core v1.0 + capability-gated USB Key & Amplifier rows, #31/#55)
     SystemUsbKey,
+    SystemBootOptions,
     SystemRebootStock,
     SystemClearPairings,
-    SystemUninstall,
     SystemAmplifier,
     SystemStorage,
     SystemOsVersion,
@@ -307,7 +307,7 @@ impl SettingRowId {
             (CAT_DISPLAY, DISPLAY_ROW_TIMEZONE) => Some(Self::DisplayTimezone),
             (CAT_CARPLAY, CARPLAY_ROW_PAIR_NEW) => Some(Self::CarPlayPairNew),
             (CAT_CARPLAY, CARPLAY_ROW_COMMANDER_HOME) => Some(Self::CarPlayCommanderHome),
-            (CAT_SYSTEM, SYSTEM_ROW_REBOOT_STOCK) => Some(Self::SystemRebootStock),
+            (CAT_SYSTEM, SYSTEM_ROW_BOOT_OPTIONS) => Some(Self::SystemBootOptions),
             (CAT_SYSTEM, SYSTEM_ROW_CLEAR_PAIRINGS) => Some(Self::SystemClearPairings),
             (CAT_SYSTEM, SYSTEM_ROW_STORAGE) => Some(Self::SystemStorage),
             (CAT_SYSTEM, SYSTEM_ROW_OS_VERSION) => Some(Self::SystemOsVersion),
@@ -331,7 +331,9 @@ impl SettingRowId {
             Self::DisplayTimezone => Some((CAT_DISPLAY, DISPLAY_ROW_TIMEZONE)),
             Self::CarPlayPairNew => Some((CAT_CARPLAY, CARPLAY_ROW_PAIR_NEW)),
             Self::CarPlayCommanderHome => Some((CAT_CARPLAY, CARPLAY_ROW_COMMANDER_HOME)),
-            Self::SystemRebootStock => Some((CAT_SYSTEM, SYSTEM_ROW_REBOOT_STOCK)),
+            Self::SystemBootOptions | Self::SystemRebootStock => {
+                Some((CAT_SYSTEM, SYSTEM_ROW_BOOT_OPTIONS))
+            }
             Self::SystemClearPairings => Some((CAT_SYSTEM, SYSTEM_ROW_CLEAR_PAIRINGS)),
             Self::SystemStorage => Some((CAT_SYSTEM, SYSTEM_ROW_STORAGE)),
             Self::SystemOsVersion => Some((CAT_SYSTEM, SYSTEM_ROW_OS_VERSION)),
@@ -767,6 +769,7 @@ pub const CARPLAY_ROW_COMMANDER_HOME: usize = 1;
 pub const CARPLAY_PAIRED_START: usize = 1;
 
 /// System category row indices (`CAT_SYSTEM = 3`).
+pub const SYSTEM_ROW_BOOT_OPTIONS: usize = 0;
 pub const SYSTEM_ROW_REBOOT_STOCK: usize = 0;
 pub const SYSTEM_ROW_CLEAR_PAIRINGS: usize = 1;
 pub const SYSTEM_ROW_STORAGE: usize = 2;
@@ -877,11 +880,11 @@ const CARPLAY_ROWS: &[SettingRow] = &[
 
 const SYSTEM_ROWS: &[SettingRow] = &[
     SettingRow {
-        id: SettingRowId::SystemRebootStock,
-        label: RowText::Static("Reboot to Stock Mazda"),
+        id: SettingRowId::SystemBootOptions,
+        label: RowText::Static("Boot Options…"),
         kind: SettingKind::Action {
             hint: RowText::Static("›"),
-            action: SettingsRowAction::RebootToStock,
+            action: SettingsRowAction::BootOptions,
         },
     },
     SettingRow {

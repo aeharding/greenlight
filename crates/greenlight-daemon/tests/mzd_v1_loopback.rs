@@ -742,6 +742,14 @@ fn fork_c_live_mzd_vm_loopback() {
     }
     assert!(client.read_state().is_drm_failover());
 
+    // CmdEnterBootMenu (0x0169): blocked while Reverse is engaged, Ok once parked/non-Reverse.
+    send_cmd_expect_ack(
+        &mut client,
+        HalCommand::EnterBootMenu,
+        AckStatus::BlockedByInterlock,
+        &mut events,
+    );
+
     send_cmd_expect_ack(
         &mut client,
         HalCommand::SimInject(SimInject::Reverse {
@@ -759,6 +767,13 @@ fn fork_c_live_mzd_vm_loopback() {
     }
     assert!(!client.read_state().is_reverse());
     assert!(!client.read_state().is_drm_failover());
+
+    send_cmd_expect_ack(
+        &mut client,
+        HalCommand::EnterBootMenu,
+        AckStatus::Ok,
+        &mut events,
+    );
 }
 
 fn frame_xrgb_stats(pixels: &[u32]) -> (f64, f64, f64) {
@@ -1729,6 +1744,95 @@ fn mzd_vm_live_greenlightd_post_usb_dismiss_multi_detent_home_and_settings_scrol
         &mut events,
     );
     wait_log_contains("UI_SCREEN: Some(Home) -> Settings");
+
+    // 2b. Inside Settings, spin +10 (clamps to final tab = System regardless of 4 vs 5 tabs),
+    //     Push into Pane row 0 ("Boot Options…"), Push again -> emits HalCommand::EnterBootMenu
+    //     and receives AckStatus::Ok from live `mzd-vm`!
+    send_cmd_expect_ack(
+        &mut injector,
+        HalCommand::SimInject(SimInject::Input(MzdInputEvent::rotary(
+            205,
+            RotaryId::Commander,
+            10,
+            100,
+        ))),
+        AckStatus::Ok,
+        &mut events,
+    );
+    thread::sleep(Duration::from_millis(80));
+    send_cmd_expect_ack(
+        &mut injector,
+        HalCommand::SimInject(SimInject::Input(MzdInputEvent::button(
+            210,
+            CarKey::CommanderPush,
+            true,
+            101,
+        ))),
+        AckStatus::Ok,
+        &mut events,
+    );
+    send_cmd_expect_ack(
+        &mut injector,
+        HalCommand::SimInject(SimInject::Input(MzdInputEvent::button(
+            215,
+            CarKey::CommanderPush,
+            false,
+            102,
+        ))),
+        AckStatus::Ok,
+        &mut events,
+    );
+    thread::sleep(Duration::from_millis(120));
+    send_cmd_expect_ack(
+        &mut injector,
+        HalCommand::SimInject(SimInject::Input(MzdInputEvent::button(
+            220,
+            CarKey::CommanderPush,
+            true,
+            103,
+        ))),
+        AckStatus::Ok,
+        &mut events,
+    );
+    send_cmd_expect_ack(
+        &mut injector,
+        HalCommand::SimInject(SimInject::Input(MzdInputEvent::button(
+            225,
+            CarKey::CommanderPush,
+            false,
+            104,
+        ))),
+        AckStatus::Ok,
+        &mut events,
+    );
+    wait_log_contains("MZD_ENTER_BOOT_MENU_REQ:");
+    wait_log_contains("MZD_ENTER_BOOT_MENU_ACK:");
+    wait_log_contains("status=Ok detail=entering boot menu");
+    // Step Back once from System Pane -> Rail so the following Back exits Settings -> Home.
+    thread::sleep(Duration::from_millis(120));
+    send_cmd_expect_ack(
+        &mut injector,
+        HalCommand::SimInject(SimInject::Input(MzdInputEvent::button(
+            230,
+            CarKey::Back,
+            true,
+            105,
+        ))),
+        AckStatus::Ok,
+        &mut events,
+    );
+    send_cmd_expect_ack(
+        &mut injector,
+        HalCommand::SimInject(SimInject::Input(MzdInputEvent::button(
+            235,
+            CarKey::Back,
+            false,
+            106,
+        ))),
+        AckStatus::Ok,
+        &mut events,
+    );
+    thread::sleep(Duration::from_millis(120));
 
     // 3. Back to Home, fast multi-detent -6 spin (clamps to Stop 0) + +1 (Stop 1 = Fm) + Push -> Fm!
     send_cmd_expect_ack(

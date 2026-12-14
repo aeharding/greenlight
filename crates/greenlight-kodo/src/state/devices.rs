@@ -136,15 +136,18 @@ impl KodoEngine {
         idx == 0
     }
 
-    /// Returns `true` iff paired phone `idx` is actively negotiating BT -> Wi-Fi CarPlay handoff
-    /// (`dev.connecting` OR raw BlueZ ACL `dev.connected` while `!carplay_live`).
+    /// Returns `true` iff paired phone `idx` is actively negotiating BT -> Wi-Fi CarPlay handoff:
+    /// - Explicit `dev.connecting` stays visible even during a 2-phone hot-swap while another
+    ///   phone still holds live CarPlay (`carplay_live == true`).
+    /// - Raw BlueZ ACL `dev.connected` counts as `"Connecting…"` strictly while `!carplay_live`
+    ///   (never conflated with `"Connected"`).
     pub fn is_device_carplay_connecting(&self, idx: usize) -> bool {
-        if self.carplay_live {
+        if self.is_device_carplay_connected(idx) {
             return false;
         }
         self.paired_devices
             .get(idx)
-            .is_some_and(|d| d.connecting || d.connected)
+            .is_some_and(|d| d.connecting || (!self.carplay_live && d.connected))
     }
 
     /// Index of the primary displayed phone on Home Stop 0:

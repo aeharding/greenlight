@@ -1005,16 +1005,7 @@ impl GuestSubsystems {
     ) {
         match ev {
             ContinuityEvent::Hello { .. } => {
-                self.continuity_hid_peer = true;
-                self.push_continuity(ContinuityCommand::SetNightMode {
-                    enabled: self.night_sync.effective_night_mode(),
-                });
-                if self.bt_pairing_active {
-                    self.push_continuity(ContinuityCommand::SetPairingMode { active: true });
-                }
-                if let Some(ref icons) = self.oem_icons {
-                    self.push_continuity(icons.to_set_oem_icons_command());
-                }
+                self.on_continuity_connected();
             }
             ContinuityEvent::SessionState {
                 connected,

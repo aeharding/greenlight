@@ -525,6 +525,28 @@ fn oem_return_icon_png_validation_and_loader() {
     std::fs::write(dir.join(OEM_ICON_FILENAMES[2].1), &p256).unwrap();
     let loaded = OemIconSet::load_from_dir(&dir).unwrap();
     assert_eq!(loaded.descriptors().len(), 3);
+
+    // Reject symlinks uniformly (O_NOFOLLOW + symlink_metadata) so OEM icon reads stay fail-closed.
+    #[cfg(unix)]
+    {
+        let sym_dir =
+            std::env::temp_dir().join(format!("greenlight-oem-icons-sym-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&sym_dir);
+        std::fs::create_dir_all(&sym_dir).unwrap();
+        std::os::unix::fs::symlink(
+            dir.join(OEM_ICON_FILENAMES[0].1),
+            sym_dir.join(OEM_ICON_FILENAMES[0].1),
+        )
+        .unwrap();
+        std::fs::write(sym_dir.join(OEM_ICON_FILENAMES[1].1), &p180).unwrap();
+        std::fs::write(sym_dir.join(OEM_ICON_FILENAMES[2].1), &p256).unwrap();
+        assert!(matches!(
+            OemIconSet::load_from_dir(&sym_dir),
+            Err(OemIconError::NotRegularFile(_))
+        ));
+        let _ = std::fs::remove_dir_all(&sym_dir);
+    }
+
     let _ = std::fs::remove_dir_all(&dir);
 
     // Reject bad signature, corrupted IHDR CRC, non-square, unsupported size, missing IEND

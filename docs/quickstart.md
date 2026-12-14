@@ -1,4 +1,4 @@
-# Quickstart & 1-Tap Restore Factory
+# Quickstart & Boot Options
 
 Greenlight OS runs as a **Layer-2 infotainment Guest** packaged onto **[`aeharding/mzd-kit`](https://github.com/aeharding/mzd-kit)** for 2014+ Mazda Connect Gen-1 CMUs (`74.00.324A+` zero-serial `jci-autoupdate` or pre-`59.00.502` `tweaks.sh`). There is **no** 4-partition SD OS install — your center-console SD slot stays free for optional offline `.glmap` maps or USB/SD music.
 
@@ -27,14 +27,14 @@ Powered by **[`aeharding/mzd-kit`](https://github.com/aeharding/mzd-kit)** (`mzd
 
 ---
 
-## 1-Tap Reboot to Stock & Restore Factory
+## Boot Options & Factory Recovery
 
 You are **never** trapped in Greenlight — every recovery path works without a laptop or serial cable:
 
 | Action | Where | What Happens |
 |---|---|---|
-| **One-Shot Stock Boot** | `Settings → System → Reboot to Stock Mazda` | Signals `mzdd` to boot unmodified Stock Mazda Connect for one drive. Next ignition returns to Greenlight automatically. |
-| **Restore Factory (`mzd-boot`)** | `Settings → System → Restore Factory` | Available while **stationary** (`0 km/h`, Reverse off, ACC ON) with battery **`>= 11.8 V`**. Hands off directly to standalone `mzd-boot`'s `Restore Factory?` confirmation screen (zero double-confirm; `Cancel` returns straight back to Greenlight). `mzd-boot` feeds the Renesas VIP watchdog live and restores byte-exact factory Mazda Connect. |
+| **Boot Options (`mzd-boot`)** | `Settings → System → Boot Options…` *(installed mode)* | Available while **stationary** (`0 km/h`, Reverse off, ACC ON). Emits `HalCommand::EnterBootMenu` (`0x0169`) and hands off straight into standalone `mzd-boot`'s interactive menu — offering **Stock Mazda Connect** (one-shot), **Restore Factory** (`>= 11.8 V`, with live Renesas VIP watchdog feeding), and **USB Boot** with zero double-confirm inside Greenlight (`Cancel` returns straight back to Greenlight). |
+| **Exit Try Mode** | `Settings → System → Exit Try Mode` *(Live-USB Try mode)* | Confirms `"Exit Try Mode?"` and restarts cleanly back into unmodified Stock Mazda Connect (`HalCommand::RebootStock`). |
 | **Uninstall Live USB Hook** | See [`aeharding/mzd-kit`](https://github.com/aeharding/mzd-kit) | Drop `mzd-kit`'s uninstall trigger file on a FAT32 USB root and plug into Stock Mazda Connect (ACC ON) for ~10 seconds to restore factory `/jci/scripts/stage_1.sh`. |
 
 ---
@@ -44,7 +44,7 @@ You are **never** trapped in Greenlight — every recovery path works without a 
 | Question | Answer |
 |---|---|
 | **I shifted into Reverse right after starting the car.** | FMVSS 111 always wins (`0 ms`). `mzd-kit` defers Live-USB boot cleanly while reversing and enforces crash-proof Layer-1 DRM Reverse failover even if the Guest is still starting. |
-| **`Restore Factory` says `Low Battery` or `Park Required`.** | Safety interlocks require stationary (`0 km/h`, Reverse off, ACC ON) and `>= 11.8 V` via Renesas VIP ATOD before handing off to standalone `mzd-boot`. Start the engine or connect a battery tender (`Reboot to Stock Mazda` stays unlocked). |
+| **`Boot Options…` says `Park Required` (or `Restore Factory` inside `mzd-boot` says `Low Battery`).** | Entering `Boot Options…` requires stationary (`0 km/h`, Reverse off, ACC ON) via Renesas VIP telemetry. Flash-writing options inside standalone `mzd-boot` additionally require `>= 11.8 V` (booting Stock Mazda Connect stays unlocked). |
 | **What happens to my factory Mazda Nav SD card?** | Store it in the glovebox while running Greenlight, or swap it back in anytime you use Stock Mazda Connect. |
 | **Do I need an SD card in `mzd-boot` mode?** | No — settings, pairings, and Mesa shaders persist via `mzd-persist` on `mmcblk0boot1`. The SD slot is optional for offline `.glmap` maps or media. |
 | **How do I pair a phone?** | Open `Settings → Phone` (or Down-Bump on Home Stop 0 → `Pair Phone`). |

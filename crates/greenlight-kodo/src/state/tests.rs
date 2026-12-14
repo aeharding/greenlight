@@ -1670,13 +1670,25 @@ fn issue_29_reboot_and_clear_pairings_confirm_default_to_cancel_for_safety() {
         eng.handle_input(KodoInput::CommanderRotate(1), 2.05);
     }
     assert_eq!(eng.frame().set_cat_idx, CAT_SYSTEM);
-    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), 2.10); // Rail -> Pane (row 0 = Reboot to Stock Mazda)
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), 2.10); // Rail -> Pane (row 0 = Boot Options…)
+
+    // In installed mode, row 0 ("Boot Options…") hands off directly to standalone `mzd-boot`.
+    let _ = eng.drain_actions().count();
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), 2.15);
+    assert!(eng.frame().confirm_active.is_none());
+    assert_eq!(
+        eng.drain_actions().collect::<Vec<_>>(),
+        vec![KodoAction::RequestEnterBootMenu]
+    );
+
+    // In Live-USB Try mode, row 0 ("Exit Try Mode") opens ConfirmKind::RebootToStock defaulting to Cancel!
+    eng.set_live_usb_try(true);
     eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), 2.20); // open confirm
 
     assert_eq!(eng.frame().confirm_active, Some(ConfirmKind::RebootToStock));
     assert!(
         !eng.frame().confirm_focus_right,
-        "Reboot MUST default focus to Cancel!"
+        "Exit Try Mode MUST default focus to Cancel!"
     );
 
     // Immediate Push cancels safely (zero reboot emitted!)
@@ -1685,7 +1697,7 @@ fn issue_29_reboot_and_clear_pairings_confirm_default_to_cancel_for_safety() {
     assert!(eng.frame().confirm_active.is_none());
     assert!(eng.drain_actions().next().is_none());
 
-    // Re-open, rotate Right to "Reboot", push -> emits RequestRebootToStock!
+    // Re-open, rotate Right to "Exit Try Mode", push -> emits RequestRebootToStock!
     eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), 2.30);
     eng.handle_input(KodoInput::CommanderRotate(1), 2.35);
     assert!(eng.frame().confirm_focus_right);
@@ -2839,7 +2851,7 @@ fn issue_55_system_row_order_capability_gates_and_moving_park_required_guard() {
     let mut eng = KodoEngine::new_live();
     let t = step_frames(&mut eng, 30, 1.0 / 60.0, 0.0);
 
-    // 1. SD-only boot: Uninstall Greenlight MUST be completely hidden; USB Key hidden when absent
+    // 1. Installed / SD boot without USB Key: unified 5-row order starting with "Boot Options…"
     let sd_only = SystemLifecycleUiState {
         storage_mode: StorageMode::SdCardGlData,
         sd_card_present: true,
@@ -2856,19 +2868,20 @@ fn issue_55_system_row_order_capability_gates_and_moving_park_required_guard() {
     assert_eq!(
         sd_ids,
         vec![
-            SettingRowId::SystemRebootStock,
+            SettingRowId::SystemBootOptions,
             SettingRowId::SystemClearPairings,
             SettingRowId::SystemStorage,
             SettingRowId::SystemOsVersion,
             SettingRowId::SystemVipLink,
         ]
     );
-    assert!(
-        eng.find_setting_row(SettingRowId::SystemUninstall)
-            .is_none()
+    assert_eq!(
+        eng.settings_cats()[sys_idx].rows[0].label_str(),
+        "Boot Options…"
     );
 
-    // 2. Direct-IBC + verified Update USB Key + Bose VBS_AM verified -> exact 8-row capability order!
+    // 2. Direct-IBC + verified Update USB Key + Bose VBS_AM verified -> exact 7-row capability order
+    //    (single unified "Boot Options…" row; no duplicate Reboot/Restore rows!)
     let mut veh = KodoVehicleState {
         bose_amp_present: true,
         ..KodoVehicleState::default()
@@ -2893,9 +2906,8 @@ fn issue_55_system_row_order_capability_gates_and_moving_park_required_guard() {
         ids,
         vec![
             SettingRowId::SystemUsbKey,
-            SettingRowId::SystemRebootStock,
+            SettingRowId::SystemBootOptions,
             SettingRowId::SystemClearPairings,
-            SettingRowId::SystemUninstall,
             SettingRowId::SystemAmplifier,
             SettingRowId::SystemStorage,
             SettingRowId::SystemOsVersion,
@@ -2907,9 +2919,9 @@ fn issue_55_system_row_order_capability_gates_and_moving_park_required_guard() {
         rows[0].kind,
         SettingKind::Action { hint, .. } if hint.as_str() == "v2.1 · USB  ›"
     ));
-    assert_eq!(rows[3].label_str(), "Restore Factory");
+    assert_eq!(rows[1].label_str(), "Boot Options…");
     assert_eq!(
-        eng.setting_row_disabled_badge(SettingRowId::SystemUninstall),
+        eng.setting_row_disabled_badge(SettingRowId::SystemBootOptions),
         None
     );
     assert_eq!(
@@ -2944,11 +2956,11 @@ fn issue_55_system_row_order_capability_gates_and_moving_park_required_guard() {
         t + 0.07,
     );
     assert!(
-        eng.find_setting_row(SettingRowId::SystemUninstall)
+        eng.find_setting_row(SettingRowId::SystemBootOptions)
             .is_some()
     );
     assert_eq!(
-        eng.setting_row_disabled_badge(SettingRowId::SystemUninstall),
+        eng.setting_row_disabled_badge(SettingRowId::SystemBootOptions),
         Some("Park Required")
     );
     assert_eq!(
@@ -2956,22 +2968,18 @@ fn issue_55_system_row_order_capability_gates_and_moving_park_required_guard() {
         Some("Park Required")
     );
 
-    // Push Uninstall row while moving (row 3: UsbKey, Reboot, Clear, Uninstall) -> ZERO confirm overlay
+    // Push Boot Options row while moving (row 1: UsbKey, Boot Options…) -> ZERO action + notice
     eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.08); // Rail -> Pane row 0 (UsbKey)
-    for _ in 0..3 {
-        eng.handle_input(KodoInput::CommanderRotate(1), t + 0.09);
-    }
+    eng.handle_input(KodoInput::CommanderRotate(1), t + 0.09);
     eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.10);
     assert!(eng.frame().confirm_active.is_none());
     assert_eq!(
         eng.frame().status_notice.as_str(),
-        "Shift to Park to Restore Factory"
+        "Shift to Park for Boot Options"
     );
 
     // Push USB Update row while moving (back to row 0) -> ZERO confirm overlay + "Shift to Park to Update"
-    for _ in 0..3 {
-        eng.handle_input(KodoInput::CommanderRotate(-1), t + 0.11);
-    }
+    eng.handle_input(KodoInput::CommanderRotate(-1), t + 0.11);
     eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.12);
     assert!(eng.frame().confirm_active.is_none());
     assert_eq!(
@@ -2979,7 +2987,8 @@ fn issue_55_system_row_order_capability_gates_and_moving_park_required_guard() {
         "Shift to Park to Update"
     );
 
-    // 4. Typed interlock badges: LowBattery, BackupUnverified (Uninstall-only!), AccOff
+    // 4. Typed interlock badges: LowBattery blocks USB Update but allows Boot Options (no eMMC write!),
+    //    BackupUnverified leaves both unlocked, AccOff & Busy block both!
     eng.handle_input(
         KodoInput::SystemLifecycleUpdated(SystemLifecycleUiState {
             interlock_block: Some(InterlockBlockReason::LowBattery),
@@ -2988,7 +2997,11 @@ fn issue_55_system_row_order_capability_gates_and_moving_park_required_guard() {
         t + 0.14,
     );
     assert_eq!(
-        eng.setting_row_disabled_badge(SettingRowId::SystemUninstall),
+        eng.setting_row_disabled_badge(SettingRowId::SystemBootOptions),
+        None
+    );
+    assert_eq!(
+        eng.setting_row_disabled_badge(SettingRowId::SystemUsbKey),
         Some("Low Battery")
     );
     eng.handle_input(
@@ -2999,13 +3012,13 @@ fn issue_55_system_row_order_capability_gates_and_moving_park_required_guard() {
         t + 0.16,
     );
     assert_eq!(
-        eng.setting_row_disabled_badge(SettingRowId::SystemUninstall),
-        Some("Backup Missing")
+        eng.setting_row_disabled_badge(SettingRowId::SystemBootOptions),
+        None
     );
     assert_eq!(
         eng.setting_row_disabled_badge(SettingRowId::SystemUsbKey),
         None,
-        "BackupUnverified blocks Uninstall only, never USB Update!"
+        "BackupUnverified never blocks Boot Options or USB Update!"
     );
     eng.handle_input(
         KodoInput::SystemLifecycleUpdated(SystemLifecycleUiState {
@@ -3015,7 +3028,7 @@ fn issue_55_system_row_order_capability_gates_and_moving_park_required_guard() {
         t + 0.18,
     );
     assert_eq!(
-        eng.setting_row_disabled_badge(SettingRowId::SystemUninstall),
+        eng.setting_row_disabled_badge(SettingRowId::SystemBootOptions),
         Some("Ignition Required")
     );
     eng.handle_input(
@@ -3026,14 +3039,14 @@ fn issue_55_system_row_order_capability_gates_and_moving_park_required_guard() {
         t + 0.19,
     );
     assert_eq!(
-        eng.setting_row_disabled_badge(SettingRowId::SystemUninstall),
+        eng.setting_row_disabled_badge(SettingRowId::SystemBootOptions),
         Some("Busy")
     );
 
     // 5. Restores immediately to full interactive state when parked & clear
     eng.handle_input(KodoInput::SystemLifecycleUpdated(direct_update), t + 0.20);
     assert_eq!(
-        eng.setting_row_disabled_badge(SettingRowId::SystemUninstall),
+        eng.setting_row_disabled_badge(SettingRowId::SystemBootOptions),
         None
     );
     assert_eq!(
@@ -3043,7 +3056,7 @@ fn issue_55_system_row_order_capability_gates_and_moving_park_required_guard() {
 }
 
 #[test]
-fn restore_factory_direct_handoff_commander_touch_and_interlock_safety() {
+fn boot_options_direct_handoff_commander_touch_and_interlock_safety() {
     let mut eng = KodoEngine::new_live();
     let parked_ibc = SystemLifecycleUiState {
         storage_mode: StorageMode::InternalPersistent,
@@ -3062,34 +3075,27 @@ fn restore_factory_direct_handoff_commander_touch_and_interlock_safety() {
     );
     t = step_frames(&mut eng, 20, 1.0 / 60.0, t);
 
-    // Navigate to Restore Factory (row 2 when no USB Key: Reboot, Clear, Restore Factory)
+    // Enter Pane row 0 ("Boot Options…")
     eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t);
-    for _ in 0..2 {
-        eng.handle_input(KodoInput::CommanderRotate(1), t);
-    }
 
-    // 1. Commander Push on Restore Factory hands off directly to standalone `mzd-boot`
+    // 1. Commander Push on Boot Options… hands off directly to standalone `mzd-boot`
     //    (ZERO double-confirm modal in Kodo, ZERO local InProgress wedge!).
     let _ = eng.drain_actions().count();
     eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.02);
     assert!(eng.frame().confirm_active.is_none());
     assert_eq!(eng.frame().lifecycle_op_visible, LifecycleOpState::Idle);
-    assert_eq!(
-        eng.frame().status_notice.as_str(),
-        "Restarting to Restore Factory…"
-    );
+    assert_eq!(eng.frame().status_notice.as_str(), "Opening Boot Options…");
     assert_eq!(
         eng.drain_actions().collect::<Vec<_>>(),
-        vec![KodoAction::RequestUninstall]
+        vec![KodoAction::RequestEnterBootMenu]
     );
 
-    // 2. Touch tap on Restore Factory row (row 2 -> SET_ROW_TOP + 2 * SET_ROW_PITCH) also hands off directly!
-    let row2_y = SET_ROW_TOP + 2.0 * SET_ROW_PITCH;
+    // 2. Touch tap on Boot Options… row (row 0 -> SET_ROW_TOP) also hands off directly!
     eng.handle_input(
         KodoInput::Touch {
             kind: TouchEventKind::Down,
             x: 400.0,
-            y: row2_y,
+            y: SET_ROW_TOP,
         },
         t + 0.10,
     );
@@ -3097,17 +3103,17 @@ fn restore_factory_direct_handoff_commander_touch_and_interlock_safety() {
         KodoInput::Touch {
             kind: TouchEventKind::Up,
             x: 400.0,
-            y: row2_y,
+            y: SET_ROW_TOP,
         },
         t + 0.14,
     );
     assert!(eng.frame().confirm_active.is_none());
     assert_eq!(
         eng.drain_actions().collect::<Vec<_>>(),
-        vec![KodoAction::RequestUninstall]
+        vec![KodoAction::RequestEnterBootMenu]
     );
 
-    // 3. Moving vehicle / LowBattery / BackupUnverified block Restore Factory fail-closed!
+    // 3. Moving vehicle / AccOff / Busy block Boot Options fail-closed!
     for (state, expected_notice) in [
         (
             SystemLifecycleUiState {
@@ -3115,21 +3121,21 @@ fn restore_factory_direct_handoff_commander_touch_and_interlock_safety() {
                 speed_kph_x10: 150,
                 ..parked_ibc
             },
-            "Shift to Park to Restore Factory",
+            "Shift to Park for Boot Options",
         ),
         (
             SystemLifecycleUiState {
-                interlock_block: Some(InterlockBlockReason::LowBattery),
+                interlock_block: Some(InterlockBlockReason::AccOff),
                 ..parked_ibc
             },
-            "Start engine to continue",
+            "Turn ignition ON to continue",
         ),
         (
             SystemLifecycleUiState {
-                interlock_block: Some(InterlockBlockReason::BackupUnverified),
+                interlock_block: Some(InterlockBlockReason::Busy),
                 ..parked_ibc
             },
-            "Use USB Installer",
+            "Operation already in progress",
         ),
     ] {
         eng.handle_input(KodoInput::SystemLifecycleUpdated(state), t + 0.20);
@@ -3140,7 +3146,27 @@ fn restore_factory_direct_handoff_commander_touch_and_interlock_safety() {
         assert_eq!(eng.frame().status_notice.as_str(), expected_notice);
     }
 
-    // 4. Reverse gear blocks Settings Restore Factory unconditionally at 0 ms!
+    // LowBattery & BackupUnverified still permit entering standalone `mzd-boot` (no eMMC write).
+    for reason in [
+        InterlockBlockReason::LowBattery,
+        InterlockBlockReason::BackupUnverified,
+    ] {
+        eng.handle_input(
+            KodoInput::SystemLifecycleUpdated(SystemLifecycleUiState {
+                interlock_block: Some(reason),
+                ..parked_ibc
+            }),
+            t + 0.25,
+        );
+        let _ = eng.drain_actions().count();
+        eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.27);
+        assert_eq!(
+            eng.drain_actions().collect::<Vec<_>>(),
+            vec![KodoAction::RequestEnterBootMenu]
+        );
+    }
+
+    // 4. Reverse gear blocks Settings Boot Options unconditionally at 0 ms!
     eng.handle_input(KodoInput::SystemLifecycleUpdated(parked_ibc), t + 0.30);
     eng.handle_input(KodoInput::ReverseChanged { engaged: true }, t + 0.32);
     let _ = eng.drain_actions().count();
@@ -3398,7 +3424,7 @@ fn issue_55_reboot_to_stock_interlocks_fail_closed_and_hold_lift_on_failed() {
     let mut eng = KodoEngine::new_live();
     let t = step_frames(&mut eng, 20, 1.0 / 60.0, 0.0);
 
-    // 1. P2-2: fail_closed() constructor blocks RebootToStock, Uninstall, and UsbUpdate until live Park
+    // 1. P2-2: fail_closed() constructor blocks BootOptions, RebootToStock, and UsbUpdate until live Park
     let fc = SystemLifecycleUiState {
         direct_ibc_installed: true,
         usb_key: Some(VerifiedUsbKeyUi::new(UsbKeyKind::Update, "v2.1", false)),
@@ -3411,11 +3437,11 @@ fn issue_55_reboot_to_stock_interlocks_fail_closed_and_hold_lift_on_failed() {
         Some(InterlockBlockReason::VipTelemetryStale)
     );
     assert_eq!(
-        eng.setting_row_disabled_badge(SettingRowId::SystemRebootStock),
+        eng.setting_row_disabled_badge(SettingRowId::SystemBootOptions),
         Some("Park Required")
     );
     assert_eq!(
-        eng.setting_row_disabled_badge(SettingRowId::SystemUninstall),
+        eng.setting_row_disabled_badge(SettingRowId::SystemRebootStock),
         Some("Park Required")
     );
     assert_eq!(
@@ -3423,32 +3449,33 @@ fn issue_55_reboot_to_stock_interlocks_fail_closed_and_hold_lift_on_failed() {
         Some("Park Required")
     );
 
-    // 2. P1-1: Moving vehicle blocks RebootToStock across badge, activation, and 0 ms mid-confirm abort!
-    let parked_ibc = SystemLifecycleUiState {
-        storage_mode: StorageMode::InternalPersistent,
+    // 2. P1-1: Moving vehicle blocks Exit Try Mode (RebootToStock) across badge, activation, and 0 ms mid-confirm abort!
+    let parked_try = SystemLifecycleUiState {
+        storage_mode: StorageMode::LiveUsbPersistent,
         sd_card_present: false,
         direct_ibc_installed: true,
+        live_usb_try: true,
         vehicle_parked: true,
         speed_kph_x10: 0,
         ..SystemLifecycleUiState::default()
     };
-    let moving_ibc = SystemLifecycleUiState {
+    let moving_try = SystemLifecycleUiState {
         vehicle_parked: false,
         speed_kph_x10: 420,
-        ..parked_ibc
+        ..parked_try
     };
     eng.handle_input(KodoInput::GoScreen(Screen::Settings), t);
     eng.handle_input(
         KodoInput::FocusSettingsCategory(SettingCategoryId::System),
         t,
     );
-    eng.handle_input(KodoInput::SystemLifecycleUpdated(moving_ibc), t);
+    eng.handle_input(KodoInput::SystemLifecycleUpdated(moving_try), t);
     assert_eq!(
         eng.setting_row_disabled_badge(SettingRowId::SystemRebootStock),
         Some("Park Required")
     );
-    // Navigate to Reboot to Stock Mazda (row 0 when no USB Key) & push while moving -> ZERO overlay!
-    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.02); // Rail -> Pane row 0 (Reboot to Stock Mazda)
+    // Navigate to Exit Try Mode (row 0 when live_usb_try & no USB Key) & push while moving -> ZERO overlay!
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.02); // Rail -> Pane row 0 (Exit Try Mode)
     eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.04);
     assert!(eng.frame().confirm_active.is_none());
     assert_eq!(
@@ -3456,12 +3483,12 @@ fn issue_55_reboot_to_stock_interlocks_fail_closed_and_hold_lift_on_failed() {
         "Shift to Park to Reboot"
     );
 
-    // LowBattery allows one-shot RebootToStock (no flash write), while BackupUnverified blocks
-    // Direct-IBC RebootToStock (and allows SD-only RebootToStock).
+    // LowBattery allows one-shot RebootToStock & BootOptions (no flash write), while BackupUnverified blocks
+    // Direct-IBC RebootToStock (and allows non-Direct-IBC RebootToStock & BootOptions).
     eng.handle_input(
         KodoInput::SystemLifecycleUpdated(SystemLifecycleUiState {
             interlock_block: Some(InterlockBlockReason::LowBattery),
-            ..parked_ibc
+            ..parked_try
         }),
         t + 0.06,
     );
@@ -3470,13 +3497,13 @@ fn issue_55_reboot_to_stock_interlocks_fail_closed_and_hold_lift_on_failed() {
         None
     );
     assert_eq!(
-        eng.setting_row_disabled_badge(SettingRowId::SystemUninstall),
-        Some("Low Battery")
+        eng.setting_row_disabled_badge(SettingRowId::SystemBootOptions),
+        None
     );
     eng.handle_input(
         KodoInput::SystemLifecycleUpdated(SystemLifecycleUiState {
             interlock_block: Some(InterlockBlockReason::BackupUnverified),
-            ..parked_ibc
+            ..parked_try
         }),
         t + 0.08,
     );
@@ -3488,7 +3515,7 @@ fn issue_55_reboot_to_stock_interlocks_fail_closed_and_hold_lift_on_failed() {
         KodoInput::SystemLifecycleUpdated(SystemLifecycleUiState {
             direct_ibc_installed: false,
             interlock_block: Some(InterlockBlockReason::BackupUnverified),
-            ..parked_ibc
+            ..parked_try
         }),
         t + 0.09,
     );
@@ -3498,11 +3525,11 @@ fn issue_55_reboot_to_stock_interlocks_fail_closed_and_hold_lift_on_failed() {
     );
 
     // Park & open RebootToStock confirm -> vehicle starts moving mid-confirm -> 0 ms auto-dismiss!
-    eng.handle_input(KodoInput::SystemLifecycleUpdated(parked_ibc), t + 0.10);
+    eng.handle_input(KodoInput::SystemLifecycleUpdated(parked_try), t + 0.10);
     eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.12);
     assert_eq!(eng.frame().confirm_active, Some(ConfirmKind::RebootToStock));
     let _ = eng.drain_actions().count();
-    eng.handle_input(KodoInput::SystemLifecycleUpdated(moving_ibc), t + 0.14);
+    eng.handle_input(KodoInput::SystemLifecycleUpdated(moving_try), t + 0.14);
     assert!(eng.frame().confirm_active.is_none());
     assert_eq!(
         eng.frame().status_notice.as_str(),
@@ -3512,7 +3539,7 @@ fn issue_55_reboot_to_stock_interlocks_fail_closed_and_hold_lift_on_failed() {
 
     // 3. P2-1: Finger lifted right after a lifecycle op transitions to Failed while pressed MUST NOT
     //    accidentally dismiss the fail-closed error screen before the driver reads it!
-    eng.handle_input(KodoInput::SystemLifecycleUpdated(parked_ibc), t + 0.16);
+    eng.handle_input(KodoInput::SystemLifecycleUpdated(parked_try), t + 0.16);
     eng.handle_input(
         KodoInput::Touch {
             kind: TouchEventKind::Down,
@@ -3527,7 +3554,7 @@ fn issue_55_reboot_to_stock_interlocks_fail_closed_and_hold_lift_on_failed() {
             reason: Some(InterlockBlockReason::LowBattery),
             detail: StackStr::new(),
         },
-        ..parked_ibc
+        ..parked_try
     };
     eng.handle_input(KodoInput::SystemLifecycleUpdated(failed_state), t + 0.20);
     let _ = eng.drain_actions().count();
@@ -5116,20 +5143,22 @@ fn walkup_bug1_and_bug4_live_usb_try_mode_suppresses_usb_popup_and_uses_exit_try
     let mut eng = KodoEngine::new_live();
     let t = step_frames(&mut eng, 20, 1.0 / 60.0, 0.0);
 
-    // 1. Default installed/normal mode shows "Reboot to Stock Mazda"
+    // 1. Default installed/normal mode shows unified "Boot Options…" (row 0)
     let sys_idx = eng.category_index(SettingCategoryId::System).unwrap();
-    let reboot_label = |e: &KodoEngine| -> String {
-        e.settings[sys_idx]
-            .rows
-            .iter()
-            .find(|r| r.id == SettingRowId::SystemRebootStock)
-            .unwrap()
-            .label_str()
-            .to_owned()
+    let primary_sys_row = |e: &KodoEngine| -> (SettingRowId, String) {
+        let r = &e.settings[sys_idx].rows[0];
+        (r.id, r.label_str().to_owned())
     };
-    assert_eq!(reboot_label(&eng), "Reboot to Stock Mazda");
+    assert_eq!(
+        primary_sys_row(&eng),
+        (SettingRowId::SystemBootOptions, "Boot Options…".to_owned())
+    );
+    assert!(
+        eng.find_setting_row(SettingRowId::SystemRebootStock)
+            .is_none()
+    );
 
-    // 2. Enabling live-USB Try mode switches Settings -> System row to "Exit Try Mode"
+    // 2. Enabling live-USB Try mode switches Settings -> System row 0 to "Exit Try Mode"
     //    AND suppresses UsbOsBundlePrompt (Bug #1 defense-in-depth)!
     let bundle = UsbOsBundleUi::new("Greenlight", "2.1.0", "fp-try-stick", true);
     eng.set_system_lifecycle(SystemLifecycleUiState {
@@ -5137,7 +5166,14 @@ fn walkup_bug1_and_bug4_live_usb_try_mode_suppresses_usb_popup_and_uses_exit_try
         vehicle_parked: true,
         ..SystemLifecycleUiState::default()
     });
-    assert_eq!(reboot_label(&eng), "Exit Try Mode");
+    assert_eq!(
+        primary_sys_row(&eng),
+        (SettingRowId::SystemRebootStock, "Exit Try Mode".to_owned())
+    );
+    assert!(
+        eng.find_setting_row(SettingRowId::SystemBootOptions)
+            .is_none()
+    );
     eng.handle_input(KodoInput::UsbOsBundleChanged(Some(bundle)), t);
     assert!(
         eng.frame().confirm_active.is_none(),
@@ -5158,10 +5194,13 @@ fn walkup_bug1_and_bug4_live_usb_try_mode_suppresses_usb_popup_and_uses_exit_try
         vec![KodoAction::RequestRebootToStock]
     );
 
-    // 4. Turning live_usb_try off restores "Reboot to Stock Mazda" and allows UsbOsBundlePrompt;
+    // 4. Turning live_usb_try off restores "Boot Options…" and allows UsbOsBundlePrompt;
     //    flipping set_live_usb_try(true) while UsbOsBundlePrompt is open auto-dismisses it!
     eng.set_live_usb_try(false);
-    assert_eq!(reboot_label(&eng), "Reboot to Stock Mazda");
+    assert_eq!(
+        primary_sys_row(&eng),
+        (SettingRowId::SystemBootOptions, "Boot Options…".to_owned())
+    );
     eng.handle_input(KodoInput::UsbOsBundleChanged(Some(bundle)), t + 0.10);
     assert_eq!(
         eng.frame().confirm_active,
@@ -5169,7 +5208,10 @@ fn walkup_bug1_and_bug4_live_usb_try_mode_suppresses_usb_popup_and_uses_exit_try
     );
     eng.set_live_usb_try(true);
     assert!(eng.frame().confirm_active.is_none());
-    assert_eq!(reboot_label(&eng), "Exit Try Mode");
+    assert_eq!(
+        primary_sys_row(&eng),
+        (SettingRowId::SystemRebootStock, "Exit Try Mode".to_owned())
+    );
     let _ = t;
 }
 
@@ -5215,4 +5257,51 @@ fn new_bt_device_paired_exits_pairing_ui_and_arms_instant_carplay_launch() {
     standby.handle_input(KodoInput::ReverseChanged { engaged: false }, 0.3);
     assert_eq!(standby.frame().screen, Screen::CarPlayStandby);
     assert_eq!(standby.frame().standby_mode, StandbyMode::DeviceList);
+}
+
+#[test]
+fn two_phone_hotswap_shows_connected_phone_a_and_connecting_phone_b_simultaneously() {
+    let mut eng = KodoEngine::new_live();
+    let t = step_frames(&mut eng, 20, 1.0 / 60.0, 0.0);
+
+    // Phone A holds live Wireless CarPlay (iOS DISABLE_BLUETOOTH dropped its BT ACL),
+    // while driver initiates hot-swap to Phone B (connecting = true).
+    eng.handle_input(
+        KodoInput::CarPlayDeviceName(StackStr::from_str_trunc("Phone A")),
+        t,
+    );
+    eng.handle_input(KodoInput::CarPlayConnected(true), t + 0.02);
+    eng.set_paired_devices(&[
+        PairedDeviceUi::new("Phone A", false, false),
+        PairedDeviceUi::new("Phone B", false, true),
+    ]);
+
+    assert!(eng.is_device_carplay_connected(0));
+    assert!(!eng.is_device_carplay_connecting(0));
+    assert!(!eng.is_device_carplay_connected(1));
+    assert!(
+        eng.is_device_carplay_connecting(1),
+        "2-phone hot-swap must keep Phone B in Connecting… state while Phone A is still live"
+    );
+
+    let cp_idx = eng.category_index(SettingCategoryId::CarPlay).unwrap();
+    let rows = &eng.settings_cats()[cp_idx].rows;
+    assert!(matches!(
+        rows[CARPLAY_PAIRED_START].kind,
+        SettingKind::Action { hint, .. } if hint.as_str() == "Connected  ›"
+    ));
+    assert!(matches!(
+        rows[CARPLAY_PAIRED_START + 1].kind,
+        SettingKind::Action { hint, .. } if hint.as_str() == "Connecting…"
+    ));
+
+    // A stray raw BlueZ ACL on Phone B (connected=true, connecting=false) while Phone A is live
+    // CarPlay MUST NOT falsely label Phone B as Connecting… or Connected!
+    eng.set_paired_devices(&[
+        PairedDeviceUi::new("Phone A", false, false),
+        PairedDeviceUi::new("Phone B", true, false),
+    ]);
+    assert!(eng.is_device_carplay_connected(0));
+    assert!(!eng.is_device_carplay_connected(1));
+    assert!(!eng.is_device_carplay_connecting(1));
 }

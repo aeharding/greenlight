@@ -426,6 +426,21 @@ fn drain_subsys_directives(
     }
 }
 
+fn enter_boot_menu_ack_error_notice(status: AckStatus, detail: &str) -> Option<&str> {
+    if status == AckStatus::Ok {
+        return None;
+    }
+    if status == AckStatus::BlockedByInterlock {
+        return Some("Shift to Park for Boot Options");
+    }
+    let trimmed = detail.trim();
+    if !trimmed.is_empty() {
+        Some(trimmed)
+    } else {
+        Some("Boot Options unavailable")
+    }
+}
+
 fn reboot_stock_ack_error_notice(
     status: AckStatus,
     detail: &str,
@@ -1197,7 +1212,7 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
     let mut last_steer_x10: i16 = init_snap.steering_deg_x10;
     let mut last_speed_kph_x10: u16 = init_snap.speed_kph_x10;
     let mut pending_usb_update_cmd_id: Option<u32> = None;
-    let mut pending_uninstall_cmd_id: Option<u32> = None;
+    let mut pending_boot_menu_cmd_id: Option<u32> = None;
     let mut pending_reboot_stock_cmd_id: Option<u32> = None;
     let mut last_hud_hold = false;
     let mut native_touch_down = false;
@@ -1604,21 +1619,16 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                             engine.set_status_notice_for(msg, 3.0);
                         }
                     }
-                    if pending_uninstall_cmd_id == Some(id) {
-                        pending_uninstall_cmd_id = None;
+                    if pending_boot_menu_cmd_id == Some(id) {
+                        pending_boot_menu_cmd_id = None;
                         gl_log!(
-                            "MZD_UNINSTALL_ACK: id={id} status={:?} detail={}",
+                            "MZD_ENTER_BOOT_MENU_ACK: id={id} status={:?} detail={}",
                             ack.status,
                             ack.detail
                         );
-                        if ack.status != AckStatus::Ok && !rev_hw {
-                            let msg = if ack.status == AckStatus::BlockedByInterlock {
-                                "Shift to Park to Restore Factory"
-                            } else if !ack.detail.is_empty() {
-                                ack.detail.as_str()
-                            } else {
-                                "Restore Factory unavailable"
-                            };
+                        if let Some(msg) = enter_boot_menu_ack_error_notice(ack.status, &ack.detail)
+                            && !rev_hw
+                        {
                             engine.set_status_notice_for(msg, 3.0);
                         }
                     }
@@ -2386,7 +2396,9 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                     subsys.push_continuity(ContinuityCommand::RequestKeyframe);
                 }
                 KodoAction::RequestRebootToStock => {
-                    let _ = storage.flush();
+                    if let Err(e) = storage.flush() {
+                        gl_warn!("MZD_REBOOT_STOCK_STORAGE_FLUSH_ERR: {e}");
+                    }
                     pending_reboot_stock_cmd_id = mzd.send_cmd_ack(HalCommand::RebootStock);
                     gl_log!(
                         "MZD_REBOOT_STOCK_REQ: id={:?} live_usb_try={}",
@@ -2430,18 +2442,28 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                 KodoAction::SetHudBrightness { percent } => {
                     let _ = mzd.send_cmd(HalCommand::SetHudBrightness { percent });
                 }
-                KodoAction::RequestUninstall => {
-                    let _ = storage.flush();
-                    pending_uninstall_cmd_id = mzd.send_cmd_ack(HalCommand::Uninstall);
+                KodoAction::RequestEnterBootMenu => {
+                    if let Err(e) = storage.flush() {
+                        gl_warn!("MZD_ENTER_BOOT_MENU_STORAGE_FLUSH_ERR: {e}");
+                    }
+                    pending_boot_menu_cmd_id = mzd.send_cmd_ack(HalCommand::EnterBootMenu);
+                    gl_log!("MZD_ENTER_BOOT_MENU_REQ: id={:?}", pending_boot_menu_cmd_id);
+                    if pending_boot_menu_cmd_id.is_none() && !rev_hw {
+                        engine.set_status_notice_for("Mazda HAL unavailable", 3.0);
+                    }
                 }
                 KodoAction::RequestUsbUpdate => {
-                    let _ = storage.flush();
+                    if let Err(e) = storage.flush() {
+                        gl_warn!("MZD_USB_UPDATE_STORAGE_FLUSH_ERR: {e}");
+                    }
                     pending_usb_update_cmd_id = mzd.send_cmd_ack(HalCommand::UsbUpdate {
                         mode: UsbUpdateMode::Install,
                     });
                 }
                 KodoAction::RequestUsbOsUpdate { mode } => {
-                    let _ = storage.flush();
+                    if let Err(e) = storage.flush() {
+                        gl_warn!("MZD_USB_OS_UPDATE_STORAGE_FLUSH_ERR: {e}");
+                    }
                     pending_usb_update_cmd_id = mzd.send_cmd_ack(HalCommand::UsbUpdate { mode });
                 }
                 KodoAction::RequestDeepSleep => {
@@ -3223,6 +3245,27 @@ mod tests {
         assert_eq!(
             reboot_stock_ack_error_notice(AckStatus::Unsupported, "", true),
             Some("Exit Try Mode unavailable")
+        );
+    }
+
+    #[test]
+    fn enter_boot_menu_ack_error_notice_maps_ok_interlock_and_detail() {
+        assert_eq!(enter_boot_menu_ack_error_notice(AckStatus::Ok, ""), None);
+        assert_eq!(
+            enter_boot_menu_ack_error_notice(AckStatus::Ok, "entering boot menu"),
+            None
+        );
+        assert_eq!(
+            enter_boot_menu_ack_error_notice(AckStatus::BlockedByInterlock, ""),
+            Some("Shift to Park for Boot Options")
+        );
+        assert_eq!(
+            enter_boot_menu_ack_error_notice(AckStatus::BadRequest, "mzd-boot missing"),
+            Some("mzd-boot missing")
+        );
+        assert_eq!(
+            enter_boot_menu_ack_error_notice(AckStatus::Unsupported, "   "),
+            Some("Boot Options unavailable")
         );
     }
 
