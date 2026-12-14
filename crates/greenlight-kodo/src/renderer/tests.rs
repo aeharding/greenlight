@@ -3339,3 +3339,174 @@ fn b3_usb_modal_over_live_ext_carplay_runs_single_kawase_and_zero_blended_fullsc
     assert!(!settled.kawase_ran);
     assert_eq!(settled.active_ui_planes, 0);
 }
+
+#[test]
+fn bt_pairing_emblem_hides_wireless_waves_when_expired() {
+    use crate::state::{HardKey, KodoInput, Screen, StandbyMode};
+
+    // 1. Direct RibbonBatcher proof: when `active == false`, emit ONLY the soft ambient glow +
+    //    Bluetooth rune polyline (zero wireless side-wave arcs across any timestamp). When
+    //    `active == true`, emit the 4 side radio arcs (2 waves x 2 sides x 12 segments x 6 verts).
+    let cx = 400.0f32;
+    let cy = 142.0f32;
+    let scale = 1.26f32;
+    let rgb = [0.745, 0.800, 0.870];
+    let alpha = 1.0f32;
+    let expected_four_wave_arcs_verts = 4 * 12 * 6;
+
+    let mut baseline = RibbonBatcher::new(4_096);
+    baseline.push_radial_glow(
+        cx,
+        cy,
+        46.0 * scale,
+        0.085,
+        [rgb[0], rgb[1], rgb[2], (0.14 + 0.12 * 0.2) * alpha],
+    );
+    let rune = [
+        (cx - 10.0 * scale, cy + 10.0 * scale),
+        (cx + 10.0 * scale, cy - 10.0 * scale),
+        (cx, cy - 20.0 * scale),
+        (cx, cy + 20.0 * scale),
+        (cx + 10.0 * scale, cy + 10.0 * scale),
+        (cx - 10.0 * scale, cy - 10.0 * scale),
+    ];
+    baseline.push_map_polyline(
+        &rune,
+        2.2 * scale,
+        None,
+        [rgb[0], rgb[1], rgb[2], (0.88 + 0.12 * 0.2) * alpha],
+        true,
+    );
+    let baseline_verts = baseline.vertices().len();
+    assert!(baseline_verts > 6, "baseline must contain glow + BT rune");
+
+    for &t_sec in &[0.0f32, 0.5, 1.25, 12.0] {
+        let mut expired = RibbonBatcher::new(4_096);
+        expired.push_bt_pairing_emblem(cx, cy, scale, t_sec, false, rgb, alpha);
+        assert_eq!(
+            expired.vertices().len(),
+            baseline_verts,
+            "expired BT emblem at t={t_sec} must emit zero side radio wave arcs"
+        );
+    }
+
+    let mut active = RibbonBatcher::new(4_096);
+    active.push_bt_pairing_emblem(cx, cy, scale, 0.5, true, [0.490, 0.827, 0.988], alpha);
+    assert_eq!(
+        active.vertices().len(),
+        baseline_verts + expected_four_wave_arcs_verts,
+        "active BT emblem at t=0.5 must emit all 4 side radio wave arcs"
+    );
+
+    // 2. Full KodoRenderer proof across BOTH screens that call `push_bt_pairing_emblem`:
+    //    (a) In-place Home Pairing Horizon (`renderer/home.rs`)
+    //    (b) `Screen::CarPlayStandby` in `StandbyMode::Pairing` (`renderer/standby.rs`)
+    let _guard = mock_gl::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut renderer = KodoRenderer::new(
+        mock_gl::make_gl(mock_gl::MODE_GLES2_GC2000),
+        MsdfAtlas::builtin(),
+    )
+    .expect("mock KodoRenderer init");
+    let dt = 1.0 / 60.0;
+
+    // 2a. Home Pairing Horizon: open Pair Phone, settle at t_sec where both waves emit, compare
+    //     active vs expired (and verify natural 120 s countdown expiry + Pair Again recovery).
+    let mut home_eng = KodoEngine::new_live();
+    let mut now = 0.0f64;
+    for _ in 0..90 {
+        now += dt as f64;
+        home_eng.step(dt, now);
+    }
+    home_eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), now);
+    assert!(home_eng.frame().pairing_horizon_open);
+    assert!(home_eng.frame().pairing_active);
+    for _ in 0..90 {
+        now += dt as f64;
+        home_eng.step(dt, now);
+    }
+    // Step until both wave phases are well inside their visible smoothstep envelope
+    while {
+        let t = home_eng.frame().time_s;
+        let p0 = (t * 0.55).rem_euclid(1.0);
+        let p1 = (t * 0.55 + 0.5).rem_euclid(1.0);
+        !(p0 > 0.10 && p0 < 0.85 && p1 > 0.10 && p1 < 0.85)
+    } {
+        now += dt as f64;
+        home_eng.step(dt, now);
+    }
+
+    // Isolate the emblem waves by setting remaining_s = 0.0 (progress whisper already 0 verts)
+    home_eng.set_pairing_state(true, 0.0, false, "Mazda Greenlight");
+    renderer.render_frame(&home_eng, 0);
+    let home_active_no_prog = renderer.last_stats();
+
+    home_eng.set_pairing_state(false, 0.0, true, "Mazda Greenlight");
+    assert!(!home_eng.frame().pairing_active);
+    assert!(home_eng.frame().pairing_expired);
+    renderer.render_frame(&home_eng, 0);
+    let home_expired = renderer.last_stats();
+    assert_eq!(
+        home_active_no_prog.ribbon_verts - home_expired.ribbon_verts,
+        expected_four_wave_arcs_verts,
+        "Home Pairing Horizon must drop exact 4 wireless wave arcs ({expected_four_wave_arcs_verts} verts) when expired"
+    );
+    assert!(
+        home_expired.ribbon_verts > 0 && home_expired.text_verts > 0,
+        "expired Home Pairing Horizon must keep calm BT rune, expired copy, and Pair Again CTA"
+    );
+
+    // Pressing Pair Again resumes active pairing and restores the wireless wave arcs
+    home_eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), now);
+    assert!(home_eng.frame().pairing_active);
+    assert!(!home_eng.frame().pairing_expired);
+    renderer.render_frame(&home_eng, 0);
+    let home_resumed = renderer.last_stats();
+    assert!(
+        home_resumed.ribbon_verts >= home_expired.ribbon_verts + expected_four_wave_arcs_verts,
+        "Pair Again on Home Pairing Horizon must restore wireless wave arcs"
+    );
+
+    // 2b. CarPlayStandby::Pairing: enter standby pairing with zero paired phones, settle, expire!
+    let mut standby_eng = KodoEngine::new_live();
+    let mut s_now = 0.0f64;
+    for _ in 0..90 {
+        s_now += dt as f64;
+        standby_eng.step(dt, s_now);
+    }
+    standby_eng.handle_input(KodoInput::GoScreen(Screen::CarPlayStandby), s_now);
+    standby_eng.set_pairing_state(true, 120.0, false, "Mazda Greenlight");
+    for _ in 0..90 {
+        s_now += dt as f64;
+        standby_eng.step(dt, s_now);
+    }
+    while {
+        let t = standby_eng.frame().time_s;
+        let p0 = (t * 0.55).rem_euclid(1.0);
+        let p1 = (t * 0.55 + 0.5).rem_euclid(1.0);
+        !(p0 > 0.10 && p0 < 0.85 && p1 > 0.10 && p1 < 0.85)
+    } {
+        s_now += dt as f64;
+        standby_eng.step(dt, s_now);
+    }
+    assert_eq!(standby_eng.frame().screen, Screen::CarPlayStandby);
+    assert_eq!(standby_eng.frame().standby_mode, StandbyMode::Pairing);
+
+    standby_eng.set_pairing_state(true, 0.0, false, "Mazda Greenlight");
+    renderer.render_frame(&standby_eng, 0);
+    let standby_active_no_prog = renderer.last_stats();
+
+    standby_eng.set_pairing_state(false, 0.0, true, "Mazda Greenlight");
+    assert!(!standby_eng.frame().pairing_active);
+    assert!(standby_eng.frame().pairing_expired);
+    renderer.render_frame(&standby_eng, 0);
+    let standby_expired = renderer.last_stats();
+    assert_eq!(
+        standby_active_no_prog.ribbon_verts - standby_expired.ribbon_verts,
+        expected_four_wave_arcs_verts,
+        "CarPlayStandby::Pairing must drop exact 4 wireless wave arcs ({expected_four_wave_arcs_verts} verts) when expired"
+    );
+    assert!(
+        standby_expired.ribbon_verts > 0 && standby_expired.text_verts > 0,
+        "expired CarPlayStandby::Pairing must keep calm BT rune, expired copy, and Pair Again CTA"
+    );
+}

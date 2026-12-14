@@ -2119,8 +2119,11 @@ impl RibbonBatcher {
     }
 
     /// Bluetooth rune + outward-breathing side radio waves centered at `(cx, cy)` for
-    /// `StandbyMode::Pairing` (#60a). Transitions cleanly to `push_pairing_emblem` Wi-Fi arcs
-    /// once paired (`StandbyMode::DeviceList`). Zero heap allocations.
+    /// Pairing Horizon & `StandbyMode::Pairing` (#60a). Emits the animated side radio waves
+    /// ONLY while `active` is `true` — when pairing expires (`!active`), the wireless waves
+    /// are completely hidden (not frozen), leaving the calm Bluetooth rune and soft ambient glow.
+    /// Transitions cleanly to `push_pairing_emblem` Wi-Fi arcs once paired (`StandbyMode::DeviceList`).
+    /// Zero heap allocations.
     #[allow(clippy::too_many_arguments)]
     pub fn push_bt_pairing_emblem(
         &mut self,
@@ -2167,20 +2170,17 @@ impl RibbonBatcher {
             true,
         );
 
-        // 2 outward-breathing symmetric side radio arcs (±32 deg left & right)
+        if !active {
+            return;
+        }
+
+        // 2 outward-breathing symmetric side radio arcs (±32 deg left & right) while actively pairing
         let half_arc = 32.0f32.to_radians();
         let segs = 12usize;
         for k in 0..2 {
-            let (rad, arc_alpha) = if active {
-                let p = (t_sec * 0.55 + (k as f32) * 0.5).rem_euclid(1.0);
-                let r = (23.0 + p * 14.0) * scale;
-                let a = smoothstep(0.0, 0.24, p) * smoothstep(1.0, 0.34, p) * 0.80 * alpha;
-                (r, a)
-            } else {
-                let r = (25.5 + (k as f32) * 8.5) * scale;
-                let a = (0.48 - (k as f32) * 0.18) * alpha;
-                (r, a)
-            };
+            let p = (t_sec * 0.55 + (k as f32) * 0.5).rem_euclid(1.0);
+            let rad = (23.0 + p * 14.0) * scale;
+            let arc_alpha = smoothstep(0.0, 0.24, p) * smoothstep(1.0, 0.34, p) * 0.80 * alpha;
             if arc_alpha <= 0.004 {
                 continue;
             }
