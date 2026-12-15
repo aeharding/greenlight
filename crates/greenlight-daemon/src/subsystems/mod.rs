@@ -497,17 +497,56 @@ impl GuestSubsystems {
         }
     }
 
-    /// Explicitly request `cprxd` to connect/resume a CarPlay session for `bt_mac` (`IPC_V1.md`
-    /// §3.3 #14), clearing any standalone user-disconnect suppression without racing `mzdd` with
-    /// raw `HalCommand::BtConnect`.
-    pub fn on_connect_carplay_session(&mut self, bt_mac: Option<String>) {
+    /// Explicitly request `cprxd` to connect/resume a CarPlay session for `target_bt_mac`
+    /// (`IPC_V1.md` §3.3 #14), clearing any standalone user-disconnect suppression without racing
+    /// `mzdd` with raw `HalCommand::BtConnect`.
+    ///
+    /// During a 2-phone hot-swap (`force_local_teardown || carplay_connected`), strictly enqueues
+    /// `DisconnectSession` for the active phone BEFORE `ConnectSession { bt_mac: target_bt_mac }`
+    /// so `cprxd` tears down the active session first (releasing `wifi_carplay_active`) and then
+    /// clears `user_disconnected` and dials `target_bt_mac` cleanly in FIFO order.
+    pub fn on_connect_carplay_session(
+        &mut self,
+        target_bt_mac: Option<String>,
+        active_bt_mac_to_preempt: Option<String>,
+        force_local_teardown: bool,
+        now_ms: u64,
+        engine: &mut KodoEngine,
+        now_s: f64,
+    ) {
+        if force_local_teardown || self.modes.carplay_connected() {
+            self.push_continuity(ContinuityCommand::DisconnectSession {
+                clear_bt_last: false,
+                bt_mac: active_bt_mac_to_preempt,
+            });
+            self.force_local_carplay_teardown(now_ms, engine, now_s);
+        }
         self.on_explicit_carplay_connect_requested();
-        self.push_continuity(ContinuityCommand::ConnectSession { bt_mac });
+        self.push_continuity(ContinuityCommand::ConnectSession {
+            bt_mac: target_bt_mac,
+        });
     }
 
-    /// Cancel an in-flight CarPlay connect/paging attempt cleanly via `DisconnectSession`
-    /// (`clear_bt_last = false`) without sending `BtCancelPairing` or clearing saved pairings.
-    pub fn on_cancel_carplay_connect_session(&mut self, bt_mac: Option<String>) {
+    /// Cancel an in-flight CarPlay connect/paging attempt cleanly without sending `BtCancelPairing`
+    /// or clearing saved pairings.
+    ///
+    /// When another CarPlay session is currently live (`carplay_live`), disarms only pending
+    /// `explicit_connect` and NEVER emits `DisconnectSession` (preserving the live session!).
+    /// When disconnected, emits `DisconnectSession { clear_bt_last: false, bt_mac }` to halt paging.
+    pub fn on_cancel_carplay_connect_session(
+        &mut self,
+        bt_mac: Option<String>,
+        carplay_live: bool,
+    ) {
+        if carplay_live || self.modes.carplay_connected() {
+            if let CarPlayFocus::Backgrounded {
+                explicit_connect, ..
+            } = &mut self.carplay_focus
+            {
+                *explicit_connect = false;
+            }
+            return;
+        }
         self.on_cancel_carplay_connect();
         self.push_continuity(ContinuityCommand::DisconnectSession {
             clear_bt_last: false,
@@ -3170,9 +3209,17 @@ mod tests {
         );
 
         // 5. ConnectSession / Cancel connect wire commands (zero HalCommand::BtConnect / BtCancelPairing!)
+        let mut eng = KodoEngine::new_live();
         deferred.outbox_continuity.clear();
         deferred.outbox_hal.clear();
-        deferred.on_connect_carplay_session(Some("02:00:00:00:00:01".into()));
+        deferred.on_connect_carplay_session(
+            Some("02:00:00:00:00:01".into()),
+            None,
+            false,
+            1_000,
+            &mut eng,
+            1.0,
+        );
         assert_eq!(
             deferred.outbox_continuity.pop_front(),
             Some(ContinuityCommand::ConnectSession {
@@ -3184,7 +3231,7 @@ mod tests {
             "ConnectPairedDevice must route through cprxd ConnectSession, not race mzdd BtConnect"
         );
 
-        deferred.on_cancel_carplay_connect_session(Some("02:00:00:00:00:01".into()));
+        deferred.on_cancel_carplay_connect_session(Some("02:00:00:00:00:01".into()), false);
         assert_eq!(
             deferred.outbox_continuity.pop_front(),
             Some(ContinuityCommand::DisconnectSession {
@@ -3198,6 +3245,75 @@ mod tests {
                 .iter()
                 .any(|c| matches!(c, HalCommand::BtCancelPairing)),
             "CancelBtConnect must never emit BtCancelPairing"
+        );
+
+        // 6. P1-1: 2-phone hot-swap while Phone A is live MUST emit DisconnectSession STRICTLY
+        //    BEFORE ConnectSession { bt_mac: Some(MAC_B) } in FIFO order, and preserve Phone B's
+        //    explicit_connect focus + Kodo connecting state!
+        eng.set_paired_devices(&[
+            greenlight_kodo::state::PairedDeviceUi::new("Phone A", true, false),
+            greenlight_kodo::state::PairedDeviceUi::new("Phone B", false, false),
+        ]);
+        deferred.on_carplay_connected(true, 2_000, &mut eng, 2.0);
+        assert!(deferred.modes.carplay_connected());
+        // Canceling Phone B while Phone A is STILL live MUST NOT emit DisconnectSession or kill Phone A!
+        deferred.outbox_continuity.clear();
+        deferred.on_cancel_carplay_connect_session(Some("02:00:00:00:00:02".into()), true);
+        assert!(
+            deferred.outbox_continuity.is_empty(),
+            "CancelBtConnect while live CarPlay is active must never send DisconnectSession"
+        );
+        assert!(deferred.modes.carplay_connected());
+
+        // Switching from live Phone A -> Phone B: Kodo marks Phone B connecting first, then
+        // supervisor calls on_connect_carplay_session which tears down Phone A first and sends
+        // DisconnectSession(MAC_A) strictly before ConnectSession(MAC_B)!
+        eng.set_paired_devices(&[
+            greenlight_kodo::state::PairedDeviceUi::new("Phone A", true, false),
+            greenlight_kodo::state::PairedDeviceUi::new("Phone B", false, true),
+        ]);
+        deferred.outbox_continuity.clear();
+        deferred.on_connect_carplay_session(
+            Some("02:00:00:00:00:02".into()),
+            Some("02:00:00:00:00:01".into()),
+            true,
+            2_500,
+            &mut eng,
+            2.5,
+        );
+        let fifo: Vec<_> = deferred.outbox_continuity.drain(..).collect();
+        assert_eq!(
+            fifo,
+            vec![
+                ContinuityCommand::DisconnectSession {
+                    clear_bt_last: false,
+                    bt_mac: Some("02:00:00:00:00:01".into()),
+                },
+                ContinuityCommand::ConnectSession {
+                    bt_mac: Some("02:00:00:00:00:02".into()),
+                },
+            ],
+            "2-phone hot-swap must send DisconnectSession strictly before ConnectSession"
+        );
+        assert!(
+            matches!(
+                deferred.carplay_focus(),
+                CarPlayFocus::Disconnected {
+                    user_backgrounded: false,
+                    explicit_connect: true,
+                    ..
+                }
+            ),
+            "2-phone hot-swap must leave explicit_connect=true and user_backgrounded=false"
+        );
+        assert!(
+            eng.is_device_carplay_connecting(1),
+            "2-phone hot-swap teardown must preserve Phone B connecting state in Kodo"
+        );
+        assert_eq!(
+            eng.frame().carplay_device_name.as_str(),
+            "Phone B",
+            "2-phone hot-swap teardown must surface Phone B as active connecting target on Home"
         );
 
         let _ = fs::remove_dir_all(&base);

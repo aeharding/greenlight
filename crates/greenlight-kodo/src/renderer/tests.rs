@@ -3910,6 +3910,11 @@ fn walkup4_two_shader_fast_frame1_and_pipelined_2pass_carplay_transitions() {
             2,
             "zero deferred shaders may compile during First Breath reveal"
         );
+        assert!(
+            st.blended_ribbon_px <= 125_000,
+            "fast-boot Home reveal must stay <= 125k blended ribbon px on GC2000 (got {})",
+            st.blended_ribbon_px
+        );
         if st.used_fast_home_clear {
             saw_fast_home_clear = true;
             assert!(!st.mist_ran);
@@ -3925,11 +3930,17 @@ fn walkup4_two_shader_fast_frame1_and_pipelined_2pass_carplay_transitions() {
     );
 
     // 2. Post-reveal settle + deferred warming brings `fbo_mist`, `mercury`, `composite`, `mist`
-    //    and OES shaders online smoothly; mist_fade ramps cleanly to 1.0!
+    //    and OES shaders online smoothly; mist_fade ramps cleanly to 1.0 while keeping GC2000
+    //    blended_ribbon_px strictly <= 125,000 px on EVERY frame of the fade!
     for _ in 0..15 {
         now += dt as f64;
         eng.step(dt, now);
         renderer.render_frame(&eng, 0);
+        assert!(
+            renderer.last_stats().blended_ribbon_px <= 125_000,
+            "post-reveal fast-clear settle exceeded 125k px (got {})",
+            renderer.last_stats().blended_ribbon_px
+        );
     }
     let mut warmed_steps = 0u32;
     while renderer.warm_next_deferred() {
@@ -3939,10 +3950,16 @@ fn walkup4_two_shader_fast_frame1_and_pipelined_2pass_carplay_transitions() {
         warmed_steps >= 10 && renderer.is_all_warmed(),
         "deferred warmer must warm all deferred shaders/FBOs/VBOs cleanly (steps={warmed_steps})"
     );
-    for _ in 0..25 {
+    for ramp_f in 0..25 {
         now += dt as f64;
         eng.step(dt, now);
         renderer.render_frame(&eng, 0);
+        let st = renderer.last_stats();
+        assert!(
+            st.blended_ribbon_px <= 125_000,
+            "mist_fade ramp frame {ramp_f} exceeded 125k blended ribbon px (got {})",
+            st.blended_ribbon_px
+        );
     }
     assert!(!renderer.last_stats().used_fast_home_clear);
 

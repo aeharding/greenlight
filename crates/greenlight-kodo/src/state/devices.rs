@@ -182,23 +182,35 @@ impl KodoEngine {
     /// - Explicit `dev.connecting` or active 10 s `connecting_hold` stays visible even across
     ///   BT ACL drops (`DISABLE_BLUETOOTH`) or 2-phone hot-swaps.
     /// - Raw BlueZ ACL `dev.connected` counts as `"Connecting…"` strictly while `!carplay_live`
-    ///   (never conflated with `"Connected"`).
+    ///   and no OTHER phone is explicitly targeted via `connecting_hold`/`d.connecting`
+    ///   (prevents a previous phone's lingering BT ACL from overshadowing the hot-swap target).
     pub fn is_device_carplay_connecting(&self, idx: usize) -> bool {
         if self.is_device_carplay_connected(idx) {
             return false;
         }
-        self.is_device_in_connect_hold(idx)
-            || self
-                .paired_devices
-                .get(idx)
-                .is_some_and(|d| d.connecting || (!self.carplay_live && d.connected))
+        if self.is_device_in_connect_hold(idx)
+            || self.paired_devices.get(idx).is_some_and(|d| d.connecting)
+        {
+            return true;
+        }
+        let other_explicit = (0..self.paired_devices.len()).any(|j| {
+            j != idx && (self.is_device_in_connect_hold(j) || self.paired_devices[j].connecting)
+        });
+        !self.carplay_live
+            && !other_explicit
+            && self.paired_devices.get(idx).is_some_and(|d| d.connected)
     }
 
     /// Index of the primary displayed phone on Home Stop 0:
-    /// Live CarPlay Connected -> Connecting / BT handoff -> First paired.
+    /// Live CarPlay Connected -> Explicit connecting target -> Raw BT ACL handoff -> First paired.
     pub fn primary_display_device_index(&self) -> Option<usize> {
         (0..self.paired_devices.len())
             .find(|&i| self.is_device_carplay_connected(i))
+            .or_else(|| {
+                (0..self.paired_devices.len()).find(|&i| {
+                    self.is_device_in_connect_hold(i) || self.paired_devices[i].connecting
+                })
+            })
             .or_else(|| {
                 (0..self.paired_devices.len()).find(|&i| self.is_device_carplay_connecting(i))
             })
@@ -569,6 +581,13 @@ impl KodoEngine {
             // flashing "Connecting…" when same-frame `CarPlayConnected(false)` arrives!
             if was_live {
                 self.standby_wait_elapsed_s = 0.0;
+            }
+            // During a 2-phone hot-swap teardown (`Phone A -> Phone B`), keep Home Stop 0
+            // displaying the incoming connecting target (Phone B) with its 10 s handoff hold!
+            if let Some(p_idx) = self.primary_display_device_index()
+                && self.is_device_carplay_connecting(p_idx)
+            {
+                self.carplay_device_name = self.paired_devices[p_idx].name;
             }
             if self.screen == Screen::CarPlay {
                 self.go_screen_silent(Screen::Home);

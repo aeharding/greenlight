@@ -5416,4 +5416,48 @@ fn walkup4_bt_handoff_10s_hold_prevents_strobe_and_settings_inline_cancel_vs_dis
         t + 0.02,
     );
     assert!(!eng.is_device_carplay_connecting(0));
+
+    // 5. P1-2 Fail-Loudly: Bluetooth pairing failure (`CarPlayFault(Some(...))`) while on the
+    //    in-place Pairing Horizon MUST exit Pairing Horizon cleanly back to Home Stop 0 so the
+    //    amber "CarPlay Unavailable" + fault banner surfaces loudly (and never interrupts Reverse!).
+    let mut fail_eng = KodoEngine::new_live();
+    let mut ft = step_frames(&mut fail_eng, 30, 1.0 / 60.0, 0.0);
+    fail_eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), ft); // 0 phones -> Pairing Horizon
+    assert!(fail_eng.frame().pairing_horizon_open);
+    assert!(fail_eng.frame().pairing_active);
+
+    fail_eng.handle_input(
+        KodoInput::CarPlayFault(Some(StackStr::from_str_trunc(
+            "Bluetooth adapter unavailable",
+        ))),
+        ft + 0.1,
+    );
+    ft = step_frames(&mut fail_eng, 40, 1.0 / 60.0, ft + 0.1);
+    assert!(
+        !fail_eng.frame().pairing_horizon_open,
+        "BT pairing fault must exit Pairing Horizon loudly instead of stranding blank instructions"
+    );
+    assert!(!fail_eng.frame().pairing_active);
+    assert!(!fail_eng.frame().pairing_expired);
+    assert_eq!(fail_eng.frame().screen, Screen::Home);
+    assert_eq!(fail_eng.frame().home_idx, HOME_STOP_CARPLAY);
+    assert_eq!(fail_eng.frame().carplay_status, CarPlayLinkStatus::Fault);
+    assert_eq!(
+        fail_eng.frame().carplay_fault_reason.as_str(),
+        "Bluetooth adapter unavailable"
+    );
+
+    // Same fault during active FMVSS 111 Reverse clears pairing state without leaving Screen::Reverse!
+    fail_eng.handle_input(KodoInput::CarPlayFault(None), ft + 0.05);
+    fail_eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), ft + 0.10);
+    assert!(fail_eng.frame().pairing_horizon_open);
+    fail_eng.handle_input(KodoInput::ReverseChanged { engaged: true }, ft + 0.15);
+    assert_eq!(fail_eng.frame().screen, Screen::Reverse);
+    fail_eng.handle_input(
+        KodoInput::CarPlayFault(Some(StackStr::from_str_trunc("hci0 down"))),
+        ft + 0.20,
+    );
+    assert_eq!(fail_eng.frame().screen, Screen::Reverse);
+    assert!(!fail_eng.frame().pairing_horizon_open);
+    assert!(!fail_eng.frame().pairing_active);
 }

@@ -51,9 +51,12 @@ impl KodoRenderer {
 
         // 0. Fast-boot ambient radial glow fallback while deferred `fbo_mist` / `mist` / `composite`
         //    warm on calm post-reveal idle frames (crossfades smoothly out as `mist_fade -> 1.0`,
-        //    zero extra shaders, zero extra draw calls!).
-        if self.mist_fade < 0.999 && home_vis > 0.015 {
-            let fb_a = (1.0 - self.mist_fade).clamp(0.0, 1.0) * home_vis;
+        //    zero extra shaders, zero extra draw calls, strictly bounded to `<= 36k px` so total
+        //    Home `blended_ribbon_px` stays `<= 125,000 px` on Vivante GC2000!).
+        let fb_w = (1.0 - self.mist_fade).clamp(0.0, 1.0)
+            * home_vis
+            * (1.0 - f.bg_weights[HOME_STOP_FM]).clamp(0.0, 1.0);
+        if fb_w > 0.015 {
             let glow_rgb = [
                 (f.col_a[0] + 0.14).min(1.0),
                 (f.col_a[1] + 0.14).min(1.0),
@@ -61,10 +64,10 @@ impl KodoRenderer {
             ];
             self.ribbons.push_gaussian_aura(
                 SCREEN_CENTER_X,
-                232.0,
-                300.0,
-                170.0,
-                rgba(glow_rgb, (0.14 + 0.06 * f.day_w) * fb_a),
+                250.0,
+                88.0,
+                22.0,
+                rgba(glow_rgb, (0.14 + 0.06 * f.day_w) * fb_w),
             );
         }
 

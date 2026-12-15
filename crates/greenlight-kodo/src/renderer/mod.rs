@@ -421,7 +421,7 @@ pub struct FrameDrawStats {
     /// Number of 3D foreground UI planes (`Home`, `Settings`, `FM`, `Maps`, `Standby`) drawn this frame
     /// (MUST be `<= 1` on every frame of every transition to keep Vivante GC2000 locked at 60.0 fps!).
     pub active_ui_planes: u8,
-    /// `true` when full-screen 800x480 `COMPOSITE_EXT_FRAG` (NV12 external-OES + blur mix) executed.
+    /// `true` when full-screen 800x480 `UNBLUR_EXT_FRAG` (NV12 external-OES + 80x48 blur mix) executed.
     pub sampled_ext_carplay_composite: bool,
     /// `true` when quarter-res `MIST_FRAG` FBO pass executed this frame.
     pub mist_ran: bool,

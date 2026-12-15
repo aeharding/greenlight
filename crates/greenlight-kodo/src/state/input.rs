@@ -1,9 +1,9 @@
 //! Zero-alloc hardware Commander, Touch, Audio, Maps, and Vehicle HAL input dispatch.
 
 use super::{
-    AudioStream, CARPLAY_UNBLUR_SECS, ConfirmKind, GeoCoord, KodoAction, KodoEngine, KodoInput,
-    MAP_ZOOM_DEFAULT_DRIVING, MAP_ZOOM_DEFAULT_OVERVIEW, MAP_ZOOM_MAX, MAP_ZOOM_MIN,
-    MapOrientation, ReverseExitPhase, Screen, SettingsZone, StackStr, StandbyMode,
+    AudioStream, CARPLAY_UNBLUR_SECS, ConfirmKind, GeoCoord, HOME_STOP_CARPLAY, KodoAction,
+    KodoEngine, KodoInput, MAP_ZOOM_DEFAULT_DRIVING, MAP_ZOOM_DEFAULT_OVERVIEW, MAP_ZOOM_MAX,
+    MAP_ZOOM_MIN, MapOrientation, ReverseExitPhase, Screen, SettingsZone, StackStr, StandbyMode,
     VolHudDisplaySnapshot, VolHudPhase,
 };
 
@@ -67,6 +67,20 @@ impl KodoEngine {
                         d.connecting = false;
                     }
                     self.rebuild_carplay_settings_rows();
+                    if self.pairing_horizon_open {
+                        // Fail loudly: never strand the driver on a blank Pairing Horizon still
+                        // instructing "On phone: Settings › Bluetooth" with zero CTA and zero error!
+                        // Exit Pairing Horizon to Home Stop 0 so the amber "CarPlay Unavailable" +
+                        // exact fault banner displays immediately (never interrupting FMVSS 111 Reverse).
+                        self.pairing_active = false;
+                        self.pairing_remaining_s = 0.0;
+                        self.pairing_expired = false;
+                        self.home_idx = HOME_STOP_CARPLAY;
+                        self.close_device_horizon(false);
+                        if self.screen != Screen::Reverse && !self.hw_reverse_engaged {
+                            self.go_screen_silent(Screen::Home);
+                        }
+                    }
                     if self.screen == Screen::CarPlayStandby && !self.carplay_live {
                         self.standby_mode = StandbyMode::Fault;
                     }

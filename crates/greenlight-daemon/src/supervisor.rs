@@ -727,6 +727,30 @@ impl BootWaterfall {
     }
 }
 
+/// Configure `KodoEngine` initial boot state strictly before `DisplayBackend::open()`:
+/// - `init_rev`: FMVSS 111 `< 20 ms` cold Reverse fast path (`paint_home_frame1 = false`).
+/// - `initial_should_sleep`: keep display sleeping dark (`paint_home_frame1 = false`).
+/// - Normal Home boot: call `arm_cold_boot_reveal()` so `DisplayBackend::open()` paints Frame 0
+///   black modeset -> 2-shader Frame 1 with the fast `WAKE_REVEAL_K` (~280 ms) First Breath spring!
+fn prepare_cold_boot_engine(
+    engine: &mut KodoEngine,
+    init_rev: bool,
+    init_cam_locked: bool,
+    init_cam_warming: bool,
+    initial_should_sleep: bool,
+) -> bool {
+    if init_rev {
+        engine.enter_cold_reverse_boot(init_cam_locked, init_cam_warming);
+        false
+    } else if initial_should_sleep {
+        engine.handle_input(KodoInput::WakeSleep { awake: false }, 0.0);
+        false
+    } else {
+        engine.arm_cold_boot_reveal();
+        true
+    }
+}
+
 const fn screen_label(screen: Screen) -> &'static str {
     match screen {
         Screen::Home => "Home",
@@ -1152,11 +1176,13 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
     let init_cam_locked = init_snap.camera_sig_state == 2;
     let init_cam_warming = !init_cam_locked && init_snap.camera_sig_state != 1;
     let mut power_sync = DisplayPowerSync::from_initial_snapshot(&init_snap);
-    if init_rev {
-        engine.enter_cold_reverse_boot(init_cam_locked, init_cam_warming);
-    } else if power_sync.initial_should_sleep() {
-        engine.handle_input(KodoInput::WakeSleep { awake: false }, 0.0);
-    }
+    let paint_home_frame1 = prepare_cold_boot_engine(
+        &mut engine,
+        init_rev,
+        init_cam_locked,
+        init_cam_warming,
+        power_sync.initial_should_sleep(),
+    );
     if init_snap.scrim_alpha != 0 {
         engine.handle_input(
             KodoInput::SetNightScrim(f32::from(init_snap.scrim_alpha) / 255.0),
@@ -1176,7 +1202,6 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
     //    - All non-critical subsystems (OEM icons, Maps, USB audio/scan, `cprxd`, `video.sock`)
     //      initialize strictly AFTER Frame 1 swaps + backlight reveals!
     let hw_status = Arc::new(Mutex::new(HardwareStatus::default()));
-    let paint_home_frame1 = !init_rev && !power_sync.initial_should_sleep();
     let mut backend: Option<DisplayBackend> = Some(DisplayBackend::open(
         &mut engine,
         init_rev,
@@ -2450,9 +2475,35 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                     if let Some(dev) = bt_devices.get(idx) {
                         let mac = dev.address.clone();
                         active_connect_bt_mac = Some(mac.clone());
-                        // Route through `cprxd` `ConnectSession` (clears user-disconnect suppression
-                        // and initiates BT iAP2 paging + mDNS boost cleanly without racing `mzdd`!).
-                        subsys.on_connect_carplay_session(Some(mac));
+                        let active_other_mac = if carplay_live {
+                            teardown_local_carplay_video(
+                                &mut backend,
+                                video_ipc.as_ref(),
+                                &mut shm_has_frame,
+                                &mut last_proj_seq,
+                                &mut last_carplay_edge_luma,
+                                &mut last_cp_video_ready,
+                                &mut engine,
+                                elapsed_s,
+                            );
+                            connected_bt_mac(&bt_devices).filter(|a| !a.eq_ignore_ascii_case(&mac))
+                        } else {
+                            None
+                        };
+                        // Route through `cprxd` (`DisconnectSession` first if hot-swapping off a
+                        // live phone, then `ConnectSession { bt_mac }` in FIFO order — zero
+                        // `HalCommand::BtConnect` race with `cprxd` iAP2 RFCOMM!).
+                        subsys.on_connect_carplay_session(
+                            Some(mac),
+                            active_other_mac.clone(),
+                            carplay_live,
+                            now_ms,
+                            &mut engine,
+                            elapsed_s,
+                        );
+                        if let Some(old_mac) = active_other_mac {
+                            let _ = mzd.send_cmd(HalCommand::BtDisconnect { address: old_mac });
+                        }
                     }
                 }
                 KodoAction::DisconnectPairedDevice { index, name } => {
@@ -2483,12 +2534,16 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                     }
                 }
                 KodoAction::CancelBtConnect => {
-                    // Cancel an in-flight CarPlay connect/paging attempt via `DisconnectSession`
-                    // (`clear_bt_last = false`, NEVER `BtCancelPairing`!).
-                    let cancel_mac = active_connect_bt_mac
-                        .take()
-                        .or_else(|| connected_bt_mac(&bt_devices));
-                    subsys.on_cancel_carplay_connect_session(cancel_mac.clone());
+                    // Cancel an in-flight CarPlay connect/paging attempt without sending
+                    // `BtCancelPairing`. When another CarPlay session is live (`carplay_live`),
+                    // NEVER emit `DisconnectSession` or touch the live phone's BT ACL!
+                    let pending_mac = active_connect_bt_mac.take();
+                    let cancel_mac = if carplay_live {
+                        pending_mac
+                    } else {
+                        pending_mac.or_else(|| connected_bt_mac(&bt_devices))
+                    };
+                    subsys.on_cancel_carplay_connect_session(cancel_mac.clone(), carplay_live);
                     if let Some(addr) = cancel_mac {
                         let _ = mzd.send_cmd(HalCommand::BtDisconnect { address: addr });
                     }
@@ -4162,5 +4217,57 @@ mod tests {
             "Bluetooth fault must exit pre-ack grace immediately"
         );
         assert!(!subsys.is_bt_pairing_active());
+    }
+
+    #[test]
+    fn walkup4_p1_3_prepare_cold_boot_engine_arms_fast_280ms_reveal_and_guards_rev_and_sleep() {
+        // 1. Normal Home cold boot: arms cold_boot_reveal so begin_cold_boot_reveal() engages the
+        //    fast WAKE_REVEAL_K (~280 ms) spring instead of slow WAKE_SLEEP_K (~700 ms)!
+        let mut eng = KodoEngine::new_live();
+        assert!(prepare_cold_boot_engine(
+            &mut eng, false, false, false, false
+        ));
+        assert!(eng.is_cold_boot_reveal_armed());
+        assert_eq!(eng.frame().wake, 0.0);
+
+        eng.begin_cold_boot_reveal();
+        eng.step(1.0 / 60.0, 0.016);
+        assert!(
+            eng.frame().wake > 0.04,
+            "fast WAKE_REVEAL_K spring must jump > 0.04 on Frame 1 (got {:.4}; slow WAKE_SLEEP_K is ~0.011)",
+            eng.frame().wake
+        );
+        for i in 2..=22 {
+            eng.step(1.0 / 60.0, i as f64 / 60.0);
+        }
+        assert!(
+            eng.frame().wake > 0.90,
+            "fast First Breath reveal must cross 0.90 within ~360 ms (got {:.4})",
+            eng.frame().wake
+        );
+
+        // 2. Cold Reverse boot: returns paint_home_frame1=false and snaps straight to Screen::Reverse!
+        let mut rev_eng = KodoEngine::new_live();
+        assert!(!prepare_cold_boot_engine(
+            &mut rev_eng,
+            true,
+            true,
+            false,
+            false
+        ));
+        assert!(!rev_eng.is_cold_boot_reveal_armed());
+        assert_eq!(rev_eng.frame().screen, Screen::Reverse);
+
+        // 3. Initial sleep (ACC Off / SCREEN_OFF): stays dark asleep with paint_home_frame1=false!
+        let mut sleep_eng = KodoEngine::new_live();
+        assert!(!prepare_cold_boot_engine(
+            &mut sleep_eng,
+            false,
+            false,
+            false,
+            true
+        ));
+        assert!(!sleep_eng.is_cold_boot_reveal_armed());
+        assert!(!sleep_eng.frame().awake);
     }
 }
