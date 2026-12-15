@@ -18,7 +18,7 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   RUST_TOOLCHAIN_VERSION: "1.100.1"
-  MZD_KIT_REF: "b51c298eec17d34bdf2a7b93941e67cff14ed17aec93ea59635be39a612499af"
+  MZD_KIT_REF: "f57478332999de81ce530ef7268327466b5ed70d60187e70b442f5f11e45bef0"
 
 jobs:
   safety-gate:
