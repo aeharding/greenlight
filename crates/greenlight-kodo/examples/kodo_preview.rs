@@ -2062,14 +2062,14 @@ mod macos_preview {
         }
         shot("95-b3-ssp-confirm-carplay-day", &b3_cp, &mut renderer)?;
 
-        // 96. B3 Exit Try Mode Confirm ("Exit Try Mode?" / "Restarts into Mazda Connect." / Cancel · Exit Try Mode)
+        // 96. B3 Return to Mazda Connect Confirm ("Mazda Connect?" / "Restarts into Mazda Connect" / Cancel · Restart)
         let mut b3_try = KodoEngine::new_live();
         b3_try.set_live_usb_try(true);
         step_settled(&mut b3_try, 25, &mut b3_t);
         b3_try.open_confirm(ConfirmKind::RebootToStock);
-        b3_try.handle_input(KodoInput::CommanderRotate(1), b3_t); // focus "Exit Try Mode"
+        b3_try.handle_input(KodoInput::CommanderRotate(1), b3_t); // focus "Restart"
         step_settled(&mut b3_try, 40, &mut b3_t);
-        shot("96-b3-confirm-exit-try-mode", &b3_try, &mut renderer)?;
+        shot("96-b3-confirm-return-mazda-connect", &b3_try, &mut renderer)?;
 
         // Benchmark 120 frames of Home + Kawase + Ribbons + MSDF for frame-time report
         let b0 = Instant::now();

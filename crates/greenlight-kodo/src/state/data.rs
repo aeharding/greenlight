@@ -769,12 +769,13 @@ pub const CARPLAY_ROW_COMMANDER_HOME: usize = 1;
 pub const CARPLAY_PAIRED_START: usize = 1;
 
 /// System category row indices (`CAT_SYSTEM = 3`).
-pub const SYSTEM_ROW_BOOT_OPTIONS: usize = 0;
-pub const SYSTEM_ROW_REBOOT_STOCK: usize = 0;
-pub const SYSTEM_ROW_CLEAR_PAIRINGS: usize = 1;
-pub const SYSTEM_ROW_STORAGE: usize = 2;
-pub const SYSTEM_ROW_OS_VERSION: usize = 3;
-pub const SYSTEM_ROW_VIP_LINK: usize = 4;
+/// `Boot Options…` / `Return to Mazda Connect` sits cleanly at the bottom of System.
+pub const SYSTEM_ROW_CLEAR_PAIRINGS: usize = 0;
+pub const SYSTEM_ROW_STORAGE: usize = 1;
+pub const SYSTEM_ROW_OS_VERSION: usize = 2;
+pub const SYSTEM_ROW_VIP_LINK: usize = 3;
+pub const SYSTEM_ROW_BOOT_OPTIONS: usize = 4;
+pub const SYSTEM_ROW_REBOOT_STOCK: usize = 4;
 
 const AUDIO_ROWS: &[SettingRow] = &[
     SettingRow {
@@ -880,14 +881,6 @@ const CARPLAY_ROWS: &[SettingRow] = &[
 
 const SYSTEM_ROWS: &[SettingRow] = &[
     SettingRow {
-        id: SettingRowId::SystemBootOptions,
-        label: RowText::Static("Boot Options…"),
-        kind: SettingKind::Action {
-            hint: RowText::Static("›"),
-            action: SettingsRowAction::BootOptions,
-        },
-    },
-    SettingRow {
         id: SettingRowId::SystemClearPairings,
         label: RowText::Static("Clear Pairings"),
         kind: SettingKind::Action {
@@ -914,6 +907,14 @@ const SYSTEM_ROWS: &[SettingRow] = &[
         label: RowText::Static("MCU / VIP Link"),
         kind: SettingKind::Info {
             val: RowText::Static("Offline"),
+        },
+    },
+    SettingRow {
+        id: SettingRowId::SystemBootOptions,
+        label: RowText::Static("Boot Options…"),
+        kind: SettingKind::Action {
+            hint: RowText::Static("›"),
+            action: SettingsRowAction::BootOptions,
         },
     },
 ];

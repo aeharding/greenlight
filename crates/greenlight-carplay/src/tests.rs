@@ -1667,6 +1667,19 @@ fn cprxd_v1_fork_b_ipc_roundtrip_and_validation() {
             ContinuityEnvelope::command(1022, ContinuityCommand::DumpDiag),
         ),
         (
+            r#"{"v":1,"ts_ms":1023,"cmd":{"type":"connect_session","bt_mac":"02:00:00:00:00:01"}}"#,
+            ContinuityEnvelope::command(
+                1023,
+                ContinuityCommand::ConnectSession {
+                    bt_mac: Some("02:00:00:00:00:01".into()),
+                },
+            ),
+        ),
+        (
+            r#"{"v":1,"ts_ms":1024,"cmd":{"type":"connect_session"}}"#,
+            ContinuityEnvelope::command(1024, ContinuityCommand::ConnectSession { bt_mac: None }),
+        ),
+        (
             r#"{"v":1,"ts_ms":1200,"event":{"type":"radio_priority","wifi_priority":true}}"#,
             ContinuityEnvelope::event(
                 1200,
@@ -1702,10 +1715,27 @@ fn cprxd_v1_fork_b_ipc_roundtrip_and_validation() {
         assert_eq!(&parsed, env);
     }
 
-    // ForgetDevice invalid fields fail closed
+    // ForgetDevice & ConnectSession invalid fields fail closed
     let bad_mac = r#"{"v":1,"ts_ms":1,"cmd":{"type":"forget_device","bt_mac":""}}"#;
     assert!(matches!(
         ContinuityEnvelope::from_ndjson_line(bad_mac),
+        Err(ContinuityIpcError::InvalidField {
+            field: "bt_mac",
+            ..
+        })
+    ));
+    let bad_connect_mac = r#"{"v":1,"ts_ms":1,"cmd":{"type":"connect_session","bt_mac":""}}"#;
+    assert!(matches!(
+        ContinuityEnvelope::from_ndjson_line(bad_connect_mac),
+        Err(ContinuityIpcError::InvalidField {
+            field: "bt_mac",
+            ..
+        })
+    ));
+    let bad_connect_ctrl =
+        r#"{"v":1,"ts_ms":1,"cmd":{"type":"connect_session","bt_mac":"02:00\n00"}}"#;
+    assert!(matches!(
+        ContinuityEnvelope::from_ndjson_line(bad_connect_ctrl),
         Err(ContinuityIpcError::InvalidField {
             field: "bt_mac",
             ..

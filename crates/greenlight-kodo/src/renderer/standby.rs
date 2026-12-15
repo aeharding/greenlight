@@ -75,33 +75,35 @@ impl KodoRenderer {
                     day_boost,
                 );
 
-                // Instructions below horizon (note: '›' U+203A is baked in Inter MSDF!)
-                self.text.push_text(
-                    "On phone: Settings  ›  Bluetooth",
-                    SCREEN_CENTER_X,
-                    314.0,
-                    FontWeight::Regular,
-                    FONT_BODY_LG,
-                    TextAlign::Center,
-                    rgba(RGB_TEXT_BODY, day_mix(0.92, 0.98, f.day_w) * alpha),
-                );
-                self.str_buf.clear();
-                let bt_name = if f.bt_adapter_name.is_empty() {
-                    "Mazda Greenlight"
-                } else {
-                    f.bt_adapter_name.as_str()
-                };
-                let _ = write!(self.str_buf, "Select \"{bt_name}\"");
-                self.text.push_truncated(
-                    self.str_buf.as_str(),
-                    720.0,
-                    SCREEN_CENTER_X,
-                    352.0,
-                    FontWeight::Medium,
-                    FONT_BODY_LG,
-                    TextAlign::Center,
-                    rgba(RGB_ICE_CYAN, day_mix(0.92, 1.0, f.day_w) * alpha),
-                );
+                // Instructions below horizon (hidden when pairing timed out -> <= 3 lines total!)
+                if !f.pairing_expired {
+                    self.text.push_text(
+                        "On phone: Settings  ›  Bluetooth",
+                        SCREEN_CENTER_X,
+                        314.0,
+                        FontWeight::Regular,
+                        FONT_BODY_LG,
+                        TextAlign::Center,
+                        rgba(RGB_TEXT_BODY, day_mix(0.92, 0.98, f.day_w) * alpha),
+                    );
+                    self.str_buf.clear();
+                    let bt_name = if f.bt_adapter_name.is_empty() {
+                        "Mazda Greenlight"
+                    } else {
+                        f.bt_adapter_name.as_str()
+                    };
+                    let _ = write!(self.str_buf, "Select \"{bt_name}\"");
+                    self.text.push_truncated(
+                        self.str_buf.as_str(),
+                        720.0,
+                        SCREEN_CENTER_X,
+                        352.0,
+                        FontWeight::Medium,
+                        FONT_BODY_LG,
+                        TextAlign::Center,
+                        rgba(RGB_ICE_CYAN, day_mix(0.92, 1.0, f.day_w) * alpha),
+                    );
+                }
 
                 // Bottom open-space action (zero box, tapered underline, optically centered on x=400)
                 if f.pairing_active {
@@ -145,13 +147,13 @@ impl KodoRenderer {
                     );
                 } else if f.pairing_expired {
                     self.text.push_text(
-                        "Discoverability Paused",
+                        "Pairing timed out",
                         SCREEN_CENTER_X,
-                        384.0,
+                        330.0,
                         FontWeight::Regular,
-                        FONT_MICRO,
+                        FONT_BODY_LG,
                         TextAlign::Center,
-                        rgba(RGB_TEXT_SUB, 0.86 * alpha),
+                        rgba(RGB_TEXT_SUB, 0.88 * alpha),
                     );
                     self.text.push_text(
                         "Pair Again",
@@ -297,7 +299,7 @@ impl KodoRenderer {
                             TextAlign::Left,
                             lcol,
                         );
-                        if dev.connecting {
+                        if is_cp_connecting {
                             // 1-step non-destructive cancel directly in list ("Connecting… | Cancel")
                             self.text.push_text(
                                 "Connecting…",
@@ -343,16 +345,6 @@ impl KodoRenderer {
                                     16,
                                 );
                             }
-                        } else if is_cp_connecting {
-                            self.text.push_text(
-                                "Connecting…",
-                                736.0,
-                                y,
-                                FontWeight::Medium,
-                                22.0,
-                                TextAlign::Right,
-                                [0.655, 0.953, 0.816, alpha],
-                            );
                         } else if is_cp_connected {
                             // Clean Commander-first paired row: emerald "Connected ›" (Push opens CarPlay)
                             self.text.push_text(

@@ -260,6 +260,12 @@ pub mod linux_gles {
         tex_reverse_ext: GLuint,
         dmabuf_ring: DmabufSlotRing,
         camera_dmabuf_ring: DmabufSlotRing,
+        /// Deferred CarPlay DMABUF generation evictions (`(old_generation, old_fds)`) held across
+        /// active `CarPlay <-> Home` transitions so Vivante `eglDestroyImageKHR` + `close(fd)`
+        /// never stalls a transition frame; flushed strictly after swap once settled (`cp_w <= 0.001`),
+        /// on next `register_dmabufs()`, on `clear_dmabufs()`, and in `Drop::drop()` strictly BEFORE
+        /// `dmabuf_importer` / `display` teardown.
+        deferred_dmabuf_evicts: Vec<(u64, Vec<OwnedFd>)>,
         camera_dmabuf_consec_bind_errs: u8,
         profile_init: bool,
         profile_frames_logged: u8,
@@ -406,6 +412,7 @@ pub mod linux_gles {
                 tex_reverse_ext,
                 dmabuf_ring: DmabufSlotRing::new(),
                 camera_dmabuf_ring: DmabufSlotRing::new(),
+                deferred_dmabuf_evicts: Vec::new(),
                 camera_dmabuf_consec_bind_errs: 0,
                 profile_init: profile,
                 profile_frames_logged: 0,
@@ -434,6 +441,26 @@ pub mod linux_gles {
             self.renderer.warm_reverse_path();
         }
 
+        /// Pre-compile ONLY the two tiny Home Frame-1 shaders (`ribbon` + `RGBA8 tex_msdf` + `msdf`)
+        /// so cold-boot Frame 1 paints real Kodo Home without compiling heavy `mist`/`composite`/`mercury`.
+        pub fn warm_home_fast_path(&mut self) {
+            self.renderer.warm_home_fast_path();
+        }
+
+        /// Destroy any deferred CarPlay DMABUF `EGLImageKHR` handles strictly BEFORE closing their
+        /// `OwnedFd`s. Safe to call repeatedly; no-op when empty.
+        fn flush_deferred_dmabuf_evicts(&mut self) {
+            if self.deferred_dmabuf_evicts.is_empty() {
+                return;
+            }
+            for (old_gen, old_fds) in self.deferred_dmabuf_evicts.drain(..) {
+                if let Some(ref mut imp) = self.dmabuf_importer {
+                    imp.evict_generation(old_gen);
+                }
+                drop(old_fds);
+            }
+        }
+
         /// Returns `true` strictly once the first decoded CODA960 DMABUF IDR frame has been
         /// successfully bound to `GL_TEXTURE_EXTERNAL_OES`, guaranteeing zero-blink CarPlay
         /// rack-focus attach (`#43`).
@@ -447,6 +474,8 @@ pub mod linux_gles {
             fds: Vec<OwnedFd>,
             ipc: Option<&PacedDmabufClient>,
         ) {
+            // Reclaim any prior deferred generation before importing a fresh CMA DMABUF pool.
+            self.flush_deferred_dmabuf_evicts();
             // Detach external OES binding without wiping any retained Home blur so re-attaching
             // CarPlay after Home/Reverse never flashes black before the first fresh IDR binds!
             self.renderer.set_external_carplay_texture(None);
@@ -475,24 +504,44 @@ pub mod linux_gles {
         pub fn clear_dmabufs(&mut self, ipc: Option<&PacedDmabufClient>) -> bool {
             let was_live = self.dmabuf_ring.is_live();
             self.renderer.reset_carplay_to_black();
+            self.flush_deferred_dmabuf_evicts();
             self.detach_dmabuf_ring(ipc);
             was_live
         }
 
-        /// Snapshot the active CarPlay frame into the renderer-owned 100x60 Kawase blur FBO
+        /// Snapshot the active CarPlay frame into the renderer-owned `80x48` Kawase blur FBO
         /// BEFORE closing DMABUF FDs on a transient stream stop (CarPlay -> Home / Reverse while
         /// the session stays connected).
+        ///
+        /// When `defer_egl_destroy` is `true` (mid-`CarPlay <-> Home` transition), `EGLImageKHR`
+        /// destruction and FD closes are deferred off the active transition frames and flushed
+        /// cleanly after swap once settled (`cp_w <= 0.001`).
         pub fn clear_dmabufs_preserving_blur(
             &mut self,
             ipc: Option<&PacedDmabufClient>,
             day_w: f32,
+            defer_egl_destroy: bool,
         ) -> bool {
             if !self.dmabuf_ring.is_live() {
                 return false;
             }
             self.renderer.snapshot_carplay_blur_before_detach(day_w);
             self.renderer.set_external_carplay_texture(None);
-            self.detach_dmabuf_ring(ipc);
+            if defer_egl_destroy && self.dmabuf_importer.is_some() {
+                // Keep pending evicts strictly bounded (<= 1 held generation).
+                self.flush_deferred_dmabuf_evicts();
+                let tr = self.dmabuf_ring.clear();
+                if let Some(ipc) = ipc {
+                    for idx in tr.release_indices {
+                        ipc.send_release(idx);
+                    }
+                }
+                self.deferred_dmabuf_evicts
+                    .push((tr.old_generation, tr.old_fds));
+            } else {
+                self.flush_deferred_dmabuf_evicts();
+                self.detach_dmabuf_ring(ipc);
+            }
             true
         }
 
@@ -762,10 +811,19 @@ pub mod linux_gles {
                 }
             }
             self.frames_swapped = self.frames_swapped.saturating_add(1);
+            let frame = engine.frame();
+            // Flush any deferred CarPlay DMABUF `eglDestroyImageKHR` + FD closes strictly once
+            // `CarPlay <-> Home` transition has settled (never stalls a transition frame!).
+            if !self.deferred_dmabuf_evicts.is_empty()
+                && frame.cp_w <= 0.001
+                && frame.cp_unblur <= 0.001
+                && frame.home_carplay_exhale <= 0.001
+            {
+                self.flush_deferred_dmabuf_evicts();
+            }
             // Incrementally warm 1 deferred shader/FBO/VBO-slot per settled idle Home frame OR
             // settled direct-blit CarPlay frame, then warm Mesa `etnaviv` NV12 shader variants.
-            let frame = engine.frame();
-            let settled_home_idle = frame.wake >= 0.96 && frame.cp_w <= 0.001;
+            let settled_home_idle = frame.wake >= 0.999 && frame.cp_w <= 0.001;
             let settled_direct_cp = frame.screen == Screen::CarPlay
                 && frame.cp_unblur >= 0.999
                 && self.dmabuf_ring.has_bound_frame()
@@ -789,6 +847,8 @@ pub mod linux_gles {
         fn drop(&mut self) {
             self.renderer.set_external_carplay_texture(None);
             self.renderer.set_external_reverse_texture(None);
+            // Destroy deferred EGLImages strictly BEFORE dropping their OwnedFds and BEFORE eglTerminate!
+            self.flush_deferred_dmabuf_evicts();
             if let Some(ref mut imp) = self.dmabuf_importer {
                 imp.clear();
             }

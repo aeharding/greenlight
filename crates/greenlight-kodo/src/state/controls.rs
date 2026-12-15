@@ -221,17 +221,14 @@ impl KodoEngine {
                     if self.dev_idx >= self.paired_devices.len() {
                         // Focused on "Pair Phone" stop -> bloom Pairing right in place on same Horizon!
                         self.start_pairing_horizon(Screen::Home, true);
+                    } else if self.is_device_carplay_connected(self.dev_idx) {
+                        self.close_device_horizon(false);
+                        self.go_screen(Screen::CarPlay);
+                    } else if self.is_device_carplay_connecting(self.dev_idx) {
+                        self.cancel_connecting_device();
                     } else {
-                        let dev = self.paired_devices[self.dev_idx];
-                        if self.is_device_carplay_connected(self.dev_idx) {
-                            self.close_device_horizon(false);
-                            self.go_screen(Screen::CarPlay);
-                        } else if dev.connecting {
-                            self.cancel_connecting_device();
-                        } else {
-                            // 1-step seamless phone switch (daemon tears down any active other phone)
-                            self.initiate_connect_device(self.dev_idx, true);
-                        }
+                        // 1-step seamless phone switch (daemon sends ConnectSession to cprxd)
+                        self.initiate_connect_device(self.dev_idx, true);
                     }
                     return;
                 }
@@ -295,7 +292,7 @@ impl KodoEngine {
                 StandbyMode::DeviceList => {
                     let row_i = self.standby_row_idx;
                     if row_i < self.paired_devices.len() {
-                        if self.paired_devices[row_i].connecting {
+                        if self.is_device_carplay_connecting(row_i) {
                             self.cancel_connecting_device();
                         } else if self.is_device_carplay_connected(row_i) {
                             self.go_screen(Screen::CarPlay);

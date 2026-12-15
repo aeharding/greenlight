@@ -16,8 +16,11 @@ pub use crate::layout::{
 };
 pub const PAIRING_WINDOW_SECS: f32 = 120.0;
 pub const MAX_PAIRED_DEVICES_UI: usize = 8;
-/// Seconds before disconnected Home Stop 0 transitions `"Connecting…"` -> `"Waiting for iPhone"`.
+/// Seconds before disconnected Home Stop 0 transitions `"Starting CarPlay…"` -> `"Waiting for iPhone"`.
 pub const STANDBY_RECONNECT_HINT_SECS: f32 = 15.0;
+/// Calm UI handoff hold (`10 s`) across BT ACL drop -> Wi-Fi CarPlay attach (or explicit user
+/// `Connect`) so the paired phone row never strobes `Starting CarPlay… <-> Paired`.
+pub const CONNECT_HANDOFF_HOLD_SECS: f32 = 10.0;
 /// Quiet first-boot removable-USB bottom notice copy (#55).
 pub const FIRST_BOOT_USB_NOTICE: &str = "Greenlight ready — you can remove the USB drive";
 /// Smooth single-pass Reverse entry optical crossfade (`200 ms easeOutCubic`) once CVBS locks (Drive #8).
@@ -638,7 +641,7 @@ pub enum ConfirmKind {
         passkey: u32,
         device_name: StackStr<32>,
     },
-    /// One-shot safety confirmation for `Exit Try Mode` (Live-USB) / `Reboot to Stock Mazda`. Default focus: Left (`"Cancel"`).
+    /// One-shot safety confirmation for `Return to Mazda Connect` (Live-USB) / `Reboot to Stock Mazda`. Default focus: Left (`"Cancel"`).
     RebootToStock,
     /// 2-step safety confirmation for `Clear All Pairings`. Default focus: Left (`"Cancel"`).
     ClearPairings,

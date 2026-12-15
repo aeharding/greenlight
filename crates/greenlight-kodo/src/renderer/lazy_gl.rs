@@ -12,13 +12,13 @@ use core::mem::size_of;
 use std::time::Instant;
 
 use super::{
-    create_fbo, create_rgb_texture, shaders, CompositeProgram, FboTarget, KawaseProgram,
-    KodoRenderer, MercuryProgram, MistProgram, MsdfProgram, ReverseExtProgram, RibbonProgram,
-    VolVeilProgram, BLUR_A_H, BLUR_A_W, BLUR_B_H, BLUR_B_W, BLUR_C_H, BLUR_C_W,
+    BLUR_A_H, BLUR_A_W, BLUR_B_H, BLUR_B_W, BLUR_C_H, BLUR_C_W, CompositeProgram, FboTarget,
     INIT_PRIMARY_RIBBON_VBO_VERTS, INIT_PRIMARY_TEXT_VBO_VERTS, INIT_SECONDARY_RIBBON_VBO_VERTS,
-    INIT_SECONDARY_TEXT_VBO_VERTS, MIST_H, MIST_W,
+    INIT_SECONDARY_TEXT_VBO_VERTS, KawaseProgram, KodoRenderer, MIST_H, MIST_W, MercuryProgram,
+    MistProgram, MsdfProgram, ReverseExtProgram, RibbonProgram, UnblurExtProgram, VolVeilProgram,
+    create_fbo, create_rgba_texture, shaders,
 };
-use crate::msdf::{TextVertex, MSDF_FRAG_SRC, MSDF_VERT_SRC};
+use crate::msdf::{MSDF_FRAG_SRC, MSDF_VERT_SRC, TextVertex};
 use crate::renderer::geometry::RibbonVertex;
 use crate::renderer::gl::*;
 use crate::{SCREEN_H, SCREEN_W};
@@ -260,46 +260,39 @@ impl KodoRenderer {
         }
     }
 
-    pub(super) fn ensure_composite_ext(&mut self) -> Option<CompositeProgram> {
+    pub(super) fn ensure_unblur_ext(&mut self) -> Option<UnblurExtProgram> {
         if !(self.gl.is_gles && self.gl.has_external_oes) {
             return None;
         }
-        match self.composite_ext {
+        match self.unblur_ext {
             LazySlot::Ready(p) => Some(p),
             LazySlot::Failed => None,
             LazySlot::Uninit => {
                 let Some(vs) = self.ensure_fullscreen_vs() else {
-                    self.composite_ext = LazySlot::Failed;
+                    self.unblur_ext = LazySlot::Failed;
                     return None;
                 };
                 let t0 = Instant::now();
                 match self.gl.compile_program_with_vert(
-                    "composite_ext",
+                    "unblur_ext",
                     vs,
-                    shaders::COMPOSITE_EXT_FRAG,
+                    shaders::UNBLUR_EXT_FRAG,
                     &[(0, "aPos")],
                 ) {
                     Ok(prog) => {
-                        let p = CompositeProgram {
-                            u_mist_tex: self.gl.uniform_loc(prog, "uMistTex"),
+                        let p = UnblurExtProgram {
                             u_cp_sharp: self.gl.uniform_loc(prog, "uCarPlaySharp"),
                             u_cp_blur: self.gl.uniform_loc(prog, "uCarPlayBlur"),
-                            u_rev_tex: self.gl.uniform_loc(prog, "uReverseTex"),
-                            u_cp_w: self.gl.uniform_loc(prog, "uCpW"),
-                            u_cp_bg_vis: self.gl.uniform_loc(prog, "uCpBgVis"),
-                            u_wake: self.gl.uniform_loc(prog, "uWake"),
-                            u_day_w: self.gl.uniform_loc(prog, "uDayW"),
-                            u_rev_w: self.gl.uniform_loc(prog, "uRevW"),
-                            u_transition: self.gl.uniform_loc(prog, "uTransition"),
+                            u_params: self.gl.uniform_loc(prog, "uParams"),
                             prog,
                         };
-                        self.log_lazy_ms("composite_ext", t0);
-                        self.composite_ext = LazySlot::Ready(p);
+                        self.log_lazy_ms("unblur_ext", t0);
+                        self.unblur_ext = LazySlot::Ready(p);
                         Some(p)
                     }
                     Err(e) => {
-                        eprintln!("KODO_SHADER_ERR(composite_ext): {e}");
-                        self.composite_ext = LazySlot::Failed;
+                        eprintln!("KODO_SHADER_ERR(unblur_ext): {e}");
+                        self.unblur_ext = LazySlot::Failed;
                         None
                     }
                 }
@@ -558,17 +551,41 @@ impl KodoRenderer {
             LazySlot::Failed => None,
             LazySlot::Uninit => {
                 let t0 = Instant::now();
-                let tex = create_rgb_texture(
+                // Expand packed RGB8 MSDF atlas to 4-byte-aligned RGBA8 once at init so Mesa 22.3.6
+                // `etnaviv` takes the fast 32-bit `GL_RGBA` + `GL_UNPACK_ALIGNMENT=4` upload path
+                // instead of byte-by-byte CPU `GL_RGB` unpack conversion.
+                let px_count = (self.atlas.width as usize)
+                    .saturating_mul(self.atlas.height as usize)
+                    .min(self.atlas.rgb_pixels.len() / 3);
+                let mut rgba = vec![255u8; px_count.saturating_mul(4)];
+                let rgb = self.atlas.rgb_pixels;
+                for i in 0..px_count {
+                    let s = i * 3;
+                    let d = i * 4;
+                    rgba[d] = rgb[s];
+                    rgba[d + 1] = rgb[s + 1];
+                    rgba[d + 2] = rgb[s + 2];
+                }
+                let tex = create_rgba_texture(
                     &self.gl,
                     self.atlas.width as _,
                     self.atlas.height as _,
-                    self.atlas.rgb_pixels,
+                    &rgba,
                 );
-                self.log_lazy_ms("tex_msdf", t0);
+                self.log_lazy_ms("tex_msdf_rgba8", t0);
                 self.tex_msdf = LazySlot::Ready(tex);
                 Some(tex)
             }
         }
+    }
+
+    /// Pre-compile ONLY the 2 tiny Home fast-boot shaders (`ribbon` + `msdf`) and upload the
+    /// 4-byte-aligned `RGBA8` MSDF atlas so cold-boot Frame 1 paints real Kodo Home in `< 300 ms`
+    /// while deferring heavy `mist`, `composite`, `mercury`, and `fbo_mist` to quiet idle frames!
+    pub fn warm_home_fast_path(&mut self) {
+        let _ = self.ensure_ribbon();
+        let _ = self.ensure_tex_msdf();
+        let _ = self.ensure_msdf();
     }
 
     /// Pre-compile ONLY the single-pass `GL_TEXTURE_2D` Reverse camera blit shader (`vs_fullscreen`
@@ -581,12 +598,12 @@ impl KodoRenderer {
     }
 
     /// Incrementally warm at most ONE deferred shader/FBO/atlas resource on settled post-boot
-    /// idle frames so wireless CarPlay attach, Volume veil, and Reverse transitions experience
-    /// zero mid-animation shader compile stalls.
+    /// idle frames so atmospheric mist, mercury indicator, wireless CarPlay transitions, Volume
+    /// veil, and Reverse experience zero mid-animation shader compile stalls.
     ///
     /// Automatically stays gated (`false`, zero GPU work) while the startup/wake reveal animation
     /// is ramping (`wake < 0.999`), during its brief post-reveal settle window, or during any
-    /// active screen transition / Volume HUD / Reverse frame.
+    /// active screen transition / scroll / Volume HUD / Reverse frame.
     ///
     /// Returns `true` if a resource was warmed this call, or `false` when gated or once 100%
     /// warmed (after which calls are a single branch with zero GPU work and zero heap allocations).
@@ -596,7 +613,25 @@ impl KodoRenderer {
         }
         let has_oes = self.gl.is_gles && self.gl.has_external_oes;
 
-        // Warm CarPlay / Volume / Reverse-OES deferred shaders first (fastest-first)
+        // 1. Deferred Home atmospheric resources (smoothly fade in post-reveal, fastest-first!)
+        if self.fbo_mist.is_uninit() {
+            let _ = self.ensure_fbo_mist();
+            return true;
+        }
+        if self.mercury.is_uninit() {
+            let _ = self.ensure_mercury();
+            return true;
+        }
+        if self.composite.is_uninit() {
+            let _ = self.ensure_composite();
+            return true;
+        }
+        if self.mist.is_uninit() {
+            let _ = self.ensure_mist();
+            return true;
+        }
+
+        // 2. CarPlay / Volume / Reverse-OES deferred shaders (zero 90-line COMPOSITE_EXT!)
         if self.fbo_blur_abc.is_uninit() {
             let _ = self.ensure_blur_fbos();
             return true;
@@ -609,6 +644,10 @@ impl KodoRenderer {
             let _ = self.ensure_kawase_ext();
             return true;
         }
+        if has_oes && self.unblur_ext.is_uninit() {
+            let _ = self.ensure_unblur_ext();
+            return true;
+        }
         if self.kawase.is_uninit() {
             let _ = self.ensure_kawase();
             return true;
@@ -617,16 +656,8 @@ impl KodoRenderer {
             let _ = self.ensure_vol_veil();
             return true;
         }
-        if has_oes && self.composite_ext.is_uninit() {
-            let _ = self.ensure_composite_ext();
-            return true;
-        }
 
-        // Also cover any core Home resources skipped when booting directly into Reverse-at-t=0
-        if self.fbo_mist.is_uninit() {
-            let _ = self.ensure_fbo_mist();
-            return true;
-        }
+        // 3. Cover fast-boot Home shaders skipped when cold-booting directly into Reverse-at-t=0
         if self.ribbon_prog.is_uninit() {
             let _ = self.ensure_ribbon();
             return true;
@@ -639,20 +670,8 @@ impl KodoRenderer {
             let _ = self.ensure_msdf();
             return true;
         }
-        if self.composite.is_uninit() {
-            let _ = self.ensure_composite();
-            return true;
-        }
-        if self.mercury.is_uninit() {
-            let _ = self.ensure_mercury();
-            return true;
-        }
-        if self.mist.is_uninit() {
-            let _ = self.ensure_mist();
-            return true;
-        }
 
-        // Pre-allocate triple-buffered VBO ring flush slots 0..4 (1 slot per idle frame) so
+        // 4. Pre-allocate triple-buffered VBO ring flush slots 0..4 (1 slot per idle frame) so
         // entering multi-flush screens like `Home -> Settings` incurs ZERO mid-transition
         // `glBufferData` CMA/GEM allocations on Vivante GC2000 `etnaviv`!
         const PREWARM_FLUSH_SLOTS: u8 = 4;
@@ -667,8 +686,12 @@ impl KodoRenderer {
                 0 | 2 => INIT_PRIMARY_TEXT_VBO_VERTS,
                 _ => INIT_SECONDARY_TEXT_VBO_VERTS,
             };
-            self.vbo_ribbon_ring
-                .prewarm_flush_slot(&self.gl, fidx, rib_cap, size_of::<RibbonVertex>());
+            self.vbo_ribbon_ring.prewarm_flush_slot(
+                &self.gl,
+                fidx,
+                rib_cap,
+                size_of::<RibbonVertex>(),
+            );
             self.vbo_text_ring
                 .prewarm_flush_slot(&self.gl, fidx, txt_cap, size_of::<TextVertex>());
             self.vbo_ring_warmed_slots += 1;
@@ -680,13 +703,13 @@ impl KodoRenderer {
     }
 
     /// Pre-warm Mesa `etnaviv` Vivante GC2000 hardware ISA variants for `KAWASE_EXT_FRAG` and
-    /// `COMPOSITE_EXT_FRAG` with an already-bound live NV12 `GL_TEXTURE_EXTERNAL_OES` texture.
+    /// `UNBLUR_EXT_FRAG` with an already-bound live NV12 `GL_TEXTURE_EXTERNAL_OES` texture.
     ///
     /// `glLinkProgram()` compiles generic NIR only; Mesa `etnaviv` JIT-compiles the actual
     /// GC2000 2-plane NV12 lowering shader variant on the FIRST draw call that samples an NV12
     /// `EGLImage`. Running a single 1x1-pixel draw into scratch `fbo_blur_c` during a light
     /// settled CarPlay frame (~5 ms GPU) eliminates the 1-frame JIT hitch on Cycle 1
-    /// `Reverse -> CarPlay` and `CarPlay -> Home`!
+    /// `Reverse -> CarPlay`, `Home -> CarPlay`, and `CarPlay -> Home`!
     ///
     /// Never modifies `fbo_blur_a`, `fbo_blur_b`, or the default framebuffer (`0`).
     /// Returns `true` if a variant was warmed this call, `false` once both variants are ready.
@@ -718,7 +741,7 @@ impl KodoRenderer {
                         1.0 / SCREEN_W as f32,
                         1.0 / SCREEN_H as f32,
                     );
-                    (gl.uniform_1f)(kawase_ext.u_offset, 1.5);
+                    (gl.uniform_1f)(kawase_ext.u_offset, 1.75);
                     (gl.uniform_1f)(kawase_ext.u_sat, 1.22);
                     (gl.uniform_1f)(kawase_ext.u_flip_y, 1.0);
                     self.draw_static_2d_strip(self.vbo_fs_quad);
@@ -732,37 +755,23 @@ impl KodoRenderer {
 
         if (self.ext_nv12_warmed_mask & 0b10) == 0 {
             self.ext_nv12_warmed_mask |= 0b10;
-            if let Some(comp_ext) = self.ensure_composite_ext() {
+            if let Some(unblur_ext) = self.ensure_unblur_ext() {
                 let gl = &self.gl;
                 unsafe {
                     (gl.bind_framebuffer)(GL_FRAMEBUFFER, fbo_c.fbo);
                     (gl.viewport)(0, 0, 1, 1);
                     (gl.disable)(GL_BLEND);
-                    (gl.use_program)(comp_ext.prog);
+                    (gl.use_program)(unblur_ext.prog);
                     (gl.active_texture)(GL_TEXTURE0);
-                    (gl.bind_texture)(GL_TEXTURE_2D, self.tex_carplay);
-                    (gl.uniform_1i)(comp_ext.u_mist_tex, 0);
-                    (gl.active_texture)(GL_TEXTURE1);
                     (gl.bind_texture)(GL_TEXTURE_EXTERNAL_OES, cp_tex);
-                    (gl.uniform_1i)(comp_ext.u_cp_sharp, 1);
-                    (gl.active_texture)(GL_TEXTURE0 + 2);
+                    (gl.uniform_1i)(unblur_ext.u_cp_sharp, 0);
+                    (gl.active_texture)(GL_TEXTURE0 + 1);
                     (gl.bind_texture)(GL_TEXTURE_2D, self.tex_carplay);
-                    (gl.uniform_1i)(comp_ext.u_cp_blur, 2);
-                    (gl.active_texture)(GL_TEXTURE0 + 3);
-                    (gl.bind_texture)(GL_TEXTURE_2D, self.tex_carplay);
-                    (gl.uniform_1i)(comp_ext.u_rev_tex, 3);
-                    (gl.uniform_1f)(comp_ext.u_cp_w, 0.5);
-                    (gl.uniform_1f)(comp_ext.u_cp_bg_vis, 1.0);
-                    (gl.uniform_1f)(comp_ext.u_wake, 1.0);
-                    (gl.uniform_1f)(comp_ext.u_day_w, 0.0);
-                    (gl.uniform_1f)(comp_ext.u_rev_w, 0.0);
-                    if comp_ext.u_transition >= 0 {
-                        (gl.uniform_4f)(comp_ext.u_transition, 0.0, 1.06, 0.14, 0.0);
-                    }
+                    (gl.uniform_1i)(unblur_ext.u_cp_blur, 1);
+                    (gl.uniform_4f)(unblur_ext.u_params, 0.5, 1.18, 0.48, 0.0);
                     self.draw_static_2d_strip(self.vbo_fs_quad);
-                    (gl.active_texture)(GL_TEXTURE1);
-                    (gl.bind_texture)(GL_TEXTURE_EXTERNAL_OES, 0);
                     (gl.active_texture)(GL_TEXTURE0);
+                    (gl.bind_texture)(GL_TEXTURE_EXTERNAL_OES, 0);
                     (gl.bind_framebuffer)(GL_FRAMEBUFFER, 0);
                     (gl.viewport)(0, 0, SCREEN_W as GLsizei, SCREEN_H as GLsizei);
                 }
@@ -773,7 +782,7 @@ impl KodoRenderer {
         false
     }
 
-    /// Returns `true` once both external-OES NV12 shader variants (`kawase_ext` + `composite_ext`)
+    /// Returns `true` once both external-OES NV12 shader variants (`kawase_ext` + `unblur_ext`)
     /// have been pre-warmed against a real NV12 DMABUF surface.
     pub fn are_external_nv12_variants_warmed(&self) -> bool {
         self.ext_nv12_warmed_mask == 0b11
@@ -790,7 +799,7 @@ impl KodoRenderer {
             + usize::from(self.kawase.is_ready())
             + usize::from(self.kawase_ext.is_ready())
             + usize::from(self.composite.is_ready())
-            + usize::from(self.composite_ext.is_ready())
+            + usize::from(self.unblur_ext.is_ready())
             + usize::from(self.reverse_ext.is_ready())
             + usize::from(self.ribbon_prog.is_ready())
             + usize::from(self.mercury.is_ready())

@@ -43,11 +43,30 @@ impl KodoRenderer {
         let devices = engine.paired_devices();
         let any_connected = f.carplay_live;
         let any_connecting = !f.carplay_live
-            && (devices.iter().any(|d| d.connecting || d.connected)
+            && ((0..devices.len()).any(|i| engine.is_device_carplay_connecting(i))
                 || f.carplay_status == CarPlayLinkStatus::Connecting);
 
         self.ribbons.clear();
         self.text.clear();
+
+        // 0. Fast-boot ambient radial glow fallback while deferred `fbo_mist` / `mist` / `composite`
+        //    warm on calm post-reveal idle frames (crossfades smoothly out as `mist_fade -> 1.0`,
+        //    zero extra shaders, zero extra draw calls!).
+        if self.mist_fade < 0.999 && home_vis > 0.015 {
+            let fb_a = (1.0 - self.mist_fade).clamp(0.0, 1.0) * home_vis;
+            let glow_rgb = [
+                (f.col_a[0] + 0.14).min(1.0),
+                (f.col_a[1] + 0.14).min(1.0),
+                (f.col_a[2] + 0.14).min(1.0),
+            ];
+            self.ribbons.push_gaussian_aura(
+                SCREEN_CENTER_X,
+                232.0,
+                300.0,
+                170.0,
+                rgba(glow_rgb, (0.14 + 0.06 * f.day_w) * fb_a),
+            );
+        }
 
         // 1. Shared Curved Kodo Horizon (y = 266) — stays rock-anchored as spatial focus dives down!
         let horiz_wake = if f.awake {
@@ -347,7 +366,7 @@ impl KodoRenderer {
                             )
                         } else if is_cp_connecting {
                             (
-                                "Connecting…",
+                                "Starting CarPlay…",
                                 FontWeight::Medium,
                                 rgba(RGB_MINT_GLOW, home_sub_a),
                             )
@@ -374,7 +393,7 @@ impl KodoRenderer {
                         );
                         if is_cp_connecting {
                             self.text.push_truncated(
-                                "Tap \"Use CarPlay\" on iPhone  ·  Hands off to Wi-Fi",
+                                "Tap Use CarPlay on iPhone",
                                 740.0,
                                 SCREEN_CENTER_X,
                                 384.0 + sub_lift,
@@ -669,7 +688,7 @@ impl KodoRenderer {
                     TextAlign::Center,
                     rgba(RGB_TEXT_HINT, 0.88 * carousel_a),
                 );
-            } else if let Some(dev) = devices.get(foc_idx) {
+            } else if devices.get(foc_idx).is_some() {
                 if engine.is_device_carplay_connected(foc_idx) {
                     self.text.push_text(
                         "Connected  ·  CarPlay",
@@ -682,7 +701,7 @@ impl KodoRenderer {
                     );
                 } else if engine.is_device_carplay_connecting(foc_idx) {
                     self.text.push_text(
-                        "Connecting…",
+                        "Starting CarPlay…",
                         SCREEN_CENTER_X,
                         316.0 + rise_y * 0.35,
                         FontWeight::Medium,
@@ -691,7 +710,7 @@ impl KodoRenderer {
                         rgba(RGB_MINT_GLOW, carousel_a),
                     );
                     self.text.push_truncated(
-                        "Tap \"Use CarPlay\" on iPhone  ·  Hands off to Wi-Fi",
+                        "Tap Use CarPlay on iPhone",
                         740.0,
                         SCREEN_CENTER_X,
                         348.0 + rise_y * 0.35,
@@ -700,17 +719,15 @@ impl KodoRenderer {
                         TextAlign::Center,
                         rgba(RGB_TEXT_HINT, day_mix(0.84, 0.96, f.day_w) * carousel_a),
                     );
-                    if dev.connecting {
-                        self.text.push_text(
-                            "Cancel",
-                            SCREEN_CENTER_X,
-                            382.0 + rise_y * 0.35,
-                            FontWeight::Regular,
-                            FONT_MICRO,
-                            TextAlign::Center,
-                            rgba(RGB_SLATE_LIGHT, 0.84 * carousel_a),
-                        );
-                    }
+                    self.text.push_text(
+                        "Cancel",
+                        SCREEN_CENTER_X,
+                        382.0 + rise_y * 0.35,
+                        FontWeight::Regular,
+                        FONT_MICRO,
+                        TextAlign::Center,
+                        rgba(RGB_SLATE_LIGHT, 0.84 * carousel_a),
+                    );
                 } else {
                     self.text.push_text(
                         "CarPlay",
@@ -765,32 +782,34 @@ impl KodoRenderer {
                 TextAlign::Center,
                 rgba(RGB_WHITE, pair_vis),
             );
-            self.text.push_text(
-                "On phone: Settings  ›  Bluetooth",
-                SCREEN_CENTER_X,
-                314.0 + lift_y,
-                FontWeight::Regular,
-                FONT_BODY_LG,
-                TextAlign::Center,
-                rgba(RGB_TEXT_BODY, 0.94 * pair_vis),
-            );
-            self.str_buf.clear();
-            let bt_name = if f.bt_adapter_name.is_empty() {
-                "Mazda Greenlight"
-            } else {
-                f.bt_adapter_name.as_str()
-            };
-            let _ = write!(self.str_buf, "Select \"{bt_name}\"");
-            self.text.push_truncated(
-                self.str_buf.as_str(),
-                720.0,
-                SCREEN_CENTER_X,
-                352.0 + lift_y,
-                FontWeight::Medium,
-                FONT_BODY_LG,
-                TextAlign::Center,
-                rgba(RGB_ICE_CYAN, pair_vis),
-            );
+            if !f.pairing_expired {
+                self.text.push_text(
+                    "On phone: Settings  ›  Bluetooth",
+                    SCREEN_CENTER_X,
+                    314.0 + lift_y,
+                    FontWeight::Regular,
+                    FONT_BODY_LG,
+                    TextAlign::Center,
+                    rgba(RGB_TEXT_BODY, 0.94 * pair_vis),
+                );
+                self.str_buf.clear();
+                let bt_name = if f.bt_adapter_name.is_empty() {
+                    "Mazda Greenlight"
+                } else {
+                    f.bt_adapter_name.as_str()
+                };
+                let _ = write!(self.str_buf, "Select \"{bt_name}\"");
+                self.text.push_truncated(
+                    self.str_buf.as_str(),
+                    720.0,
+                    SCREEN_CENTER_X,
+                    352.0 + lift_y,
+                    FontWeight::Medium,
+                    FONT_BODY_LG,
+                    TextAlign::Center,
+                    rgba(RGB_ICE_CYAN, pair_vis),
+                );
+            }
             if f.pairing_active {
                 let rem = crate::state::format_mm_ss(f.pairing_remaining_s.ceil());
                 self.text.push_text(
@@ -832,13 +851,13 @@ impl KodoRenderer {
                 );
             } else if f.pairing_expired {
                 self.text.push_text(
-                    "Discoverability Paused",
+                    "Pairing timed out",
                     SCREEN_CENTER_X,
-                    386.0,
+                    330.0 + lift_y,
                     FontWeight::Regular,
-                    FONT_MICRO,
+                    FONT_BODY_LG,
                     TextAlign::Center,
-                    rgba(RGB_TEXT_SUB, 0.86 * pair_vis),
+                    rgba(RGB_TEXT_SUB, 0.88 * pair_vis),
                 );
                 self.text.push_text(
                     "Pair Again",
@@ -862,9 +881,36 @@ impl KodoRenderer {
             }
         }
 
-        self.flush_ribbons(&mvp, false);
         let merc_vis = (if f.awake { home_vis } else { text_alpha }) * home_fade;
-        if merc_vis > 0.015 {
+        let use_mercury_shader = merc_vis > 0.015 && !self.mercury.is_uninit();
+        if merc_vis > 0.015 && !use_mercury_shader {
+            // Two-shader Ultra-Fast Frame 1 fallback: ultra-lightweight 30-vertex 4-bead Home
+            // indicator (`x = 346, 382, 418, 454; y = 430`) batched into `ribbon` (0 extra shader
+            // compiles, <= 30 verts so worst-case fast-scroll stays strictly within GC2000 budget!).
+            let bead_a = merc_vis * day_boost;
+            self.ribbons.push_segment(
+                332.0,
+                430.0,
+                468.0,
+                430.0,
+                1.0,
+                [0.96, 0.98, 1.0, (0.16 * bead_a).min(1.0)],
+                true,
+            );
+            for i in 0..4 {
+                let bx = 346.0 + (i as f32) * 36.0;
+                let foc = (1.0 - (i as f32 - f.dot_pos[0]).abs()).clamp(0.0, 1.0);
+                let r = 2.6 + foc * 2.4;
+                self.ribbons.push_disc(
+                    bx,
+                    430.0,
+                    r,
+                    [0.96, 0.98, 1.0, ((0.38 + 0.58 * foc) * bead_a).min(1.0)],
+                );
+            }
+        }
+        self.flush_ribbons(&mvp, false);
+        if use_mercury_shader {
             self.draw_mercury_indicator(&mvp, f, merc_vis, day_boost);
         }
         self.flush_text(&mvp, false);

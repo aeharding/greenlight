@@ -34,7 +34,7 @@ You are **never** trapped in Greenlight — every recovery path works without a 
 | Action | Where | What Happens |
 |---|---|---|
 | **Boot Options (`mzd-boot`)** | `Settings → System → Boot Options…` *(installed mode)* | Available while **stationary** (`0 km/h`, Reverse off, ACC ON). Emits `HalCommand::EnterBootMenu` (`0x0169`) and hands off straight into standalone `mzd-boot`'s interactive menu — offering **Stock Mazda Connect** (one-shot), **Restore Factory** (`>= 11.8 V`, with live Renesas VIP watchdog feeding), and **USB Boot** with zero double-confirm inside Greenlight (`Cancel` returns straight back to Greenlight). |
-| **Exit Try Mode** | `Settings → System → Exit Try Mode` *(Live-USB Try mode)* | Confirms `"Exit Try Mode?"` and restarts cleanly back into unmodified Stock Mazda Connect (`HalCommand::RebootStock`). |
+| **Return to Mazda Connect** | `Settings → System → Return to Mazda Connect` *(Live-USB Try mode)* | Confirms `"Mazda Connect?"` and restarts cleanly back into unmodified Stock Mazda Connect (`HalCommand::RebootStock`). |
 | **Uninstall Live USB Hook** | See [`aeharding/mzd-kit`](https://github.com/aeharding/mzd-kit) | Drop `mzd-kit`'s uninstall trigger file on a FAT32 USB root and plug into Stock Mazda Connect (ACC ON) for ~10 seconds to restore factory `/jci/scripts/stage_1.sh`. |
 
 ---

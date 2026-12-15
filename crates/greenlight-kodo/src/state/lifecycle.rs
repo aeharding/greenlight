@@ -185,8 +185,8 @@ impl KodoEngine {
     }
 
     /// Update live-USB Try mode immediately from `StateSnapshot.flags` (`MzdFlags::LIVE_USB`, bit 21)
-    /// so Settings -> System (`"Exit Try Mode"`) and USB popup suppression stay coherent even before
-    /// the first `HalEvent::Lifecycle` frame arrives.
+    /// so Settings -> System (`"Return to Mazda Connect"`) and USB popup suppression stay coherent
+    /// even before the first `HalEvent::Lifecycle` frame arrives.
     pub fn set_live_usb_try(&mut self, live_usb_try: bool) {
         if self.lifecycle.live_usb_try == live_usb_try {
             return;
@@ -417,7 +417,7 @@ impl KodoEngine {
                         // Track 3 drives Step-3 `InProgress { RebootToStock }` authoritatively when
                         // executing `kexec-stock`, keeping bench/sim (no CMUBOOT) non-wedged.
                         let notice = if self.lifecycle.live_usb_try {
-                            "Exiting Try Mode…"
+                            "Returning to Mazda Connect…"
                         } else {
                             "Restarting to Mazda Connect…"
                         };
@@ -428,6 +428,7 @@ impl KodoEngine {
             }
             ConfirmKind::ClearPairings => {
                 if accepted {
+                    self.connecting_hold = None;
                     self.push_action(KodoAction::RequestClearPairings);
                 }
             }

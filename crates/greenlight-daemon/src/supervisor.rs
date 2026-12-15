@@ -59,9 +59,10 @@ use mzd_protocol::{
     MzdInputEvent, NightModePolicy, RadioBand, RotaryId, StateSnapshot, UsbUpdateMode,
     VehicleSettingKey as MzdVehicleSettingKey, VehicleSettingValue,
 };
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -87,19 +88,21 @@ fn install_term_signals() {
 const CAM_SHM_RETRY_INTERVAL: Duration = Duration::from_millis(500);
 const DRM_YIELD_ACK_FALLBACK_TIMEOUT: Duration = Duration::from_millis(500);
 const DRM_RECOVERY_SETTLE_GRACE: Duration = Duration::from_millis(250);
-const PAIRING_ACK_GRACE: Duration = Duration::from_secs(2);
+/// Bounded grace while `mzdd` enables BlueZ `Powered -> Pairable -> Discoverable` (up to <= 3 s
+/// retries before `mzdd` emits `discoverable=true` or `fault=Some(...)`), plus post-cancel grace.
+const PAIRING_ACK_GRACE: Duration = Duration::from_secs(4);
 
-fn snapshot_bt_addrs(devices: &[BluetoothDevice]) -> HashSet<String> {
+fn snapshot_bt_devices(devices: &[BluetoothDevice]) -> HashMap<String, bool> {
     devices
         .iter()
-        .map(|d| d.address.to_ascii_uppercase())
+        .map(|d| (d.address.to_ascii_uppercase(), d.connected))
         .collect()
 }
 
-fn pairing_has_new_device(baseline: &HashSet<String>, devices: &[BluetoothDevice]) -> bool {
+fn pairing_has_new_device(baseline: &HashMap<String, bool>, devices: &[BluetoothDevice]) -> bool {
     devices
         .iter()
-        .any(|d| !baseline.contains(&d.address.to_ascii_uppercase()))
+        .any(|d| !baseline.contains_key(&d.address.to_ascii_uppercase()))
 }
 
 fn connected_bt_mac(devices: &[BluetoothDevice]) -> Option<String> {
@@ -279,11 +282,12 @@ fn dispatch_mzd_input_event<F>(
     }
 }
 
-/// Synchronizes Layer-1 `HalEvent::Bluetooth` discoverability & brand-new paired phone detection
-/// with `GuestSubsystems` (`PAIR_COEX_1` + deferred `SetRadioCoex` flush) and `KodoEngine`.
+/// Synchronizes Layer-1 `HalEvent::Bluetooth` discoverability & brand-new / same-phone re-paired
+/// detection with `GuestSubsystems` (`PAIR_COEX_1` + deferred `SetRadioCoex` flush) and `KodoEngine`.
 #[derive(Debug, Default)]
 struct BtPairingSync {
-    baseline_addrs: Option<HashSet<String>>,
+    baseline_devices: Option<HashMap<String, bool>>,
+    ssp_accepted_addr: Option<String>,
     requested_at: Option<Instant>,
     cancel_grace_until: Option<Instant>,
     last_discoverable: bool,
@@ -292,14 +296,22 @@ struct BtPairingSync {
 
 impl BtPairingSync {
     fn on_start_pairing(&mut self, devices: &[BluetoothDevice], now: Instant) {
-        self.baseline_addrs = Some(snapshot_bt_addrs(devices));
+        self.baseline_devices = Some(snapshot_bt_devices(devices));
+        self.ssp_accepted_addr = None;
         self.requested_at = Some(now);
         self.cancel_grace_until = None;
         self.explicit_cancel = false;
     }
 
+    fn on_ssp_accepted(&mut self, addr: &str) {
+        if self.baseline_devices.is_some() {
+            self.ssp_accepted_addr = Some(addr.to_ascii_uppercase());
+        }
+    }
+
     fn on_cancel_pairing(&mut self, expired: bool, now: Instant) {
-        self.baseline_addrs = None;
+        self.baseline_devices = None;
+        self.ssp_accepted_addr = None;
         self.requested_at = None;
         self.cancel_grace_until = Some(now + PAIRING_ACK_GRACE);
         self.explicit_cancel = !expired;
@@ -323,10 +335,47 @@ impl BtPairingSync {
         } else {
             self.cancel_grace_until = None;
         }
-        let new_phone_paired = self
-            .baseline_addrs
+        // Keep baseline connection flags current when an already-known phone drops BT ACL upon
+        // entering pairing mode, so re-pairing the exact same phone later triggers a clean edge.
+        if let Some(ref mut base) = self.baseline_devices {
+            for (mac, was_conn) in base.iter_mut() {
+                if *was_conn
+                    && !devices
+                        .iter()
+                        .any(|d| d.address.eq_ignore_ascii_case(mac) && d.connected)
+                {
+                    *was_conn = false;
+                }
+            }
+        }
+        let brand_new_phone = self
+            .baseline_devices
             .as_ref()
             .is_some_and(|base| pairing_has_new_device(base, devices));
+        let ssp_repair_done = self.baseline_devices.is_some()
+            && self.ssp_accepted_addr.as_deref().is_some_and(|mac| {
+                devices
+                    .iter()
+                    .any(|d| d.address.eq_ignore_ascii_case(mac) && d.connected)
+                    || (self.last_discoverable && !discoverable && fault.is_none())
+            });
+        let same_phone_reconnected = (self.last_discoverable || discoverable)
+            && self.baseline_devices.as_ref().is_some_and(|base| {
+                devices.iter().any(|d| {
+                    d.connected && base.get(&d.address.to_ascii_uppercase()) == Some(&false)
+                })
+            });
+        let mzdd_closed_early_on_bond = self.baseline_devices.is_some()
+            && self.last_discoverable
+            && !discoverable
+            && !self.explicit_cancel
+            && fault.is_none()
+            && remaining_s > 0
+            && !devices.is_empty();
+        let new_phone_paired = brand_new_phone
+            || ssp_repair_done
+            || same_phone_reconnected
+            || mzdd_closed_early_on_bond;
         let pre_ack_grace = !discoverable
             && fault.is_none()
             && !new_phone_paired
@@ -339,7 +388,8 @@ impl BtPairingSync {
             || (self.last_discoverable && !discoverable)
             || (!discoverable && !pre_ack_grace && subsys.is_bt_pairing_active())
         {
-            self.baseline_addrs = None;
+            self.baseline_devices = None;
+            self.ssp_accepted_addr = None;
             self.requested_at = None;
             if new_phone_paired && discoverable {
                 self.cancel_grace_until = Some(now + PAIRING_ACK_GRACE);
@@ -451,7 +501,7 @@ fn reboot_stock_ack_error_notice(
     }
     if status == AckStatus::BlockedByInterlock {
         return Some(if live_usb_try {
-            "Shift to Park to Exit Try Mode"
+            "Shift to Park to return to Mazda Connect"
         } else {
             "Shift to Park to Reboot"
         });
@@ -460,7 +510,7 @@ fn reboot_stock_ack_error_notice(
     if !trimmed.is_empty() {
         Some(trimmed)
     } else if live_usb_try {
-        Some("Exit Try Mode unavailable")
+        Some("Return to Mazda Connect unavailable")
     } else {
         Some("Reboot to Stock unavailable")
     }
@@ -695,13 +745,26 @@ enum DisplayBackend {
 }
 
 impl DisplayBackend {
-    fn open(engine: &mut KodoEngine, init_rev: bool) -> Self {
+    fn open(engine: &mut KodoEngine, init_rev: bool, paint_home_frame1: bool) -> Self {
         match KodoGlesHost::try_open() {
             Ok(mut host) => {
                 if init_rev {
                     host.warm_reverse_path();
+                    let _ = host.render_and_swap_with_camera(engine, true, None, None, None);
+                } else if paint_home_frame1 {
+                    // Frame 0: clean 0-shader black `drmModeSetCrtc` LVDS modeset.
+                    let _ = host.render_and_swap_with_camera(engine, false, None, None, None);
+                    // Two-shader Ultra-Fast Frame 1: compile ONLY `ribbon` + `RGBA8 tex_msdf` + `msdf`,
+                    // begin First Breath reveal, and swap real Frame 1 BEFORE backlight reveal!
+                    host.warm_home_fast_path();
+                    if engine.is_cold_boot_reveal_armed() {
+                        engine.begin_cold_boot_reveal();
+                    }
+                    engine.step(1.0 / 60.0, 0.016);
+                    let _ = host.render_and_swap_with_camera(engine, false, None, None, None);
+                } else {
+                    let _ = host.render_and_swap_with_camera(engine, false, None, None, None);
                 }
-                let _ = host.render_and_swap_with_camera(engine, init_rev, None, None, None);
                 gl_log!("GREENLIGHT_DISPLAY_BACKEND: kodo_gles2");
                 Self::KodoGles(Box::new(host))
             }
@@ -1064,10 +1127,9 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
         mzd.is_connected()
     );
     let mut engine = KodoEngine::new_live();
-    let mut subsys = GuestSubsystems::new(
-        button_router_config_from_env(),
-        try_load_oem_icons_in(mzd.run_dir()),
-    );
+    // Defer 67 ms OEM icon disk/fallback load off the critical boot-to-paint path (spawned on
+    // `gl-oem-icons` right after Frame 1 swaps + backlight reveals!).
+    let mut subsys = GuestSubsystems::new(button_router_config_from_env(), None);
     hydrate_kodo_and_subsys_from_settings(storage.settings(), &mut engine, &mut subsys);
     let mut vehicle_state = KodoVehicleState::default();
     let mut last_max_vol: u8 = init_snap.max_volume.max(1);
@@ -1106,11 +1168,20 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
         engine.set_live_usb_try(true);
     }
 
-    // 3. Open Vivante GC2000 GLES2 (`$MZD_DRM_DEVICE`) or CPU DRM fallback and paint Frame 0.
-    //    When `init_rev == true`, `DisplayBackend::open()` pre-warms ONLY the single-pass Reverse
-    //    shader (zero Home/mist/Kawase/MSDF compile stall so Frame 1 swaps in < 20 ms!).
+    // 3. Open Vivante GC2000 GLES2 (`$MZD_DRM_DEVICE`) or CPU DRM fallback and paint real Frame 1.
+    //    - `init_rev == true`: warms ONLY the single-pass Reverse shader (< 20 ms FMVSS 111!).
+    //    - Normal Home boot (`!init_rev && !initial_should_sleep`): swaps clean black Frame 0,
+    //      compiles ONLY `ribbon` + `RGBA8 tex_msdf` + `msdf` (2 shaders!), and swaps real Home
+    //      Frame 1 BEFORE `kodo_first_frame`, `CmdGuestReady`, and `backlight_revealed`!
+    //    - All non-critical subsystems (OEM icons, Maps, USB audio/scan, `cprxd`, `video.sock`)
+    //      initialize strictly AFTER Frame 1 swaps + backlight reveals!
     let hw_status = Arc::new(Mutex::new(HardwareStatus::default()));
-    let mut backend: Option<DisplayBackend> = Some(DisplayBackend::open(&mut engine, init_rev));
+    let paint_home_frame1 = !init_rev && !power_sync.initial_should_sleep();
+    let mut backend: Option<DisplayBackend> = Some(DisplayBackend::open(
+        &mut engine,
+        init_rev,
+        paint_home_frame1,
+    ));
     let backend_is_gles = backend.as_ref().is_some_and(DisplayBackend::is_kodo_gles);
     let backend_tag = if backend_is_gles {
         "kodo_gles2"
@@ -1122,22 +1193,75 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
     waterfall.emit_stage(BootStage::DrmReady, Some(&frame_detail));
     waterfall.emit_custom("kodo_first_frame", Some(&frame_detail));
 
-    // 4. Connect strictly as non-blocking clients to L1-bound DMABUF sockets (`video.sock`,
-    //    `camera.sock`) and `cprxd`-bound `/run/cprxd/{control,hid}.sock` BEFORE `CmdGuestReady`
-    //    so Frame 1 in the 60 Hz compositor loop begins immediately with live camera frames ready!
-    //    Open `/run/mzd/camera.shm` strictly read-only (Fork A/B: zero Guest writes in `/run/mzd/`).
-    let mut video_ipc = Some(PacedDmabufClient::new(resolve_video_sock_path()));
-    let mut camera_ipc = if backend_is_gles {
+    // When cold-booting directly into Reverse, attach read-only camera channels before signaling
+    // `CmdGuestReady` so Frame 1 of the loop has live camera ready immediately.
+    let camera_shm_path = resolve_camera_shm_path();
+    let mut camera_ipc = if init_rev && backend_is_gles {
         Some(PacedDmabufClient::new(resolve_camera_sock_path()))
     } else {
         None
     };
+    let mut cam_reader = if init_rev {
+        projection_shm::linux::ProjectionShmReader::open_readonly(&camera_shm_path).ok()
+    } else {
+        None
+    };
+
+    // Signal Layer 1 (`CmdGuestReady { caps }`) immediately once real Frame 1 is on glass!
+    // Declare `GUEST_CAP_REVERSE_RENDER | GUEST_CAP_BOOT_UI` (explicit zero-interference opt-out
+    // from `mzdd` Reverse DRM takeover AND hosted `mzd-boot usb-prompt` overlays) whenever we own
+    // a live display surface (`DrmKms` on Mazda Linux OR `SimShm` under `mzd-vm`); truly headless
+    // runs without a display surface send `caps = 0` so safe-by-default failover stays active.
+    let init_caps = backend.as_ref().map_or(0, DisplayBackend::guest_ready_caps);
+    let _ = mzd.signal_guest_ready(init_caps);
+    let reveal_bl = mzd
+        .read_state()
+        .backlight_pct
+        .max(storage.settings().day_brightness_pct);
+    waterfall.emit_custom(
+        "backlight_revealed",
+        Some(&format!("brightness_pct={reveal_bl}")),
+    );
+    if engine.is_cold_boot_reveal_armed() && !power_sync.initial_should_sleep() {
+        engine.begin_cold_boot_reveal();
+    }
+
+    // Push initial Guest display preferences to `mzdd` once connected.
+    push_display_prefs_to_mzdd(storage.settings(), &mut mzd);
+
+    // 4. Post-Frame-1 deferred startup (strictly AFTER real Frame 1 swaps + backlight reveals!):
+    //    - Load/materialize Mazda OEM return icons on a 1-shot background thread (`gl-oem-icons`)
+    //      so neither Frame 1 nor the 60 Hz First Breath reveal stalls 67 ms on disk/CRC I/O.
+    //    - Connect strictly as non-blocking clients to L1-bound DMABUF sockets (`video.sock`,
+    //      `camera.sock`) and `cprxd`-bound `/run/cprxd/{control,hid}.sock`.
+    //    - Start Offline Maps loader, USB Audio player, control UDP listener, and USB scanner.
+    let (oem_tx, oem_rx) = mpsc::sync_channel(1);
+    let oem_run_dir = mzd.run_dir().to_path_buf();
+    let mut oem_icons_rx: Option<mpsc::Receiver<Option<greenlight_carplay::OemIconSet>>> =
+        match thread::Builder::new()
+            .name("gl-oem-icons".into())
+            .spawn(move || {
+                let _ = oem_tx.send(try_load_oem_icons_in(&oem_run_dir));
+            }) {
+            Ok(_) => Some(oem_rx),
+            Err(e) => {
+                gl_warn!("CARPLAY_OEM_ICONS_THREAD_ERR: {e} (loading inline)");
+                subsys.set_oem_icons(try_load_oem_icons_in(mzd.run_dir()));
+                None
+            }
+        };
+
+    let mut video_ipc = Some(PacedDmabufClient::new(resolve_video_sock_path()));
+    if camera_ipc.is_none() && backend_is_gles {
+        camera_ipc = Some(PacedDmabufClient::new(resolve_camera_sock_path()));
+    }
     let proj_reader = std::env::var_os("MZD_PROJECTION_SHM")
         .filter(|v| !v.is_empty())
         .and_then(|p| projection_shm::linux::ProjectionShmReader::open_readonly(p.as_ref()).ok());
-    let camera_shm_path = resolve_camera_shm_path();
-    let mut cam_reader =
-        projection_shm::linux::ProjectionShmReader::open_readonly(&camera_shm_path).ok();
+    if cam_reader.is_none() {
+        cam_reader =
+            projection_shm::linux::ProjectionShmReader::open_readonly(&camera_shm_path).ok();
+    }
     let mut last_cam_shm_retry: Option<Instant> = None;
 
     let mut continuity_bridge = ContinuityIpcBridge::connect_default();
@@ -1166,28 +1290,6 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
         gl_warn!("GREENLIGHT_USB_SCAN_THREAD_ERR: {e}");
     }
 
-    // Signal Layer 1 (`CmdGuestReady { caps }`) right before entering the 60 Hz compositor loop!
-    // Declare `GUEST_CAP_REVERSE_RENDER | GUEST_CAP_BOOT_UI` (explicit zero-interference opt-out
-    // from `mzdd` Reverse DRM takeover AND hosted `mzd-boot usb-prompt` overlays) whenever we own
-    // a live display surface (`DrmKms` on Mazda Linux OR `SimShm` under `mzd-vm`); truly headless
-    // runs without a display surface send `caps = 0` so safe-by-default failover stays active.
-    let init_caps = backend.as_ref().map_or(0, DisplayBackend::guest_ready_caps);
-    let _ = mzd.signal_guest_ready(init_caps);
-    let reveal_bl = mzd
-        .read_state()
-        .backlight_pct
-        .max(storage.settings().day_brightness_pct);
-    waterfall.emit_custom(
-        "backlight_revealed",
-        Some(&format!("brightness_pct={reveal_bl}")),
-    );
-    if engine.is_cold_boot_reveal_armed() {
-        engine.begin_cold_boot_reveal();
-    }
-
-    // Push initial Guest display preferences to `mzdd` once connected.
-    push_display_prefs_to_mzdd(storage.settings(), &mut mzd);
-
     gl_log!("=== GREENLIGHT_CMU_SUPERVISOR_RUNNING ===");
 
     // 5. Zero-allocation steady-state 60 Hz Guest render & event loop.
@@ -1203,6 +1305,7 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
     let mut bt_devices: Vec<BluetoothDevice> = Vec::new();
     let mut bt_pairing = BtPairingSync::default();
     let mut pending_ssp_addr: Option<String> = None;
+    let mut active_connect_bt_mac: Option<String> = None;
     let mut drm_yield = DrmYieldTracker::default();
 
     let mut rev_hw = init_rev;
@@ -1280,7 +1383,7 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
             }
             let reclaimed_in_place = backend.as_mut().is_some_and(|b| b.reclaim_master().is_ok());
             if !reclaimed_in_place {
-                let reopened = DisplayBackend::open(&mut engine, rev_after);
+                let reopened = DisplayBackend::open(&mut engine, rev_after, false);
                 if reopened.is_kodo_gles() && camera_ipc.is_none() {
                     camera_ipc = Some(PacedDmabufClient::new(resolve_camera_sock_path()));
                 }
@@ -1653,7 +1756,20 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
             }
         }
 
-        // 5d. Poll CarPlay Continuity Unix client IPC (`cprxd` `/run/cprxd/control.sock`).
+        // 5d. Poll deferred OEM icon loader & CarPlay Continuity Unix client IPC (`/run/cprxd/control.sock`).
+        if let Some(ref rx) = oem_icons_rx {
+            match rx.try_recv() {
+                Ok(icons) => {
+                    subsys.set_oem_icons(icons);
+                    oem_icons_rx = None;
+                }
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => {
+                    subsys.set_oem_icons(None);
+                    oem_icons_rx = None;
+                }
+            }
+        }
         cont_batch.clear();
         let cont_poll = continuity_bridge.poll_events(&mut cont_batch, 32);
         if cont_poll.connected {
@@ -1702,7 +1818,16 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                     DmabufIpcEvent::Stopped => {
                         if let Some(DisplayBackend::KodoGles(ref mut host)) = backend {
                             let day_w = if last_night { 0.0 } else { 1.0 };
-                            let _ = host.clear_dmabufs_preserving_blur(Some(vipc), day_w);
+                            let ef = engine.frame();
+                            let defer_egl_destroy = ef.screen == Screen::CarPlay
+                                || ef.cp_w > 0.001
+                                || ef.cp_unblur > 0.001
+                                || ef.home_carplay_exhale > 0.001;
+                            let _ = host.clear_dmabufs_preserving_blur(
+                                Some(vipc),
+                                day_w,
+                                defer_egl_destroy,
+                            );
                         }
                     }
                 }
@@ -1784,7 +1909,9 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
         if carplay_live != last_carplay_live {
             last_carplay_live = carplay_live;
             hid_sender.reset_session_log();
-            if !carplay_live {
+            if carplay_live {
+                active_connect_bt_mac = None;
+            } else {
                 last_carplay_edge_luma = None;
                 if let Some(b) = backend.as_mut() {
                     b.reset_carplay_to_black();
@@ -2287,6 +2414,7 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                     }
                 }
                 KodoAction::StartBtPairing => {
+                    active_connect_bt_mac = None;
                     bt_pairing.on_start_pairing(&bt_devices, now);
                     let active_mac = connected_bt_mac(&bt_devices);
                     if carplay_live {
@@ -2320,15 +2448,17 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                 }
                 KodoAction::ConnectPairedDevice(idx) => {
                     if let Some(dev) = bt_devices.get(idx) {
-                        subsys.on_explicit_carplay_connect_requested();
-                        let _ = mzd.send_cmd(HalCommand::BtConnect {
-                            address: dev.address.clone(),
-                        });
+                        let mac = dev.address.clone();
+                        active_connect_bt_mac = Some(mac.clone());
+                        // Route through `cprxd` `ConnectSession` (clears user-disconnect suppression
+                        // and initiates BT iAP2 paging + mDNS boost cleanly without racing `mzdd`!).
+                        subsys.on_connect_carplay_session(Some(mac));
                     }
                 }
                 KodoAction::DisconnectPairedDevice { index, name } => {
                     if let Some(dev) = bt_devices.get(index).filter(|d| d.name == name.as_str()) {
                         let addr = dev.address.clone();
+                        active_connect_bt_mac = None;
                         if carplay_live {
                             teardown_local_carplay_video(
                                 &mut backend,
@@ -2353,14 +2483,20 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                     }
                 }
                 KodoAction::CancelBtConnect => {
-                    bt_pairing.on_cancel_pairing(false, now);
-                    subsys.on_cancel_carplay_connect();
-                    subsys.on_set_pairing_mode(false);
-                    subsys.push_hal(HalCommand::BtCancelPairing);
+                    // Cancel an in-flight CarPlay connect/paging attempt via `DisconnectSession`
+                    // (`clear_bt_last = false`, NEVER `BtCancelPairing`!).
+                    let cancel_mac = active_connect_bt_mac
+                        .take()
+                        .or_else(|| connected_bt_mac(&bt_devices));
+                    subsys.on_cancel_carplay_connect_session(cancel_mac.clone());
+                    if let Some(addr) = cancel_mac {
+                        let _ = mzd.send_cmd(HalCommand::BtDisconnect { address: addr });
+                    }
                 }
                 KodoAction::ForgetPairedDevice { index, name } => {
                     if let Some(dev) = bt_devices.get(index).filter(|d| d.name == name.as_str()) {
                         let addr = dev.address.clone();
+                        active_connect_bt_mac = None;
                         if carplay_live {
                             teardown_local_carplay_video(
                                 &mut backend,
@@ -2386,6 +2522,9 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                 }
                 KodoAction::RespondSspConfirm { accepted } => {
                     if let Some(addr) = pending_ssp_addr.take() {
+                        if accepted {
+                            bt_pairing.on_ssp_accepted(&addr);
+                        }
                         let _ = mzd.send_cmd(HalCommand::BtRespondSsp {
                             address: addr,
                             accepted,
@@ -2410,6 +2549,7 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                     }
                 }
                 KodoAction::RequestClearPairings => {
+                    active_connect_bt_mac = None;
                     if carplay_live {
                         teardown_local_carplay_video(
                             &mut backend,
@@ -2657,6 +2797,11 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
             match &mut backend {
                 Some(DisplayBackend::KodoGles(host)) => {
                     let flip_t0 = Instant::now();
+                    let ef = engine.frame();
+                    let in_transition = (ef.cp_w > 0.001 && ef.cp_w < 0.999)
+                        || (ef.cp_unblur > 0.001 && ef.cp_unblur < 0.999)
+                        || ef.home_carplay_exhale > 0.001
+                        || ef.reverse_exit_phase != ReverseExitPhase::Idle;
                     match host.render_and_swap_with_camera(
                         &engine,
                         rev_hw,
@@ -2666,11 +2811,14 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                     ) {
                         Ok(metrics) => {
                             let telem = metrics.telem;
+                            let frame_us = flip_t0.elapsed().as_micros() as u64;
                             fps_tracker.record_frame(
                                 metrics.render_us,
                                 telem.gpu_wait_us,
+                                frame_us,
                                 metrics.kawase_ran,
                                 host.is_drm_kms() && telem.missed_vsync,
+                                in_transition,
                             );
                             if let Some(buf_idx) = bound_dmabuf_idx {
                                 dmabuf_frames_presented += 1;
@@ -2726,7 +2874,7 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                         frame_start: now,
                     });
                     if presented {
-                        fps_tracker.record_frame(0, 0, false, false);
+                        fps_tracker.record_frame(0, 0, 0, false, false, false);
                         if proj_frame_updated && !rev_hw && in_live_carplay {
                             waterfall.emit_stage(BootStage::FirstIdrOnGlass, Some("cpu_shm"));
                         }
@@ -2741,19 +2889,36 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
         if let Some(rep) = fps_tracker.evaluate(mono_now_ms()) {
             match &backend {
                 Some(DisplayBackend::KodoGles(_)) => {
-                    gl_log!(
-                        "UI_FPS: {:.1} fps (view={:?} carplay_live={} dmabuf={} overlay_frames={} kodo_gles2=true render_avg_us={} gpu_avg_us={} kawase_runs={} missed_vsync={}{})",
-                        rep.fps,
-                        screen_now,
-                        carplay_live,
-                        dmabuf_live,
-                        dmabuf_frames_presented,
-                        rep.avg_render_us,
-                        rep.avg_gpu_us,
-                        rep.kawase_runs,
-                        rep.missed_vsync,
-                        if rep.anomaly { " anomaly=1" } else { "" }
-                    );
+                    if rep.missed_vsync > 0 || rep.anomaly {
+                        gl_log!(
+                            "UI_FPS: {:.1} fps (view={:?} carplay_live={} dmabuf={} overlay_frames={} kodo_gles2=true render_avg_us={} gpu_avg_us={} kawase_runs={} missed_vsync={} max_frame_ms={:.1} trans_max_ms={:.1}{})",
+                            rep.fps,
+                            screen_now,
+                            carplay_live,
+                            dmabuf_live,
+                            dmabuf_frames_presented,
+                            rep.avg_render_us,
+                            rep.avg_gpu_us,
+                            rep.kawase_runs,
+                            rep.missed_vsync,
+                            rep.max_frame_us as f64 / 1000.0,
+                            rep.transition_max_us as f64 / 1000.0,
+                            if rep.anomaly { " anomaly=1" } else { "" }
+                        );
+                    } else {
+                        gl_log!(
+                            "UI_FPS: {:.1} fps (view={:?} carplay_live={} dmabuf={} overlay_frames={} kodo_gles2=true render_avg_us={} gpu_avg_us={} kawase_runs={} missed_vsync={})",
+                            rep.fps,
+                            screen_now,
+                            carplay_live,
+                            dmabuf_live,
+                            dmabuf_frames_presented,
+                            rep.avg_render_us,
+                            rep.avg_gpu_us,
+                            rep.kawase_runs,
+                            rep.missed_vsync
+                        );
+                    }
                 }
                 Some(DisplayBackend::CpuDrm(_)) => {
                     gl_log!(
@@ -3188,7 +3353,7 @@ mod tests {
             connected: true,
             connecting: false,
         }];
-        let baseline = snapshot_bt_addrs(&existing);
+        let baseline = snapshot_bt_devices(&existing);
         assert_eq!(
             connected_bt_mac(&existing),
             Some("aa:bb:cc:dd:ee:01".into())
@@ -3232,7 +3397,7 @@ mod tests {
         );
         assert_eq!(
             reboot_stock_ack_error_notice(AckStatus::BlockedByInterlock, "", true),
-            Some("Shift to Park to Exit Try Mode")
+            Some("Shift to Park to return to Mazda Connect")
         );
         assert_eq!(
             reboot_stock_ack_error_notice(AckStatus::BadRequest, "kexec helper missing", true),
@@ -3244,7 +3409,7 @@ mod tests {
         );
         assert_eq!(
             reboot_stock_ack_error_notice(AckStatus::Unsupported, "", true),
-            Some("Exit Try Mode unavailable")
+            Some("Return to Mazda Connect unavailable")
         );
     }
 
@@ -3847,5 +4012,155 @@ mod tests {
             engine.frame().pairing_expired,
             "Kodo-first timeout must stay pairing_expired=true after mzdd poll"
         );
+    }
+
+    #[test]
+    fn walkup4_same_phone_repair_exits_pairing_cancels_bt_flushes_coex_and_arms_hold() {
+        let mut engine = KodoEngine::new_live();
+        let mut subsys = GuestSubsystems::new(ButtonRouterConfig::default(), None);
+        let mut bt_pairing = BtPairingSync::default();
+        let t0 = Instant::now();
+
+        let existing = vec![BluetoothDevice {
+            address: "02:00:00:00:00:aa".into(),
+            name: "Alex's iPhone".into(),
+            connected: true,
+            connecting: false,
+        }];
+        engine.set_paired_devices(&[greenlight_kodo::state::PairedDeviceUi::new(
+            "Alex's iPhone",
+            true,
+            false,
+        )]);
+
+        // 1. User opens Pair New Phone while their same iPhone is already in `bt_devices`!
+        bt_pairing.on_start_pairing(&existing, t0);
+        subsys.on_set_pairing_mode(true);
+        // Pre-ack grace holds through `mzdd`'s <= 3 s BlueZ startup retry window (`discoverable=false`,
+        // `fault=None`), while `fault=Some(...)` drops out immediately!
+        assert!(!bt_pairing.on_bt_event(
+            "Mazda Greenlight",
+            false,
+            0,
+            &existing,
+            None,
+            t0 + Duration::from_millis(3_000),
+            3.0,
+            &mut subsys,
+            &mut engine,
+        ));
+        assert!(
+            engine.frame().pairing_active,
+            "pre-ack grace must cover mzdd's <= 3 s BlueZ startup retry window"
+        );
+        // `mzdd` enables discoverability and drops the old phone's BT ACL -> baseline updates to false!
+        let dropped = vec![BluetoothDevice {
+            address: "02:00:00:00:00:AA".into(),
+            name: "Alex's iPhone".into(),
+            connected: false,
+            connecting: false,
+        }];
+        assert!(!bt_pairing.on_bt_event(
+            "Mazda Greenlight",
+            true,
+            120,
+            &dropped,
+            None,
+            t0 + Duration::from_millis(3_200),
+            3.2,
+            &mut subsys,
+            &mut engine,
+        ));
+        assert!(engine.frame().pairing_active);
+
+        // `cprxd` sends RadioPriority(true) while still in pairing -> held by PAIR_COEX_1!
+        subsys.on_continuity_event(
+            ContinuityEvent::RadioPriority {
+                wifi_priority: true,
+            },
+            3_300,
+            &mut engine,
+            3.3,
+        );
+        subsys.outbox_hal.clear();
+
+        // 2. User accepts SSP and re-pairs the EXACT SAME MAC -> BT reconnects!
+        bt_pairing.on_ssp_accepted("02:00:00:00:00:aa");
+        let repaired = vec![BluetoothDevice {
+            address: "02:00:00:00:00:AA".into(),
+            name: "Alex's iPhone".into(),
+            connected: true,
+            connecting: false,
+        }];
+        let paired = bt_pairing.on_bt_event(
+            "Mazda Greenlight",
+            true,
+            95,
+            &repaired,
+            None,
+            t0 + Duration::from_secs(5),
+            5.0,
+            &mut subsys,
+            &mut engine,
+        );
+        assert!(
+            paired,
+            "same-phone re-pairing must be detected even though MAC was already in baseline"
+        );
+        assert!(!engine.frame().pairing_active);
+        assert!(!subsys.is_bt_pairing_active());
+        assert!(
+            subsys
+                .outbox_hal
+                .iter()
+                .any(|c| matches!(c, HalCommand::BtCancelPairing)),
+            "must cancel discoverability when same-phone re-pair finishes"
+        );
+        assert!(
+            subsys.outbox_hal.iter().any(|c| matches!(
+                c,
+                HalCommand::SetRadioCoex {
+                    wifi_priority: true
+                }
+            )),
+            "must flush deferred Wi-Fi coex priority right after re-pair exits pairing mode"
+        );
+        // Dropping BT ACL next for Wi-Fi handoff stays calmly in Connecting via 10 s hold!
+        bt_pairing.on_bt_event(
+            "Mazda Greenlight",
+            false,
+            0,
+            &dropped,
+            None,
+            t0 + Duration::from_secs(6),
+            6.0,
+            &mut subsys,
+            &mut engine,
+        );
+        assert!(
+            engine.is_device_carplay_connecting(0),
+            "post-pair BT ACL drop must stay calmly in Connecting via 10 s handoff hold"
+        );
+
+        // 3. Starting pairing when hci0 fails (`fault = Some(...)`) fails loud immediately
+        //    (NEVER masked by 4 s pre-ack grace!).
+        bt_pairing.on_start_pairing(&dropped, t0 + Duration::from_secs(10));
+        subsys.on_set_pairing_mode(true);
+        bt_pairing.on_bt_event(
+            "Mazda Greenlight",
+            false,
+            0,
+            &dropped,
+            Some("Bluetooth adapter unavailable"),
+            t0 + Duration::from_millis(10_200),
+            10.2,
+            &mut subsys,
+            &mut engine,
+        );
+        assert!(
+            !engine.frame().pairing_active,
+            "Bluetooth fault must exit pre-ack grace immediately"
+        );
+        assert!(!subsys.is_bt_pairing_active());
     }
 }

@@ -1746,8 +1746,8 @@ fn mzd_vm_live_greenlightd_post_usb_dismiss_multi_detent_home_and_settings_scrol
     wait_log_contains("UI_SCREEN: Some(Home) -> Settings");
 
     // 2b. Inside Settings, spin +10 (clamps to final tab = System regardless of 4 vs 5 tabs),
-    //     Push into Pane row 0 ("Boot Options…"), Push again -> emits HalCommand::EnterBootMenu
-    //     and receives AckStatus::Ok from live `mzd-vm`!
+    //     Push into Pane, spin +10 to bottom row ("Boot Options…"), Push again -> emits
+    //     HalCommand::EnterBootMenu and receives AckStatus::Ok from live `mzd-vm`!
     send_cmd_expect_ack(
         &mut injector,
         HalCommand::SimInject(SimInject::Input(MzdInputEvent::rotary(
@@ -1782,7 +1782,19 @@ fn mzd_vm_live_greenlightd_post_usb_dismiss_multi_detent_home_and_settings_scrol
         AckStatus::Ok,
         &mut events,
     );
-    thread::sleep(Duration::from_millis(120));
+    thread::sleep(Duration::from_millis(80));
+    send_cmd_expect_ack(
+        &mut injector,
+        HalCommand::SimInject(SimInject::Input(MzdInputEvent::rotary(
+            218,
+            RotaryId::Commander,
+            10,
+            102,
+        ))),
+        AckStatus::Ok,
+        &mut events,
+    );
+    thread::sleep(Duration::from_millis(80));
     send_cmd_expect_ack(
         &mut injector,
         HalCommand::SimInject(SimInject::Input(MzdInputEvent::button(

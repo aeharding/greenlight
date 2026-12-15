@@ -269,6 +269,14 @@ impl ContinuityEnvelope {
                         reason: "must be non-empty, <= 32 chars, without control characters",
                     });
                 }
+                ContinuityCommand::ConnectSession { bt_mac: Some(mac) }
+                    if mac.is_empty() || mac.len() > 32 || mac.chars().any(char::is_control) =>
+                {
+                    return Err(ContinuityIpcError::InvalidField {
+                        field: "bt_mac",
+                        reason: "must be non-empty, <= 32 chars, without control characters",
+                    });
+                }
                 ContinuityCommand::ForgetDevice {
                     bt_mac,
                     controller_id,
@@ -378,6 +386,13 @@ pub enum ContinuityCommand {
     ClearPairings,
     /// Request a bounded flight-recorder diagnostic snapshot (`diag_dump` event).
     DumpDiag,
+    /// Explicitly clear user-disconnect / pairing-mode suppression, optionally prioritize `bt_mac`
+    /// for immediate Bluetooth paging, and boost mDNS discovery so CarPlay reconnects on demand
+    /// (`cprxd` `IPC_V1.md` §3.3 #14).
+    ConnectSession {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bt_mac: Option<String>,
+    },
 }
 
 /// Events sent from `cprxd` -> `greenlightd`.

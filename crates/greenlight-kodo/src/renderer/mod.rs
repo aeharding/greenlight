@@ -44,12 +44,12 @@ use greenlight_maps::ViewportFrame;
 
 const MIST_W: GLsizei = 160;
 const MIST_H: GLsizei = 96;
-const BLUR_A_W: GLsizei = 200;
-const BLUR_A_H: GLsizei = 120;
-const BLUR_B_W: GLsizei = 100;
-const BLUR_B_H: GLsizei = 60;
-const BLUR_C_W: GLsizei = 50;
-const BLUR_C_H: GLsizei = 30;
+const BLUR_A_W: GLsizei = 160;
+const BLUR_A_H: GLsizei = 96;
+const BLUR_B_W: GLsizei = 80;
+const BLUR_B_H: GLsizei = 48;
+const BLUR_C_W: GLsizei = 40;
+const BLUR_C_H: GLsizei = 24;
 
 const MAX_RIBBON_VERTS: usize = 65_536;
 const MAX_TEXT_GLYPHS: usize = 2_048;
@@ -304,6 +304,23 @@ struct ReverseExtProgram {
 }
 
 #[derive(Clone, Copy)]
+struct UnblurExtProgram {
+    prog: GLuint,
+    u_cp_sharp: GLint,
+    u_cp_blur: GLint,
+    u_params: GLint,
+}
+
+/// Pipelined 2-pass Kawase bokeh capture stage (`K1 160x96` on Frame 0 alongside direct CarPlay
+/// blit -> `K2 80x48` with baked vibrancy on Frame 1 -> `<= 1` offscreen FBO resolve/frame!).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CarPlayBlurStage {
+    Empty,
+    Stage1PendingK2 { vib_gain_q: i32 },
+    Ready,
+}
+
+#[derive(Clone, Copy)]
 struct RibbonProgram {
     prog: GLuint,
     u_mvp: GLint,
@@ -391,6 +408,12 @@ pub struct FrameDrawStats {
     pub ribbon_verts: usize,
     pub text_verts: usize,
     pub kawase_ran: bool,
+    /// Number of individual offscreen Kawase FBO passes executed this frame (`<= 1` during
+    /// pipelined `CarPlay -> Home` transitions on Vivante GC2000!).
+    pub kawase_passes: u8,
+    /// `true` when Frame 1 / pre-warmup Home used the zero-FBO `glClearColor` fast backdrop
+    /// (2-shader ultra-fast boot path: `ribbon` + `msdf` only, zero `mist`/`composite` stall!).
+    pub used_fast_home_clear: bool,
     /// Full-screen 800x480 framebuffer write passes executed this frame (target <= 1).
     pub fullscreen_passes: u32,
     /// Full-screen 800x480 passes executed with GL_BLEND enabled (MUST be 0 on all views & transitions!).
@@ -424,7 +447,7 @@ pub struct KodoRenderer {
     kawase: LazySlot<KawaseProgram>,
     kawase_ext: LazySlot<KawaseProgram>,
     composite: LazySlot<CompositeProgram>,
-    composite_ext: LazySlot<CompositeProgram>,
+    unblur_ext: LazySlot<UnblurExtProgram>,
     reverse_ext: LazySlot<ReverseExtProgram>,
     ribbon_prog: LazySlot<RibbonProgram>,
     mercury: LazySlot<MercuryProgram>,
@@ -458,12 +481,16 @@ pub struct KodoRenderer {
     // `retained_cp_blur` keeps the last blurred CarPlay frame alive in `fbo_blur_b` across
     // transient H.264 stream pauses (CarPlay -> Home/Reverse) while session stays connected.
     blur_valid: bool,
+    blur_stage: CarPlayBlurStage,
     retained_cp_blur: bool,
     blur_vib_q: i32,
     carplay_dirty: bool,
     /// True once `fbo_mist` has rendered at least one valid frame so active Home/Settings scroll
     /// frames can skip the 160x96 offscreen FBO resolve and calm frames can throttle to ~20 Hz.
     mist_valid: bool,
+    /// Smooth `0.0 -> 1.0` post-boot mist fade-in once deferred `fbo_mist` + `mist` + `composite`
+    /// finish warming on quiet idle frames (eliminates any pop after 2-shader ultra-fast Frame 1).
+    mist_fade: f32,
     mist_frame_skip: u8,
     last_mist_day_w: f32,
     /// Previous-frame `(home_scroll, set_scroll_y, cat_x, row_screen_y, dev_pos_s)` sample for
@@ -568,7 +595,7 @@ impl KodoRenderer {
             kawase: LazySlot::Uninit,
             kawase_ext: LazySlot::Uninit,
             composite: LazySlot::Uninit,
-            composite_ext: LazySlot::Uninit,
+            unblur_ext: LazySlot::Uninit,
             reverse_ext: LazySlot::Uninit,
             ribbon_prog: LazySlot::Uninit,
             mercury: LazySlot::Uninit,
@@ -590,10 +617,12 @@ impl KodoRenderer {
             vbo_ribbon_ring,
             vbo_text_ring,
             blur_valid: false,
+            blur_stage: CarPlayBlurStage::Empty,
             retained_cp_blur: false,
             blur_vib_q: -1,
             carplay_dirty: false,
             mist_valid: false,
+            mist_fade: 0.0,
             mist_frame_skip: 0,
             last_mist_day_w: -1.0,
             prev_scroll_sample: None,
@@ -642,7 +671,14 @@ impl KodoRenderer {
         self.has_sharp_carplay_surface() || self.retained_cp_blur
     }
 
-    /// Capture the current live CarPlay texture into the renderer-owned 100x60 Kawase blur FBO
+    /// Returns `true` when deferred atmospheric mist + composite FBO/shaders are warmed and ready
+    /// to blend over the 2-shader ultra-fast Home clear backdrop.
+    #[inline]
+    pub(super) fn is_mist_composite_ready(&self) -> bool {
+        self.fbo_mist.is_ready() && self.mist.is_ready() && self.composite.is_ready()
+    }
+
+    /// Capture the current live CarPlay texture into the renderer-owned 80x48 Kawase blur FBO
     /// (`fbo_blur_b`) BEFORE detaching external CODA960 DMABUF textures on a transient stream stop
     /// (e.g. switching CarPlay -> Home/Reverse while the CarPlay session remains connected).
     /// Preserves the vibrant blurred CarPlay Home backdrop with ZERO leaked DMABUF FDs!
@@ -651,6 +687,19 @@ impl KodoRenderer {
             // Active Reverse transition already owns `fbo_blur_b` — never overwrite or re-run Kawase!
             return;
         }
+        if let CarPlayBlurStage::Stage1PendingK2 { vib_gain_q } = self.blur_stage {
+            // Frame 0 already captured GPU-owned `160x96` K1 in `fbo_blur_a`: finish the tiny
+            // `< 0.5 ms` 2D K2 pass into `fbo_blur_b` without touching any external DMABUF!
+            if self.run_kawase_k2_from_a(vib_gain_q as f32 / 100.0) {
+                self.blur_stage = CarPlayBlurStage::Ready;
+                self.blur_valid = true;
+                self.blur_holds_reverse = false;
+                self.blur_vib_q = vib_gain_q;
+                self.carplay_dirty = false;
+                self.retained_cp_blur = true;
+                return;
+            }
+        }
         if !self.has_sharp_carplay_surface() {
             return;
         }
@@ -658,13 +707,15 @@ impl KodoRenderer {
         let vib_q = (vib_gain * 100.0).round() as i32;
         if self.blur_valid && !self.blur_holds_reverse && self.blur_vib_q == vib_q {
             // Already have a fresh Kawase blur in fbo_blur_b from this transition — retain in 0.00 ms!
+            self.blur_stage = CarPlayBlurStage::Ready;
             self.retained_cp_blur = true;
             return;
         }
         let (src_tex, is_ext) = self
             .external_carplay_tex
             .unwrap_or((self.tex_carplay, false));
-        self.run_kawase_pyramid(src_tex, is_ext, self.tex_carplay, 1.22, vib_gain);
+        self.run_kawase_2pass(src_tex, is_ext, self.tex_carplay, 1.22, vib_gain);
+        self.blur_stage = CarPlayBlurStage::Ready;
         self.blur_valid = true;
         self.blur_holds_reverse = false;
         self.blur_vib_q = vib_q;
@@ -692,6 +743,7 @@ impl KodoRenderer {
             return;
         }
         self.blur_valid = false;
+        self.blur_stage = CarPlayBlurStage::Empty;
         self.retained_cp_blur = false;
         self.carplay_dirty = true;
         self.vol_frost_valid = false;
@@ -739,6 +791,7 @@ impl KodoRenderer {
             bgra_upload_formats(self.gl.is_gles, self.gl.has_bgra_ext)
         {
             self.blur_valid = false;
+            self.blur_stage = CarPlayBlurStage::Empty;
             self.retained_cp_blur = false;
             self.carplay_dirty = true;
             unsafe {
@@ -783,6 +836,7 @@ impl KodoRenderer {
     pub fn reset_carplay_to_black(&mut self) {
         self.external_carplay_tex = None;
         self.blur_valid = false;
+        self.blur_stage = CarPlayBlurStage::Empty;
         self.retained_cp_blur = false;
         self.carplay_dirty = false;
         self.vol_frost_valid = false;
@@ -975,6 +1029,7 @@ impl KodoRenderer {
 
     fn upload_carplay_fallback_scratch(&mut self) {
         self.blur_valid = false;
+        self.blur_stage = CarPlayBlurStage::Empty;
         self.retained_cp_blur = false;
         self.carplay_dirty = true;
         self.vol_frost_valid = false;
@@ -1086,13 +1141,17 @@ impl KodoRenderer {
             // unblurs smoothly in 0 Kawase passes without a 1-frame blur jump!
             if self.external_carplay_tex.is_none() && !self.retained_cp_blur {
                 self.blur_valid = false;
+                self.blur_stage = CarPlayBlurStage::Empty;
             }
             self.retained_cp_blur = false;
             self.carplay_dirty = true;
         } else {
             self.skip_bg_cp_bind = false;
-            if !self.retained_cp_blur {
+            if !self.retained_cp_blur
+                && !matches!(self.blur_stage, CarPlayBlurStage::Stage1PendingK2 { .. })
+            {
                 self.blur_valid = false;
+                self.blur_stage = CarPlayBlurStage::Empty;
             }
         }
         self.external_carplay_tex = tex_id;
@@ -1224,24 +1283,20 @@ impl KodoRenderer {
             return;
         }
 
-        // Pre-compile ALL 5 core Home shaders + `fbo_mist` + `tex_msdf` together on the very first
-        // non-black Home reveal frame (`wake` ~ 0.02..0.05, still visually obsidian black) so
-        // `mist`, `ribbon_prog`, `mercury`, and `msdf_prog` NEVER stall mid-reveal as `wake`
-        // crosses the mist / `wake_text > 0` (`0.42`) thresholds!
+        // Two-shader Ultra-Fast Frame 1 (Walk-Up #4 P0):
+        // Compile ONLY the 2 tiny Home shaders (`ribbon` + `msdf`) + 4-byte-aligned RGBA8 MSDF
+        // atlas on the very first non-black Home frame. Heavy `mist`, `composite`, `mercury`, and
+        // `fbo_mist` stay deferred until calm post-reveal idle frames via `warm_next_deferred()`,
+        // slashing ~1.5-2.0 s off Mesa 22.3.6 ARMv7 boot-to-paint while `msdf_prog` still never
+        // stalls mid-reveal as `wake` crosses 0.42!
         // Frame 0 (`is_pure_black_frame`) still returns above with 0 shaders / 0 draw calls (#43).
         if f.screen == Screen::Home
             && !in_rev_now
-            && (self.mist.is_uninit()
-                || self.composite.is_uninit()
-                || self.ribbon_prog.is_uninit()
-                || self.mercury.is_uninit()
+            && (self.ribbon_prog.is_uninit()
+                || self.tex_msdf.is_uninit()
                 || self.msdf_prog.is_uninit())
         {
-            let _ = self.ensure_fbo_mist();
-            let _ = self.ensure_mist();
-            let _ = self.ensure_composite();
             let _ = self.ensure_ribbon();
-            let _ = self.ensure_mercury();
             let _ = self.ensure_tex_msdf();
             let _ = self.ensure_msdf();
         }
@@ -1272,6 +1327,7 @@ impl KodoRenderer {
                 // Reverse exit finished — do NOT let blurred Reverse leak as CarPlay Home bokeh!
                 self.blur_holds_reverse = false;
                 self.blur_valid = false;
+                self.blur_stage = CarPlayBlurStage::Empty;
                 self.retained_cp_blur = false;
             }
         }
@@ -1293,7 +1349,7 @@ impl KodoRenderer {
                                     let (src_tex, is_ext) = self
                                         .external_carplay_tex
                                         .unwrap_or((self.tex_carplay, false));
-                                    self.run_kawase_pyramid(
+                                    self.run_kawase_2pass(
                                         src_tex,
                                         is_ext,
                                         self.tex_carplay,
@@ -1301,14 +1357,24 @@ impl KodoRenderer {
                                         0.0,
                                     );
                                     self.last_stats.kawase_ran = true;
-                                } else {
+                                } else if self.is_mist_composite_ready() {
                                     self.run_mist_pass(f);
                                     if let Some(m) = self.fbo_mist.get() {
-                                        self.run_kawase_pyramid(m.tex, false, m.tex, 1.0, 0.0);
+                                        self.run_kawase_2pass(m.tex, false, m.tex, 1.0, 0.0);
                                         self.last_stats.kawase_ran = true;
                                     }
+                                } else {
+                                    self.run_kawase_2pass(
+                                        self.tex_carplay,
+                                        false,
+                                        self.tex_carplay,
+                                        1.0,
+                                        0.0,
+                                    );
+                                    self.last_stats.kawase_ran = true;
                                 }
                                 self.blur_valid = false;
+                                self.blur_stage = CarPlayBlurStage::Empty;
                                 self.retained_cp_blur = false;
                                 self.blur_holds_reverse = false;
                             }
@@ -1416,8 +1482,9 @@ impl KodoRenderer {
                 self.reverse_exit_blur_captured = true;
                 let rev_2d = self.active_reverse_tex();
                 let (rev_src, rev_ext) = self.external_reverse_tex.unwrap_or((rev_2d, false));
-                self.run_kawase_pyramid(rev_src, rev_ext, rev_2d, 1.0, 0.0);
+                self.run_kawase_2pass(rev_src, rev_ext, rev_2d, 1.0, 0.0);
                 self.blur_valid = false;
+                self.blur_stage = CarPlayBlurStage::Empty;
                 self.retained_cp_blur = false;
                 self.blur_holds_reverse = true;
                 self.last_stats.kawase_ran = true;
@@ -1538,25 +1605,23 @@ impl KodoRenderer {
         if direct_crisp_cp && self.carplay_dirty && !self.blur_holds_reverse {
             // Mark blur stale while settled on live crisp CarPlay so the next CarPlay -> Home,
             // CarPlay -> Confirm/USB modal, or CarPlay -> Reverse transition captures a fresh
-            // 1-shot snapshot of the current frame.
+            // pipelined 2-pass snapshot of the current frame.
             self.blur_valid = false;
+            self.blur_stage = CarPlayBlurStage::Empty;
             self.retained_cp_blur = false;
         }
 
-        // CRITICAL 60.0 FPS RULE (Drive #8 + Drive #9b):
+        // CRITICAL 60.0 FPS RULE (Walk-Up #4 P0 — Locked 60.0 fps CarPlay <-> Home):
         // - NEVER overwrite `fbo_blur_b` while it holds the Reverse exit blur (`blur_holds_reverse`).
-        // - During CarPlay <-> Home transitions (`0.001 < cp_w < 0.99`) or B3 Confirm / USB modal
-        //   over live CarPlay, run Kawase AT MOST ONCE (`!self.blur_valid`) — ZERO per-frame stalls!
-        // - On the single 1-shot NV12 Kawase capture frame leaving CarPlay (`cp_w > 0.65` or
-        //   modal enter frame), skip MIST and present via the fast 1-tex direct blit so 4-pass
-        //   NV12 Kawase NEVER stacks with MIST + 3-tex NV12 COMPOSITE_EXT on the same 16.67 ms VSync!
-        // - On settled Home with a live hot-screen CarPlay surface (`GL_OEM_RETURN_TAKE_SCREEN=0`),
-        //   FREEZE the fresh 28px Gaussian bokeh snapshot already captured on `CarPlay -> Home`
-        //   entry (or once on cold connect when `!self.blur_valid`)! Even a single GC2000 etnaviv
-        //   FBO switch/resolve alongside Home costs 28-31 ms, so incoming background `carplay_dirty`
-        //   frames MUST NOT re-trigger Kawase while settled on Home. Fresh bokeh is re-captured
-        //   only on the next `CarPlay -> Home` entry (invalidated while viewing `direct_crisp_cp`)
-        //   or on a Day/Night vibrancy change (`!animating_transition && !vol_visible`).
+        // - Pipeline CarPlay bokeh capture across 2 consecutive frames (`<= 1` offscreen FBO resolve
+        //   per frame, `< 11 ms` GPU on GC2000!):
+        //     * Frame 0: ONLY `K1` (`800x480 -> 160x96` into `fbo_blur_a`) + fast 1-tex direct blit
+        //       (0 mist, 0 Home planes!).
+        //     * Frame 1: ONLY `K2` (`160x96 -> 80x48` into `fbo_blur_b` with baked vibrancy,
+        //       `< 0.5 ms`!) -> `COMPOSITE_FRAG` blur-only dissolve + smooth Home 3D plane entry!
+        // - Freeze `fbo_mist` throughout `CarPlay <-> Home` transitions AND whenever CarPlay bokeh
+        //   covers settled Home Stop 0 (`cp_bg_vis >= 0.99`, fixing the 55.1 fps Home+bokeh dip!).
+        // - Keep settled Home bokeh strictly FROZEN at 0 Hz even while hot-screen CarPlay streams.
         let need_cp_blur = has_sharp_cp
             && !self.blur_holds_reverse
             && !reverse_unblur_cp
@@ -1570,31 +1635,68 @@ impl KodoRenderer {
             0.0
         };
         let cp_blur_vib_q = (cp_blur_vib_gain * 100.0).round() as i32;
-        let animating_transition =
-            (f.cp_w > 0.001 && f.cp_w < 0.99) || (modal_blur_cp && modal_w < 0.99);
+        let animating_cp_transition = (f.cp_w > 0.001 && f.cp_w < 0.999)
+            || f.home_carplay_exhale > 0.001
+            || (f.screen == Screen::CarPlay && f.cp_unblur < 0.999);
+        let animating_transition = animating_cp_transition || (modal_blur_cp && modal_w < 0.99);
+        let pending_k2_stage = matches!(self.blur_stage, CarPlayBlurStage::Stage1PendingK2 { .. });
         let run_cp_kawase = need_cp_blur
+            && !pending_k2_stage
             && (!self.blur_valid
                 || (!animating_transition && !vol_visible && cp_blur_vib_q != self.blur_vib_q));
-        let kawase_capture_fast_blit = run_cp_kawase
+        let pipeline_k1_frame0 = run_cp_kawase
             && ((!modal_active && f.cp_w > 0.65) || (modal_blur_cp && modal_w < 0.50))
             && self.external_carplay_tex.is_some();
+        let kawase_capture_fast_blit = pipeline_k1_frame0;
 
-        let mist_eligible = !direct_crisp_cp
+        // Two-shader ultra-fast Home clear backdrop while deferred `fbo_mist` / `mist` / `composite`
+        // have not yet warmed on quiet idle frames (strictly scoped to `Screen::Home` so entering
+        // Settings / FM / Maps / Reverse WarmingUp still compiles & renders mist+composite cleanly!).
+        let fast_home_clear_backdrop = !self.is_mist_composite_ready()
+            && f.screen == Screen::Home
+            && f.screen_w[0] > 0.5
+            && !cp_underlay_now
+            && !modal_active
+            && !reverse_unblur_cp
+            && !reverse_dissolve_native
+            && !settled_opaque_maps
+            && !pure_black_backdrop;
+
+        let cp_bokeh_covers_home = f.screen == Screen::Home
+            && has_live_cp
+            && self.blur_valid
+            && !self.blur_holds_reverse
+            && eff_cp_bg_vis >= 0.99;
+
+        let mist_eligible = !fast_home_clear_backdrop
+            && !direct_crisp_cp
             && !direct_cp_unblur
             && !kawase_capture_fast_blit
             && !settled_opaque_maps
             && !pure_black_backdrop
             && !reverse_unblur_cp;
         if mist_eligible {
+            if self.mist_fade < 1.0 {
+                self.mist_fade = (self.mist_fade + (1.0 / 18.0)).min(1.0);
+            }
             let day_w_changed = (f.day_w - self.last_mist_day_w).abs() > 0.005;
+            let mist_fading_in = self.mist_fade < 0.999;
             let mist_force_now = !self.mist_valid || f.wake < 0.999 || day_w_changed;
-            if mist_force_now {
+            let freeze_mist = active_scroll
+                || animating_cp_transition
+                || modal_animating
+                || pending_k2_stage
+                || (cp_bokeh_covers_home && !day_w_changed && f.wake >= 0.999);
+            if mist_force_now && !(self.mist_valid && freeze_mist) {
                 self.run_mist_pass(f);
                 self.mist_frame_skip = 2;
-            } else if active_scroll {
-                // Skip offscreen 160x96 mist FBO switch/resolve mid-scroll on Vivante GC2000;
-                // arm skip=0 so the first calm post-scroll frame refreshes the palette cleanly.
+            } else if freeze_mist {
+                // Freeze offscreen 160x96 mist FBO resolve during scrolling, CarPlay <-> Home
+                // transitions, and settled CarPlay-bokeh Home Stop 0!
                 self.mist_frame_skip = 0;
+            } else if mist_fading_in {
+                self.run_mist_pass(f);
+                self.mist_frame_skip = 1;
             } else if self.mist_frame_skip == 0 {
                 self.run_mist_pass(f);
                 self.mist_frame_skip = 2;
@@ -1603,24 +1705,55 @@ impl KodoRenderer {
             }
         }
 
-        if need_cp_blur {
+        if let CarPlayBlurStage::Stage1PendingK2 { vib_gain_q } = self.blur_stage
+            && !self.blur_holds_reverse
+            && !reverse_unblur_cp
+            && !reverse_dissolve_native
+            && !direct_cp_unblur
+            && !direct_crisp_cp
+        {
+            // Frame 1: finish tiny `< 0.5 ms` `160x96 -> 80x48` K2 pass from `fbo_blur_a` -> `fbo_blur_b`
+            // with pre-baked vibrancy (ZERO external NV12 sampling!).
+            if self.run_kawase_k2_from_a(vib_gain_q as f32 / 100.0) {
+                self.blur_stage = CarPlayBlurStage::Ready;
+                self.blur_valid = true;
+                self.blur_holds_reverse = false;
+                self.blur_vib_q = vib_gain_q;
+                self.carplay_dirty = false;
+            } else {
+                self.blur_stage = CarPlayBlurStage::Empty;
+            }
+        } else if need_cp_blur {
             if run_cp_kawase {
                 let (src_tex, is_ext) = self
                     .external_carplay_tex
                     .unwrap_or((self.tex_carplay, false));
                 let sat_boost = if modal_blur_cp { 1.16 } else { 1.22 };
-                self.run_kawase_pyramid(
-                    src_tex,
-                    is_ext,
-                    self.tex_carplay,
-                    sat_boost,
-                    cp_blur_vib_gain,
-                );
-                self.blur_valid = true;
-                self.blur_holds_reverse = false;
-                self.blur_vib_q = cp_blur_vib_q;
-                self.carplay_dirty = false;
-                self.last_stats.kawase_ran = true;
+                if pipeline_k1_frame0 {
+                    // Frame 0: ONLY 1 offscreen pass (`K1` `160x96` into `fbo_blur_a`) alongside
+                    // direct CarPlay blit -> `< 11 ms` GPU, ZERO missed VSync!
+                    if self.run_kawase_k1(src_tex, is_ext, self.tex_carplay, sat_boost) {
+                        self.blur_stage = CarPlayBlurStage::Stage1PendingK2 {
+                            vib_gain_q: cp_blur_vib_q,
+                        };
+                        self.blur_holds_reverse = false;
+                        self.last_stats.kawase_ran = true;
+                    }
+                } else {
+                    self.run_kawase_2pass(
+                        src_tex,
+                        is_ext,
+                        self.tex_carplay,
+                        sat_boost,
+                        cp_blur_vib_gain,
+                    );
+                    self.blur_stage = CarPlayBlurStage::Ready;
+                    self.blur_valid = true;
+                    self.blur_holds_reverse = false;
+                    self.blur_vib_q = cp_blur_vib_q;
+                    self.carplay_dirty = false;
+                    self.last_stats.kawase_ran = true;
+                }
             }
         } else if vol_visible
             && has_sharp_cp
@@ -1628,7 +1761,7 @@ impl KodoRenderer {
             && !reverse_unblur_cp
             && !direct_cp_unblur
         {
-            // Concept #7 Frosted Right Wing on live CarPlay: 1 tiny 200x120 K1 pass into
+            // Concept #7 Frosted Right Wing on live CarPlay: 1 tiny 160x96 K1 pass into
             // `fbo_blur_a` ONLY (<=30 Hz, NEVER touches `fbo_blur_b`!).
             if !self.vol_frost_valid || (self.carplay_dirty && self.vol_frost_skip == 0) {
                 let (src_tex, is_ext) = self
@@ -1669,13 +1802,20 @@ impl KodoRenderer {
             [modal_w, 0.0, 0.0, 0.0]
         };
 
-        if settled_opaque_maps || pure_black_backdrop {
+        if settled_opaque_maps || pure_black_backdrop || fast_home_clear_backdrop {
             let gl = &self.gl;
             let (bg_r, bg_g, bg_b) = if settled_opaque_maps && f.map.pack_loaded {
                 (
                     day_mix(0.0, 0.055, f.day_w),
                     day_mix(0.0, 0.075, f.day_w),
                     day_mix(0.0, 0.106, f.day_w),
+                )
+            } else if fast_home_clear_backdrop {
+                self.last_stats.used_fast_home_clear = true;
+                (
+                    day_mix(0.0, 0.028, f.day_w) * mist_vis,
+                    day_mix(0.0, 0.033, f.day_w) * mist_vis,
+                    day_mix(0.0, 0.044, f.day_w) * mist_vis,
                 )
             } else {
                 (0.0, 0.0, 0.0)
@@ -2101,7 +2241,7 @@ impl Drop for KodoRenderer {
             if let Some(p) = self.composite.get() {
                 (gl.delete_program)(p.prog);
             }
-            if let Some(p) = self.composite_ext.get() {
+            if let Some(p) = self.unblur_ext.get() {
                 (gl.delete_program)(p.prog);
             }
             if let Some(p) = self.reverse_ext.get() {
@@ -2171,31 +2311,6 @@ fn create_fbo(gl: &Gl, w: GLsizei, h: GLsizei) -> Result<FboTarget, String> {
         }
     }
     Ok(FboTarget { fbo, tex, w, h })
-}
-
-fn create_rgb_texture(gl: &Gl, w: GLsizei, h: GLsizei, pixels: &[u8]) -> GLuint {
-    let mut tex: GLuint = 0;
-    unsafe {
-        (gl.gen_textures)(1, &mut tex);
-        (gl.bind_texture)(GL_TEXTURE_2D, tex);
-        (gl.pixel_store_i)(GL_UNPACK_ALIGNMENT, 1);
-        (gl.tex_parameter_i)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-        (gl.tex_parameter_i)(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-        (gl.tex_parameter_i)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-        (gl.tex_parameter_i)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-        (gl.tex_image_2d)(
-            GL_TEXTURE_2D,
-            0,
-            GL_RGB as GLint,
-            w,
-            h,
-            0,
-            GL_RGB,
-            GL_UNSIGNED_BYTE,
-            pixels.as_ptr() as *const c_void,
-        );
-    }
-    tex
 }
 
 fn create_rgba_texture(gl: &Gl, w: GLsizei, h: GLsizei, pixels: &[u8]) -> GLuint {

@@ -1670,9 +1670,11 @@ fn issue_29_reboot_and_clear_pairings_confirm_default_to_cancel_for_safety() {
         eng.handle_input(KodoInput::CommanderRotate(1), 2.05);
     }
     assert_eq!(eng.frame().set_cat_idx, CAT_SYSTEM);
-    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), 2.10); // Rail -> Pane (row 0 = Boot Options…)
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), 2.10); // Rail -> Pane (row 0 = Clear Pairings)
 
-    // In installed mode, row 0 ("Boot Options…") hands off directly to standalone `mzd-boot`.
+    // Scroll to bottom row (row 4 = "Boot Options…" in installed mode -> hands off directly to `mzd-boot`).
+    eng.handle_input(KodoInput::CommanderRotate(4), 2.12);
+    assert_eq!(eng.frame().set_row_idx, SYSTEM_ROW_BOOT_OPTIONS);
     let _ = eng.drain_actions().count();
     eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), 2.15);
     assert!(eng.frame().confirm_active.is_none());
@@ -1681,14 +1683,14 @@ fn issue_29_reboot_and_clear_pairings_confirm_default_to_cancel_for_safety() {
         vec![KodoAction::RequestEnterBootMenu]
     );
 
-    // In Live-USB Try mode, row 0 ("Exit Try Mode") opens ConfirmKind::RebootToStock defaulting to Cancel!
+    // In Live-USB Try mode, bottom row ("Return to Mazda Connect") opens ConfirmKind::RebootToStock defaulting to Cancel!
     eng.set_live_usb_try(true);
     eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), 2.20); // open confirm
 
     assert_eq!(eng.frame().confirm_active, Some(ConfirmKind::RebootToStock));
     assert!(
         !eng.frame().confirm_focus_right,
-        "Exit Try Mode MUST default focus to Cancel!"
+        "Return to Mazda Connect MUST default focus to Cancel!"
     );
 
     // Immediate Push cancels safely (zero reboot emitted!)
@@ -1697,7 +1699,7 @@ fn issue_29_reboot_and_clear_pairings_confirm_default_to_cancel_for_safety() {
     assert!(eng.frame().confirm_active.is_none());
     assert!(eng.drain_actions().next().is_none());
 
-    // Re-open, rotate Right to "Exit Try Mode", push -> emits RequestRebootToStock!
+    // Re-open, rotate Right to "Restart", push -> emits RequestRebootToStock!
     eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), 2.30);
     eng.handle_input(KodoInput::CommanderRotate(1), 2.35);
     assert!(eng.frame().confirm_focus_right);
@@ -1707,9 +1709,10 @@ fn issue_29_reboot_and_clear_pairings_confirm_default_to_cancel_for_safety() {
             .any(|a| a == KodoAction::RequestRebootToStock)
     );
 
-    // Row 1 = Clear Pairings: default focus Cancel, drag from Cancel -> Clear All is blocked,
+    // Row 0 = Clear Pairings: default focus Cancel, drag from Cancel -> Clear All is blocked,
     // and clean touch tap on right-column row 1 (`Clear All`, y=279) confirms ClearPairings!
-    eng.handle_input(KodoInput::CommanderRotate(1), 2.45);
+    eng.handle_input(KodoInput::CommanderRotate(-4), 2.45);
+    assert_eq!(eng.frame().set_row_idx, SYSTEM_ROW_CLEAR_PAIRINGS);
     eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), 2.50);
     assert_eq!(eng.frame().confirm_active, Some(ConfirmKind::ClearPairings));
     assert!(
@@ -2868,20 +2871,24 @@ fn issue_55_system_row_order_capability_gates_and_moving_park_required_guard() {
     assert_eq!(
         sd_ids,
         vec![
-            SettingRowId::SystemBootOptions,
             SettingRowId::SystemClearPairings,
             SettingRowId::SystemStorage,
             SettingRowId::SystemOsVersion,
             SettingRowId::SystemVipLink,
+            SettingRowId::SystemBootOptions,
         ]
     );
     assert_eq!(
-        eng.settings_cats()[sys_idx].rows[0].label_str(),
+        eng.settings_cats()[sys_idx]
+            .rows
+            .last()
+            .unwrap()
+            .label_str(),
         "Boot Options…"
     );
 
     // 2. Direct-IBC + verified Update USB Key + Bose VBS_AM verified -> exact 7-row capability order
-    //    (single unified "Boot Options…" row; no duplicate Reboot/Restore rows!)
+    //    (single unified "Boot Options…" row at the bottom; no duplicate Reboot/Restore rows!)
     let mut veh = KodoVehicleState {
         bose_amp_present: true,
         ..KodoVehicleState::default()
@@ -2906,12 +2913,12 @@ fn issue_55_system_row_order_capability_gates_and_moving_park_required_guard() {
         ids,
         vec![
             SettingRowId::SystemUsbKey,
-            SettingRowId::SystemBootOptions,
             SettingRowId::SystemClearPairings,
             SettingRowId::SystemAmplifier,
             SettingRowId::SystemStorage,
             SettingRowId::SystemOsVersion,
             SettingRowId::SystemVipLink,
+            SettingRowId::SystemBootOptions,
         ]
     );
     assert_eq!(rows[0].label_str(), "Update Greenlight");
@@ -2919,7 +2926,7 @@ fn issue_55_system_row_order_capability_gates_and_moving_park_required_guard() {
         rows[0].kind,
         SettingKind::Action { hint, .. } if hint.as_str() == "v2.1 · USB  ›"
     ));
-    assert_eq!(rows[1].label_str(), "Boot Options…");
+    assert_eq!(rows.last().unwrap().label_str(), "Boot Options…");
     assert_eq!(
         eng.setting_row_disabled_badge(SettingRowId::SystemBootOptions),
         None
@@ -2968,9 +2975,9 @@ fn issue_55_system_row_order_capability_gates_and_moving_park_required_guard() {
         Some("Park Required")
     );
 
-    // Push Boot Options row while moving (row 1: UsbKey, Boot Options…) -> ZERO action + notice
+    // Push Boot Options row while moving (bottom row 6: UsbKey, ClearPairings, Amp, Storage, OS, VIP, Boot Options…) -> ZERO action + notice
     eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.08); // Rail -> Pane row 0 (UsbKey)
-    eng.handle_input(KodoInput::CommanderRotate(1), t + 0.09);
+    eng.handle_input(KodoInput::CommanderRotate(6), t + 0.09);
     eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.10);
     assert!(eng.frame().confirm_active.is_none());
     assert_eq!(
@@ -2979,7 +2986,7 @@ fn issue_55_system_row_order_capability_gates_and_moving_park_required_guard() {
     );
 
     // Push USB Update row while moving (back to row 0) -> ZERO confirm overlay + "Shift to Park to Update"
-    eng.handle_input(KodoInput::CommanderRotate(-1), t + 0.11);
+    eng.handle_input(KodoInput::CommanderRotate(-6), t + 0.11);
     eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.12);
     assert!(eng.frame().confirm_active.is_none());
     assert_eq!(
@@ -3075,8 +3082,11 @@ fn boot_options_direct_handoff_commander_touch_and_interlock_safety() {
     );
     t = step_frames(&mut eng, 20, 1.0 / 60.0, t);
 
-    // Enter Pane row 0 ("Boot Options…")
+    // Enter Pane and scroll to bottom row ("Boot Options…")
     eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t);
+    eng.handle_input(KodoInput::CommanderRotate(4), t + 0.01);
+    t = step_frames(&mut eng, 25, 1.0 / 60.0, t + 0.01);
+    assert_eq!(eng.frame().set_row_idx, SYSTEM_ROW_BOOT_OPTIONS);
 
     // 1. Commander Push on Boot Options… hands off directly to standalone `mzd-boot`
     //    (ZERO double-confirm modal in Kodo, ZERO local InProgress wedge!).
@@ -3090,12 +3100,14 @@ fn boot_options_direct_handoff_commander_touch_and_interlock_safety() {
         vec![KodoAction::RequestEnterBootMenu]
     );
 
-    // 2. Touch tap on Boot Options… row (row 0 -> SET_ROW_TOP) also hands off directly!
+    // 2. Touch tap on Boot Options… row (bottom row -> settled screen Y) also hands off directly!
+    let boot_row_y = SET_ROW_TOP + (SYSTEM_ROW_BOOT_OPTIONS as f32) * SET_ROW_PITCH
+        - eng.frame().set_scroll_meta[0];
     eng.handle_input(
         KodoInput::Touch {
             kind: TouchEventKind::Down,
             x: 400.0,
-            y: SET_ROW_TOP,
+            y: boot_row_y,
         },
         t + 0.10,
     );
@@ -3103,7 +3115,7 @@ fn boot_options_direct_handoff_commander_touch_and_interlock_safety() {
         KodoInput::Touch {
             kind: TouchEventKind::Up,
             x: 400.0,
-            y: SET_ROW_TOP,
+            y: boot_row_y,
         },
         t + 0.14,
     );
@@ -3474,8 +3486,9 @@ fn issue_55_reboot_to_stock_interlocks_fail_closed_and_hold_lift_on_failed() {
         eng.setting_row_disabled_badge(SettingRowId::SystemRebootStock),
         Some("Park Required")
     );
-    // Navigate to Exit Try Mode (row 0 when live_usb_try & no USB Key) & push while moving -> ZERO overlay!
-    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.02); // Rail -> Pane row 0 (Exit Try Mode)
+    // Navigate to Return to Mazda Connect (bottom row when live_usb_try) & push while moving -> ZERO overlay!
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.02); // Rail -> Pane
+    eng.handle_input(KodoInput::CommanderRotate(4), t + 0.03); // bottom row = Return to Mazda Connect
     eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.04);
     assert!(eng.frame().confirm_active.is_none());
     assert_eq!(
@@ -4066,11 +4079,17 @@ fn drive8_zero_crud_spatial_down_bump_boot_latch_and_settings_inline_phones() {
         "1 paired phone MUST keep Down-Bump cleanly collapsed!"
     );
 
-    // 2. 2+ paired phones: can_down_bump_devices == true!
+    // 2. 2+ paired phones (with Alex's iPhone live on CarPlay): can_down_bump_devices == true!
     eng.set_paired_devices(&[
         PairedDeviceUi::new("Alex's iPhone", true, false),
         PairedDeviceUi::new("Sarah's iPhone", false, false),
     ]);
+    eng.handle_input(
+        KodoInput::CarPlayDeviceName(StackStr::from_str_trunc("Alex's iPhone")),
+        t + 0.025,
+    );
+    eng.disarm_boot_auto_launch();
+    eng.handle_input(KodoInput::CarPlayConnected(true), t + 0.03);
     assert!(eng.frame().can_down_bump_devices);
 
     // Down-Bump on Home Stop 0 drops smoothly into Spatial Device Horizon & disarms boot auto-launch latch!
@@ -5143,14 +5162,14 @@ fn walkup_bug1_and_bug4_live_usb_try_mode_suppresses_usb_popup_and_uses_exit_try
     let mut eng = KodoEngine::new_live();
     let t = step_frames(&mut eng, 20, 1.0 / 60.0, 0.0);
 
-    // 1. Default installed/normal mode shows unified "Boot Options…" (row 0)
+    // 1. Default installed/normal mode shows unified "Boot Options…" at the bottom of System!
     let sys_idx = eng.category_index(SettingCategoryId::System).unwrap();
-    let primary_sys_row = |e: &KodoEngine| -> (SettingRowId, String) {
-        let r = &e.settings[sys_idx].rows[0];
+    let bottom_sys_row = |e: &KodoEngine| -> (SettingRowId, String) {
+        let r = e.settings[sys_idx].rows.last().unwrap();
         (r.id, r.label_str().to_owned())
     };
     assert_eq!(
-        primary_sys_row(&eng),
+        bottom_sys_row(&eng),
         (SettingRowId::SystemBootOptions, "Boot Options…".to_owned())
     );
     assert!(
@@ -5158,7 +5177,7 @@ fn walkup_bug1_and_bug4_live_usb_try_mode_suppresses_usb_popup_and_uses_exit_try
             .is_none()
     );
 
-    // 2. Enabling live-USB Try mode switches Settings -> System row 0 to "Exit Try Mode"
+    // 2. Enabling live-USB Try mode switches Settings -> System bottom row to "Return to Mazda Connect"
     //    AND suppresses UsbOsBundlePrompt (Bug #1 defense-in-depth)!
     let bundle = UsbOsBundleUi::new("Greenlight", "2.1.0", "fp-try-stick", true);
     eng.set_system_lifecycle(SystemLifecycleUiState {
@@ -5167,8 +5186,11 @@ fn walkup_bug1_and_bug4_live_usb_try_mode_suppresses_usb_popup_and_uses_exit_try
         ..SystemLifecycleUiState::default()
     });
     assert_eq!(
-        primary_sys_row(&eng),
-        (SettingRowId::SystemRebootStock, "Exit Try Mode".to_owned())
+        bottom_sys_row(&eng),
+        (
+            SettingRowId::SystemRebootStock,
+            "Return to Mazda Connect".to_owned()
+        )
     );
     assert!(
         eng.find_setting_row(SettingRowId::SystemBootOptions)
@@ -5180,15 +5202,18 @@ fn walkup_bug1_and_bug4_live_usb_try_mode_suppresses_usb_popup_and_uses_exit_try
         "live_usb_try must suppress UsbOsBundlePrompt"
     );
 
-    // 3. Activating Exit Try Mode opens ConfirmKind::RebootToStock and emits RequestRebootToStock
-    //    with calm "Exiting Try Mode…" status notice!
+    // 3. Activating Return to Mazda Connect opens ConfirmKind::RebootToStock and emits RequestRebootToStock
+    //    with calm "Returning to Mazda Connect…" status notice!
     let _ = eng.drain_actions().count();
     eng.activate_settings_action(SettingsRowAction::RebootToStock);
     assert_eq!(eng.frame().confirm_active, Some(ConfirmKind::RebootToStock));
     eng.handle_input(KodoInput::CommanderRotate(1), t + 0.02);
     eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.04);
     assert!(eng.frame().confirm_active.is_none());
-    assert_eq!(eng.frame().status_notice.as_str(), "Exiting Try Mode…");
+    assert_eq!(
+        eng.frame().status_notice.as_str(),
+        "Returning to Mazda Connect…"
+    );
     assert_eq!(
         eng.drain_actions().collect::<Vec<_>>(),
         vec![KodoAction::RequestRebootToStock]
@@ -5198,7 +5223,7 @@ fn walkup_bug1_and_bug4_live_usb_try_mode_suppresses_usb_popup_and_uses_exit_try
     //    flipping set_live_usb_try(true) while UsbOsBundlePrompt is open auto-dismisses it!
     eng.set_live_usb_try(false);
     assert_eq!(
-        primary_sys_row(&eng),
+        bottom_sys_row(&eng),
         (SettingRowId::SystemBootOptions, "Boot Options…".to_owned())
     );
     eng.handle_input(KodoInput::UsbOsBundleChanged(Some(bundle)), t + 0.10);
@@ -5209,8 +5234,11 @@ fn walkup_bug1_and_bug4_live_usb_try_mode_suppresses_usb_popup_and_uses_exit_try
     eng.set_live_usb_try(true);
     assert!(eng.frame().confirm_active.is_none());
     assert_eq!(
-        primary_sys_row(&eng),
-        (SettingRowId::SystemRebootStock, "Exit Try Mode".to_owned())
+        bottom_sys_row(&eng),
+        (
+            SettingRowId::SystemRebootStock,
+            "Return to Mazda Connect".to_owned()
+        )
     );
     let _ = t;
 }
@@ -5304,4 +5332,88 @@ fn two_phone_hotswap_shows_connected_phone_a_and_connecting_phone_b_simultaneous
     assert!(eng.is_device_carplay_connected(0));
     assert!(!eng.is_device_carplay_connected(1));
     assert!(!eng.is_device_carplay_connecting(1));
+}
+
+#[test]
+fn walkup4_bt_handoff_10s_hold_prevents_strobe_and_settings_inline_cancel_vs_disconnect() {
+    let mut eng = KodoEngine::new_live();
+    let mut t = step_frames(&mut eng, 20, 1.0 / 60.0, 0.0);
+
+    // 1. Raw BlueZ ACL up while !carplay_live: Settings -> Phones inline action 0 MUST emit
+    //    CancelBtConnect (NEVER DisconnectPairedDevice, which would arm indefinite suppression!).
+    eng.set_paired_devices(&[PairedDeviceUi::new("Alex's iPhone", true, false)]);
+    assert!(!eng.is_device_carplay_connected(0));
+    assert!(eng.is_device_carplay_connecting(0));
+    eng.handle_input(KodoInput::GoScreen(Screen::Settings), t);
+    eng.handle_input(
+        KodoInput::FocusSettingsCategory(SettingCategoryId::CarPlay),
+        t + 0.01,
+    );
+    eng.handle_input(KodoInput::KeyPress(HardKey::Down), t + 0.02); // Rail -> Pane row 0 (Pair New)
+    eng.handle_input(KodoInput::CommanderRotate(1), t + 0.03); // Phone 0
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.04); // Expand inline
+    let _ = eng.drain_actions().count();
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.05); // Action 0 = Cancel Connection
+    assert_eq!(
+        eng.drain_actions().collect::<Vec<_>>(),
+        vec![KodoAction::CancelBtConnect],
+        "pre-CarPlay BT ACL inline action 0 must cancel connecting, never disconnect!"
+    );
+    assert!(!eng.is_device_carplay_connecting(0));
+
+    // 2. Explicit Connect -> arms 10 s connecting_hold; subsequent idle BT event (connected=false,
+    //    connecting=false) MUST stay Connecting without strobing back to Paired!
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.06); // Re-expand
+    let _ = eng.drain_actions().count();
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.07); // Action 0 = Connect
+    assert_eq!(
+        eng.drain_actions().collect::<Vec<_>>(),
+        vec![KodoAction::ConnectPairedDevice(0)]
+    );
+    assert!(eng.is_device_carplay_connecting(0));
+    eng.set_paired_devices(&[PairedDeviceUi::new("Alex's iPhone", false, false)]);
+    assert!(
+        eng.is_device_carplay_connecting(0),
+        "10 s handoff hold must survive BT snapshot without strobing back to Paired"
+    );
+
+    // Cancel during handoff hold clears hold immediately and emits CancelBtConnect!
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.08);
+    let _ = eng.drain_actions().count();
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.09);
+    assert_eq!(
+        eng.drain_actions().collect::<Vec<_>>(),
+        vec![KodoAction::CancelBtConnect]
+    );
+    assert!(!eng.is_device_carplay_connecting(0));
+
+    // 3. Automatic BT ACL connected -> disconnected drop while !carplay_live (iOS Wi-Fi handoff)
+    //    arms 10 s handoff hold, stays steady across 9 s, and expires calmly to Paired after 10 s!
+    eng.set_paired_devices(&[PairedDeviceUi::new("Alex's iPhone", true, false)]);
+    assert!(eng.is_device_carplay_connecting(0));
+    eng.set_paired_devices(&[PairedDeviceUi::new("Alex's iPhone", false, false)]);
+    assert!(
+        eng.is_device_carplay_connecting(0),
+        "BT ACL drop during Wi-Fi handoff must arm 10 s hold (0 strobe)"
+    );
+    t = step_frames(&mut eng, 540, 1.0 / 60.0, t + 0.10); // +9.0 s
+    assert!(
+        eng.is_device_carplay_connecting(0),
+        "handoff hold must remain active at 9.0 s"
+    );
+    t = step_frames(&mut eng, 70, 1.0 / 60.0, t); // +1.17 s -> past 10.0 s
+    assert!(
+        !eng.is_device_carplay_connecting(0),
+        "handoff hold must settle calmly back to Paired after 10.0 s timeout"
+    );
+
+    // 4. CarPlayFault immediately clears an active handoff hold!
+    eng.set_paired_devices(&[PairedDeviceUi::new("Alex's iPhone", true, false)]);
+    eng.set_paired_devices(&[PairedDeviceUi::new("Alex's iPhone", false, false)]);
+    assert!(eng.is_device_carplay_connecting(0));
+    eng.handle_input(
+        KodoInput::CarPlayFault(Some(StackStr::from_str_trunc("Wi-Fi Fault"))),
+        t + 0.02,
+    );
+    assert!(!eng.is_device_carplay_connecting(0));
 }

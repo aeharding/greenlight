@@ -238,7 +238,7 @@ impl KodoRenderer {
             }
             ConfirmKind::RebootToStock => {
                 let (title, sub) = if f.lifecycle.live_usb_try {
-                    ("Exit Try Mode?", "Restarts into Mazda Connect.")
+                    ("Mazda Connect?", "Restarts into Mazda Connect")
                 } else {
                     ("Reboot to Stock?", "One-time boot")
                 };
@@ -389,9 +389,7 @@ impl KodoRenderer {
             }
             ConfirmKind::UsbOsBundlePrompt { .. } => ["Cancel", "Try", ""],
             ConfirmKind::ClearPairings => ["Cancel", "Clear All", ""],
-            ConfirmKind::RebootToStock if f.lifecycle.live_usb_try => {
-                ["Cancel", "Exit Try Mode", ""]
-            }
+            ConfirmKind::RebootToStock if f.lifecycle.live_usb_try => ["Cancel", "Restart", ""],
             ConfirmKind::RebootToStock => ["Cancel", "Reboot", ""],
             ConfirmKind::SspPasskey { .. } => ["Cancel", "Pair", ""],
             ConfirmKind::UsbKeyPrompt {
@@ -485,9 +483,9 @@ impl KodoRenderer {
                         [0.52, 0.88, 0.96],
                     ),
                     LifecycleOpKind::RebootToStock if f.lifecycle.live_usb_try => (
-                        "Try Mode",
-                        "Exiting Try Mode…",
-                        "Restarts into Mazda Connect.",
+                        "Mazda Connect",
+                        "Returning to Mazda Connect…",
+                        "Starting Mazda Connect…",
                         [0.98, 0.84, 0.56],
                     ),
                     LifecycleOpKind::RebootToStock => (
@@ -595,7 +593,7 @@ impl KodoRenderer {
                         "Restarting Greenlight…",
                     ),
                     LifecycleOpKind::RebootToStock if f.lifecycle.live_usb_try => {
-                        ("Try Mode", "Exiting Try Mode", "Restarting Mazda Connect…")
+                        ("Mazda Connect", "Restarting", "Starting Mazda Connect…")
                     }
                     LifecycleOpKind::RebootToStock => (
                         "Dual-Boot  ·  Stock Mazda",
@@ -646,7 +644,7 @@ impl KodoRenderer {
                     LifecycleOpKind::Uninstall => "Restore Canceled",
                     LifecycleOpKind::UsbUpdate => "Update Canceled",
                     LifecycleOpKind::RebootToStock if f.lifecycle.live_usb_try => {
-                        "Exit Try Mode Canceled"
+                        "Restart Canceled"
                     }
                     LifecycleOpKind::RebootToStock => "Reboot Canceled",
                 };

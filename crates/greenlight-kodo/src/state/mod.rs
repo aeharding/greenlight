@@ -128,6 +128,9 @@ pub struct KodoEngine {
     pub(crate) pairing_remaining_s: f32,
     pub(crate) pairing_expired: bool,
     pub(crate) bt_adapter_name: StackStr<32>,
+    /// Calm 10 s UI handoff hold `(phone_name, remaining_s)` keeping `"Starting CarPlay…"` /
+    /// `"Connecting…"` steady across BT ACL drop -> Wi-Fi CarPlay attach and explicit `Connect`.
+    pub(crate) connecting_hold: Option<(StackStr<32>, f32)>,
 
     // Settings -> Phones Inline Row Expansion (zero modals!)
     pub(crate) expanded_phone_idx: Option<usize>,
@@ -305,6 +308,7 @@ impl KodoEngine {
             pairing_remaining_s: PAIRING_WINDOW_SECS,
             pairing_expired: false,
             bt_adapter_name: StackStr::from_str_trunc("Mazda Greenlight"),
+            connecting_hold: None,
             expanded_phone_idx: None,
             expanded_phone_name: StackStr::new(),
             phone_inline_action: 0,

@@ -61,11 +61,15 @@ impl KodoEngine {
             }
             KodoInput::CarPlayFault(fault) => {
                 self.carplay_fault = fault.filter(|s| !s.is_empty());
-                if self.carplay_fault.is_some()
-                    && self.screen == Screen::CarPlayStandby
-                    && !self.carplay_live
-                {
-                    self.standby_mode = StandbyMode::Fault;
+                if self.carplay_fault.is_some() {
+                    self.connecting_hold = None;
+                    for d in &mut self.paired_devices {
+                        d.connecting = false;
+                    }
+                    self.rebuild_carplay_settings_rows();
+                    if self.screen == Screen::CarPlayStandby && !self.carplay_live {
+                        self.standby_mode = StandbyMode::Fault;
+                    }
                 }
             }
             KodoInput::SspConfirmRequest {

@@ -527,7 +527,7 @@ impl KodoEngine {
                                 if idx < row_count {
                                     self.standby_row_idx = idx;
                                     if idx < self.paired_devices.len() {
-                                        if self.paired_devices[idx].connecting {
+                                        if self.is_device_carplay_connecting(idx) {
                                             self.cancel_connecting_device();
                                         } else if self.is_device_carplay_connected(idx) {
                                             self.go_screen(Screen::CarPlay);

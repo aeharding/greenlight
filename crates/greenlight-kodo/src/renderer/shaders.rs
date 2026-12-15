@@ -279,11 +279,10 @@ void main() {
         float blurZoom = mix(1.18, 1.09, modalW);
         float zoom = mix(blurZoom, 1.0, clamp(uCpW, 0.0, 1.0));
         vec2 zoomedFbo = (vUv - 0.5) / zoom + 0.5;
-        float blurMix = clamp((1.0 - uCpW) * 1.15, 0.0, 1.0);
-
-        // Skip uCarPlaySharp completely on settled Home (blurMix >= 0.999) and skip uCarPlayBlur
-        // completely on settled CarPlay (blurMix <= 0.001, 100% bit-exact untouched CarPlay!).
-        // Apple Dark Vibrancy is pre-baked in 100x60 Kawase K4 (64x fewer pixels than 800x480).
+        // Skip uCarPlaySharp completely on settled Home / blur-only transitions (`uTransition.z > 0.5`
+        // or `blurMix >= 0.999`) and skip uCarPlayBlur completely on settled CarPlay (`blurMix <= 0.001`).
+        // Apple Dark Vibrancy is pre-baked in 80x48 Kawase K2 (100x fewer pixels than 800x480).
+        float blurMix = (uTransition.z > 0.5) ? 1.0 : clamp((1.0 - uCpW) * 1.15, 0.0, 1.0);
         vec3 cpCol;
         if (blurMix >= 0.999) {
             cpCol = texture2D(uCarPlayBlur, zoomedFbo).rgb;
@@ -327,9 +326,11 @@ void main() {
 }
 "#;
 
-/// Pass 3b (ARMv7 Etnaviv zero-copy CODA960 EGLImage): Base screen composite sampling sharp
-/// live CarPlay via `GL_OES_EGL_image_external` (`samplerExternalOES`).
-pub const COMPOSITE_EXT_FRAG: &str = r#"
+/// Pass 3b (ARMv7 Etnaviv zero-copy CODA960 EGLImage): Dedicated lightweight 2-texture optical
+/// rack-focus un-blur (`Home -> CarPlay` and `Reverse -> CarPlay`, 240 ms easeOutQuart).
+/// Samples ONLY `uCarPlayBlur` (`80x48` 2D) + `uCarPlaySharp` (NV12 `samplerExternalOES`) with
+/// zero `uMistTex`, zero smoke/vignette/modal branches -> locked 60.0 fps on Vivante GC2000!
+pub const UNBLUR_EXT_FRAG: &str = r#"
 #extension GL_OES_EGL_image_external : require
 #ifdef GL_ES
 #ifdef GL_FRAGMENT_PRECISION_HIGH
@@ -341,105 +342,19 @@ precision mediump float;
 
 varying vec2 vUv;
 
-uniform sampler2D uMistTex;
 uniform samplerExternalOES uCarPlaySharp;
 uniform sampler2D uCarPlayBlur;
-uniform sampler2D uReverseTex;
-
-uniform float uCpW;
-uniform float uCpBgVis;
-uniform float uWake;
-uniform float uDayW;
-uniform float uRevW;
-uniform vec4  uTransition;
+uniform vec4 uParams;
 
 void main() {
+    float t = clamp(uParams.x, 0.0, 1.0);
+    float zoom = mix(uParams.y, 1.0, t);
     vec2 uvTop = vec2(vUv.x, 1.0 - vUv.y);
-
-    if (uRevW > 0.5) {
-        float bm = clamp(uTransition.x, 0.0, 1.0);
-        vec3 col;
-        if (bm <= 0.001) {
-            col = texture2D(uReverseTex, uvTop).rgb;
-        } else {
-            float rz = max(uTransition.y, 1.0);
-            vec2 zBlurUv = clamp((vUv - 0.5) / rz + 0.5, 0.0, 1.0);
-            vec3 blurCol = texture2D(uCarPlayBlur, zBlurUv).rgb * (1.0 - clamp(uTransition.z, 0.0, 1.0));
-            if (bm >= 0.999) {
-                col = blurCol;
-            } else {
-                vec3 revCol = texture2D(uReverseTex, uvTop).rgb;
-                col = mix(revCol, blurCol, bm);
-            }
-        }
-        gl_FragColor = vec4(col, 1.0);
-        return;
-    }
-
-    if (uTransition.y > 0.5 && uTransition.w <= 0.001) {
-        float t = clamp(uCpW, 0.0, 1.0);
-        float zoom = mix(uTransition.y, 1.0, t);
-        vec2 zoomedFbo = clamp((vUv - 0.5) / zoom + 0.5, 0.0, 1.0);
-        vec2 zoomedTop = clamp((uvTop - 0.5) / zoom + 0.5, 0.0, 1.0);
-        vec3 blurCol = texture2D(uCarPlayBlur, zoomedFbo).rgb * (1.0 - clamp(uTransition.z, 0.0, 1.0) * (1.0 - t));
-        vec3 sharpCol = texture2D(uCarPlaySharp, zoomedTop).rgb;
-        gl_FragColor = vec4(mix(blurCol, sharpCol, t), 1.0);
-        return;
-    }
-
-    vec4 mistSample = texture2D(uMistTex, vUv);
-    vec3 mistCol = mistSample.rgb;
-    float vig = mistSample.a;
-    float mistVis = smoothstep(0.18, 0.96, uWake);
-
-    float cpUnderlayVis = max(uCpW, uCpBgVis * uWake);
-    vec3 outCol = mistCol;
-
-    float modalW = clamp(uTransition.x, 0.0, 1.0);
-
-    if (cpUnderlayVis > 0.01) {
-        float blurZoom = mix(1.18, 1.09, modalW);
-        float zoom = mix(blurZoom, 1.0, clamp(uCpW, 0.0, 1.0));
-        vec2 zoomedFbo = clamp((vUv - 0.5) / zoom + 0.5, 0.0, 1.0);
-        float blurMix = clamp((1.0 - uCpW) * 1.15, 0.0, 1.0);
-
-        vec3 cpCol;
-        if (blurMix >= 0.999) {
-            cpCol = texture2D(uCarPlayBlur, zoomedFbo).rgb;
-        } else {
-            vec2 zoomedTop = clamp((uvTop - 0.5) / zoom + 0.5, 0.0, 1.0);
-            vec3 cpSharp = texture2D(uCarPlaySharp, zoomedTop).rgb;
-            if (blurMix <= 0.001) {
-                cpCol = cpSharp;
-            } else {
-                vec3 cpBlur = texture2D(uCarPlayBlur, zoomedFbo).rgb;
-                cpCol = mix(cpSharp, cpBlur, blurMix);
-            }
-        }
-
-        float cpSmokeAlpha = mix(mix(0.90, 0.86, uDayW), mix(0.46, 0.54, uDayW), vig);
-        float baseAlpha = mix(1.0, cpSmokeAlpha, uCpBgVis * mistVis);
-        float overlayAlpha = clamp(baseAlpha * (1.0 - uCpW) * (1.0 - modalW * 0.50), 0.0, 1.0);
-        vec3 smokedMist = mistCol * mix(1.0, 0.22, uCpBgVis * (1.0 - uCpW));
-        float cpWakeVis = mix(mistVis, smoothstep(0.42, 0.98, uWake), uCpW);
-
-        outCol = mix(cpCol * cpWakeVis, smokedMist, overlayAlpha);
-    }
-
-    if (uTransition.w > 0.001) {
-        float rz = max(uTransition.y, 1.0);
-        vec2 zBlurUv = clamp((vUv - 0.5) / rz + 0.5, 0.0, 1.0);
-        vec3 revBlurCol = texture2D(uCarPlayBlur, zBlurUv).rgb * (1.0 - clamp(uTransition.z, 0.0, 1.0));
-        outCol = mix(outCol, revBlurCol, clamp(uTransition.w, 0.0, 1.0));
-    }
-
-    if (modalW > 0.001) {
-        float scrimA = mix(0.85, 0.58, vig) * modalW;
-        vec3 scrimCol = mix(vec3(0.008, 0.016, 0.031), vec3(0.016, 0.027, 0.051), vig);
-        outCol = mix(outCol, scrimCol, scrimA);
-    }
-
-    gl_FragColor = vec4(outCol, 1.0);
+    vec2 zoomedFbo = clamp((vUv - 0.5) / zoom + 0.5, 0.0, 1.0);
+    vec2 zoomedTop = clamp((uvTop - 0.5) / zoom + 0.5, 0.0, 1.0);
+    vec3 blurCol = texture2D(uCarPlayBlur, zoomedFbo).rgb * (1.0 - clamp(uParams.z, 0.0, 1.0) * (1.0 - t));
+    vec3 sharpCol = texture2D(uCarPlaySharp, zoomedTop).rgb;
+    gl_FragColor = vec4(mix(blurCol, sharpCol, t), 1.0);
 }
 "#;
 

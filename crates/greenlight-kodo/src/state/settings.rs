@@ -171,7 +171,7 @@ impl KodoEngine {
             self.vehicle_rows_scratch.clear();
         }
 
-        // 3. Rebuild System tab (capability-gated USB Key, Boot Options / Exit Try Mode & Amplifier rows)
+        // 3. Rebuild System tab (capability-gated USB Key, Amplifier & bottom Boot Options / Return to Mazda Connect)
         self.rebuild_system_settings_rows_inner();
 
         // 4. Restore focused category & row identity safely
@@ -286,17 +286,17 @@ impl KodoEngine {
 
     /// Rebuild `Settings -> System` in exact capability-gated order (#31, #55) with zero heap alloc:
     /// 1. [if verified Ed25519 USB Key] Update Greenlight (`vX.Y · USB ›`) / Reinstall from USB (`›`)
-    /// 2. Boot Options… (`›`, installed mode -> `mzd-boot` menu) OR Exit Try Mode (`›`, Live-USB Try)
-    /// 3. Clear Pairings (`›`)
-    /// 4. [if VBS_AM verified] Amplifier (Info)
-    /// 5. Storage (Info)
-    /// 6. Greenlight (Info)
-    /// 7. MCU / VIP Link (Info)
+    /// 2. Clear Pairings (`›`)
+    /// 3. [if VBS_AM verified] Amplifier (Info)
+    /// 4. Storage (Info)
+    /// 5. Greenlight (Info)
+    /// 6. MCU / VIP Link (Info)
+    /// 7. Boot Options… (`›`, installed mode -> `mzd-boot` menu) OR Return to Mazda Connect (`›`, Live-USB Try)
     pub(super) fn rebuild_system_settings_rows_inner(&mut self) {
         let boot_row = if self.lifecycle.live_usb_try {
             SettingRow {
                 id: SettingRowId::SystemRebootStock,
-                label: RowText::Static("Exit Try Mode"),
+                label: RowText::Static("Return to Mazda Connect"),
                 kind: SettingKind::Action {
                     hint: RowText::Static("›"),
                     action: SettingsRowAction::RebootToStock,
@@ -338,7 +338,6 @@ impl KodoEngine {
             });
         }
 
-        rows.push(boot_row);
         rows.push(clear_pairings_row);
 
         if self.vehicle_state.has_any_eq() {
@@ -376,6 +375,7 @@ impl KodoEngine {
                 val: RowText::Dynamic(self.system_vip_text),
             },
         });
+        rows.push(boot_row);
     }
 
     pub(super) fn rebuild_system_settings_rows_preserving_focus(&mut self) {
@@ -419,7 +419,7 @@ impl KodoEngine {
                 self.start_pairing_horizon(Screen::Settings, false);
             }
             SettingsRowAction::ConnectPairedDevice(idx) => {
-                if self.paired_devices.get(idx).is_some_and(|d| d.connecting) {
+                if self.is_device_carplay_connecting(idx) {
                     self.cancel_connecting_device();
                 } else {
                     self.initiate_connect_device(idx, true);
@@ -771,7 +771,7 @@ impl KodoEngine {
             CarPlayLinkStatus::Fault
         } else if self.paired_devices.is_empty() {
             CarPlayLinkStatus::NoDevicesPaired
-        } else if self.paired_devices.iter().any(|d| d.connecting)
+        } else if (0..self.paired_devices.len()).any(|i| self.is_device_carplay_connecting(i))
             || self.standby_wait_elapsed_s < STANDBY_RECONNECT_HINT_SECS
         {
             CarPlayLinkStatus::Connecting

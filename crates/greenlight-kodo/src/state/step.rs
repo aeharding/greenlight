@@ -50,6 +50,19 @@ impl KodoEngine {
             }
         }
 
+        // Auto-expire calm 10 s BT -> Wi-Fi CarPlay handoff hold cleanly to "Paired"
+        if let Some((_, ref mut rem)) = self.connecting_hold {
+            *rem = (*rem - dt).max(0.0);
+            if *rem <= 0.0 {
+                self.connecting_hold = None;
+                for d in &mut self.paired_devices {
+                    d.connecting = false;
+                }
+                self.standby_wait_elapsed_s = super::STANDBY_RECONNECT_HINT_SECS;
+                self.rebuild_carplay_settings_rows();
+            }
+        }
+
         // Auto-expire calm status notice
         if self.status_notice_timer > 0.0 {
             self.status_notice_timer = (self.status_notice_timer - dt).max(0.0);

@@ -71,6 +71,8 @@ pub struct UiFpsReport {
     pub fps: f32,
     pub avg_render_us: u64,
     pub avg_gpu_us: u64,
+    pub max_frame_us: u64,
+    pub transition_max_us: u64,
     pub kawase_runs: u32,
     pub missed_vsync: u32,
     pub anomaly: bool,
@@ -85,12 +87,16 @@ pub struct UiFpsLogTracker {
     window_frames: u32,
     window_render_us: u64,
     window_gpu_us: u64,
+    window_max_frame_us: u64,
+    window_trans_max_us: u64,
     window_kawase_runs: u32,
     window_missed_vsync: u32,
     summary_start_ms: u64,
     summary_frames: u32,
     summary_render_us: u64,
     summary_gpu_us: u64,
+    summary_max_frame_us: u64,
+    summary_trans_max_us: u64,
     summary_kawase_runs: u32,
     summary_missed_vsync: u32,
     first_report_emitted: bool,
@@ -103,12 +109,16 @@ impl UiFpsLogTracker {
             window_frames: 0,
             window_render_us: 0,
             window_gpu_us: 0,
+            window_max_frame_us: 0,
+            window_trans_max_us: 0,
             window_kawase_runs: 0,
             window_missed_vsync: 0,
             summary_start_ms: now_ms,
             summary_frames: 0,
             summary_render_us: 0,
             summary_gpu_us: 0,
+            summary_max_frame_us: 0,
+            summary_trans_max_us: 0,
             summary_kawase_runs: 0,
             summary_missed_vsync: 0,
             first_report_emitted: false,
@@ -119,12 +129,18 @@ impl UiFpsLogTracker {
         &mut self,
         render_us: u64,
         gpu_wait_us: u64,
+        frame_us: u64,
         kawase_ran: bool,
         missed_vsync: bool,
+        in_transition: bool,
     ) {
         self.window_frames = self.window_frames.saturating_add(1);
         self.window_render_us = self.window_render_us.saturating_add(render_us);
         self.window_gpu_us = self.window_gpu_us.saturating_add(gpu_wait_us);
+        self.window_max_frame_us = self.window_max_frame_us.max(frame_us);
+        if in_transition {
+            self.window_trans_max_us = self.window_trans_max_us.max(frame_us);
+        }
         if kawase_ran {
             self.window_kawase_runs = self.window_kawase_runs.saturating_add(1);
         }
@@ -164,6 +180,8 @@ impl UiFpsLogTracker {
                 fps: win_fps,
                 avg_render_us,
                 avg_gpu_us,
+                max_frame_us: self.window_max_frame_us,
+                transition_max_us: self.window_trans_max_us,
                 kawase_runs: self.window_kawase_runs,
                 missed_vsync: self.window_missed_vsync,
                 anomaly: is_anomaly,
@@ -177,6 +195,8 @@ impl UiFpsLogTracker {
         self.summary_frames = self.summary_frames.saturating_add(self.window_frames);
         self.summary_render_us = self.summary_render_us.saturating_add(self.window_render_us);
         self.summary_gpu_us = self.summary_gpu_us.saturating_add(self.window_gpu_us);
+        self.summary_max_frame_us = self.summary_max_frame_us.max(self.window_max_frame_us);
+        self.summary_trans_max_us = self.summary_trans_max_us.max(self.window_trans_max_us);
         self.summary_kawase_runs = self
             .summary_kawase_runs
             .saturating_add(self.window_kawase_runs);
@@ -187,6 +207,8 @@ impl UiFpsLogTracker {
         self.window_frames = 0;
         self.window_render_us = 0;
         self.window_gpu_us = 0;
+        self.window_max_frame_us = 0;
+        self.window_trans_max_us = 0;
         self.window_kawase_runs = 0;
         self.window_missed_vsync = 0;
 
@@ -208,6 +230,8 @@ impl UiFpsLogTracker {
                 fps: sum_fps,
                 avg_render_us,
                 avg_gpu_us,
+                max_frame_us: self.summary_max_frame_us,
+                transition_max_us: self.summary_trans_max_us,
                 kawase_runs: self.summary_kawase_runs,
                 missed_vsync: self.summary_missed_vsync,
                 anomaly: sum_fps < UI_FPS_HEALTHY_MIN || self.summary_missed_vsync > 0,
@@ -224,12 +248,16 @@ impl UiFpsLogTracker {
         self.window_frames = 0;
         self.window_render_us = 0;
         self.window_gpu_us = 0;
+        self.window_max_frame_us = 0;
+        self.window_trans_max_us = 0;
         self.window_kawase_runs = 0;
         self.window_missed_vsync = 0;
         self.summary_start_ms = now_ms;
         self.summary_frames = 0;
         self.summary_render_us = 0;
         self.summary_gpu_us = 0;
+        self.summary_max_frame_us = 0;
+        self.summary_trans_max_us = 0;
         self.summary_kawase_runs = 0;
         self.summary_missed_vsync = 0;
     }
@@ -256,7 +284,7 @@ mod tests {
         // Initial boot confirmation emits once at 5 s so fast boot checks see locked 60.0 fps
         for sec in 1..=5 {
             for _ in 0..60 {
-                t.record_frame(450, 1_200, false, false);
+                t.record_frame(450, 1_200, 1_650, false, false, false);
             }
             let r = t.evaluate(sec * 1_000);
             if sec < 5 {
@@ -266,13 +294,15 @@ mod tests {
                 assert!(!rep.anomaly);
                 assert!((rep.fps - 60.0).abs() < 0.2);
                 assert_eq!(rep.avg_render_us, 450);
+                assert_eq!(rep.max_frame_us, 1_650);
+                assert_eq!(rep.transition_max_us, 0);
                 assert_eq!(rep.kawase_runs, 0);
             }
         }
         // Next 25 s of locked 60.0 fps with 0 missed_vsync -> suppressed until +30 s (t=35 s)!
         for sec in 6..=34 {
             for _ in 0..60 {
-                t.record_frame(500, 1_200, false, false);
+                t.record_frame(500, 1_200, 1_700, false, false, false);
             }
             assert!(
                 t.evaluate(sec * 1_000).is_none(),
@@ -280,7 +310,7 @@ mod tests {
             );
         }
         for i in 0..60 {
-            t.record_frame(500, 1_200, i == 0, false);
+            t.record_frame(500, 1_200, 1_700, i == 0, false, false);
         }
         let rep = t
             .evaluate(35_000)
@@ -289,30 +319,36 @@ mod tests {
         assert!((rep.fps - 60.0).abs() < 0.2);
         assert_eq!(rep.avg_render_us, 500);
         assert_eq!(rep.avg_gpu_us, 1_200);
+        assert_eq!(rep.max_frame_us, 1_700);
+        assert_eq!(rep.transition_max_us, 0);
         assert_eq!(rep.kawase_runs, 1);
         assert_eq!(rep.missed_vsync, 0);
 
-        // Immediate anomaly on missed_vsync after 1 s!
+        // Immediate anomaly on missed_vsync after 1 s (tracks transition max frame latency too)!
         for _ in 0..59 {
-            t.record_frame(400, 1_300, false, false);
+            t.record_frame(400, 1_300, 1_700, false, false, false);
         }
-        t.record_frame(6_400, 19_000, true, true);
+        t.record_frame(6_400, 19_000, 25_400, true, true, true);
         let anom = t
             .evaluate(36_000)
             .expect("missed_vsync must trigger immediate anomaly report");
         assert!(anom.anomaly);
         assert_eq!(anom.avg_render_us, 500);
+        assert_eq!(anom.max_frame_us, 25_400);
+        assert_eq!(anom.transition_max_us, 25_400);
         assert_eq!(anom.kawase_runs, 1);
         assert_eq!(anom.missed_vsync, 1);
 
         // Immediate anomaly on fps < 58.0 over 5 s check window!
         for _ in 0..250 {
-            t.record_frame(700, 2_000, false, false);
+            t.record_frame(700, 2_000, 2_700, false, false, false);
         }
         let low_fps = t
             .evaluate(41_000)
             .expect("fps < 58.0 must trigger immediate anomaly report");
         assert!(low_fps.anomaly);
         assert!(low_fps.fps < 58.0);
+        assert_eq!(low_fps.max_frame_us, 2_700);
+        assert_eq!(low_fps.transition_max_us, 0);
     }
 }

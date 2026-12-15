@@ -366,6 +366,7 @@ pub struct GuestSubsystems {
     pub night_sync: NightModeSync,
     pub call_timer: CallTimerTracker,
     pub oem_icons: Option<OemIconSet>,
+    oem_icons_loaded: bool,
 
     continuity_session_active: bool,
     continuity_hid_peer: bool,
@@ -421,6 +422,7 @@ impl GuestSubsystems {
             buttons: ButtonRouter::new(button_cfg),
             night_sync: NightModeSync::new(false),
             call_timer: CallTimerTracker::new(),
+            oem_icons_loaded: oem_icons.is_some(),
             oem_icons,
             continuity_session_active: false,
             continuity_hid_peer: false,
@@ -476,6 +478,41 @@ impl GuestSubsystems {
 
     pub const fn is_carplay_backgrounded(&self) -> bool {
         self.carplay_focus.is_backgrounded()
+    }
+
+    /// Attach OEM return icons loaded asynchronously after Frame 1 swaps, immediately
+    /// pushing `SetOemIcons` if `/run/cprxd/control.sock` is already connected (or logging
+    /// loudly if loading failed).
+    pub fn set_oem_icons(&mut self, oem_icons: Option<OemIconSet>) {
+        self.oem_icons_loaded = true;
+        self.oem_icons = oem_icons;
+        if self.continuity_hid_peer {
+            if let Some(ref icons) = self.oem_icons {
+                self.push_continuity(icons.to_set_oem_icons_command());
+            } else {
+                gl_warn!(
+                    "CARPLAY_OEM_ICONS_ERR: deferred OEM icon load completed with oem_icons=None"
+                );
+            }
+        }
+    }
+
+    /// Explicitly request `cprxd` to connect/resume a CarPlay session for `bt_mac` (`IPC_V1.md`
+    /// §3.3 #14), clearing any standalone user-disconnect suppression without racing `mzdd` with
+    /// raw `HalCommand::BtConnect`.
+    pub fn on_connect_carplay_session(&mut self, bt_mac: Option<String>) {
+        self.on_explicit_carplay_connect_requested();
+        self.push_continuity(ContinuityCommand::ConnectSession { bt_mac });
+    }
+
+    /// Cancel an in-flight CarPlay connect/paging attempt cleanly via `DisconnectSession`
+    /// (`clear_bt_last = false`) without sending `BtCancelPairing` or clearing saved pairings.
+    pub fn on_cancel_carplay_connect_session(&mut self, bt_mac: Option<String>) {
+        self.on_cancel_carplay_connect();
+        self.push_continuity(ContinuityCommand::DisconnectSession {
+            clear_bt_last: false,
+            bt_mac,
+        });
     }
 
     /// Re-arm foreground CarPlay focus after an explicit user connect request (e.g. selecting a
@@ -799,7 +836,7 @@ impl GuestSubsystems {
         }
         if let Some(ref icons) = self.oem_icons {
             self.push_continuity(icons.to_set_oem_icons_command());
-        } else {
+        } else if self.oem_icons_loaded {
             gl_warn!("CARPLAY_OEM_ICONS_ERR: continuity connected with oem_icons=None");
         }
     }
@@ -3102,7 +3139,7 @@ mod tests {
         assert_eq!(env_set.icons.len(), 3);
 
         // 4. `on_continuity_connected()` pushes `SetOemIcons` IMMEDIATELY before any Hello/SessionState!
-        let mut subsys = GuestSubsystems::new(ButtonRouterConfig::default(), Some(set));
+        let mut subsys = GuestSubsystems::new(ButtonRouterConfig::default(), Some(set.clone()));
         subsys.on_continuity_connected();
         let cmds: Vec<ContinuityCommand> = subsys.outbox_continuity.drain(..).collect();
         assert!(
@@ -3112,6 +3149,55 @@ mod tests {
                     if icons.len() == 3 && icons.iter().all(|i| i.path.is_some())
             )),
             "on_continuity_connected() must immediately push SetOemIcons with on-disk paths: {cmds:?}"
+        );
+
+        // 4. Deferred `set_oem_icons` after `on_continuity_connected` pushes `SetOemIcons` immediately!
+        let mut deferred = GuestSubsystems::new(ButtonRouterConfig::default(), None);
+        deferred.on_continuity_connected();
+        assert!(
+            !deferred
+                .outbox_continuity
+                .iter()
+                .any(|c| matches!(c, ContinuityCommand::SetOemIcons { .. })),
+            "before background OEM icon load completes, no SetOemIcons is queued yet"
+        );
+        deferred.set_oem_icons(Some(set.clone()));
+        assert!(
+            deferred.outbox_continuity.iter().any(
+                |c| matches!(c, ContinuityCommand::SetOemIcons { icons, .. } if icons.len() == 3)
+            ),
+            "set_oem_icons after continuity connect must immediately enqueue SetOemIcons"
+        );
+
+        // 5. ConnectSession / Cancel connect wire commands (zero HalCommand::BtConnect / BtCancelPairing!)
+        deferred.outbox_continuity.clear();
+        deferred.outbox_hal.clear();
+        deferred.on_connect_carplay_session(Some("02:00:00:00:00:01".into()));
+        assert_eq!(
+            deferred.outbox_continuity.pop_front(),
+            Some(ContinuityCommand::ConnectSession {
+                bt_mac: Some("02:00:00:00:00:01".into()),
+            })
+        );
+        assert!(
+            deferred.outbox_hal.is_empty(),
+            "ConnectPairedDevice must route through cprxd ConnectSession, not race mzdd BtConnect"
+        );
+
+        deferred.on_cancel_carplay_connect_session(Some("02:00:00:00:00:01".into()));
+        assert_eq!(
+            deferred.outbox_continuity.pop_front(),
+            Some(ContinuityCommand::DisconnectSession {
+                clear_bt_last: false,
+                bt_mac: Some("02:00:00:00:00:01".into()),
+            })
+        );
+        assert!(
+            !deferred
+                .outbox_hal
+                .iter()
+                .any(|c| matches!(c, HalCommand::BtCancelPairing)),
+            "CancelBtConnect must never emit BtCancelPairing"
         );
 
         let _ = fs::remove_dir_all(&base);

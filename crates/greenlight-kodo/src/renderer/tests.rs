@@ -28,7 +28,7 @@ fn shaders_are_strict_gles2_without_standard_derivatives_or_pow_ub() {
         shaders::KAWASE_FRAG,
         shaders::KAWASE_EXT_FRAG,
         shaders::COMPOSITE_FRAG,
-        shaders::COMPOSITE_EXT_FRAG,
+        shaders::UNBLUR_EXT_FRAG,
         shaders::REVERSE_EXT_FRAG,
         shaders::RIBBON_VERT,
         shaders::RIBBON_FRAG,
@@ -73,7 +73,7 @@ fn shaders_are_strict_gles2_without_standard_derivatives_or_pow_ub() {
     // Verify external OES shaders declare GL_OES_EGL_image_external + samplerExternalOES
     for ext in [
         shaders::KAWASE_EXT_FRAG,
-        shaders::COMPOSITE_EXT_FRAG,
+        shaders::UNBLUR_EXT_FRAG,
         shaders::REVERSE_EXT_FRAG,
     ] {
         assert!(ext.contains("#extension GL_OES_EGL_image_external : require"));
@@ -2604,9 +2604,10 @@ fn gc2000_fillrate_pass_budget_hard_gate_all_views_and_transitions() {
         entry_kawase_runs, 1,
         "CarPlay -> Home entry must capture fresh 28px bokeh snapshot EXACTLY ONCE (got {entry_kawase_runs})"
     );
-    // Now settled on Home with `blur_valid == true`: pump 60 consecutive hot-screen background
-    // CarPlay DMABUF frames (simulating 60 fps Maps behind Home!) -> ZERO Kawase passes &
-    // throttled ~20 Hz mist FBO resolves!
+    // Now settled on Home with `blur_valid == true` and CarPlay bokeh covering Home Stop 0:
+    // pump 60 consecutive hot-screen background CarPlay DMABUF frames (simulating 60 fps Maps
+    // behind Home!) -> ZERO Kawase passes AND ZERO offscreen mist FBO resolves (`cp_bokeh_covers_home`,
+    // fixing Walk-Up #4's 55.1 fps Home+bokeh dip!).
     let mut settled_mist_runs = 0u32;
     for k in 0..60u32 {
         renderer.set_external_carplay_texture(Some((100 + k, true)));
@@ -2634,9 +2635,9 @@ fn gc2000_fillrate_pass_budget_hard_gate_all_views_and_transitions() {
             st.draw_calls
         );
     }
-    assert!(
-        (15..=25).contains(&settled_mist_runs),
-        "settled Home mist should run throttled at ~15-20 Hz (got {settled_mist_runs}/60 frames)"
+    assert_eq!(
+        settled_mist_runs, 0,
+        "settled Home Stop 0 covered by CarPlay bokeh must freeze mist at 0 Hz (got {settled_mist_runs}/60 frames)"
     );
     // Re-enter live CarPlay with a new frame -> return to Home -> captures fresh bokeh ONCE again!
     engine.handle_input(KodoInput::GoScreen(Screen::CarPlay), now);
@@ -2980,8 +2981,9 @@ fn drive10_cold_boot_reveal_gates_warm_next_deferred_and_nav_music_muted_badge()
     assert_eq!(renderer.compiled_shader_count(), 0);
 
     // 2. Begin cold-boot reveal (`wake` ramps 0.0 -> 1.0):
-    //    - Frame 1 compiles core Home shaders + MSDF atlas while screen is still obsidian black
-    //      so `msdf_prog` never stalls mid-reveal when `wake` crosses 0.42!
+    //    - Two-shader Ultra-Fast Frame 1 compiles ONLY `ribbon` + `msdf` (+ 4-byte-aligned RGBA8
+    //      MSDF atlas), deferring heavy `mist`, `composite`, `mercury`, and `fbo_mist` off Frame 1
+    //      while still preventing any mid-reveal `msdf_prog` stall when `wake` crosses 0.42!
     //    - Across EVERY single frame where `wake < 0.999` (including 0.96..0.999!), calling
     //      `warm_next_deferred()` MUST return `false` and compile ZERO additional shaders!
     engine.begin_cold_boot_reveal();
@@ -2990,9 +2992,9 @@ fn drive10_cold_boot_reveal_gates_warm_next_deferred_and_nav_music_muted_badge()
     assert!(engine.frame().wake > 0.001 && engine.frame().wake < 0.25);
     renderer.render_frame(&engine, 0);
     let core_shader_count = renderer.compiled_shader_count();
-    assert!(
-        core_shader_count >= 5,
-        "Frame 1 must compile all core Home shaders including msdf_prog before wake crosses 0.42 (got {core_shader_count})"
+    assert_eq!(
+        core_shader_count, 2,
+        "Ultra-fast Frame 1 must compile ONLY 2 shaders (ribbon + msdf), got {core_shader_count}"
     );
     assert!(!renderer.warm_next_deferred());
 
@@ -3678,16 +3680,29 @@ fn walkup3_stop_pairing_never_flashes_discoverability_paused_while_timeout_does(
         (eng, now)
     };
 
-    // Branch A: real 120 s timeout expiry -> MUST render "Discoverability Paused" + "Pair Again"!
+    // Branch A: real 120 s timeout expiry -> hides the 2 instruction lines (`<= 3` lines total:
+    // `"Pair Phone"` + `"Pairing timed out"` + `"Pair Again"`, 37 glyphs = 222-240 verts) and
+    // hides the wireless waves!
+    let (mut eng_active, _) = make_settled_pairing_home();
+    renderer.render_frame(&eng_active, 0);
+    let active_stats = renderer.last_stats();
+
     let (mut eng_expired, _) = make_settled_pairing_home();
     eng_expired.set_pairing_state(false, 0.0, true, "Mazda Greenlight");
     assert!(eng_expired.frame().pairing_expired);
     renderer.render_frame(&eng_expired, 0);
     let expired_stats = renderer.last_stats();
+    assert!(
+        expired_stats.text_verts + 120 <= active_stats.text_verts,
+        "Expired pairing must hide the 2 instruction lines (<= 3 lines total; expired={} vs active={})",
+        expired_stats.text_verts,
+        active_stats.text_verts
+    );
 
     // Branch B: user presses Stop -> pairing_active=false, pairing_expired=false!
-    // During the entire ~250 ms fade-out (while pair_vis > 0.01), "Discoverability Paused" +
-    // "Pair Again" (32 glyphs = 192 text verts) MUST NEVER render!
+    // During the entire ~250 ms fade-out (while pair_vis > 0.01), instruction lines stay calm
+    // (no layout jump!) and `"Pairing timed out"` + `"Pair Again"` NEVER render (`stop_f0` omits
+    // the countdown + `"Stop"` CTA relative to `active_stats`, and never jumps to `expired_stats`).
     let (mut eng_stop, mut now) = make_settled_pairing_home();
     eng_stop.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), now);
     assert!(!eng_stop.frame().pairing_active);
@@ -3699,13 +3714,14 @@ fn walkup3_stop_pairing_never_flashes_discoverability_paused_while_timeout_does(
     renderer.render_frame(&eng_stop, 0);
     let stop_f0 = renderer.last_stats();
     assert!(
-        expired_stats.text_verts >= stop_f0.text_verts + 150,
-        "Stop fade-out must omit 'Discoverability Paused' + 'Pair Again' (expired={} vs stop_f0={})",
-        expired_stats.text_verts,
-        stop_f0.text_verts
+        stop_f0.text_verts < active_stats.text_verts
+            && stop_f0.text_verts > expired_stats.text_verts + 100,
+        "Stop fade-out must drop Stop/countdown while preserving calm non-expired layout (stop_f0={} active={} expired={})",
+        stop_f0.text_verts,
+        active_stats.text_verts,
+        expired_stats.text_verts
     );
-    // Across the entire ~250 ms fade-out: pairing_expired stays false, and on every frame while
-    // Home is still hidden (dive_s >= 0.75) text_verts stays strictly below expired_stats!
+    // Across the entire ~250 ms fade-out: pairing_expired stays false and never flashes expired copy!
     for _ in 0..25 {
         now += dt as f64;
         eng_stop.step(dt, now);
@@ -3716,17 +3732,15 @@ fn walkup3_stop_pairing_never_flashes_discoverability_paused_while_timeout_does(
         renderer.render_frame(&eng_stop, 0);
         let st = renderer.last_stats();
         if eng_stop.frame().dive_s >= 0.75 {
-            assert!(
-                st.text_verts <= stop_f0.text_verts
-                    && st.text_verts + 150 <= expired_stats.text_verts,
-                "Stop fade-out frame must never flash expired copy (st={} vs expired={})",
-                st.text_verts,
-                expired_stats.text_verts
+            assert_eq!(
+                st.text_verts, stop_f0.text_verts,
+                "Stop fade-out frame must never flash expired copy or layout jump (st={} vs stop_f0={})",
+                st.text_verts, stop_f0.text_verts
             );
         }
     }
 
-    // 2. CarPlayStandby::Pairing: same invariant on Stop vs timeout expiry!
+    // 2. CarPlayStandby::Pairing: same invariant on Stop vs timeout expiry (<= 3 lines on expiry)!
     let make_settled_standby = || {
         let mut sb = KodoEngine::new_live();
         let mut s_now = 0.0f64;
@@ -3742,6 +3756,10 @@ fn walkup3_stop_pairing_never_flashes_discoverability_paused_while_timeout_does(
         }
         sb
     };
+    let sb_active_eng = make_settled_standby();
+    renderer.render_frame(&sb_active_eng, 0);
+    let sb_active = renderer.last_stats();
+
     let mut sb = make_settled_standby();
     sb.set_pairing_state(false, 0.0, true, "Mazda Greenlight");
     renderer.render_frame(&sb, 0);
@@ -3752,11 +3770,15 @@ fn walkup3_stop_pairing_never_flashes_discoverability_paused_while_timeout_does(
     renderer.render_frame(&sb_stop, 0);
     let sb_stopped = renderer.last_stats();
     assert!(
-        sb_expired.text_verts >= sb_stopped.text_verts + 150,
-        "CarPlayStandby Stop must omit 'Discoverability Paused' + 'Pair Again' (expired={} vs stopped={})",
-        sb_expired.text_verts,
-        sb_stopped.text_verts
+        sb_expired.text_verts + 120 <= sb_active.text_verts
+            && sb_stopped.text_verts > sb_expired.text_verts + 100
+            && sb_stopped.text_verts < sb_active.text_verts,
+        "CarPlayStandby expiry must hide instructions (<= 3 lines) while Stop keeps calm fade (active={} stopped={} expired={})",
+        sb_active.text_verts,
+        sb_stopped.text_verts,
+        sb_expired.text_verts
     );
+    let _ = &mut eng_active;
 }
 
 #[test]
@@ -3847,4 +3869,171 @@ fn walkup3_bt_acl_shows_connecting_with_wifi_hint_and_connected_strictly_on_carp
         bt_acl_connecting_verts,
         live_connected_verts
     );
+}
+
+#[test]
+fn walkup4_two_shader_fast_frame1_and_pipelined_2pass_carplay_transitions() {
+    use crate::state::{KodoInput, Screen};
+
+    let _guard = mock_gl::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut renderer = KodoRenderer::new(
+        mock_gl::make_gl(mock_gl::MODE_GLES2_GC2000),
+        MsdfAtlas::builtin(),
+    )
+    .expect("KodoRenderer::new");
+    let mut eng = KodoEngine::new_live();
+    let dt = 1.0 / 60.0;
+    let mut now = 0.0f64;
+
+    // 1. Two-shader Ultra-Fast Frame 1: Frame 0 black (0 shaders), `warm_home_fast_path()`
+    //    compiles ONLY 2 shaders (`ribbon` + `msdf`) + RGBA8 MSDF atlas; Home paints with
+    //    `used_fast_home_clear == true` and ZERO mist/composite/mercury compiles during reveal!
+    eng.arm_cold_boot_reveal();
+    renderer.render_frame(&eng, 0);
+    assert_eq!(renderer.compiled_shader_count(), 0);
+
+    renderer.warm_home_fast_path();
+    assert_eq!(
+        renderer.compiled_shader_count(),
+        2,
+        "warm_home_fast_path must compile strictly 2 shaders (ribbon + msdf)"
+    );
+    eng.begin_cold_boot_reveal();
+    let mut saw_fast_home_clear = false;
+    for _ in 0..80 {
+        now += dt as f64;
+        eng.step(dt, now);
+        renderer.render_frame(&eng, 0);
+        let st = renderer.last_stats();
+        assert_eq!(
+            renderer.compiled_shader_count(),
+            2,
+            "zero deferred shaders may compile during First Breath reveal"
+        );
+        if st.used_fast_home_clear {
+            saw_fast_home_clear = true;
+            assert!(!st.mist_ran);
+            assert_eq!(st.fullscreen_passes, 0);
+        }
+        if eng.frame().wake >= 0.999 {
+            break;
+        }
+    }
+    assert!(
+        saw_fast_home_clear,
+        "Home reveal must paint via zero-FBO fast_home_clear_backdrop before deferred warm-up"
+    );
+
+    // 2. Post-reveal settle + deferred warming brings `fbo_mist`, `mercury`, `composite`, `mist`
+    //    and OES shaders online smoothly; mist_fade ramps cleanly to 1.0!
+    for _ in 0..15 {
+        now += dt as f64;
+        eng.step(dt, now);
+        renderer.render_frame(&eng, 0);
+    }
+    let mut warmed_steps = 0u32;
+    while renderer.warm_next_deferred() {
+        warmed_steps += 1;
+    }
+    assert!(
+        warmed_steps >= 10 && renderer.is_all_warmed(),
+        "deferred warmer must warm all deferred shaders/FBOs/VBOs cleanly (steps={warmed_steps})"
+    );
+    for _ in 0..25 {
+        now += dt as f64;
+        eng.step(dt, now);
+        renderer.render_frame(&eng, 0);
+    }
+    assert!(!renderer.last_stats().used_fast_home_clear);
+
+    // 3. Enter live external-OES CarPlay, settle, then exit `CarPlay -> Home`:
+    //    - Frame 0: ONLY 1 Kawase pass (`K1` 160x96) + fast direct blit (`mist_ran == false`, `active_ui_planes == 0`)
+    //    - Frame 1: ONLY 1 Kawase pass (`K2` 80x48) + `COMPOSITE_FRAG` blur-only dissolve (`sampled_ext == false`, ZERO plane pop!)
+    //    - Mid-transition detach (`Stopped`) preserves blur with ZERO Kawase re-run & ZERO mist!
+    eng.handle_input(KodoInput::CarPlayConnected(true), now);
+    eng.handle_input(KodoInput::CarPlayVideoReady(true), now);
+    renderer.set_external_carplay_texture(Some((77, true)));
+    eng.handle_input(KodoInput::GoScreen(Screen::CarPlay), now);
+    for _ in 0..40 {
+        now += dt as f64;
+        eng.step(dt, now);
+        renderer.render_frame(&eng, 0);
+    }
+    assert_eq!(eng.frame().screen, Screen::CarPlay);
+    assert!(eng.frame().cp_unblur >= 0.999);
+
+    eng.handle_input(KodoInput::GoScreen(Screen::Home), now);
+    // Frame 0 of CarPlay -> Home: pipelined K1 ONLY!
+    now += dt as f64;
+    eng.step(dt, now);
+    renderer.render_frame(&eng, 0);
+    let f0 = renderer.last_stats();
+    assert!(f0.kawase_ran);
+    assert_eq!(
+        f0.kawase_passes, 1,
+        "Frame 0 of CarPlay -> Home must run strictly 1 offscreen Kawase pass (K1)"
+    );
+    assert!(!f0.mist_ran, "Frame 0 must freeze mist");
+    assert_eq!(f0.fullscreen_passes, 1);
+    assert_eq!(f0.fullscreen_blended_passes, 0);
+    assert_eq!(f0.active_ui_planes, 0);
+
+    // Frame 1 of CarPlay -> Home: pipelined K2 ONLY + 2D blur-only COMPOSITE_FRAG!
+    now += dt as f64;
+    eng.step(dt, now);
+    renderer.render_frame(&eng, 0);
+    let f1 = renderer.last_stats();
+    assert_eq!(
+        f1.kawase_passes, 1,
+        "Frame 1 of CarPlay -> Home must run strictly 1 offscreen Kawase pass (K2)"
+    );
+    assert!(!f1.mist_ran, "Frame 1 must keep mist frozen");
+    assert!(!f1.sampled_ext_carplay_composite);
+    assert_eq!(f1.fullscreen_passes, 1);
+    assert_eq!(f1.fullscreen_blended_passes, 0);
+
+    // Simulate mid-transition DmabufIpcEvent::Stopped -> detach external texture cleanly!
+    renderer.snapshot_carplay_blur_before_detach(0.0);
+    renderer.set_external_carplay_texture(None);
+    for frame_i in 2..40 {
+        now += dt as f64;
+        eng.step(dt, now);
+        renderer.render_frame(&eng, 0);
+        let st = renderer.last_stats();
+        assert_eq!(
+            st.kawase_passes, 0,
+            "frame {frame_i}: zero Kawase after K1+K2"
+        );
+        assert!(
+            !st.mist_ran,
+            "frame {frame_i}: mist must stay frozen throughout CarPlay -> Home & CarPlay-bokeh Home"
+        );
+        assert!(!st.sampled_ext_carplay_composite);
+        assert_eq!(st.fullscreen_passes, 1);
+        assert_eq!(st.fullscreen_blended_passes, 0);
+    }
+
+    // 4. Re-enter `Home -> CarPlay` once fresh IDR binds: dedicated 2-tex `UNBLUR_EXT_FRAG`!
+    renderer.set_external_carplay_texture(Some((88, true)));
+    eng.handle_input(KodoInput::GoScreen(Screen::CarPlay), now);
+    let mut saw_unblur_ext = false;
+    for _ in 0..25 {
+        now += dt as f64;
+        eng.step(dt, now);
+        renderer.render_frame(&eng, 0);
+        let st = renderer.last_stats();
+        if eng.frame().cp_unblur > 0.001 && eng.frame().cp_unblur < 0.999 {
+            saw_unblur_ext = true;
+            assert!(
+                st.sampled_ext_carplay_composite,
+                "Home -> CarPlay rack-focus unblur must use UNBLUR_EXT_FRAG"
+            );
+            assert_eq!(st.draw_calls, 1);
+            assert_eq!(st.fullscreen_passes, 1);
+            assert_eq!(st.fullscreen_blended_passes, 0);
+            assert!(!st.mist_ran);
+            assert_eq!(st.active_ui_planes, 0);
+        }
+    }
+    assert!(saw_unblur_ext);
 }
