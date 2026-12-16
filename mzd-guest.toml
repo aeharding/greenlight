@@ -10,6 +10,12 @@ board = "mazda-gen1"
 entrypoint = "/usr/bin/greenlightd"
 args = ["--cmu"]
 assets = ["assets/carplay-oem"]
+install_tips = [
+  "Dual-boot anytime: hold Back at boot, or switch in Settings.",
+  "Restore to stock removes everything like it was never there.",
+  "Touchscreen unlocked, right alongside the Commander knob.",
+  "Wireless CarPlay on stock hardware. No dongles or hub swap.",
+]
 
 [runtime]
 protocol_version = 1
