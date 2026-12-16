@@ -231,6 +231,55 @@ pub mod linux_gles {
 
     #[cfg(target_os = "linux")]
     const ETNAVIV_RENDER_NODE: &str = "/dev/dri/renderD128";
+    /// Calm-frame spacing between NV12 EGLImage bind and individual external-OES shader pre-warms
+    /// while awake on Home/CarPlay so Home's animated radio waves never see back-to-back GPU bursts
+    /// (zero cooldown during Door-Open Stealth Pre-Wake while LVDS is dark!).
+    const NV12_WARM_AWAKE_COOLDOWN_FRAMES: u8 = 4;
+
+    #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum Nv12PrewarmAction {
+        #[default]
+        Idle,
+        BindSlot0Only,
+        WarmNextVariant,
+    }
+
+    #[derive(Debug, Default, Clone, Copy)]
+    pub(crate) struct Nv12PrewarmPacer {
+        bound_gen: Option<u64>,
+        cooldown_frames: u8,
+    }
+
+    impl Nv12PrewarmPacer {
+        pub(crate) fn reset(&mut self) {
+            self.bound_gen = None;
+            self.cooldown_frames = 0;
+        }
+
+        pub(crate) fn next_action(
+            &mut self,
+            pool_gen: Option<u64>,
+            stealth_dark: bool,
+        ) -> Nv12PrewarmAction {
+            if !stealth_dark && self.cooldown_frames > 0 {
+                self.cooldown_frames -= 1;
+                return Nv12PrewarmAction::Idle;
+            }
+            let action = match pool_gen {
+                Some(g) if self.bound_gen != Some(g) => {
+                    self.bound_gen = Some(g);
+                    Nv12PrewarmAction::BindSlot0Only
+                }
+                _ => Nv12PrewarmAction::WarmNextVariant,
+            };
+            self.cooldown_frames = if stealth_dark {
+                0
+            } else {
+                NV12_WARM_AWAKE_COOLDOWN_FRAMES
+            };
+            action
+        }
+    }
 
     /// Per-frame render + swap telemetry returned by [`KodoGlesHost::render_and_swap_with_camera`].
     #[derive(Debug, Clone, Copy)]
@@ -275,6 +324,7 @@ pub mod linux_gles {
         /// `EGLImageKHR` on settled Home / stealth Pre-Wake strictly BEFORE the first CarPlay IDR
         /// arrives. Always cleared on pool replace/clear/bind/drop so stale FDs are never touched.
         prewarm_nv12_slot0: Option<(u64, DmabufFrameDesc)>,
+        nv12_pacer: Nv12PrewarmPacer,
         camera_dmabuf_consec_bind_errs: u8,
         profile_init: bool,
         profile_frames_logged: u8,
@@ -424,6 +474,7 @@ pub mod linux_gles {
                 camera_dmabuf_ring: DmabufSlotRing::new(),
                 deferred_dmabuf_evicts: Vec::new(),
                 prewarm_nv12_slot0: None,
+                nv12_pacer: Nv12PrewarmPacer::default(),
                 camera_dmabuf_consec_bind_errs: 0,
                 profile_init: profile,
                 profile_frames_logged: 0,
@@ -493,6 +544,7 @@ pub mod linux_gles {
             ipc: Option<&PacedDmabufClient>,
         ) {
             self.prewarm_nv12_slot0 = None;
+            self.nv12_pacer.reset();
             // Reclaim any prior deferred generation before importing a fresh CMA DMABUF pool.
             self.flush_deferred_dmabuf_evicts();
             // Detach external OES binding without wiping any retained Home blur so re-attaching
@@ -534,6 +586,7 @@ pub mod linux_gles {
 
         pub fn clear_dmabufs(&mut self, ipc: Option<&PacedDmabufClient>) -> bool {
             self.prewarm_nv12_slot0 = None;
+            self.nv12_pacer.reset();
             let was_live = self.dmabuf_ring.is_live();
             self.renderer.reset_carplay_to_black();
             self.flush_deferred_dmabuf_evicts();
@@ -558,6 +611,7 @@ pub mod linux_gles {
                 return false;
             }
             self.prewarm_nv12_slot0 = None;
+            self.nv12_pacer.reset();
             self.renderer.snapshot_carplay_blur_before_detach(day_w);
             self.renderer.set_external_carplay_texture(None);
             if defer_egl_destroy && self.dmabuf_importer.is_some() {
@@ -585,6 +639,7 @@ pub mod linux_gles {
 
         fn detach_dmabuf_ring(&mut self, ipc: Option<&PacedDmabufClient>) {
             self.prewarm_nv12_slot0 = None;
+            self.nv12_pacer.reset();
             let tr = self.dmabuf_ring.clear();
             // CRITICAL ORDER: destroy EGLImages BEFORE dropping `tr.old_fds`!
             if let Some(ref mut imp) = self.dmabuf_importer {
@@ -598,15 +653,20 @@ pub mod linux_gles {
             drop(tr.old_fds);
         }
 
+        /// Enqueue a decoded CarPlay DMABUF frame (latest-frame-wins), returning `true` when an
+        /// older unpresented frame was superseded and released back to `mzd-vpu`.
         pub fn enqueue_dmabuf_present(
             &mut self,
             present: DmabufPresent,
             ipc: Option<&PacedDmabufClient>,
-        ) {
-            if let Some(dropped) = self.dmabuf_ring.enqueue_present(present)
-                && let Some(ipc) = ipc
-            {
-                ipc.send_release(dropped);
+        ) -> bool {
+            if let Some(dropped) = self.dmabuf_ring.enqueue_present(present) {
+                if let Some(ipc) = ipc {
+                    ipc.send_release(dropped);
+                }
+                true
+            } else {
+                false
             }
         }
 
@@ -879,14 +939,22 @@ pub mod linux_gles {
                     && self.renderer.is_deferred_warm_allowed()
                 {
                     if settled_direct_cp {
-                        self.renderer.warm_next_external_nv12_variant();
+                        if self.nv12_pacer.next_action(None, false)
+                            == Nv12PrewarmAction::WarmNextVariant
+                        {
+                            self.renderer.warm_next_external_nv12_variant();
+                        }
                     } else if (settled_home_idle || settled_stealth_dark)
                         && !self.dmabuf_ring.has_bound_frame()
                         && let Some((pool_gen, frame_desc)) = self.prewarm_nv12_slot0
                         && self.dmabuf_ring.is_live()
                         && self.dmabuf_ring.generation() == pool_gen
                     {
-                        self.warm_next_registered_nv12_slot0(pool_gen, &frame_desc);
+                        self.warm_next_registered_nv12_slot0(
+                            pool_gen,
+                            &frame_desc,
+                            settled_stealth_dark,
+                        );
                     }
                 }
             }
@@ -899,29 +967,57 @@ pub mod linux_gles {
             })
         }
 
-        /// Bind prewarmed CODA960 NV12 slot 0 to `tex_carplay_ext` (caching its `EGLImageKHR`)
-        /// and execute ONE 1x1-pixel external-OES ISA pre-warm step without marking a CarPlay
-        /// frame visible (`external_carplay_tex` stays `None` and `has_bound_frame()` stays `false`).
-        fn warm_next_registered_nv12_slot0(&mut self, pool_gen: u64, frame_desc: &DmabufFrameDesc) {
+        /// Stagger prewarmed CODA960 NV12 slot-0 `EGLImageKHR` import and individual 1x1-pixel
+        /// external-OES ISA pre-warm steps strictly across separate calm frames (`BindSlot0Only`
+        /// -> `UNBLUR_EXT` -> `REVERSE_EXT` -> `KAWASE_EXT`, paced by `nv12_pacer` while awake so
+        /// Home's animated radio waves stay smooth, and 0 cooldown during stealth dark Pre-Wake!).
+        fn warm_next_registered_nv12_slot0(
+            &mut self,
+            pool_gen: u64,
+            frame_desc: &DmabufFrameDesc,
+            stealth_dark: bool,
+        ) {
             let Some(ref mut importer) = self.dmabuf_importer else {
                 self.prewarm_nv12_slot0 = None;
+                self.nv12_pacer.reset();
                 return;
             };
-            match importer.bind_frame(pool_gen, frame_desc, self.tex_carplay_ext) {
-                Ok(target) if target.is_external_oes() => {
-                    let _ = self
-                        .renderer
-                        .warm_next_external_nv12_variant_with_tex(self.tex_carplay_ext);
-                    if self.renderer.are_external_nv12_variants_warmed() {
-                        self.prewarm_nv12_slot0 = None;
+            match self.nv12_pacer.next_action(Some(pool_gen), stealth_dark) {
+                Nv12PrewarmAction::Idle => {}
+                Nv12PrewarmAction::BindSlot0Only => {
+                    match importer.bind_frame(pool_gen, frame_desc, self.tex_carplay_ext) {
+                        Ok(target) if target.is_external_oes() => {}
+                        Ok(_) => {
+                            self.prewarm_nv12_slot0 = None;
+                            self.nv12_pacer.reset();
+                        }
+                        Err(e) => {
+                            gl_warn!("GREENLIGHT_KODO_NV12_PREWARM_ERR: {e}");
+                            self.prewarm_nv12_slot0 = None;
+                            self.nv12_pacer.reset();
+                        }
                     }
                 }
-                Ok(_) => {
-                    self.prewarm_nv12_slot0 = None;
-                }
-                Err(e) => {
-                    gl_warn!("GREENLIGHT_KODO_NV12_PREWARM_ERR: {e}");
-                    self.prewarm_nv12_slot0 = None;
+                Nv12PrewarmAction::WarmNextVariant => {
+                    match importer.bind_frame(pool_gen, frame_desc, self.tex_carplay_ext) {
+                        Ok(target) if target.is_external_oes() => {
+                            let _ = self
+                                .renderer
+                                .warm_next_external_nv12_variant_with_tex(self.tex_carplay_ext);
+                            if self.renderer.are_external_nv12_variants_warmed() {
+                                self.prewarm_nv12_slot0 = None;
+                            }
+                        }
+                        Ok(_) => {
+                            self.prewarm_nv12_slot0 = None;
+                            self.nv12_pacer.reset();
+                        }
+                        Err(e) => {
+                            gl_warn!("GREENLIGHT_KODO_NV12_PREWARM_ERR: {e}");
+                            self.prewarm_nv12_slot0 = None;
+                            self.nv12_pacer.reset();
+                        }
+                    }
                 }
             }
         }
@@ -930,6 +1026,7 @@ pub mod linux_gles {
     impl Drop for KodoGlesHost {
         fn drop(&mut self) {
             self.prewarm_nv12_slot0 = None;
+            self.nv12_pacer.reset();
             self.renderer.set_external_carplay_texture(None);
             self.renderer.set_external_reverse_texture(None);
             // Destroy deferred EGLImages strictly BEFORE dropping their OwnedFds and BEFORE eglTerminate!
@@ -1113,5 +1210,51 @@ mod tests {
         ring.commit_bound(latest.slot_index);
         let (retired, n) = ring.on_post_vsync_swap();
         assert_eq!(&retired[..n], &[0]);
+    }
+
+    #[test]
+    fn wave14_nv12_prewarm_pacer_staggers_bind_and_variants_awake_and_zero_cooldown_stealth_dark() {
+        use linux_gles::{Nv12PrewarmAction, Nv12PrewarmPacer};
+
+        let mut pacer = Nv12PrewarmPacer::default();
+        // Awake mode: Step 0 is strictly `BindSlot0Only` on its own frame, followed by 4 `Idle`
+        // frames before each of the 3 NV12 ISA variants (never stacking bind + compile!).
+        assert_eq!(
+            pacer.next_action(Some(7), false),
+            Nv12PrewarmAction::BindSlot0Only
+        );
+        for _ in 0..4 {
+            assert_eq!(pacer.next_action(Some(7), false), Nv12PrewarmAction::Idle);
+        }
+        assert_eq!(
+            pacer.next_action(Some(7), false),
+            Nv12PrewarmAction::WarmNextVariant
+        );
+        for _ in 0..4 {
+            assert_eq!(pacer.next_action(Some(7), false), Nv12PrewarmAction::Idle);
+        }
+        assert_eq!(
+            pacer.next_action(Some(7), false),
+            Nv12PrewarmAction::WarmNextVariant
+        );
+
+        // Stealth dark Pre-Wake (`stealth_dark == true`): zero cooldown so all 4 dark frames warm immediately.
+        pacer.reset();
+        assert_eq!(
+            pacer.next_action(Some(9), true),
+            Nv12PrewarmAction::BindSlot0Only
+        );
+        assert_eq!(
+            pacer.next_action(Some(9), true),
+            Nv12PrewarmAction::WarmNextVariant
+        );
+        assert_eq!(
+            pacer.next_action(Some(9), true),
+            Nv12PrewarmAction::WarmNextVariant
+        );
+        assert_eq!(
+            pacer.next_action(Some(9), true),
+            Nv12PrewarmAction::WarmNextVariant
+        );
     }
 }

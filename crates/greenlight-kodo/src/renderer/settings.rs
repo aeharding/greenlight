@@ -178,8 +178,9 @@ impl KodoRenderer {
             }
         }
 
-        // 2. Full-width active row focus beam + soft aura (suppressed cleanly while a phone row is expanded inline!)
-        if pane_active > 0.01 && !has_exp {
+        // 2. Full-width active row focus beam + soft aura (suppressed cleanly while a phone row is
+        //    expanded inline OR when touch-scroll has moved the highlighted row off-screen!)
+        if pane_active > 0.01 && !has_exp && (112.0..=494.0).contains(&f.row_screen_y) {
             let focus_dim = if cat
                 .rows
                 .get(f.set_row_idx)

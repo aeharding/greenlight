@@ -53,6 +53,27 @@ pub(crate) enum DragMode {
 
 /// Vertical drag distance (`160 px`) for 1:1 full `0.0 -> 1.0` Home <-> Device Horizon dive.
 const FULL_DIVE_PX: f32 = 160.0;
+/// Zero-alloc sliding-window sample ring capacity (`8` samples = `~80 ms` at 100 Hz LVDS).
+const TOUCH_SAMPLE_CAP: usize = 8;
+/// Sliding-window span (`80 ms`) for release velocity estimation across all touch gestures.
+const TOUCH_VEL_WINDOW_S: f64 = 0.080;
+/// Minimum preferred window span (`25 ms`) to suppress single-sample capacitive quantization noise.
+const TOUCH_VEL_MIN_DT_S: f64 = 0.025;
+/// Rejects a final `< 8 ms` lift-jitter micro-sample on finger up when sufficient history exists.
+const TOUCH_VEL_LIFT_JITTER_S: f64 = 0.008;
+/// Pre-lift idle pause threshold (`65 ms`): pausing finger before lift zeroes release inertia.
+const TOUCH_VEL_IDLE_CUTOFF_MS: f64 = 65.0;
+/// Maximum Settings inertial coast velocity (`1,200 px/s`; `1200 / 6.5 = ~185 px` coast).
+const MAX_SET_FLING_VY: f32 = 1_200.0;
+/// Settings exponential coast stop floor (`12 px/s`).
+const SET_SCROLL_STOP_VY: f32 = 12.0;
+
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct TouchSample {
+    pub t: f64,
+    pub x: f32,
+    pub y: f32,
+}
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct TouchDrag {
@@ -63,6 +84,9 @@ pub(crate) struct TouchDrag {
     pub last_x: f32,
     pub last_y: f32,
     pub last_t: f64,
+    pub samples: [TouchSample; TOUCH_SAMPLE_CAP],
+    pub sample_len: usize,
+    pub sample_head: usize,
     pub vx: f32,
     pub vy: f32,
     pub moved: bool,
@@ -73,6 +97,82 @@ pub(crate) struct TouchDrag {
     pub slider_cat_idx: usize,
     pub slider_row_idx: usize,
     pub started_on_lifecycle_failed: bool,
+}
+
+impl TouchDrag {
+    fn push_sample(&mut self, t: f64, x: f32, y: f32) {
+        self.samples[self.sample_head] = TouchSample { t, x, y };
+        self.sample_head = (self.sample_head + 1) % TOUCH_SAMPLE_CAP;
+        self.sample_len = (self.sample_len + 1).min(TOUCH_SAMPLE_CAP);
+    }
+
+    fn sample_from_newest(&self, back: usize) -> Option<TouchSample> {
+        if back >= self.sample_len {
+            return None;
+        }
+        let idx = (self.sample_head + TOUCH_SAMPLE_CAP - 1 - back) % TOUCH_SAMPLE_CAP;
+        Some(self.samples[idx])
+    }
+
+    /// Estimate velocity (`px/s`) across a 60–80 ms sliding window (`[TouchSample; 8]`).
+    /// On release (`for_release == true`), applies a 65 ms pre-lift idle cutoff and skips a
+    /// final `< 8 ms` lift-jitter micro-sample whenever `>= 15 ms` of prior motion exists.
+    fn window_velocity(&self, now_s: f64, for_release: bool) -> (f32, f32) {
+        if self.sample_len < 2 {
+            return (0.0, 0.0);
+        }
+        let Some(newest) = self.sample_from_newest(0) else {
+            return (0.0, 0.0);
+        };
+        if for_release && (now_s - newest.t) * 1000.0 > TOUCH_VEL_IDLE_CUTOFF_MS {
+            return (0.0, 0.0);
+        }
+
+        let mut end_back = 0usize;
+        if for_release
+            && self.sample_len >= 3
+            && let (Some(prev), Some(oldest_all)) = (
+                self.sample_from_newest(1),
+                self.sample_from_newest(self.sample_len - 1),
+            )
+            && (newest.t - prev.t) < TOUCH_VEL_LIFT_JITTER_S
+            && (prev.t - oldest_all.t) >= 0.015
+        {
+            end_back = 1;
+        }
+        let Some(end) = self.sample_from_newest(end_back) else {
+            return (0.0, 0.0);
+        };
+
+        let mut best_25ms: Option<TouchSample> = None;
+        let mut best_any: Option<TouchSample> = None;
+        for back in (end_back + 1)..self.sample_len {
+            let Some(cand) = self.sample_from_newest(back) else {
+                break;
+            };
+            let dt = end.t - cand.t;
+            if dt > TOUCH_VEL_WINDOW_S {
+                break;
+            }
+            if dt >= 0.004 {
+                best_any = Some(cand);
+                if dt >= TOUCH_VEL_MIN_DT_S {
+                    best_25ms = Some(cand);
+                }
+            }
+        }
+        let Some(start) = best_25ms.or(best_any) else {
+            if let Some(prev) = self.sample_from_newest(end_back + 1) {
+                let dt = (end.t - prev.t) as f32;
+                if dt >= 0.004 {
+                    return ((end.x - prev.x) / dt, (end.y - prev.y) / dt);
+                }
+            }
+            return (0.0, 0.0);
+        };
+        let dt = (end.t - start.t) as f32;
+        ((end.x - start.x) / dt, (end.y - start.y) / dt)
+    }
 }
 
 impl KodoEngine {
@@ -110,6 +210,7 @@ impl KodoEngine {
         }
         if self.screen == Screen::Settings && y >= SETTINGS_PANE_TOP_Y {
             self.springs.set_scroll_y.vel = 0.0;
+            self.set_scroll_inertia_vy = 0.0;
         }
         if self.screen == Screen::Maps {
             // Mid-glide inertial pan catch on touch-down
@@ -125,6 +226,9 @@ impl KodoEngine {
             last_x: x,
             last_y: y,
             last_t: now_s,
+            samples: [TouchSample::default(); TOUCH_SAMPLE_CAP],
+            sample_len: 0,
+            sample_head: 0,
             vx: 0.0,
             vy: 0.0,
             moved: false,
@@ -141,6 +245,7 @@ impl KodoEngine {
             started_on_lifecycle_failed: self.screen != Screen::Reverse
                 && matches!(self.lifecycle.op_state, LifecycleOpState::Failed { .. }),
         };
+        drag.push_sample(now_s, x, y);
 
         // Priority 1: Direct vertical drag along active Macro Right Crescent (x >= 680, y = 34..=446)
         // (allowed during Reverse even when a non-Reverse confirmation overlay is hidden behind Reverse, P2-5).
@@ -199,13 +304,12 @@ impl KodoEngine {
             return;
         };
 
-        let dt_s = ((now_s - drag.last_t) as f32).max(0.004);
         let step_dx = x - drag.last_x;
         let step_dy = y - drag.last_y;
-        let inst_vx = step_dx / dt_s;
-        let inst_vy = step_dy / dt_s;
-        drag.vx = drag.vx * 0.45 + inst_vx * 0.55;
-        drag.vy = drag.vy * 0.45 + inst_vy * 0.55;
+        drag.push_sample(now_s, x, y);
+        let (win_vx, win_vy) = drag.window_velocity(now_s, false);
+        drag.vx = win_vx;
+        drag.vy = win_vy;
         drag.last_x = x;
         drag.last_y = y;
         drag.last_t = now_s;
@@ -272,10 +376,10 @@ impl KodoEngine {
                 && ((!self.device_horizon_open
                     && self.home_idx == HOME_STOP_CARPLAY
                     && self.can_down_bump_devices()
-                    && dy > 0.0
+                    && dy < 0.0
                     && (160.0..=640.0).contains(&drag.x0)
                     && (70.0..=405.0).contains(&drag.y0))
-                    || (self.device_horizon_open && drag.y0 >= 64.0))
+                    || (self.device_horizon_open && dy > 0.0 && drag.y0 >= 64.0))
             {
                 drag.mode = DragMode::DeviceDive;
                 drag.moved = true;
@@ -334,7 +438,7 @@ impl KodoEngine {
         }
 
         if drag.mode == DragMode::DeviceDive {
-            let raw = drag.dive_start + dy / FULL_DIVE_PX;
+            let raw = drag.dive_start - dy / FULL_DIVE_PX;
             let s = if raw < 0.0 {
                 rubber_band(raw, 0.22).max(-0.08)
             } else if raw > 1.0 {
@@ -411,9 +515,7 @@ impl KodoEngine {
             self.springs.set_scroll_y.v = next_y;
             self.springs.set_scroll_y.target = next_y;
             self.springs.set_scroll_y.vel = 0.0;
-            if self.set_zone != SettingsZone::Pane {
-                self.set_zone = SettingsZone::Pane;
-            }
+            self.set_scroll_inertia_vy = 0.0;
         }
 
         self.drag = Some(drag);
@@ -427,16 +529,10 @@ impl KodoEngine {
         self.dive_dragging = false;
         self.map_dragging = false;
 
-        let idle_ms = (now_s - d.last_t) * 1000.0;
-        let rel_vx = if is_cancel || idle_ms > 90.0 {
-            0.0
+        let (rel_vx, rel_vy) = if is_cancel {
+            (0.0, 0.0)
         } else {
-            d.vx
-        };
-        let rel_vy = if is_cancel || idle_ms > 90.0 {
-            0.0
-        } else {
-            d.vy
+            d.window_velocity(now_s, true)
         };
 
         match d.mode {
@@ -452,15 +548,15 @@ impl KodoEngine {
                 let commit_open = if is_cancel {
                     self.device_horizon_open
                 } else if !self.device_horizon_open {
-                    s >= 0.35 || (rel_vy >= 380.0 && s >= 0.08)
+                    s >= 0.35 || (rel_vy <= -380.0 && s >= 0.08)
                 } else {
-                    !(s <= 0.65 || (rel_vy <= -380.0 && s <= 0.92))
+                    !(s <= 0.65 || (rel_vy >= 380.0 && s <= 0.92))
                 };
                 self.device_horizon_open = commit_open;
                 self.pairing_horizon_open = false;
                 self.springs.dive_s.target = if commit_open { 1.0 } else { 0.0 };
                 self.springs.pairing_morph_s.target = 0.0;
-                self.springs.dive_s.vel = (rel_vy / FULL_DIVE_PX).clamp(-8.0, 8.0) * 0.85;
+                self.springs.dive_s.vel = (-rel_vy / FULL_DIVE_PX).clamp(-8.0, 8.0) * 0.85;
                 return;
             }
             DragMode::DeviceSwipe => {
@@ -491,21 +587,30 @@ impl KodoEngine {
                 return;
             }
             DragMode::SetScroll => {
-                // iOS inertial vertical flick projection + momentum handoff across Settings rows
+                // True iOS exponential decay coast (`v0` capped at `1,200 px/s`, `exp(-6.5 * dt)`):
+                // leaves `set_zone` and `set_row_idx` untouched and cushions overscroll via spring.
                 let row_len = self.settings[self.set_cat_idx].rows.len();
                 let max_top = row_len.saturating_sub(SET_VISIBLE_ROWS);
-                let vel_y = (-rel_vy).clamp(-2200.0, 2200.0);
-                let proj_y = self.springs.set_scroll_y.v + vel_y * 0.24;
-                let snapped_top =
-                    ((proj_y / SET_ROW_PITCH).round() as isize).clamp(0, max_top as isize) as usize;
-                self.set_scroll_idx = snapped_top;
-                self.springs.set_scroll_y.target = (snapped_top as f32) * SET_ROW_PITCH;
-                self.springs.set_scroll_y.vel = vel_y * 0.65;
-                if self.set_row_idx < snapped_top {
-                    self.set_row_idx = snapped_top;
-                } else if self.set_row_idx >= snapped_top + SET_VISIBLE_ROWS {
-                    self.set_row_idx =
-                        (snapped_top + SET_VISIBLE_ROWS - 1).min(row_len.saturating_sub(1));
+                let max_px = (max_top as f32) * SET_ROW_PITCH;
+                let cur_y = self.springs.set_scroll_y.v;
+                let vel_y = (-rel_vy).clamp(-MAX_SET_FLING_VY, MAX_SET_FLING_VY);
+                if cur_y < 0.0 || cur_y > max_px {
+                    let edge_y = cur_y.clamp(0.0, max_px);
+                    self.set_scroll_idx = if edge_y <= 0.0 { 0 } else { max_top };
+                    self.springs.set_scroll_y.target = edge_y;
+                    self.springs.set_scroll_y.vel = vel_y * 0.35;
+                    self.set_scroll_inertia_vy = 0.0;
+                } else if !is_cancel && vel_y.abs() >= SET_SCROLL_STOP_VY {
+                    self.springs.set_scroll_y.target = cur_y;
+                    self.springs.set_scroll_y.vel = 0.0;
+                    self.set_scroll_inertia_vy = vel_y;
+                } else {
+                    self.set_scroll_idx = ((cur_y / SET_ROW_PITCH).round() as isize)
+                        .clamp(0, max_top as isize)
+                        as usize;
+                    self.springs.set_scroll_y.target = cur_y;
+                    self.springs.set_scroll_y.vel = 0.0;
+                    self.set_scroll_inertia_vy = 0.0;
                 }
                 return;
             }

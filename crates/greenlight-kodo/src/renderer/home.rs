@@ -611,9 +611,9 @@ impl KodoRenderer {
                     continue;
                 }
                 let foc = (1.0 - abs_d).max(0.0);
-                let x = 400.0 + dist * 298.0;
+                let x = 400.0 + dist * 320.0;
                 let y = 216.0 + abs_d * 16.0 + rise_y;
-                let sc = 0.54 + 0.46 * ease_out_cubic_01(foc);
+                let sc = 0.545 + 0.455 * ease_out_cubic_01(foc);
                 let bezel_fade = smoothstep(12.0, 92.0, x) * smoothstep(788.0, 708.0, x);
                 let a = (0.44 + 0.56 * ease_out_cubic_01(foc)) * bezel_fade * carousel_a;
                 let is_pair = idx >= devices.len();
@@ -657,8 +657,8 @@ impl KodoRenderer {
                 } else {
                     FontWeight::Regular
                 };
-                let title_sz = (50.0 * sc).round();
-                let max_w = if foc > 0.5 { 476.0 } else { 220.0 };
+                let title_sz = (44.0 * sc).round();
+                let max_w = 156.0 + 264.0 * foc;
                 self.text.push_truncated(
                     title,
                     max_w,

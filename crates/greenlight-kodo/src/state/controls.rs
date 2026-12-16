@@ -2,8 +2,9 @@
 
 use super::{
     AudioSource, AudioStream, FM_PRESETS, FmMode, HOME_ITEMS, HOME_STOP_CARPLAY, HOME_STOP_FM,
-    HOME_STOP_MAPS, HOME_STOP_SETTINGS, HardKey, KodoAction, KodoEngine, MapGuidanceUiState,
-    PAIRING_WINDOW_SECS, Screen, SettingKind, SettingsRowAction, SettingsZone, StandbyMode,
+    HOME_STOP_MAPS, HOME_STOP_SETTINGS, HardKey, KodoAction, KodoEngine, LifecycleOpState,
+    MapGuidanceUiState, PAIRING_WINDOW_SECS, SET_ROW_PITCH, SET_ROW_TOP, Screen, SettingKind,
+    SettingsRowAction, SettingsZone, StandbyMode,
 };
 
 impl KodoEngine {
@@ -15,11 +16,11 @@ impl KodoEngine {
         if delta == 0 {
             return;
         }
-        self.ripple_energy = 1.0;
 
         // FMVSS 111: Reverse ALWAYS handles input before any overlay!
         if self.screen == Screen::Reverse {
             if !self.hw_reverse_engaged {
+                self.ripple_energy = 1.0;
                 self.steer_deg = (self.steer_deg + (delta as f32) * 4.0).clamp(-32.0, 32.0);
                 self.has_live_steering = true;
             }
@@ -33,6 +34,7 @@ impl KodoEngine {
 
         // Reusable Zero-Box Confirmation Overlay captures Commander Rotate smoothly (Cancel <-> Action)
         if self.confirm.is_some() {
+            self.ripple_energy = 1.0;
             self.step_confirm_focus(delta);
             return;
         }
@@ -42,8 +44,10 @@ impl KodoEngine {
             Screen::Home => {
                 self.home_dragging = false;
                 if self.pairing_horizon_open {
+                    // Calm Bluetooth pairing screen does not consume rotary scroll: zero BG pulse!
                     return;
                 }
+                self.ripple_energy = 1.0;
                 if self.device_horizon_open {
                     self.disarm_boot_auto_launch();
                     self.pending_carplay_foreground = false;
@@ -72,11 +76,13 @@ impl KodoEngine {
             Screen::Maps => {
                 self.pending_carplay_foreground = false;
                 if self.map_pack_loaded {
+                    self.ripple_energy = 1.0;
                     self.nudge_map_zoom(delta as f32);
                 }
             }
             Screen::CarPlayStandby => {
                 if self.standby_mode == StandbyMode::DeviceList {
+                    self.ripple_energy = 1.0;
                     let max_idx = self.paired_devices.len() as i32; // paired phones + "Pair New iPhone"
                     let clamped =
                         ((self.standby_row_idx as i32) + delta).clamp(0, max_idx) as usize;
@@ -90,11 +96,13 @@ impl KodoEngine {
             Screen::Settings => {
                 self.disarm_boot_auto_launch();
                 self.pending_carplay_foreground = false;
+                self.set_scroll_inertia_vy = 0.0;
                 match self.set_zone {
                     SettingsZone::Rail => {
                         if self.settings.is_empty() {
                             return;
                         }
+                        self.ripple_energy = 1.0;
                         let max_cat = (self.settings.len() - 1) as i32;
                         let clamped =
                             ((self.set_cat_idx as i32) + delta).clamp(0, max_cat) as usize;
@@ -110,6 +118,7 @@ impl KodoEngine {
                     }
                     SettingsZone::Pane => {
                         if self.expanded_phone_idx.is_some() {
+                            self.ripple_energy = 1.0;
                             self.phone_inline_action =
                                 ((self.phone_inline_action as i32) + delta).clamp(0, 1) as usize;
                             return;
@@ -118,11 +127,24 @@ impl KodoEngine {
                         if row_len == 0 {
                             return;
                         }
+                        self.ripple_energy = 1.0;
                         let max_row = (row_len - 1) as i32;
                         let clamped =
                             ((self.set_row_idx as i32) + delta).clamp(0, max_row) as usize;
                         if clamped == self.set_row_idx {
-                            self.springs.set_scroll_y.vel += (delta as f32) * 145.0;
+                            let cur_row_y = SET_ROW_TOP + (self.set_row_idx as f32) * SET_ROW_PITCH
+                                - self.springs.set_scroll_y.v;
+                            let target_row_y = SET_ROW_TOP
+                                + (self.set_row_idx as f32) * SET_ROW_PITCH
+                                - self.springs.set_scroll_y.target;
+                            let visible_band = (SET_ROW_TOP - 28.0)..=444.0;
+                            if !visible_band.contains(&cur_row_y)
+                                && !visible_band.contains(&target_row_y)
+                            {
+                                self.sync_settings_scroll(false);
+                            } else {
+                                self.springs.set_scroll_y.vel += (delta as f32) * 145.0;
+                            }
                         } else {
                             self.set_row_idx = clamped;
                             self.sync_settings_scroll(false);
@@ -140,10 +162,12 @@ impl KodoEngine {
                                 max,
                                 ..
                             } => {
+                                self.ripple_energy = 1.0;
                                 let new_val = (val + delta * step).clamp(min, max);
                                 self.set_setting_slider(cat_i, row_i, new_val);
                             }
                             SettingKind::Cycle { options, idx } => {
+                                self.ripple_energy = 1.0;
                                 let len = options.len() as i32;
                                 let new_idx = ((idx as i32) + delta).rem_euclid(len) as usize;
                                 self.set_setting_cycle(cat_i, row_i, new_idx);
@@ -157,15 +181,18 @@ impl KodoEngine {
                 self.pending_carplay_foreground = false;
                 if self.audio_source == AudioSource::Usb {
                     if !self.usb_tracks.is_empty() {
+                        self.ripple_energy = 1.0;
                         let len = self.usb_tracks.len() as i32;
                         self.usb_idx = ((self.usb_idx as i32) + delta).rem_euclid(len) as usize;
                         self.push_action(KodoAction::UsbSelectTrack(self.usb_idx));
                     }
                 } else if self.fm_mode == FmMode::Presets {
+                    self.ripple_energy = 1.0;
                     let len = FM_PRESETS.len() as i32;
                     self.preset_idx = ((self.preset_idx as i32) + delta).rem_euclid(len) as usize;
                     self.set_tuned_freq(FM_PRESETS[self.preset_idx].freq);
                 } else {
+                    self.ripple_energy = 1.0;
                     let mut f = ((self.tuned_freq + (delta as f32) * 0.2) * 10.0).round() / 10.0;
                     if f > 107.9 {
                         f = 87.9;
@@ -187,21 +214,26 @@ impl KodoEngine {
             self.set_awake(true);
             return;
         }
-        self.ripple_energy = 1.0;
 
         if self.screen == Screen::Reverse {
             return;
         }
 
         if self.is_lifecycle_op_blocking_input() {
+            if matches!(self.lifecycle.op_state, LifecycleOpState::Failed { .. }) {
+                self.ripple_energy = 1.0;
+            }
             self.try_dismiss_lifecycle_failure();
             return;
         }
 
         if self.confirm.is_some() {
+            self.ripple_energy = 1.0;
             self.confirm_focused_overlay();
             return;
         }
+
+        self.ripple_energy = 1.0;
 
         match self.screen {
             Screen::Reverse => {}
@@ -320,42 +352,59 @@ impl KodoEngine {
                     }
                 }
             },
-            Screen::Settings => match self.set_zone {
-                SettingsZone::Rail => {
-                    self.set_zone = SettingsZone::Pane;
-                    self.set_row_idx = 0;
-                    self.set_scroll_idx = 0;
-                    self.sync_settings_scroll(false);
-                }
-                SettingsZone::Pane => {
-                    if self.expanded_phone_idx.is_some() {
-                        self.execute_expanded_phone_action();
-                        return;
+            Screen::Settings => {
+                self.set_scroll_inertia_vy = 0.0;
+                match self.set_zone {
+                    SettingsZone::Rail => {
+                        self.set_zone = SettingsZone::Pane;
+                        self.set_row_idx = 0;
+                        self.set_scroll_idx = 0;
+                        self.sync_settings_scroll(false);
                     }
-                    let cat_i = self.set_cat_idx;
-                    let row_i = self.set_row_idx;
-                    match self.settings[cat_i].rows[row_i].kind {
-                        SettingKind::Toggle { on } => {
-                            self.set_setting_toggle(cat_i, row_i, !on);
+                    SettingsZone::Pane => {
+                        if self.expanded_phone_idx.is_some() {
+                            self.execute_expanded_phone_action();
+                            return;
                         }
-                        SettingKind::Slider { .. } | SettingKind::Cycle { .. } => {
-                            self.set_zone = SettingsZone::Adjust;
+                        let cur_row_y = SET_ROW_TOP + (self.set_row_idx as f32) * SET_ROW_PITCH
+                            - self.springs.set_scroll_y.v;
+                        let target_row_y = SET_ROW_TOP + (self.set_row_idx as f32) * SET_ROW_PITCH
+                            - self.springs.set_scroll_y.target;
+                        let visible_band = (SET_ROW_TOP - 28.0)..=444.0;
+                        // If the driver touch-scrolled the highlighted row off-screen (and no scroll
+                        // animation is already bringing it back), Commander Push brings it into view
+                        // rather than blindly toggling an invisible setting!
+                        if !visible_band.contains(&cur_row_y)
+                            && !visible_band.contains(&target_row_y)
+                        {
+                            self.sync_settings_scroll(false);
+                            return;
                         }
-                        SettingKind::Action { action, .. } => {
-                            if let SettingsRowAction::ConnectPairedDevice(dev_idx) = action {
-                                // Zero-CRUD Inline Expansion (Connect/Disconnect | instant 1-push Forget)
-                                self.expand_settings_phone_row(dev_idx);
-                            } else {
-                                self.activate_settings_action(action);
+                        let cat_i = self.set_cat_idx;
+                        let row_i = self.set_row_idx;
+                        match self.settings[cat_i].rows[row_i].kind {
+                            SettingKind::Toggle { on } => {
+                                self.set_setting_toggle(cat_i, row_i, !on);
                             }
+                            SettingKind::Slider { .. } | SettingKind::Cycle { .. } => {
+                                self.set_zone = SettingsZone::Adjust;
+                            }
+                            SettingKind::Action { action, .. } => {
+                                if let SettingsRowAction::ConnectPairedDevice(dev_idx) = action {
+                                    // Zero-CRUD Inline Expansion (Connect/Disconnect | instant 1-push Forget)
+                                    self.expand_settings_phone_row(dev_idx);
+                                } else {
+                                    self.activate_settings_action(action);
+                                }
+                            }
+                            SettingKind::Info { .. } => {}
                         }
-                        SettingKind::Info { .. } => {}
+                    }
+                    SettingsZone::Adjust => {
+                        self.set_zone = SettingsZone::Pane;
                     }
                 }
-                SettingsZone::Adjust => {
-                    self.set_zone = SettingsZone::Pane;
-                }
-            },
+            }
             Screen::Fm => {
                 self.pending_carplay_foreground = false;
                 if self.audio_source == AudioSource::Usb {
@@ -416,6 +465,7 @@ impl KodoEngine {
                 self.go_screen(Screen::Home);
             }
             Screen::Settings => {
+                self.set_scroll_inertia_vy = 0.0;
                 if self.expanded_phone_idx.is_some() {
                     self.collapse_expanded_phone(false);
                     return;

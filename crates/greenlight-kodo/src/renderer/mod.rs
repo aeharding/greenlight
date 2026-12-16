@@ -555,6 +555,7 @@ pub struct KodoRenderer {
     mist_fade: f32,
     mist_frame_skip: u8,
     last_mist_day_w: f32,
+    last_mist_screen: Option<Screen>,
     /// Previous-frame `(home_scroll, set_scroll_y, cat_x, row_screen_y, dev_pos_s, slider_norm)`
     /// sample for active-scroll & micro-animation detection (zero allocations, gates `run_mist_pass`
     /// and `warm_next_deferred`).
@@ -694,6 +695,7 @@ impl KodoRenderer {
             mist_fade: 0.0,
             mist_frame_skip: 0,
             last_mist_day_w: -1.0,
+            last_mist_screen: None,
             prev_scroll_sample: None,
             reverse_entry_blur_captured: false,
             reverse_exit_blur_captured: false,
@@ -1813,13 +1815,18 @@ impl KodoRenderer {
                 self.mist_fade = (self.mist_fade + (1.0 / 18.0)).min(1.0);
             }
             let day_w_changed = (f.day_w - self.last_mist_day_w).abs() > 0.005;
+            let mist_screen_changed = f.screen != Screen::CarPlay
+                && !cp_bokeh_covers_home
+                && self.last_mist_screen != Some(f.screen);
             let mist_fading_in = self.mist_fade < 0.999;
-            let mist_force_now = !self.mist_valid || f.wake < 0.999 || day_w_changed;
+            let mist_force_now =
+                !self.mist_valid || f.wake < 0.999 || day_w_changed || mist_screen_changed;
             // Keep `160x96` `MIST_FRAG` (`~0.35 ms` GPU) LIVE during Home/Settings scroll and
-            // native transitions AND unfreeze during `CarPlay -> Greenlight` exit once `cp_w < 0.85`
-            // (after K1/K2) so color/halo glides continuously with zero end-of-motion debounce snap!
-            let freeze_cp_mist =
-                animating_cp_transition && (f.screen == Screen::CarPlay || f.cp_w >= 0.85);
+            // native transitions, refresh immediately on the first non-K1/K2 frame when returning
+            // from CarPlay to a different native screen (e.g. `Home -> CarPlay -> Settings`), and
+            // unfreeze during `CarPlay -> Greenlight` exit once `cp_w < 0.85`.
+            let freeze_cp_mist = animating_cp_transition
+                && (f.screen == Screen::CarPlay || (f.cp_w >= 0.85 && !mist_screen_changed));
             let freeze_mist = freeze_cp_mist
                 || modal_animating
                 || pending_k2_stage

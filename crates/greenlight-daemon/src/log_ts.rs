@@ -14,9 +14,9 @@ pub const UI_FPS_CHECK_INTERVAL_MS: u64 = 5_000;
 /// Minimum FPS considered healthy before triggering an immediate `UI_FPS` anomaly log.
 pub const UI_FPS_HEALTHY_MIN: f32 = 58.0;
 
-/// Current `CLOCK_MONOTONIC` uptime in milliseconds (matches `/proc/uptime`, `dmesg`, `carplay-rx`).
+/// Current `CLOCK_MONOTONIC` uptime in microseconds (zero-alloc, high-resolution cadence clock).
 #[inline]
-pub fn mono_now_ms() -> u64 {
+pub fn mono_now_us() -> u64 {
     #[cfg(unix)]
     {
         let mut ts = libc::timespec {
@@ -26,11 +26,17 @@ pub fn mono_now_ms() -> u64 {
         let rc = unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
         if rc == 0 && ts.tv_sec >= 0 && ts.tv_nsec >= 0 {
             return (ts.tv_sec as u64)
-                .saturating_mul(1_000)
-                .saturating_add((ts.tv_nsec as u64) / 1_000_000);
+                .saturating_mul(1_000_000)
+                .saturating_add((ts.tv_nsec as u64) / 1_000);
         }
     }
     0
+}
+
+/// Current `CLOCK_MONOTONIC` uptime in milliseconds (matches `/proc/uptime`, `dmesg`, `carplay-rx`).
+#[inline]
+pub fn mono_now_ms() -> u64 {
+    mono_now_us() / 1_000
 }
 
 /// Format a `CLOCK_MONOTONIC` millisecond timestamp as `[<secs>.<ms:03>]`.
@@ -263,6 +269,141 @@ impl UiFpsLogTracker {
     }
 }
 
+/// Honest decoded-video cadence report for live CarPlay streams (distinguishes true unique video
+/// frame arrivals/presents from repeated 60 Hz compositor swaps!).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CarPlayVideoFpsReport {
+    pub vid_fps: f32,
+    pub vid_frames: u32,
+    pub dropped: u32,
+    pub gap_p50_ms: f32,
+    pub gap_p95_ms: f32,
+    pub gap_p99_ms: f32,
+    pub gap_max_ms: f32,
+}
+
+impl CarPlayVideoFpsReport {
+    /// Format the exact `UI_FPS` log suffix for live CarPlay video telemetry.
+    pub fn format_log_suffix(self) -> String {
+        format!(
+            " cp_vid_fps={:.1} cp_vid_frames={} cp_dropped={} cp_gap_p50={:.1} cp_gap_p95={:.1} cp_gap_p99={:.1} cp_gap_max={:.1}",
+            self.vid_fps,
+            self.vid_frames,
+            self.dropped,
+            self.gap_p50_ms,
+            self.gap_p95_ms,
+            self.gap_p99_ms,
+            self.gap_max_ms
+        )
+    }
+}
+
+const CP_VID_GAP_RING_LEN: usize = 256;
+
+/// Zero-allocation tracker for honest unique CarPlay video FPS, dropped pending frames, and
+/// inter-present gap percentiles (`p50`, `p95`, `p99`, `max`).
+#[derive(Debug, Clone)]
+pub struct CarPlayVideoFpsTracker {
+    window_start_us: u64,
+    last_present_us: Option<u64>,
+    presented_frames: u32,
+    dropped_frames: u32,
+    gaps_us: [u32; CP_VID_GAP_RING_LEN],
+    gap_write_idx: usize,
+    gap_count: usize,
+    max_gap_us: u32,
+}
+
+impl CarPlayVideoFpsTracker {
+    pub fn new(now_us: u64) -> Self {
+        Self {
+            window_start_us: now_us,
+            last_present_us: None,
+            presented_frames: 0,
+            dropped_frames: 0,
+            gaps_us: [0u32; CP_VID_GAP_RING_LEN],
+            gap_write_idx: 0,
+            gap_count: 0,
+            max_gap_us: 0,
+        }
+    }
+
+    /// Clear inter-present gap baseline when leaving live CarPlay or on stream stop/restart so
+    /// time spent in Settings/Home never pollutes `cp_gap_max` upon return.
+    pub fn reset_stream_gap(&mut self) {
+        self.last_present_us = None;
+    }
+
+    /// Record a live CarPlay DMABUF arrival (`dropped_pending == true` when an older unpresented
+    /// frame in the latest-frame-wins ring was superseded before reaching glass).
+    pub fn record_arrival(&mut self, dropped_pending: bool) {
+        if dropped_pending {
+            self.dropped_frames = self.dropped_frames.saturating_add(1);
+        }
+    }
+
+    /// Record one unique CarPlay video frame presented on glass at `now_us` (`CLOCK_MONOTONIC`).
+    pub fn record_present(&mut self, now_us: u64) {
+        self.presented_frames = self.presented_frames.saturating_add(1);
+        if let Some(prev) = self.last_present_us {
+            let gap_us = now_us.saturating_sub(prev).min(u64::from(u32::MAX)) as u32;
+            self.gaps_us[self.gap_write_idx] = gap_us;
+            self.gap_write_idx = (self.gap_write_idx + 1) % CP_VID_GAP_RING_LEN;
+            self.gap_count = (self.gap_count + 1).min(CP_VID_GAP_RING_LEN);
+            self.max_gap_us = self.max_gap_us.max(gap_us);
+        }
+        self.last_present_us = Some(now_us);
+    }
+
+    /// Snapshot and reset the current window alongside [`UiFpsLogTracker::evaluate`].
+    /// Returns `None` when CarPlay video was inactive with zero frames/drops in the window.
+    pub fn take_report(&mut self, now_us: u64, active: bool) -> Option<CarPlayVideoFpsReport> {
+        let elapsed_s =
+            ((now_us.saturating_sub(self.window_start_us)) as f64 / 1_000_000.0).max(0.001) as f32;
+        let frames = self.presented_frames;
+        let dropped = self.dropped_frames;
+        let n = self.gap_count;
+        let max_gap_us = self.max_gap_us;
+
+        let report = if active || frames > 0 || dropped > 0 {
+            let (p50_us, p95_us, p99_us) = if n > 0 {
+                let mut sorted = [0u32; CP_VID_GAP_RING_LEN];
+                sorted[..n].copy_from_slice(&self.gaps_us[..n]);
+                sorted[..n].sort_unstable();
+                let pct = |p: usize| -> u32 {
+                    let idx = (n * p).div_ceil(100).saturating_sub(1).min(n - 1);
+                    sorted[idx]
+                };
+                (pct(50), pct(95), pct(99))
+            } else {
+                (0, 0, 0)
+            };
+            Some(CarPlayVideoFpsReport {
+                vid_fps: frames as f32 / elapsed_s,
+                vid_frames: frames,
+                dropped,
+                gap_p50_ms: p50_us as f32 / 1_000.0,
+                gap_p95_ms: p95_us as f32 / 1_000.0,
+                gap_p99_ms: p99_us as f32 / 1_000.0,
+                gap_max_ms: max_gap_us as f32 / 1_000.0,
+            })
+        } else {
+            None
+        };
+
+        self.window_start_us = now_us;
+        self.presented_frames = 0;
+        self.dropped_frames = 0;
+        self.gap_write_idx = 0;
+        self.gap_count = 0;
+        self.max_gap_us = 0;
+        if !active {
+            self.last_present_us = None;
+        }
+        report
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -350,5 +491,53 @@ mod tests {
         assert!(low_fps.fps < 58.0);
         assert_eq!(low_fps.max_frame_us, 2_700);
         assert_eq!(low_fps.transition_max_us, 0);
+    }
+
+    #[test]
+    fn wave14_carplay_video_fps_tracker_honest_cadence_percentiles_drops_and_gap_reset() {
+        let mut tr = CarPlayVideoFpsTracker::new(1_000_000);
+        // Inactive with zero frames -> None (no CarPlay suffix printed on Home/Settings)
+        assert!(tr.take_report(6_000_000, false).is_none());
+
+        // 5-second window with 100 unique frames (~20 fps, 50 ms nominal gaps) + 1 real 120 ms stall + 2 drops
+        let mut now_us = 6_000_000u64;
+        tr.record_present(now_us);
+        for i in 1..100u32 {
+            if i == 10 || i == 20 {
+                tr.record_arrival(true);
+            } else {
+                tr.record_arrival(false);
+            }
+            now_us += if i == 50 { 120_000 } else { 50_000 };
+            tr.record_present(now_us);
+        }
+        let rep = tr
+            .take_report(11_000_000, true)
+            .expect("live CarPlay window must emit honest video FPS report");
+        assert_eq!(rep.vid_frames, 100);
+        assert!((rep.vid_fps - 20.0).abs() < 0.1);
+        assert_eq!(rep.dropped, 2);
+        assert!((rep.gap_p50_ms - 50.0).abs() < 0.1);
+        assert!((rep.gap_p95_ms - 50.0).abs() < 0.1);
+        assert!((rep.gap_p99_ms - 120.0).abs() < 0.1);
+        assert!((rep.gap_max_ms - 120.0).abs() < 0.1);
+        let suffix = rep.format_log_suffix();
+        assert!(suffix.contains("cp_vid_fps=20.0"));
+        assert!(suffix.contains("cp_vid_frames=100"));
+        assert!(suffix.contains("cp_dropped=2"));
+        assert!(suffix.contains("cp_gap_max=120.0"));
+
+        // Visiting Settings for 30 s (`reset_stream_gap()`) MUST NOT pollute `cp_gap_max` on return!
+        tr.reset_stream_gap();
+        let ret_us = 41_000_000u64;
+        tr.record_present(ret_us);
+        tr.record_present(ret_us + 16_667);
+        let rep2 = tr.take_report(42_000_000, true).unwrap();
+        assert_eq!(rep2.vid_frames, 2);
+        assert!(
+            rep2.gap_max_ms < 20.0,
+            "30 s Settings detour must not leak into cp_gap_max (got {} ms)",
+            rep2.gap_max_ms
+        );
     }
 }

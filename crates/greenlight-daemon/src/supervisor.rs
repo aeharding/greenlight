@@ -19,7 +19,7 @@ use crate::guest_storage::{AsyncGuestStorageFlusher, GuestSettings, GuestStorage
 use crate::input::{self, UiEvent};
 use crate::kodo_host::linux_gles::KodoGlesHost;
 use crate::kodo_host::{PacedDmabufClient, apply_daemon_view_to_kodo, apply_radio_mode_to_kodo};
-use crate::log_ts::{UiFpsLogTracker, mono_now_ms};
+use crate::log_ts::{CarPlayVideoFpsTracker, UiFpsLogTracker, mono_now_ms, mono_now_us};
 use crate::maps::MapRuntime;
 use crate::media::{self, UsbAudioPlayer};
 use crate::mzd_adapter::{
@@ -256,6 +256,9 @@ fn sync_carplay_hid_live(
     if let Some(rel) = carplay_hid.set_live(live) {
         emit_carplay_hid_report(hid_sender, ui_rec, rel);
     }
+    if let Some(bridge) = input_bridge {
+        bridge.sync_held_buttons(carplay_hid.held_mask());
+    }
 }
 
 /// Batch-aware dispatcher for 16-byte Layer-1 `/run/mzd/input.sock` slices.
@@ -383,6 +386,9 @@ fn dispatch_mzd_input_event<F>(
                 let pressed = inp.phase == InputPhase::Down as u8;
                 if *in_live_carplay && CarPlayHidState::is_carplay_key(key) {
                     if let CarPlayKeyResult::Send(rep) = carplay_hid.handle_key(key, pressed, now) {
+                        if let Some(bridge) = input_bridge {
+                            bridge.sync_held_buttons(carplay_hid.held_mask());
+                        }
                         emit_carplay_hid_report(hid_sender, ui_rec, rep);
                     }
                 } else {
@@ -390,6 +396,7 @@ fn dispatch_mzd_input_event<F>(
                     drain_subsys_directives(
                         subsys,
                         carplay_hid,
+                        input_bridge,
                         hid_sender,
                         ui_rec,
                         audio_player,
@@ -447,13 +454,18 @@ fn dispatch_mzd_input_event<F>(
                     };
                     *native_touch_down = down;
                     if let Some(kind) = kind {
+                        // Pass true monotonic hardware evdev timestamp (`ev_us`, 100 Hz LVDS)
+                        // instead of 60 Hz frame-quantized `elapsed_s` so multiple touch moves
+                        // drained in one compositor frame preserve exact `~10 ms` spacing for
+                        // Settings / Home / Map momentum estimation!
+                        let touch_ts_s = (ev_us as f64) * 1e-6;
                         engine.handle_input(
                             KodoInput::Touch {
                                 kind,
                                 x: f32::from(x),
                                 y: f32::from(y),
                             },
-                            elapsed_s,
+                            touch_ts_s,
                         );
                         *in_live_carplay = compute_in_live_carplay(engine);
                         sync_carplay_hid_live(
@@ -674,9 +686,11 @@ impl BtPairingSync {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn drain_subsys_directives(
     subsys: &mut GuestSubsystems,
     carplay_hid: &mut CarPlayHidState,
+    input_bridge: Option<&RealtimeInputBridge>,
     hid_sender: &CarPlayHidSender,
     ui_rec: &FlightEmitter,
     mut audio_player: Option<&mut UsbAudioPlayer>,
@@ -687,11 +701,17 @@ fn drain_subsys_directives(
         match dir {
             DaemonDirective::CarPlayHidHome { pressed } => {
                 if let Some(rep) = carplay_hid.set_home(pressed) {
+                    if let Some(bridge) = input_bridge {
+                        bridge.sync_held_buttons(carplay_hid.held_mask());
+                    }
                     emit_carplay_hid_report(hid_sender, ui_rec, rep);
                 }
             }
             DaemonDirective::CarPlayHidBack { pressed } => {
                 if let Some(rep) = carplay_hid.set_back(pressed) {
+                    if let Some(bridge) = input_bridge {
+                        bridge.sync_held_buttons(carplay_hid.held_mask());
+                    }
                     emit_carplay_hid_report(hid_sender, ui_rec, rep);
                 }
             }
@@ -1731,6 +1751,7 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
     // 5. Zero-allocation steady-state 60 Hz Guest render & event loop.
     //    `proj_buf` and `cam_buf` stay 0-byte until a legacy BGRA SHM fallback actually copies.
     let mut fps_tracker = UiFpsLogTracker::new(mono_now_ms());
+    let mut cp_vid_tracker = CarPlayVideoFpsTracker::new(mono_now_us());
     let mut last_frame = Instant::now();
     let mut last_overlay_flip = Instant::now();
     let mut proj_buf: Vec<u32> = Vec::new();
@@ -2373,10 +2394,12 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
 
         // 5e. Drain zero-copy CODA960 `video.sock` & IPU2 IC `camera.sock` DMABUF rings (`mzd-dmabuf-egl`).
         let mut bound_dmabuf_idx: Option<u32> = None;
+        let mut dmabuf_dropped_this_tick: u32 = 0;
         if let Some(ref mut vipc) = video_ipc {
             while let Some(vev) = vipc.try_recv() {
                 match vev {
                     DmabufIpcEvent::Registered { info, fds } => {
+                        cp_vid_tracker.reset_stream_gap();
                         if let Some(DisplayBackend::KodoGles(ref mut host)) = backend {
                             host.register_dmabufs(info, fds, Some(vipc));
                         }
@@ -2386,13 +2409,19 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                         if let Some(y) = present.right_edge_luma() {
                             last_carplay_edge_luma = Some(y);
                         }
-                        if let Some(DisplayBackend::KodoGles(ref mut host)) = backend {
-                            host.enqueue_dmabuf_present(present, Some(vipc));
+                        let dropped = if let Some(DisplayBackend::KodoGles(ref mut host)) = backend
+                        {
+                            host.enqueue_dmabuf_present(present, Some(vipc))
                         } else {
                             vipc.send_release(present.buf_idx);
+                            false
+                        };
+                        if dropped {
+                            dmabuf_dropped_this_tick = dmabuf_dropped_this_tick.saturating_add(1);
                         }
                     }
                     DmabufIpcEvent::Stopped => {
+                        cp_vid_tracker.reset_stream_gap();
                         if let Some(DisplayBackend::KodoGles(ref mut host)) = backend {
                             let day_w = if last_night { 0.0 } else { 1.0 };
                             let ef = engine.frame();
@@ -2664,6 +2693,9 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                         if let CarPlayKeyResult::Send(rep) =
                             carplay_hid.handle_key(key, pressed, now)
                         {
+                            if let Some(ref bridge) = input_bridge {
+                                bridge.sync_held_buttons(carplay_hid.held_mask());
+                            }
                             emit_carplay_hid_report(&hid_sender, &ui_rec, rep);
                         }
                     } else {
@@ -2671,6 +2703,7 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                         drain_subsys_directives(
                             &mut subsys,
                             &mut carplay_hid,
+                            input_bridge.as_ref(),
                             &hid_sender,
                             &ui_rec,
                             audio_player.as_mut(),
@@ -2960,6 +2993,7 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
         drain_subsys_directives(
             &mut subsys,
             &mut carplay_hid,
+            input_bridge.as_ref(),
             &hid_sender,
             &ui_rec,
             audio_player.as_mut(),
@@ -3586,8 +3620,18 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                                     boot_t.elapsed().as_millis(),
                                 );
                             }
+                            if !in_live_carplay || !(dmabuf_live || shm_carplay_live) {
+                                cp_vid_tracker.reset_stream_gap();
+                            } else {
+                                for _ in 0..dmabuf_dropped_this_tick {
+                                    cp_vid_tracker.record_arrival(true);
+                                }
+                            }
                             if let Some(buf_idx) = bound_dmabuf_idx {
                                 dmabuf_frames_presented += 1;
+                                if in_live_carplay {
+                                    cp_vid_tracker.record_present(mono_now_us());
+                                }
                                 if !rev_hw {
                                     waterfall
                                         .emit_stage(BootStage::FirstIdrOnGlass, Some("dmabuf"));
@@ -3606,6 +3650,7 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                                     dmabuf: true,
                                 });
                             } else if proj_frame_updated && !rev_hw && in_live_carplay {
+                                cp_vid_tracker.record_present(mono_now_us());
                                 waterfall.emit_stage(BootStage::FirstIdrOnGlass, Some("shm"));
                             }
                             // Under `mzd-vm` (`SimShm`), `swap_buffers()` does not block on LVDS VSync:
@@ -3650,7 +3695,10 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                             );
                         }
                         fps_tracker.record_frame(0, 0, 0, false, false, false);
-                        if proj_frame_updated && !rev_hw && in_live_carplay {
+                        if !in_live_carplay || !shm_carplay_live {
+                            cp_vid_tracker.reset_stream_gap();
+                        } else if proj_frame_updated && !rev_hw {
+                            cp_vid_tracker.record_present(mono_now_us());
                             waterfall.emit_stage(BootStage::FirstIdrOnGlass, Some("cpu_shm"));
                         }
                     }
@@ -3662,11 +3710,18 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
         }
 
         if let Some(rep) = fps_tracker.evaluate(mono_now_ms()) {
+            let cp_vid_suffix = cp_vid_tracker
+                .take_report(
+                    mono_now_us(),
+                    in_live_carplay && (dmabuf_live || shm_carplay_live),
+                )
+                .map(|v| v.format_log_suffix())
+                .unwrap_or_default();
             match &backend {
                 Some(DisplayBackend::KodoGles(_)) => {
                     if rep.missed_vsync > 0 || rep.anomaly {
                         gl_log!(
-                            "UI_FPS: {:.1} fps (view={:?} carplay_live={} dmabuf={} overlay_frames={} kodo_gles2=true render_avg_us={} gpu_avg_us={} kawase_runs={} missed_vsync={} max_frame_ms={:.1} trans_max_ms={:.1}{})",
+                            "UI_FPS: {:.1} fps (view={:?} carplay_live={} dmabuf={} overlay_frames={} kodo_gles2=true render_avg_us={} gpu_avg_us={} kawase_runs={} missed_vsync={} max_frame_ms={:.1} trans_max_ms={:.1}{}{})",
                             rep.fps,
                             screen_now,
                             carplay_live,
@@ -3678,11 +3733,12 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                             rep.missed_vsync,
                             rep.max_frame_us as f64 / 1000.0,
                             rep.transition_max_us as f64 / 1000.0,
-                            if rep.anomaly { " anomaly=1" } else { "" }
+                            if rep.anomaly { " anomaly=1" } else { "" },
+                            cp_vid_suffix
                         );
                     } else {
                         gl_log!(
-                            "UI_FPS: {:.1} fps (view={:?} carplay_live={} dmabuf={} overlay_frames={} kodo_gles2=true render_avg_us={} gpu_avg_us={} kawase_runs={} missed_vsync={})",
+                            "UI_FPS: {:.1} fps (view={:?} carplay_live={} dmabuf={} overlay_frames={} kodo_gles2=true render_avg_us={} gpu_avg_us={} kawase_runs={} missed_vsync={}{})",
                             rep.fps,
                             screen_now,
                             carplay_live,
@@ -3691,16 +3747,18 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                             rep.avg_render_us,
                             rep.avg_gpu_us,
                             rep.kawase_runs,
-                            rep.missed_vsync
+                            rep.missed_vsync,
+                            cp_vid_suffix
                         );
                     }
                 }
                 Some(DisplayBackend::CpuDrm(_)) => {
                     gl_log!(
-                        "UI_FPS: {:.1} fps (view={:?} carplay_live={} dmabuf=false overlay_frames=0 kodo_gles2=false)",
+                        "UI_FPS: {:.1} fps (view={:?} carplay_live={} dmabuf=false overlay_frames=0 kodo_gles2=false{})",
                         rep.fps,
                         screen_now,
-                        carplay_live
+                        carplay_live,
+                        cp_vid_suffix
                     );
                 }
                 None => {}
@@ -5622,5 +5680,72 @@ mod tests {
         apply_gnss_maps_action(GnssMapsAction::Lost, &mut map_rt, &mut eng, 2.0);
         eng.step(1.0 / 60.0, 2.016);
         assert!(!eng.frame().map.gps_valid);
+    }
+
+    #[test]
+    fn wave14_native_touch_preserves_100hz_hardware_evdev_timestamps_within_single_frame() {
+        let dir = std::env::temp_dir().join(format!(
+            "gl-w14-native-touch-ts-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let hid_sender = CarPlayHidSender::open_at(dir.join("hid.sock"));
+        let ui_rec = FlightEmitter::new("w14-test");
+        let mut engine = KodoEngine::new_live();
+        engine.step(0.6, 1.0); // fully awake
+        engine.handle_input(KodoInput::GoScreen(Screen::Settings), 1.0);
+        engine.handle_input(KodoInput::CommanderRotate(1), 1.02); // Display (7 rows)
+        engine.step(0.016, 1.04);
+
+        let mut subsys = GuestSubsystems::new(ButtonRouterConfig::default(), None);
+        let mut carplay_hid = CarPlayHidState::default();
+        let mut multitouch = MultiTouchRouter::new();
+        let mut touch_clock = TouchTimestampClock::new();
+        let mut in_live_carplay = false;
+        let mut native_touch_down = false;
+        let compute_live = |e: &KodoEngine| e.frame().screen == Screen::CarPlay;
+
+        // Drain 5 hardware 100 Hz LVDS Settings fling events (`ts_ms = 5000..5040`) all within
+        // ONE 60 Hz compositor frame (`elapsed_s = 5.0` held strictly constant!).
+        // Previously `elapsed_s` made `dt = 0 -> clamped 4 ms` (2.5x inflated!), whereas hardware
+        // `ev_us` preserves exact 10 ms spacing and produces smooth inertial coast on release!
+        let events = [
+            MzdInputEvent::touch(5_000, 0, InputPhase::Down, 320, 380, 1),
+            MzdInputEvent::touch(5_010, 0, InputPhase::Move, 320, 368, 2),
+            MzdInputEvent::touch(5_020, 0, InputPhase::Move, 320, 356, 3),
+            MzdInputEvent::touch(5_030, 0, InputPhase::Move, 320, 344, 4),
+            MzdInputEvent::touch(5_040, 0, InputPhase::Up, 320, 344, 5),
+        ];
+        dispatch_mzd_input_batch(
+            &events,
+            Instant::now(),
+            5_040,
+            5.0, // CONSTANT 60 Hz frame clock!
+            &mut in_live_carplay,
+            &mut touch_clock,
+            &mut multitouch,
+            None,
+            &mut native_touch_down,
+            &mut carplay_hid,
+            &hid_sender,
+            &ui_rec,
+            &mut subsys,
+            None,
+            &mut engine,
+            &compute_live,
+        );
+        let y_at_release = engine.frame().set_scroll_y;
+        assert!(y_at_release > 25.0);
+        // Stepping 60 Hz frames must glide smoothly further via exponential momentum (exact ~1200 px/s)!
+        for i in 1..=30 {
+            engine.step(1.0 / 60.0, 5.0 + (i as f64) / 60.0);
+        }
+        assert!(
+            engine.frame().set_scroll_y > y_at_release + 100.0,
+            "100 Hz same-frame Settings fling must launch smooth inertial coast (release={y_at_release:.1}, after={:.1})",
+            engine.frame().set_scroll_y
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

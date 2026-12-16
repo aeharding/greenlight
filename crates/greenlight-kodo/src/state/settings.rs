@@ -4,9 +4,9 @@ use mzd_protocol::{VehicleSettingKey, VehicleSettingValue};
 
 use super::data::{
     AUDIO_EQ_UI_ORDER, AUDIO_ROW_NAV_DUCKING, AUDIO_ROW_STARTUP_VOL_CAP,
-    CARPLAY_ROW_COMMANDER_HOME, CARPLAY_ROW_PAIR_NEW, CARPLAY_STANDBY_PALETTE, CAT_AUDIO,
-    CAT_CARPLAY, CAT_SYSTEM, HOME_ITEMS, KodoVehicleState, SETTINGS_CATS, SYSTEM_ROW_BOOT_OPTIONS,
-    SYSTEM_ROW_CLEAR_PAIRINGS, SettingCategoryId, SettingRowId, StackStr, TonePalette,
+    CARPLAY_ROW_CLEAR_PAIRINGS, CARPLAY_ROW_COMMANDER_HOME, CARPLAY_ROW_PAIR_NEW,
+    CARPLAY_STANDBY_PALETTE, CAT_AUDIO, CAT_CARPLAY, CAT_SYSTEM, HOME_ITEMS, KodoVehicleState,
+    SETTINGS_CATS, SYSTEM_ROW_BOOT_OPTIONS, SettingCategoryId, SettingRowId, StackStr, TonePalette,
     USB_AUDIO_PALETTE, VEHICLE_BCM_UI_ORDER, audio_eq_param_slot, settings_cat_x, tone_palette,
     vehicle_setting_cycle_to_value, vehicle_setting_key_slot,
 };
@@ -243,6 +243,7 @@ impl KodoEngine {
             .copied()
             .unwrap_or(SETTINGS_CATS[CAT_CARPLAY].rows[CARPLAY_ROW_COMMANDER_HOME]);
         let pair_new_row = SETTINGS_CATS[CAT_CARPLAY].rows[CARPLAY_ROW_PAIR_NEW];
+        let clear_pairings_row = SETTINGS_CATS[CAT_CARPLAY].rows[CARPLAY_ROW_CLEAR_PAIRINGS];
 
         cat.rows.clear();
         cat.rows.push(pair_new_row);
@@ -274,6 +275,7 @@ impl KodoEngine {
                 val: RowText::Dynamic(self.carplay_status_text),
             },
         });
+        cat.rows.push(clear_pairings_row);
 
         if self.set_cat_idx == cp_cat_idx {
             let max_idx = cat.rows.len().saturating_sub(1);
@@ -286,12 +288,11 @@ impl KodoEngine {
 
     /// Rebuild `Settings -> System` in exact capability-gated order (#31, #55) with zero heap alloc:
     /// 1. [if verified Ed25519 USB Key] Update Greenlight (`vX.Y · USB ›`) / Reinstall from USB (`›`)
-    /// 2. Clear Pairings (`›`)
-    /// 3. [if VBS_AM verified] Amplifier (Info)
-    /// 4. Storage (Info)
-    /// 5. Greenlight (Info)
-    /// 6. MCU / VIP Link (Info)
-    /// 7. Boot Options… (`›`, installed mode -> `mzd-boot` menu) OR Return to Mazda Connect (`›`, Live-USB Try)
+    /// 2. [if VBS_AM verified] Amplifier (Info)
+    /// 3. Storage (Info)
+    /// 4. Greenlight (Info)
+    /// 5. MCU / VIP Link (Info)
+    /// 6. Boot Options… (`›`, installed mode -> `mzd-boot` menu) OR Return to Mazda Connect (`›`, Live-USB Try)
     pub(super) fn rebuild_system_settings_rows_inner(&mut self) {
         let boot_row = if self.lifecycle.live_usb_try {
             SettingRow {
@@ -305,7 +306,6 @@ impl KodoEngine {
         } else {
             SETTINGS_CATS[CAT_SYSTEM].rows[SYSTEM_ROW_BOOT_OPTIONS]
         };
-        let clear_pairings_row = SETTINGS_CATS[CAT_SYSTEM].rows[SYSTEM_ROW_CLEAR_PAIRINGS];
         let Some(sys_idx) = self.category_index(SettingCategoryId::System) else {
             return;
         };
@@ -337,8 +337,6 @@ impl KodoEngine {
                 },
             });
         }
-
-        rows.push(clear_pairings_row);
 
         if self.vehicle_state.has_any_eq() {
             rows.push(SettingRow {
@@ -470,6 +468,7 @@ impl KodoEngine {
 
     /// 1-Row Lookahead Settings scroll window (keeping any inline-expanded phone action bar visible).
     pub(crate) fn sync_settings_scroll(&mut self, snap: bool) {
+        self.set_scroll_inertia_vy = 0.0;
         let rows = &self.settings[self.set_cat_idx].rows;
         let row_len = rows.len();
         let max_top = row_len.saturating_sub(SET_VISIBLE_ROWS);

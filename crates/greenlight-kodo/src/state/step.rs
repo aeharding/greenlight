@@ -323,6 +323,40 @@ impl KodoEngine {
             self.map_pan_vx_px = 0.0;
             self.map_pan_vy_px = 0.0;
         }
+
+        // True iOS exponential touch-scroll coast for Settings (`v(t) = v0 * exp(-6.5 * dt)`):
+        // glides cleanly to rest with zero forced row-snap jump, and cushions into the
+        // `set_scroll_y` rubber-band spring if coasting past top (`0`) or bottom (`max_px`).
+        const SET_SCROLL_DECAY: f32 = 6.5;
+        const SET_SCROLL_STOP_VY: f32 = 12.0;
+        let set_dragging = self.drag.is_some_and(|d| d.mode == DragMode::SetScroll);
+        if self.screen == Screen::Settings
+            && !set_dragging
+            && self.set_scroll_inertia_vy.abs() >= SET_SCROLL_STOP_VY
+        {
+            let row_len = self.settings[self.set_cat_idx].rows.len();
+            let max_top = row_len.saturating_sub(SET_VISIBLE_ROWS);
+            let max_px = (max_top as f32) * SET_ROW_PITCH;
+            let next_y = self.springs.set_scroll_y.v + self.set_scroll_inertia_vy * dt;
+            if next_y < 0.0 || next_y > max_px {
+                let edge_y = next_y.clamp(0.0, max_px);
+                self.springs.set_scroll_y.v = next_y;
+                self.springs.set_scroll_y.target = edge_y;
+                self.springs.set_scroll_y.vel = self.set_scroll_inertia_vy * 0.35;
+                self.set_scroll_idx = if edge_y <= 0.0 { 0 } else { max_top };
+                self.set_scroll_inertia_vy = 0.0;
+            } else {
+                self.springs.set_scroll_y.snap(next_y);
+                self.set_scroll_idx =
+                    ((next_y / SET_ROW_PITCH).round() as isize).clamp(0, max_top as isize) as usize;
+                self.set_scroll_inertia_vy *= (-SET_SCROLL_DECAY * dt).exp();
+                if self.set_scroll_inertia_vy.abs() < SET_SCROLL_STOP_VY {
+                    self.set_scroll_inertia_vy = 0.0;
+                }
+            }
+        } else if !set_dragging || self.screen != Screen::Settings {
+            self.set_scroll_inertia_vy = 0.0;
+        }
         self.springs.standby_row_y.target =
             STANDBY_ROW_TOP + (self.standby_row_idx as f32) * STANDBY_ROW_PITCH;
         self.springs.cp_w.target = if base_screen == Screen::CarPlay {
@@ -418,10 +452,20 @@ impl KodoEngine {
         self.springs.row_y.target = SET_ROW_TOP + (self.set_row_idx as f32) * SET_ROW_PITCH;
         let set_row_len = self.settings[self.set_cat_idx].rows.len();
         let is_scrollable = set_row_len > SET_VISIBLE_ROWS;
-        let scroll_activity = (self.springs.set_scroll_y.vel.abs() / 260.0).min(1.0);
+        let scroll_vel_eff = self
+            .springs
+            .set_scroll_y
+            .vel
+            .abs()
+            .max(self.set_scroll_inertia_vy.abs());
+        let scroll_activity = if set_dragging {
+            1.0
+        } else {
+            (scroll_vel_eff / 260.0).min(1.0)
+        };
         self.springs.scroll_vis.target = if is_scrollable && self.set_zone != SettingsZone::Adjust {
             if self.set_zone == SettingsZone::Rail {
-                0.30
+                0.30 + 0.56 * scroll_activity
             } else {
                 0.48 + 0.44 * scroll_activity
             }
@@ -602,8 +646,10 @@ impl KodoEngine {
         self.update_vol_pearl_target();
 
         // Ambient focus aura target
-        let cur_row_screen_y = self.springs.row_y.v - self.springs.set_scroll_y.v;
+        let cur_row_screen_y =
+            (self.springs.row_y.v - self.springs.set_scroll_y.v).clamp(150.0, 440.0);
         match base_screen {
+            Screen::CarPlay | Screen::Reverse => {}
             Screen::Home => {
                 self.springs.focus_x.target = 400.0;
                 self.springs.focus_y.target = 236.0;
@@ -638,7 +684,7 @@ impl KodoEngine {
                     };
                 }
             }
-            _ => {
+            Screen::Fm => {
                 let on_wave = is_usb || self.fm_mode == FmMode::FineTune;
                 self.springs.focus_x.target = if on_wave {
                     self.springs.fm_needle_x.target

@@ -4,8 +4,8 @@ use super::{
     AudioSource, CARPLAY_EXIT_SECS, CARPLAY_UNBLUR_SECS, CarPlayReturnTarget, ConfirmKind,
     FM_PRESETS, FmMode, HOME_STOP_CARPLAY, HOME_STOP_MAPS, KodoAction, KodoEngine, LiveRdsOverlay,
     REVERSE_ENTRY_TRANSITION_SECS, ReverseExitPhase, RowText, Screen, SettingKind, SettingRowId,
-    StackStr, UsbDriveState, UsbTrack, WAKE_REVEAL_D, WAKE_REVEAL_K, WAKE_REVEAL_SECS,
-    WAKE_SLEEP_D, WAKE_SLEEP_K, freq_to_x, preset_center_x,
+    SettingsZone, StackStr, StandbyMode, UsbDriveState, UsbTrack, WAKE_REVEAL_D, WAKE_REVEAL_K,
+    WAKE_REVEAL_SECS, WAKE_SLEEP_D, WAKE_SLEEP_K, freq_to_x, preset_center_x,
 };
 
 impl KodoEngine {
@@ -155,6 +155,7 @@ impl KodoEngine {
             self.drag = None;
             self.home_dragging = false;
             self.dive_dragging = false;
+            self.set_scroll_inertia_vy = 0.0;
             self.clear_map_drag_inertia();
         }
     }
@@ -221,6 +222,7 @@ impl KodoEngine {
         let was_maps = prev_screen == Screen::Maps;
         self.pending_carplay_foreground = false;
         if scr != prev_screen {
+            self.set_scroll_inertia_vy = 0.0;
             self.collapse_expanded_phone(true);
             if scr != Screen::Home && scr != Screen::Reverse {
                 self.stop_pairing_if_active();
@@ -343,6 +345,13 @@ impl KodoEngine {
         }
         self.screen = scr;
 
+        // When exiting CarPlay directly onto a native screen (e.g. Long-Press Home -> Settings),
+        // snap all atmospheric mist/camera/focus/color springs to the destination's settled values
+        // so `MIST_FRAG` never replays a `cam_z: 0 -> 2` zoom/ribbon/focus fly-in behind the fade!
+        if was_carplay && scr != Screen::CarPlay && scr != Screen::Reverse {
+            self.snap_mist_state_for_screen(scr);
+        }
+
         if emit_focus_actions {
             if scr == Screen::CarPlay && !was_carplay {
                 self.push_action(KodoAction::FocusCarPlay {
@@ -352,6 +361,69 @@ impl KodoEngine {
                 self.push_action(KodoAction::ReturnFromCarPlay);
             }
         }
+    }
+
+    fn snap_mist_state_for_screen(&mut self, scr: Screen) {
+        let dest_cam_z = if scr == Screen::Home { 1.0 } else { 2.0 };
+        self.springs.cam_z.snap(dest_cam_z);
+        let in_pane = 1.0 - self.springs.rail_act.v.clamp(0.0, 1.0);
+        let dest_pitch = match scr {
+            Screen::Home => 0.0,
+            Screen::Settings => 0.07 + in_pane * 0.025,
+            _ => 0.07,
+        };
+        self.springs.cam_roll.snap(0.0);
+        self.springs.cam_yaw.snap(0.0);
+        self.springs.cam_pitch.snap(dest_pitch);
+
+        let cur_row_screen_y =
+            (self.springs.row_y.v - self.springs.set_scroll_y.v).clamp(150.0, 440.0);
+        let (fx, fy) = match scr {
+            Screen::Home => (400.0, 236.0),
+            Screen::Maps => (400.0, if self.map_pack_loaded { 326.0 } else { 266.0 }),
+            Screen::CarPlayStandby => (
+                400.0,
+                match self.standby_mode {
+                    StandbyMode::DeviceList => self.springs.standby_row_y.target,
+                    StandbyMode::Pairing | StandbyMode::Fault => 266.0,
+                },
+            ),
+            Screen::Settings => {
+                if self.active_slider_norm().is_some() {
+                    (
+                        crate::layout::slider_expand_norm_to_x(self.springs.slider_norm.v),
+                        cur_row_screen_y,
+                    )
+                } else if self.set_zone == SettingsZone::Rail {
+                    (self.springs.cat_x.v, 102.0)
+                } else {
+                    (400.0, cur_row_screen_y)
+                }
+            }
+            Screen::Fm => {
+                let on_wave =
+                    self.audio_source == AudioSource::Usb || self.fm_mode == FmMode::FineTune;
+                (
+                    if on_wave {
+                        self.springs.fm_needle_x.v
+                    } else {
+                        self.springs.fm_preset_x.v
+                    },
+                    if on_wave { 266.0 } else { 396.0 },
+                )
+            }
+            Screen::CarPlay | Screen::Reverse => (self.springs.focus_x.v, self.springs.focus_y.v),
+        };
+        self.springs.focus_x.snap(fx);
+        self.springs.focus_y.snap(fy);
+
+        let cols = self.target_colors();
+        self.springs.c_ar.snap(cols.col_a[0]);
+        self.springs.c_ag.snap(cols.col_a[1]);
+        self.springs.c_ab.snap(cols.col_a[2]);
+        self.springs.c_br.snap(cols.col_b[0]);
+        self.springs.c_bg.snap(cols.col_b[1]);
+        self.springs.c_bb.snap(cols.col_b[2]);
     }
 
     pub(crate) fn handle_reverse_changed(&mut self, engaged: bool) {
@@ -462,6 +534,7 @@ impl KodoEngine {
         self.drag = None;
         self.home_dragging = false;
         self.dive_dragging = false;
+        self.set_scroll_inertia_vy = 0.0;
         self.clear_map_drag_inertia();
         // FMVSS 111: 0 ms instant wake + modal/inline clear (keep outgoing view crisp while warming up!)
         self.wake_reveal_elapsed_s = WAKE_REVEAL_SECS;

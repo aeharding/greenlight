@@ -73,9 +73,9 @@ fn data_tables_and_helpers_match_spec() {
     assert_eq!(eng.settings_cats()[CAT_DISPLAY].name, "Display");
     assert_eq!(eng.settings_cats()[CAT_DISPLAY].rows.len(), 7);
     assert_eq!(eng.settings_cats()[CAT_CARPLAY].name, "Phones");
-    assert_eq!(eng.settings_cats()[CAT_CARPLAY].rows.len(), 4); // Pair New Phone + 1 default paired + Commander Home + Status
+    assert_eq!(eng.settings_cats()[CAT_CARPLAY].rows.len(), 5); // Pair New Phone + 1 default paired + Commander Home + Status + Clear Pairings
     assert_eq!(eng.settings_cats()[CAT_SYSTEM].name, "System");
-    assert_eq!(eng.settings_cats()[CAT_SYSTEM].rows.len(), 5);
+    assert_eq!(eng.settings_cats()[CAT_SYSTEM].rows.len(), 4);
 
     // Dynamic N-category Horizon Ridge spacing (#29: N=4 -> 130,310,490,670; N=5 -> 88,244,400,556,712)
     assert!((settings_cat_x(0, 4) - 130.0).abs() < 1e-4);
@@ -1072,7 +1072,8 @@ fn settings_vertical_touch_drag_rubber_band_and_inertial_flick() {
     );
     let expected_rb = rubber_band(-120.0, 220.0);
     assert!((eng.frame().set_scroll_y - expected_rb).abs() < 1e-3);
-    assert_eq!(eng.frame().set_zone, SettingsZone::Pane);
+    // Wave 14 Item #10: touch-scrolling while on Horizon Ridge leaves `set_zone == Rail` untouched!
+    assert_eq!(eng.frame().set_zone, SettingsZone::Rail);
 
     // Cancel touch bounces smoothly back to y = 0 without firing a tap
     eng.handle_input(
@@ -1086,7 +1087,8 @@ fn settings_vertical_touch_drag_rubber_band_and_inertial_flick() {
     let t = step_frames(&mut eng, 50, 1.0 / 60.0, 2.15);
     assert!(eng.frame().set_scroll_y.abs() < 1.0);
 
-    // Fast upward inertial flick scrolls past multiple rows and snaps cleanly to a valid slot
+    // Fast upward inertial flick launches true iOS exponential coast (`exp(-6.5 * dt)`, capped
+    // at 1,200 px/s) across multiple rows while leaving `set_row_idx` untouched!
     eng.handle_input(
         KodoInput::Touch {
             kind: TouchEventKind::Down,
@@ -1119,8 +1121,12 @@ fn settings_vertical_touch_drag_rubber_band_and_inertial_flick() {
         },
         t + 0.035,
     );
-    assert!(eng.springs.set_scroll_y.target >= 2.0 * SET_ROW_PITCH);
-    assert!(eng.springs.set_scroll_y.vel > 300.0);
+    assert!(eng.set_scroll_inertia_vy > 300.0);
+    assert!(eng.set_scroll_inertia_vy <= 1_200.0);
+    assert_eq!(eng.frame().set_row_idx, 0);
+    let _ = step_frames(&mut eng, 60, 1.0 / 60.0, t + 0.035);
+    assert!(eng.frame().set_scroll_y >= 2.0 * SET_ROW_PITCH);
+    assert_eq!(eng.frame().set_row_idx, 0);
 }
 
 #[test]
@@ -1690,10 +1696,10 @@ fn issue_29_reboot_and_clear_pairings_confirm_default_to_cancel_for_safety() {
         eng.handle_input(KodoInput::CommanderRotate(1), 2.05);
     }
     assert_eq!(eng.frame().set_cat_idx, CAT_SYSTEM);
-    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), 2.10); // Rail -> Pane (row 0 = Clear Pairings)
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), 2.10); // Rail -> Pane (row 0 = Storage)
 
-    // Scroll to bottom row (row 4 = "Boot Options…" in installed mode -> hands off directly to `mzd-boot`).
-    eng.handle_input(KodoInput::CommanderRotate(4), 2.12);
+    // Scroll to bottom row (row 3 = "Boot Options…" in installed mode -> hands off directly to `mzd-boot`).
+    eng.handle_input(KodoInput::CommanderRotate(3), 2.12);
     assert_eq!(eng.frame().set_row_idx, SYSTEM_ROW_BOOT_OPTIONS);
     let _ = eng.drain_actions().count();
     eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), 2.15);
@@ -1729,10 +1735,20 @@ fn issue_29_reboot_and_clear_pairings_confirm_default_to_cancel_for_safety() {
             .any(|a| a == KodoAction::RequestRebootToStock)
     );
 
-    // Row 0 = Clear Pairings: default focus Cancel, drag from Cancel -> Clear All is blocked,
-    // and clean touch tap on right-column row 1 (`Clear All`, y=279) confirms ClearPairings!
-    eng.handle_input(KodoInput::CommanderRotate(-4), 2.45);
-    assert_eq!(eng.frame().set_row_idx, SYSTEM_ROW_CLEAR_PAIRINGS);
+    // Wave 14 Item #12: Clear Pairings lives at the bottom of `Phones` (`CAT_CARPLAY`)!
+    // Default focus Cancel, drag from Cancel -> Clear All is blocked, and clean touch tap on
+    // right-column row 1 (`Clear All`, y=279) confirms ClearPairings!
+    eng.handle_input(KodoInput::KeyPress(HardKey::Back), 2.42); // Pane -> Rail
+    eng.handle_input(KodoInput::CommanderRotate(-1), 2.43); // System -> Phones
+    assert_eq!(eng.frame().set_cat_idx, CAT_CARPLAY);
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), 2.44); // Rail -> Pane
+    let last_phones_idx = eng.settings_cats()[CAT_CARPLAY].rows.len() - 1;
+    eng.handle_input(KodoInput::CommanderRotate(last_phones_idx as i8), 2.45);
+    assert_eq!(eng.frame().set_row_idx, last_phones_idx);
+    assert_eq!(
+        eng.settings_cats()[CAT_CARPLAY].rows[last_phones_idx].id,
+        SettingRowId::CarPlayClearPairings
+    );
     eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), 2.50);
     assert_eq!(eng.frame().confirm_active, Some(ConfirmKind::ClearPairings));
     assert!(
@@ -2892,7 +2908,6 @@ fn issue_55_system_row_order_capability_gates_and_moving_park_required_guard() {
     assert_eq!(
         sd_ids,
         vec![
-            SettingRowId::SystemClearPairings,
             SettingRowId::SystemStorage,
             SettingRowId::SystemOsVersion,
             SettingRowId::SystemVipLink,
@@ -2934,7 +2949,6 @@ fn issue_55_system_row_order_capability_gates_and_moving_park_required_guard() {
         ids,
         vec![
             SettingRowId::SystemUsbKey,
-            SettingRowId::SystemClearPairings,
             SettingRowId::SystemAmplifier,
             SettingRowId::SystemStorage,
             SettingRowId::SystemOsVersion,
@@ -2996,9 +3010,9 @@ fn issue_55_system_row_order_capability_gates_and_moving_park_required_guard() {
         Some("Park Required")
     );
 
-    // Push Boot Options row while moving (bottom row 6: UsbKey, ClearPairings, Amp, Storage, OS, VIP, Boot Options…) -> ZERO action + notice
+    // Push Boot Options row while moving (bottom row 5: UsbKey, Amp, Storage, OS, VIP, Boot Options…) -> ZERO action + notice
     eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.08); // Rail -> Pane row 0 (UsbKey)
-    eng.handle_input(KodoInput::CommanderRotate(6), t + 0.09);
+    eng.handle_input(KodoInput::CommanderRotate(5), t + 0.09);
     eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.10);
     assert!(eng.frame().confirm_active.is_none());
     assert_eq!(
@@ -3007,7 +3021,7 @@ fn issue_55_system_row_order_capability_gates_and_moving_park_required_guard() {
     );
 
     // Push USB Update row while moving (back to row 0) -> ZERO confirm overlay + "Shift to Park to Update"
-    eng.handle_input(KodoInput::CommanderRotate(-6), t + 0.11);
+    eng.handle_input(KodoInput::CommanderRotate(-5), t + 0.11);
     eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.12);
     assert!(eng.frame().confirm_active.is_none());
     assert_eq!(
@@ -5764,13 +5778,49 @@ fn wave12_device_dive_vertical_touch_swipe_down_up_overscroll_and_guards() {
     let dt = 1.0 / 60.0;
     let mut t = 1.0;
 
-    // 1. With < 2 paired phones, vertical swipe-down on Home Stop 0 MUST NOT open Device Horizon.
+    // 1. With < 2 paired phones, vertical swipe-up on Home Stop 0 MUST NOT open Device Horizon.
     eng.set_paired_devices(&[PairedDeviceUi::new("Only iPhone", false, false)]);
     eng.handle_input(
         KodoInput::Touch {
             kind: TouchEventKind::Down,
             x: 400.0,
-            y: 150.0,
+            y: 340.0,
+        },
+        t,
+    );
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Move,
+            x: 402.0,
+            y: 230.0,
+        },
+        t + 0.05,
+    );
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Up,
+            x: 402.0,
+            y: 230.0,
+        },
+        t + 0.08,
+    );
+    t = step_frames(&mut eng, 10, dt, t + 0.1);
+    assert!(!eng.frame().device_horizon_open);
+    assert_eq!(eng.frame().dive_s, 0.0);
+
+    // 2. With 2+ paired phones:
+    //    - Swiping DOWN (`dy > 0`) on Home Stop 0 MUST NOT open Device Horizon (Wave 14 Item #7!).
+    //    - Natural swipe-UP (`dy < 0`) tracks 1:1 (`-dy / 160`) EVEN ACROSS 60 Hz `step()` ticks,
+    //      overscrolls with rubber band into `(1.0, 1.08]`, and commits open past 0.35 (56 px)!
+    eng.set_paired_devices(&[
+        PairedDeviceUi::new("Alex's iPhone", false, false),
+        PairedDeviceUi::new("Work iPhone", false, false),
+    ]);
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Down,
+            x: 400.0,
+            y: 140.0,
         },
         t,
     );
@@ -5790,103 +5840,12 @@ fn wave12_device_dive_vertical_touch_swipe_down_up_overscroll_and_guards() {
         },
         t + 0.08,
     );
-    t = step_frames(&mut eng, 10, dt, t + 0.1);
-    assert!(!eng.frame().device_horizon_open);
-    assert_eq!(eng.frame().dive_s, 0.0);
+    assert!(
+        !eng.frame().device_horizon_open && eng.frame().dive_s == 0.0,
+        "downward swipe on Home Stop 0 must NOT open Device Horizon (natural direction is swipe UP)"
+    );
 
-    // 2. With 2+ paired phones, 1:1 swipe-down tracks finger (`dy / 160`) EVEN ACROSS 60 Hz `step()`
-    //    ticks (P0-1 regression!), overscrolls with rubber band, and commits open past 0.35 (56 px)!
-    eng.set_paired_devices(&[
-        PairedDeviceUi::new("Alex's iPhone", false, false),
-        PairedDeviceUi::new("Work iPhone", false, false),
-    ]);
-    eng.handle_input(
-        KodoInput::Touch {
-            kind: TouchEventKind::Down,
-            x: 400.0,
-            y: 140.0,
-        },
-        t,
-    );
-    eng.handle_input(
-        KodoInput::Touch {
-            kind: TouchEventKind::Move,
-            x: 402.0,
-            y: 220.0,
-        },
-        t + 0.05,
-    ); // +80 px -> 0.50
-    // Step 3 live 60 Hz frames MID-DRAG: `dive_s` MUST stay 1:1 pinned at 0.50 (never snap to 0.0)!
-    t = step_frames(&mut eng, 3, dt, t + 0.05);
-    assert!(
-        (eng.frame().dive_s - 0.50).abs() < 0.02,
-        "80 px downward swipe must stay 1:1 pinned at dive_s ~ 0.50 across 60 Hz step(), got {}",
-        eng.frame().dive_s
-    );
-    // Overscroll past 160 px -> rubber-banded into (1.0, 1.08] and preserved across 60 Hz step()!
-    eng.handle_input(
-        KodoInput::Touch {
-            kind: TouchEventKind::Move,
-            x: 402.0,
-            y: 380.0,
-        },
-        t + 0.05,
-    );
-    t = step_frames(&mut eng, 2, dt, t + 0.05);
-    assert!(
-        eng.frame().dive_s > 1.00 && eng.frame().dive_s <= 1.08,
-        "overscroll down must rubber-band into (1.0, 1.08] across 60 Hz step(), got {}",
-        eng.frame().dive_s
-    );
-    eng.handle_input(
-        KodoInput::Touch {
-            kind: TouchEventKind::Up,
-            x: 402.0,
-            y: 380.0,
-        },
-        t + 0.02,
-    );
-    assert!(
-        eng.frame().device_horizon_open,
-        "releasing swipe-down after 60 Hz step() must commit Device Horizon open"
-    );
-    t = step_frames(&mut eng, 30, dt, t + 0.05);
-    assert!((eng.frame().dive_s - 1.0).abs() < 0.02);
-
-    // 3. Swipe-up inside Device Horizon tracks 1:1 back toward 0.0 across 60 Hz step(), cancels if small, commits if <= 0.65!
-    eng.handle_input(
-        KodoInput::Touch {
-            kind: TouchEventKind::Down,
-            x: 400.0,
-            y: 320.0,
-        },
-        t,
-    );
-    eng.handle_input(
-        KodoInput::Touch {
-            kind: TouchEventKind::Move,
-            x: 400.0,
-            y: 290.0,
-        },
-        t + 0.25,
-    ); // slow -30 px -> 0.81
-    t = step_frames(&mut eng, 2, dt, t + 0.25);
-    assert!(eng.frame().dive_s > 0.75 && eng.frame().dive_s < 0.90);
-    eng.handle_input(
-        KodoInput::Touch {
-            kind: TouchEventKind::Up,
-            x: 400.0,
-            y: 290.0,
-        },
-        t + 0.10,
-    );
-    assert!(
-        eng.frame().device_horizon_open,
-        "small slow upward drag must cancel back open"
-    );
-    t = step_frames(&mut eng, 25, dt, t + 0.15);
-
-    // Full upward swipe across 60 Hz step() closes Device Horizon cleanly
+    t += 0.10;
     eng.handle_input(
         KodoInput::Touch {
             kind: TouchEventKind::Down,
@@ -5898,28 +5857,116 @@ fn wave12_device_dive_vertical_touch_swipe_down_up_overscroll_and_guards() {
     eng.handle_input(
         KodoInput::Touch {
             kind: TouchEventKind::Move,
+            x: 402.0,
+            y: 260.0,
+        },
+        t + 0.05,
+    ); // -80 px -> 0.50
+    // Step 3 live 60 Hz frames MID-DRAG: `dive_s` MUST stay 1:1 pinned at 0.50 (never snap to 0.0)!
+    t = step_frames(&mut eng, 3, dt, t + 0.05);
+    assert!(
+        (eng.frame().dive_s - 0.50).abs() < 0.02,
+        "80 px upward swipe must stay 1:1 pinned at dive_s ~ 0.50 across 60 Hz step(), got {}",
+        eng.frame().dive_s
+    );
+    // Overscroll upward past 160 px -> rubber-banded into (1.0, 1.08] and preserved across 60 Hz step()!
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Move,
+            x: 402.0,
+            y: 100.0,
+        },
+        t + 0.05,
+    );
+    t = step_frames(&mut eng, 2, dt, t + 0.05);
+    assert!(
+        eng.frame().dive_s > 1.00 && eng.frame().dive_s <= 1.08,
+        "overscroll up must rubber-band into (1.0, 1.08] across 60 Hz step(), got {}",
+        eng.frame().dive_s
+    );
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Up,
+            x: 402.0,
+            y: 100.0,
+        },
+        t + 0.02,
+    );
+    assert!(
+        eng.frame().device_horizon_open,
+        "releasing upward swipe after 60 Hz step() must commit Device Horizon open"
+    );
+    t = step_frames(&mut eng, 30, dt, t + 0.05);
+    assert!((eng.frame().dive_s - 1.0).abs() < 0.02);
+
+    // 3. Natural swipe-DOWN inside Device Horizon pulls Home back down (`dive_s: 1 -> 0`),
+    //    cancels if small, and commits closed past <= 0.65!
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Down,
+            x: 400.0,
+            y: 140.0,
+        },
+        t,
+    );
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Move,
+            x: 400.0,
+            y: 170.0,
+        },
+        t + 0.25,
+    ); // slow +30 px -> 0.81
+    t = step_frames(&mut eng, 2, dt, t + 0.25);
+    assert!(eng.frame().dive_s > 0.75 && eng.frame().dive_s < 0.90);
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Up,
+            x: 400.0,
+            y: 170.0,
+        },
+        t + 0.10,
+    );
+    assert!(
+        eng.frame().device_horizon_open,
+        "small slow downward drag must cancel back open"
+    );
+    t = step_frames(&mut eng, 25, dt, t + 0.15);
+
+    // Full downward swipe across 60 Hz step() closes Device Horizon cleanly
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Down,
             x: 400.0,
             y: 120.0,
         },
+        t,
+    );
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Move,
+            x: 400.0,
+            y: 340.0,
+        },
         t + 0.12,
-    ); // -220 px -> rubber-band < 0
+    ); // +220 px -> rubber-band < 0
     t = step_frames(&mut eng, 2, dt, t + 0.12);
     assert!(
         eng.frame().dive_s < 0.0 && eng.frame().dive_s >= -0.08,
-        "overscroll up must rubber-band into [-0.08, 0.0) across 60 Hz step(), got {}",
+        "overscroll down must rubber-band into [-0.08, 0.0) across 60 Hz step(), got {}",
         eng.frame().dive_s
     );
     eng.handle_input(
         KodoInput::Touch {
             kind: TouchEventKind::Up,
             x: 400.0,
-            y: 120.0,
+            y: 340.0,
         },
         t + 0.02,
     );
     assert!(
         !eng.frame().device_horizon_open,
-        "releasing swipe-up after 60 Hz step() must close Device Horizon"
+        "releasing swipe-down after 60 Hz step() must close Device Horizon"
     );
     t = step_frames(&mut eng, 30, dt, t + 0.05);
     assert!(eng.frame().dive_s.abs() < 0.02);
@@ -5953,7 +6000,7 @@ fn wave12_device_dive_vertical_touch_swipe_down_up_overscroll_and_guards() {
         KodoInput::Touch {
             kind: TouchEventKind::Down,
             x: 400.0,
-            y: 140.0,
+            y: 340.0,
         },
         t,
     );
@@ -5961,7 +6008,7 @@ fn wave12_device_dive_vertical_touch_swipe_down_up_overscroll_and_guards() {
         KodoInput::Touch {
             kind: TouchEventKind::Move,
             x: 400.0,
-            y: 220.0,
+            y: 260.0,
         },
         t + 0.05,
     );
@@ -6130,4 +6177,248 @@ fn wave12_just_paired_hint_is_strictly_one_shot_and_clears_on_connect_expiry_can
     assert!(eng.frame().just_paired_hint);
     eng.start_pairing_horizon(Screen::Home, false);
     assert!(!eng.frame().just_paired_hint);
+}
+
+#[test]
+fn wave14_carplay_exit_to_settings_snaps_mist_cam_z_focus_and_palette_zero_replay() {
+    let mut eng = wake_engine();
+    let dt = 1.0 / 60.0;
+    let mut t = 2.0;
+
+    // 1. Navigate to Settings -> Display -> Pane row 2 so Settings focus/palette is fully settled.
+    eng.handle_input(KodoInput::GoScreen(Screen::Settings), t);
+    eng.handle_input(KodoInput::CommanderRotate(1), t + 0.02); // Display
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.04); // Rail -> Pane
+    eng.handle_input(KodoInput::CommanderRotate(2), t + 0.06);
+    t = step_frames(&mut eng, 90, dt, t + 0.08);
+    let set_fx = eng.springs.focus_x.v;
+    let set_fy = eng.springs.focus_y.v;
+    let set_col_a = eng.frame().col_a;
+    assert!((eng.springs.cam_z.v - 2.0).abs() < 0.02);
+
+    // 2. Enter live CarPlay and settle 45 frames (`cam_z -> 0.0`):
+    //    `focus_x/y` MUST NOT drift to FM (`y = 396`) while in CarPlay!
+    eng.handle_input(KodoInput::CarPlayConnected(true), t);
+    eng.handle_input(KodoInput::CarPlayVideoReady(true), t);
+    eng.handle_input(KodoInput::GoScreen(Screen::CarPlay), t);
+    t = step_frames(&mut eng, 45, dt, t);
+    assert_eq!(eng.frame().screen, Screen::CarPlay);
+    assert!(eng.springs.cam_z.v.abs() < 0.02);
+    assert!(
+        (eng.springs.focus_y.v - set_fy).abs() < 2.0,
+        "CarPlay must not pull focus_y toward FM (expected ~{set_fy}, got {})",
+        eng.springs.focus_y.v
+    );
+
+    // 3. Long-Press Home (`ToggleReturnFromCarPlay`) back to Settings:
+    //    `cam_z`, `cam_z.vel`, `focus_x/y`, and `col_a/b` MUST snap immediately to Settings values
+    //    so zero `cam_z: 0 -> 2` zoom/gradient replay happens behind the CarPlay fade!
+    eng.handle_input(KodoInput::ToggleReturnFromCarPlay, t);
+    assert_eq!(eng.frame().screen, Screen::Settings);
+    assert_eq!(eng.springs.cam_z.v, 2.0);
+    assert_eq!(eng.springs.cam_z.vel, 0.0);
+    assert!((eng.springs.focus_x.v - set_fx).abs() < 1.0);
+    assert!((eng.springs.focus_y.v - set_fy).abs() < 1.0);
+    for (got, expected) in eng.frame().col_a.iter().zip(set_col_a.iter()) {
+        assert!((got - expected).abs() < 0.02);
+    }
+
+    // Across the entire 320 ms exit glide, `cam_z` stays locked at 2.0 with zero velocity spike!
+    for _ in 0..24 {
+        t += dt as f64;
+        eng.step(dt, t);
+        assert!(
+            (eng.springs.cam_z.v - 2.0).abs() < 1e-4 && eng.springs.cam_z.vel.abs() < 1e-3,
+            "Settings exit must hold cam_z=2.0 with zero replay velocity (v={}, vel={})",
+            eng.springs.cam_z.v,
+            eng.springs.cam_z.vel
+        );
+    }
+}
+
+#[test]
+fn wave14_pairing_screen_commander_rotate_zero_bg_ripple() {
+    let mut eng = wake_engine();
+    let dt = 1.0 / 60.0;
+    let mut t = 2.0;
+
+    // 1. In-place Pairing Horizon: rotary scroll is a no-op -> strictly zero `ripple_energy`!
+    eng.start_pairing_horizon(Screen::Home, false);
+    t = step_frames(&mut eng, 20, dt, t);
+    assert_eq!(eng.ripple_energy, 0.0);
+    eng.handle_input(KodoInput::CommanderRotate(1), t);
+    eng.handle_input(KodoInput::CommanderRotate(-2), t + 0.02);
+    assert_eq!(
+        eng.ripple_energy, 0.0,
+        "Commander rotate on Pairing Horizon must produce zero BG ripple"
+    );
+
+    // 2. CarPlayStandby Pairing & Fault modes: rotary scroll is a no-op -> strictly zero ripple!
+    eng.exit_pairing_horizon();
+    eng.handle_input(KodoInput::GoScreen(Screen::CarPlayStandby), t + 0.04);
+    eng.standby_mode = StandbyMode::Pairing;
+    t = step_frames(&mut eng, 20, dt, t + 0.06);
+    eng.handle_input(KodoInput::CommanderRotate(1), t);
+    assert_eq!(eng.ripple_energy, 0.0);
+    eng.standby_mode = StandbyMode::Fault;
+    eng.handle_input(KodoInput::CommanderRotate(-1), t + 0.02);
+    assert_eq!(eng.ripple_energy, 0.0);
+
+    // 3. Active Home screen still produces normal ripple energy on Commander rotate!
+    eng.handle_input(KodoInput::GoScreen(Screen::Home), t + 0.04);
+    eng.handle_input(KodoInput::CommanderRotate(1), t + 0.06);
+    assert_eq!(eng.ripple_energy, 1.0);
+}
+
+#[test]
+fn wave14_settings_touch_scroll_exponential_momentum_preserves_highlight_and_offscreen_push_scrolls_back()
+ {
+    let mut eng = wake_engine();
+    let dt = 1.0 / 60.0;
+    let mut t = 2.0;
+
+    // Enter Settings -> Display (7 rows, max_top = 3, max_px = 204), focus row 0 in Pane!
+    eng.handle_input(KodoInput::GoScreen(Screen::Settings), t);
+    eng.handle_input(KodoInput::CommanderRotate(1), t + 0.02); // Display
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.04); // Rail -> Pane row 0
+    t = step_frames(&mut eng, 20, dt, t + 0.06);
+    assert_eq!(eng.frame().set_zone, SettingsZone::Pane);
+    assert_eq!(eng.frame().set_row_idx, 0);
+    let initial_illum = match eng.settings_cats()[CAT_DISPLAY].rows[0].kind {
+        SettingKind::Cycle { idx, .. } => idx,
+        _ => panic!("expected Cycle row 0"),
+    };
+
+    // 1. 100 Hz upward touch-fling with a 3 ms lift-jitter micro-sample at the end:
+    //    must ignore lift jitter, launch smooth exponential coast (`<= 1200 px/s`), and NEVER
+    //    mutate `set_row_idx`!
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Down,
+            x: 320.0,
+            y: 380.0,
+        },
+        t,
+    );
+    for step in 1..=6 {
+        eng.handle_input(
+            KodoInput::Touch {
+                kind: TouchEventKind::Move,
+                x: 320.0,
+                y: 380.0 - (step as f32) * 14.0,
+            },
+            t + (step as f64) * 0.010,
+        );
+    }
+    // 3 ms capacitive lift-jitter micro-sample (0 px displacement) right before Up!
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Move,
+            x: 320.0,
+            y: 380.0 - 84.0,
+        },
+        t + 0.063,
+    );
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Up,
+            x: 320.0,
+            y: 380.0 - 84.0,
+        },
+        t + 0.066,
+    );
+    assert!(
+        eng.set_scroll_inertia_vy > 1_000.0 && eng.set_scroll_inertia_vy <= 1_200.0,
+        "expected ~1200 px/s capped Settings coast ignoring 3 ms lift jitter, got {}",
+        eng.set_scroll_inertia_vy
+    );
+    assert_eq!(eng.frame().set_row_idx, 0);
+
+    // Coast to rest -> scrolled cleanly to bottom while highlight stayed on row 0 (now off-screen!).
+    t = step_frames(&mut eng, 75, dt, t + 0.08);
+    assert_eq!(eng.frame().set_row_idx, 0);
+    assert!(
+        eng.frame().set_scroll_y > 140.0,
+        "exponential coast must travel past > 2 rows, got {}",
+        eng.frame().set_scroll_y
+    );
+    assert!(eng.frame().row_screen_y < 100.0);
+
+    // 2. Pressing Commander Push while row 0 is scrolled off-screen MUST scroll row 0 back into
+    //    view instead of blindly entering Adjust / mutating an invisible setting!
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t);
+    assert_eq!(eng.frame().set_zone, SettingsZone::Pane);
+    assert_eq!(eng.springs.set_scroll_y.target, 0.0);
+    assert_eq!(
+        match eng.settings_cats()[CAT_DISPLAY].rows[0].kind {
+            SettingKind::Cycle { idx, .. } => idx,
+            _ => unreachable!(),
+        },
+        initial_illum
+    );
+    t = step_frames(&mut eng, 45, dt, t + 0.02);
+    assert!(eng.frame().set_scroll_y < 2.0);
+
+    // 3. Pre-lift 80 ms idle pause (> 65 ms cutoff) MUST yield strictly zero coast inertia!
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Down,
+            x: 320.0,
+            y: 360.0,
+        },
+        t,
+    );
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Move,
+            x: 320.0,
+            y: 300.0,
+        },
+        t + 0.030,
+    );
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Up,
+            x: 320.0,
+            y: 300.0,
+        },
+        t + 0.110, // 80 ms idle pause before lifting!
+    );
+    assert_eq!(
+        eng.set_scroll_inertia_vy, 0.0,
+        "pausing > 65 ms before lifting must zero coast velocity"
+    );
+}
+
+#[test]
+fn wave14_clear_pairings_lives_at_bottom_of_phones_tab_not_system() {
+    let mut eng = KodoEngine::new_live();
+    let check_layout = |eng: &KodoEngine, expected_phones_len: usize| {
+        let phones = &eng.settings_cats()[CAT_CARPLAY].rows;
+        let system = &eng.settings_cats()[CAT_SYSTEM].rows;
+        assert_eq!(phones.len(), expected_phones_len);
+        assert_eq!(
+            phones.last().unwrap().id,
+            SettingRowId::CarPlayClearPairings
+        );
+        assert_eq!(phones.last().unwrap().label_str(), "Clear Pairings");
+        assert!(
+            !system
+                .iter()
+                .any(|r| r.id == SettingRowId::CarPlayClearPairings
+                    || r.label_str() == "Clear Pairings"),
+            "Clear Pairings must NOT appear under System tab"
+        );
+    };
+
+    // 0 paired phones -> Pair New Phone, Commander Home, Status, Clear Pairings (4 rows)
+    check_layout(&eng, 4);
+
+    // 3 paired phones -> Clear Pairings stays cleanly at bottom (7 rows)
+    eng.set_paired_devices(&[
+        PairedDeviceUi::new("Phone 1", true, false),
+        PairedDeviceUi::new("Phone 2", false, false),
+        PairedDeviceUi::new("Phone 3", false, false),
+    ]);
+    check_layout(&eng, 7);
 }

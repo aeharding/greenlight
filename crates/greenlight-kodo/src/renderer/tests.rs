@@ -5280,7 +5280,7 @@ fn wave12_nv12_prewarm_gated_on_deferred_warm_allowed_and_carplay_exit_mist_unfr
     }
     assert_eq!(eng.frame().home_idx, 0);
     assert!(renderer.is_deferred_warm_allowed());
-    // Enter Device Horizon, then drag far upward to hit negative overscroll (`dive_s < -0.005`).
+    // Enter Device Horizon, then drag far downward (`dy > 0` = natural close) to hit negative overscroll (`dive_s < -0.005`).
     eng.handle_input(KodoInput::KeyPress(crate::state::HardKey::Down), now);
     for _ in 0..35 {
         now += dt as f64;
@@ -5291,7 +5291,7 @@ fn wave12_nv12_prewarm_gated_on_deferred_warm_allowed_and_carplay_exit_mist_unfr
         KodoInput::Touch {
             kind: crate::state::TouchEventKind::Down,
             x: 400.0,
-            y: 340.0,
+            y: 120.0,
         },
         now,
     );
@@ -5299,7 +5299,7 @@ fn wave12_nv12_prewarm_gated_on_deferred_warm_allowed_and_carplay_exit_mist_unfr
         KodoInput::Touch {
             kind: crate::state::TouchEventKind::Move,
             x: 400.0,
-            y: 120.0,
+            y: 340.0,
         },
         now + 0.08,
     );
@@ -5319,7 +5319,7 @@ fn wave12_nv12_prewarm_gated_on_deferred_warm_allowed_and_carplay_exit_mist_unfr
         KodoInput::Touch {
             kind: crate::state::TouchEventKind::Up,
             x: 400.0,
-            y: 120.0,
+            y: 340.0,
         },
         now + 0.02,
     );
@@ -5403,4 +5403,139 @@ fn wave12_just_paired_lock_hint_renders_only_one_shot_and_suppresses_home_chevro
         23 * 6,
         "Device Horizon connecting state must add exact 23-glyph lock hint (plain={dev_plain_verts}, hint={dev_hint_verts})"
     );
+}
+
+#[test]
+fn wave14_device_horizon_long_name_zero_overlap_and_settings_offscreen_focus_cull() {
+    use crate::state::{HardKey, KodoInput, PairedDeviceUi, TouchEventKind};
+
+    let _guard = mock_gl::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut renderer = KodoRenderer::new(
+        mock_gl::make_gl(mock_gl::MODE_GLES2_GC2000),
+        MsdfAtlas::builtin(),
+    )
+    .expect("KodoRenderer::new");
+    let mut eng = KodoEngine::new_live();
+    let dt = 1.0 / 60.0;
+    let mut now = 0.0f64;
+
+    // 1. Item #8: `"Alexander’s iPhone"` next to `"Pair Phone"` has >= +32 px clearance across ALL
+    //    fractional swipe positions (`dev_pos_s = 0.0..=1.0`) and renders untruncated at 44 px Med!
+    let long_name = "Alexander\u{2019}s iPhone";
+    let w_focused = renderer
+        .text
+        .measure_width(long_name, FontWeight::Medium, 44.0);
+    assert!(
+        w_focused <= 420.0,
+        "focused 44 px '{long_name}' ({w_focused:.1} px) must fit untruncated inside 420 px max_w"
+    );
+    for step in 0..=10 {
+        let u = step as f32 / 10.0;
+        let foc0 = 1.0 - u;
+        let foc1 = u;
+        let x0 = 400.0 - u * 320.0;
+        let x1 = 400.0 + (1.0 - u) * 320.0;
+        let max_w0 = 156.0 + 264.0 * foc0;
+        let max_w1 = 156.0 + 264.0 * foc1;
+        let right0 = x0 + max_w0 * 0.5;
+        let left1 = x1 - max_w1 * 0.5;
+        assert!(
+            left1 - right0 >= 31.9,
+            "u={u:.1}: adjacent Device Horizon titles must keep >= 32 px clearance (gap={:.1} px)",
+            left1 - right0
+        );
+    }
+
+    eng.set_paired_devices(&[
+        PairedDeviceUi::new(long_name, true, false),
+        PairedDeviceUi::new("Work iPhone", false, false),
+    ]);
+    eng.handle_input(KodoInput::KeyPress(HardKey::Down), now);
+    for _ in 0..45 {
+        now += dt as f64;
+        eng.step(dt, now);
+    }
+    renderer.render_frame(&eng, 0);
+    assert!(renderer.last_stats().text_verts > 0);
+
+    // 2. Item #10: Scrolling Settings highlighted row off-screen MUST cull its focus aura & beam
+    //    (fewer ribbon vertices emitted when `row_screen_y < 112.0` than when on-screen!).
+    eng.handle_input(KodoInput::GoScreen(Screen::Settings), now);
+    eng.handle_input(KodoInput::CommanderRotate(1), now + 0.02); // Display (7 rows)
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), now + 0.04); // Rail -> Pane row 0
+    for _ in 0..45 {
+        now += dt as f64;
+        eng.step(dt, now);
+    }
+    renderer.render_frame(&eng, 0);
+    assert!((112.0..=494.0).contains(&eng.frame().row_screen_y));
+    let on_screen_ribbon_v = renderer.last_stats().ribbon_verts;
+
+    // Touch-scroll Display down by 180 px so row 0 (`row_screen_y`) moves off the top (`< 112.0`)
+    // while `set_row_idx` stays 0 and `set_zone` stays `Pane`.
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Down,
+            x: 320.0,
+            y: 380.0,
+        },
+        now,
+    );
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Move,
+            x: 320.0,
+            y: 200.0,
+        },
+        now + 0.06,
+    );
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Up,
+            x: 320.0,
+            y: 200.0,
+        },
+        now + 0.14,
+    );
+    now += dt as f64;
+    eng.step(dt, now);
+    assert_eq!(eng.frame().set_row_idx, 0);
+    assert!(eng.frame().row_screen_y < 112.0);
+    renderer.render_frame(&eng, 0);
+    let off_screen_ribbon_v = renderer.last_stats().ribbon_verts;
+    assert!(
+        off_screen_ribbon_v < on_screen_ribbon_v,
+        "off-screen highlighted row must cull focus aura & beam (on={on_screen_ribbon_v}, off={off_screen_ribbon_v})"
+    );
+
+    // 3. Item #2: `Home -> CarPlay -> Settings` updates `last_mist_screen` to `Some(Screen::Settings)`
+    //    immediately on the very first non-K1/K2 frame (even while `cp_w >= 0.85`!) so Settings never
+    //    crossfades through stale Home mist!
+    eng.handle_input(KodoInput::GoScreen(Screen::Home), now);
+    eng.handle_input(KodoInput::CarPlayConnected(true), now);
+    eng.handle_input(KodoInput::CarPlayVideoReady(true), now);
+    for _ in 0..40 {
+        now += dt as f64;
+        eng.step(dt, now);
+        renderer.render_frame(&eng, 0);
+    }
+    assert_eq!(renderer.last_mist_screen, Some(Screen::Home));
+    eng.handle_input(KodoInput::GoScreen(Screen::CarPlay), now);
+    for _ in 0..30 {
+        now += dt as f64;
+        eng.step(dt, now);
+        renderer.render_frame(&eng, 0);
+    }
+    // Exit CarPlay directly to Settings (no external_carplay_tex -> no K1/K2 stage):
+    // Frame 0 has `cp_w > 0.85` yet MUST still run mist immediately because `last_mist_screen == Home != Settings`!
+    eng.handle_input(KodoInput::GoScreen(Screen::Settings), now);
+    now += dt as f64;
+    eng.step(dt, now);
+    assert!(eng.frame().cp_w >= 0.85);
+    renderer.render_frame(&eng, 0);
+    assert!(
+        renderer.last_stats().mist_ran,
+        "cross-screen CarPlay -> Settings exit must refresh fbo_mist immediately on first non-K1/K2 frame"
+    );
+    assert_eq!(renderer.last_mist_screen, Some(Screen::Settings));
 }

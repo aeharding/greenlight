@@ -13,8 +13,8 @@ use std::io::ErrorKind;
 use std::os::unix::fs::FileTypeExt;
 use std::os::unix::net::UnixDatagram;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 const CARPLAY_DPAD_DEFLECTION: i8 = 127;
@@ -34,9 +34,14 @@ pub fn resolve_cprxd_hid_sock_path() -> PathBuf {
 
 /// Non-blocking, thread-safe CarPlay HID transport (Unix `SOCK_DGRAM` `/run/cprxd/hid.sock`).
 /// Shared safely between the 60 Hz compositor thread (Commander keys) and the real-time
-/// `gl-input-rt` touch forwarder thread with strictly lock-free hot-path atomics.
+/// `gl-input-rt` touch & rotary forwarder thread.
+///
+/// Validates `symlink_metadata()` (fail-closed symlink & socket-type check) ONCE per connection
+/// and sends over a connected `UnixDatagram` in a single `send(2)` syscall on the hot path
+/// (ZERO `lstat(2)` or path lookup per touch/click), automatically re-validating & reconnecting
+/// if `cprxd` restarts.
 pub struct CarPlayHidSender {
-    unix: Option<UnixDatagram>,
+    conn: RwLock<Option<UnixDatagram>>,
     unix_path: PathBuf,
     last_err_log: Mutex<Option<Instant>>,
     suppressed_err_count: AtomicU64,
@@ -51,26 +56,8 @@ impl CarPlayHidSender {
     }
 
     pub fn open_at(unix_path: PathBuf) -> Self {
-        let unix = match UnixDatagram::unbound() {
-            Ok(u) => {
-                if let Err(e) = u.set_nonblocking(true) {
-                    crate::gl_warn!(
-                        "CARPLAY_HID_NONBLOCK_ERR: path={} err={e}",
-                        unix_path.display()
-                    );
-                }
-                Some(u)
-            }
-            Err(e) => {
-                crate::gl_warn!(
-                    "CARPLAY_HID_UNBOUND_ERR: path={} err={e}",
-                    unix_path.display()
-                );
-                None
-            }
-        };
         Self {
-            unix,
+            conn: RwLock::new(None),
             unix_path,
             last_err_log: Mutex::new(None),
             suppressed_err_count: AtomicU64::new(0),
@@ -128,55 +115,106 @@ impl CarPlayHidSender {
         }
     }
 
+    fn connect_verified(&self) -> Result<UnixDatagram, (&'static str, String)> {
+        let meta = std::fs::symlink_metadata(&self.unix_path)
+            .map_err(|e| ("missing_sock", e.to_string()))?;
+        if meta.file_type().is_symlink() {
+            return Err(("symlink_refused", "refusing symlink hid.sock target".into()));
+        }
+        if !meta.file_type().is_socket() {
+            return Err(("not_socket", "target path is not a unix socket".into()));
+        }
+        let u = UnixDatagram::unbound().map_err(|e| ("unbound", e.to_string()))?;
+        if let Err(e) = u.set_nonblocking(true) {
+            crate::gl_warn!(
+                "CARPLAY_HID_NONBLOCK_ERR: path={} err={e}",
+                self.unix_path.display()
+            );
+        }
+        u.connect(&self.unix_path)
+            .map_err(|e| ("connect", e.to_string()))?;
+        Ok(u)
+    }
+
+    fn record_sent(&self, msg: &str, written: usize) -> bool {
+        if written == msg.len() {
+            if msg.starts_with("K ") && !self.logged_first_key.swap(true, Ordering::Relaxed) {
+                crate::gl_log!(
+                    "CARPLAY_HID_FIRST_KEY_TX: path={} msg='{msg}'",
+                    self.unix_path.display()
+                );
+            } else if (msg.starts_with("T ") || msg.starts_with("MT "))
+                && !self.logged_first_touch.swap(true, Ordering::Relaxed)
+            {
+                crate::gl_log!(
+                    "CARPLAY_HID_FIRST_TOUCH_TX: path={} msg='{msg}'",
+                    self.unix_path.display()
+                );
+            }
+            true
+        } else {
+            self.log_err_rate_limited(
+                "short_send",
+                &format!("wrote {written}/{} bytes", msg.len()),
+            );
+            false
+        }
+    }
+
     pub fn send(&self, msg: &str) -> bool {
-        let Some(ref u) = self.unix else {
-            self.log_err_rate_limited("unbound", "unix datagram socket unavailable");
-            return false;
+        // Hot path: single connected `send(2)` syscall under uncontended shared `RwLock::read()`,
+        // zero `lstat(2)` and zero kernel path resolution!
+        let fast_res = {
+            let guard = self.conn.read().unwrap_or_else(|e| e.into_inner());
+            guard.as_ref().map(|u| u.send(msg.as_bytes()))
         };
-        let meta = match std::fs::symlink_metadata(&self.unix_path) {
-            Ok(m) => m,
-            Err(e) => {
-                self.log_err_rate_limited("missing_sock", &e.to_string());
+        match fast_res {
+            Some(Ok(n)) => return self.record_sent(msg, n),
+            Some(Err(e)) if e.kind() == ErrorKind::WouldBlock => return false,
+            Some(Err(_)) => {
+                // Peer restarted or unlinked (`ECONNREFUSED` / `ENOTCONN` / `EPIPE`): drop stale
+                // socket and fall through to symlink-verified reconnect + 1 retry.
+                let mut guard = self.conn.write().unwrap_or_else(|e| e.into_inner());
+                *guard = None;
+            }
+            None => {}
+        }
+
+        let sock = match self.connect_verified() {
+            Ok(s) => s,
+            Err((kind, detail)) => {
+                self.log_err_rate_limited(kind, &detail);
                 return false;
             }
         };
-        if meta.file_type().is_symlink() {
-            self.log_err_rate_limited("symlink_refused", "refusing symlink hid.sock target");
-            return false;
-        }
-        if !meta.file_type().is_socket() {
-            self.log_err_rate_limited("not_socket", "target path is not a unix socket");
-            return false;
-        }
-        match u.send_to(msg.as_bytes(), &self.unix_path) {
-            Ok(n) if n == msg.len() => {
-                if msg.starts_with("K ") && !self.logged_first_key.swap(true, Ordering::Relaxed) {
-                    crate::gl_log!(
-                        "CARPLAY_HID_FIRST_KEY_TX: path={} msg='{msg}'",
-                        self.unix_path.display()
-                    );
-                } else if (msg.starts_with("T ") || msg.starts_with("MT "))
-                    && !self.logged_first_touch.swap(true, Ordering::Relaxed)
-                {
-                    crate::gl_log!(
-                        "CARPLAY_HID_FIRST_TOUCH_TX: path={} msg='{msg}'",
-                        self.unix_path.display()
-                    );
-                }
-                true
-            }
+        match sock.send(msg.as_bytes()) {
             Ok(n) => {
-                self.log_err_rate_limited("short_send", &format!("wrote {n}/{} bytes", msg.len()));
+                let mut guard = self.conn.write().unwrap_or_else(|e| e.into_inner());
+                *guard = Some(sock);
+                drop(guard);
+                self.record_sent(msg, n)
+            }
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                let mut guard = self.conn.write().unwrap_or_else(|e| e.into_inner());
+                *guard = Some(sock);
                 false
             }
-            Err(e) if e.kind() == ErrorKind::WouldBlock => false,
             Err(e) => {
-                self.log_err_rate_limited("send_to", &e.to_string());
+                self.log_err_rate_limited("send", &e.to_string());
                 false
             }
         }
     }
 }
+
+/// Bitmask constants for lock-free held-button mirroring into `gl-input-rt`.
+pub const HID_MASK_SEL: u8 = 1 << 0;
+pub const HID_MASK_BACK: u8 = 1 << 1;
+pub const HID_MASK_HOME: u8 = 1 << 2;
+pub const HID_MASK_LEFT: u8 = 1 << 3;
+pub const HID_MASK_RIGHT: u8 = 1 << 4;
+pub const HID_MASK_UP: u8 = 1 << 5;
+pub const HID_MASK_DOWN: u8 = 1 << 6;
 
 /// Single CarPlay Commander HID report (`K sel back home dx dy wheel`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -199,8 +237,38 @@ impl CarPlayHidReport {
         wheel: 0,
     };
 
-    pub fn format_wire(self) -> String {
-        format!(
+    /// Build a CarPlay HID report from the lock-free held-button bitmask + rotary `wheel` detent.
+    pub const fn from_held_mask(mask: u8, wheel: i8) -> Self {
+        let left = (mask & HID_MASK_LEFT) != 0;
+        let right = (mask & HID_MASK_RIGHT) != 0;
+        let up = (mask & HID_MASK_UP) != 0;
+        let down = (mask & HID_MASK_DOWN) != 0;
+        let dx = match (left, right) {
+            (true, false) => -CARPLAY_DPAD_DEFLECTION,
+            (false, true) => CARPLAY_DPAD_DEFLECTION,
+            _ => 0,
+        };
+        let dy = match (up, down) {
+            (true, false) => -CARPLAY_DPAD_DEFLECTION,
+            (false, true) => CARPLAY_DPAD_DEFLECTION,
+            _ => 0,
+        };
+        Self {
+            sel: (mask & HID_MASK_SEL) != 0,
+            back: (mask & HID_MASK_BACK) != 0,
+            home: (mask & HID_MASK_HOME) != 0,
+            dx,
+            dy,
+            wheel,
+        }
+    }
+
+    /// Zero-allocation stack formatter (`<= 22 B`) for real-time `gl-input-rt` rotary dispatch.
+    pub fn format_wire_buf(self, buf: &mut [u8; 32]) -> &str {
+        use std::io::Write as _;
+        let mut cur = std::io::Cursor::new(&mut buf[..]);
+        let _ = write!(
+            cur,
             "K {} {} {} {} {} {}",
             i32::from(self.sel),
             i32::from(self.back),
@@ -208,7 +276,14 @@ impl CarPlayHidReport {
             self.dx,
             self.dy,
             self.wheel
-        )
+        );
+        let len = cur.position() as usize;
+        std::str::from_utf8(&buf[..len]).unwrap_or("K 0 0 0 0 0 0")
+    }
+
+    pub fn format_wire(self) -> String {
+        let mut buf = [0u8; 32];
+        self.format_wire_buf(&mut buf).to_owned()
     }
 }
 
@@ -251,6 +326,34 @@ impl CarPlayHidState {
 
     pub fn any_held(&self) -> bool {
         self.sel || self.back || self.home || self.left || self.right || self.up || self.down
+    }
+
+    /// Compact held-button bitmask mirrored atomically into `gl-input-rt` for `< 1 ms` CarPlay
+    /// rotary forwarding without dropping held `sel`/`back`/`home`/D-pad chords.
+    pub const fn held_mask(&self) -> u8 {
+        let mut m = 0u8;
+        if self.sel {
+            m |= HID_MASK_SEL;
+        }
+        if self.back {
+            m |= HID_MASK_BACK;
+        }
+        if self.home {
+            m |= HID_MASK_HOME;
+        }
+        if self.left {
+            m |= HID_MASK_LEFT;
+        }
+        if self.right {
+            m |= HID_MASK_RIGHT;
+        }
+        if self.up {
+            m |= HID_MASK_UP;
+        }
+        if self.down {
+            m |= HID_MASK_DOWN;
+        }
+        m
     }
 
     fn dx(&self) -> i8 {
@@ -442,6 +545,64 @@ mod tests {
         let reg_tx = CarPlayHidSender::open_at(reg_path);
         assert!(!reg_tx.send("K 0 0 0 0 0 1"));
         assert_eq!(reg_tx.send_err_count(), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wave14_hid_sender_reconnects_after_peer_restart_and_refuses_post_restart_symlink() {
+        let dir = std::env::temp_dir().join(format!(
+            "gl-cprxd-hid-reconnect-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock_path = dir.join("hid.sock");
+        let decoy_path = dir.join("decoy.sock");
+
+        let rx1 = UnixDatagram::bind(&sock_path).unwrap();
+        rx1.set_read_timeout(Some(Duration::from_millis(250)))
+            .unwrap();
+        let tx = CarPlayHidSender::open_at(sock_path.clone());
+        assert!(tx.send("K 0 0 0 0 0 1"));
+        let mut buf = [0u8; 64];
+        let n1 = rx1.recv(&mut buf).unwrap();
+        assert_eq!(&buf[..n1], b"K 0 0 0 0 0 1");
+
+        // Simulate `cprxd` restart: drop old socket, unlink, re-bind new inode at same path!
+        drop(rx1);
+        let _ = std::fs::remove_file(&sock_path);
+        let rx2 = UnixDatagram::bind(&sock_path).unwrap();
+        rx2.set_read_timeout(Some(Duration::from_millis(250)))
+            .unwrap();
+
+        // Single `send()` detects stale connected peer, re-verifies symlink safety, reconnects,
+        // and delivers the packet with zero lost clicks!
+        assert!(tx.send("K 0 0 0 0 0 -1"));
+        let n2 = rx2.recv(&mut buf).unwrap();
+        assert_eq!(&buf[..n2], b"K 0 0 0 0 0 -1");
+        assert_eq!(tx.send_err_count(), 0);
+
+        // If after peer shutdown the path is replaced by a symlink, reconnect MUST refuse fail-closed!
+        drop(rx2);
+        let _ = std::fs::remove_file(&sock_path);
+        let decoy = UnixDatagram::bind(&decoy_path).unwrap();
+        decoy
+            .set_read_timeout(Some(Duration::from_millis(20)))
+            .unwrap();
+        std::os::unix::fs::symlink(&decoy_path, &sock_path).unwrap();
+        assert!(!tx.send("K 0 0 0 0 0 1"));
+        assert!(decoy.recv(&mut buf).is_err());
+
+        // Verify zero-alloc `format_wire_buf` & `held_mask` / `from_held_mask` parity!
+        let mut st = CarPlayHidState::default();
+        st.set_live(true);
+        let _ = st.handle_key(CarKey::CommanderPush, true, Instant::now());
+        let _ = st.handle_key(CarKey::CommanderLeft, true, Instant::now());
+        let rep = CarPlayHidReport::from_held_mask(st.held_mask(), -1);
+        let mut wire_buf = [0u8; 32];
+        assert_eq!(rep.format_wire_buf(&mut wire_buf), "K 1 0 0 -127 0 -1");
+        assert_eq!(rep.format_wire(), "K 1 0 0 -127 0 -1");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

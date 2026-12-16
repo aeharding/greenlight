@@ -1,35 +1,38 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Real-time `< 1 ms`-jitter CarPlay touch forwarder (`gl-input-rt`).
+//! Real-time `< 1 ms`-jitter CarPlay touch & Commander rotary forwarder (`gl-input-rt`).
 //!
-//! Decouples `/run/mzd/input.sock -> /run/cprxd/hid.sock` touch forwarding from the 60 Hz
-//! `drmModePageFlip` compositor loop so 100 Hz LVDS touch samples arrive at `cprxd` with true
-//! real-time spacing (`~10 ms`, never 60 Hz frame bursts that trip `cprxd`'s `< 2 ms` overwrite
-//! guard and flatten fling velocity), while batching same-`ts_ms` contacts into atomic `"MT"`
-//! datagrams for 2-finger pinch/zoom.
+//! Decouples `/run/mzd/input.sock -> /run/cprxd/hid.sock` live CarPlay touch AND Commander rotary
+//! forwarding from the 60 Hz `drmModePageFlip` compositor loop so:
+//! - 100 Hz LVDS touch samples arrive at `cprxd` with true real-time spacing (`~10 ms`, never
+//!   60 Hz frame bursts that trip `cprxd`'s `< 2 ms` overwrite guard and flatten fling velocity),
+//!   while batching same-`ts_ms` contacts into atomic `"MT"` datagrams for 2-finger pinch/zoom.
+//! - Commander rotary clicks (`InputKind::Rotary`, `RotaryId::Commander`) forward straight to
+//!   `/run/cprxd/hid.sock` as discrete `"K ... ±1"` datagrams in `< 1 ms` (never waiting up to
+//!   16.67 ms for VSync!), preserving held buttons via lock-free atomic bitmask mirroring.
 //!
 //! Safety & race-freedom invariants:
-//! - `InputKind::Button` and `InputKind::Rotary` ALWAYS flow to `ui_queue` for the 60 Hz
-//!   compositor/mode router (never intercepted by `gl-input-rt`).
-//! - `InputKind::Touch` is forwarded directly to `/run/cprxd/hid.sock` strictly while
-//!   `in_live_carplay == true` (verified inside the `touch_state` lock, which also serializes
-//!   `set_live_carplay(false)` lift release so no in-flight `T 1` / `MT 1` packet can ever
-//!   overtake a `"T 0"` / `"MT 0"` release on CarPlay exit, Reverse, Sleep, or modal overlay).
+//! - `InputKind::Button` ALWAYS flows to `ui_queue` for the 60 Hz compositor/mode router.
+//! - `InputKind::Touch` and `RotaryId::Commander` are forwarded directly to `/run/cprxd/hid.sock`
+//!   strictly while `in_live_carplay == true` (verified inside the `touch` barrier lock, which
+//!   also serializes `set_live_carplay(false)` lift/button release so no in-flight touch or rotary
+//!   packet can ever overtake `"T 0"` / `"MT 0"` / `"K 0 0 0 0 0 0"` on CarPlay exit, Reverse,
+//!   Sleep, or modal overlay).
 //! - Non-CarPlay events wake `MzdGuestClient::wait_readable_with_extra()` in `< 1 ms` via a
 //!   non-blocking `O_CLOEXEC` self-pipe; shutdown wakes `gl-input-rt` immediately via a dedicated
 //!   stop pipe and joins cleanly in `Drop`.
 
-use crate::carplay_hid::CarPlayHidSender;
+use crate::carplay_hid::{CarPlayHidReport, CarPlayHidSender};
 use crate::log_ts::mono_now_ms;
 use crate::multitouch::{MultiTouchRouter, TouchTimestampClock, same_ts_touch_batch_len};
 use mzd_protocol::{
     INPUT_FLAG_STEALTH_DARK, INPUT_FLAG_WAKE_CONSUMED, INPUT_SOCK_FILE, InputClient, InputKind,
-    InputPhase, MzdInputEvent,
+    InputPhase, MzdInputEvent, RotaryId,
 };
 use std::collections::VecDeque;
 use std::io;
 use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -119,12 +122,14 @@ impl CarPlayTouchState {
 
 struct SharedState {
     in_live_carplay: AtomicBool,
+    held_buttons_mask: AtomicU8,
     stop: AtomicBool,
     hid_sender: Arc<CarPlayHidSender>,
     touch: Mutex<CarPlayTouchState>,
     ui_queue: Mutex<VecDeque<MzdInputEvent>>,
     ui_dropped: AtomicU64,
     rt_forwarded_batches: AtomicU64,
+    rt_forwarded_rotary: AtomicU64,
 }
 
 impl SharedState {
@@ -182,6 +187,32 @@ impl SharedState {
         drop(st);
         self.push_ui_events(batch, wake_wr);
     }
+
+    fn handle_commander_rotary_or_queue(&self, ev: MzdInputEvent, wake_wr: RawFd) {
+        let delta = i32::from(ev.x.clamp(-127, 127));
+        if delta == 0 {
+            return;
+        }
+        // Acquire `touch` barrier lock to serialize strictly against `set_live_carplay(false)`
+        // so no in-flight rotary click can ever overtake `"K 0 0 0 0 0 0"` on CarPlay exit.
+        let _barrier = self.touch.lock().unwrap_or_else(|e| e.into_inner());
+        if self.in_live_carplay.load(Ordering::Acquire) {
+            let mask = self.held_buttons_mask.load(Ordering::Acquire);
+            let step = delta.signum() as i8;
+            let count = delta.abs().min(8) as usize;
+            let rep = CarPlayHidReport::from_held_mask(mask, step);
+            let mut wire_buf = [0u8; 32];
+            let wire = rep.format_wire_buf(&mut wire_buf);
+            for _ in 0..count {
+                self.hid_sender.send(wire);
+            }
+            self.rt_forwarded_rotary
+                .fetch_add(count as u64, Ordering::Relaxed);
+            return;
+        }
+        drop(_barrier);
+        self.push_ui_events(&[ev], wake_wr);
+    }
 }
 
 /// Dedicated real-time `/run/mzd/input.sock` pump decoupling live CarPlay touch forwarding from
@@ -215,12 +246,14 @@ impl RealtimeInputBridge {
 
         let shared = Arc::new(SharedState {
             in_live_carplay: AtomicBool::new(initial_live_carplay),
+            held_buttons_mask: AtomicU8::new(0),
             stop: AtomicBool::new(false),
             hid_sender,
             touch: Mutex::new(CarPlayTouchState::new()),
             ui_queue: Mutex::new(VecDeque::with_capacity(64)),
             ui_dropped: AtomicU64::new(0),
             rt_forwarded_batches: AtomicU64::new(0),
+            rt_forwarded_rotary: AtomicU64::new(0),
         });
 
         let worker_shared = Arc::clone(&shared);
@@ -267,6 +300,9 @@ impl RealtimeInputBridge {
     /// `"MT <n> ... 0 ..."`), ensuring zero in-flight `gl-input-rt` touches can follow the lift.
     pub fn set_live_carplay(&self, live: bool) {
         let prev = self.shared.in_live_carplay.swap(live, Ordering::AcqRel);
+        if !live {
+            self.shared.held_buttons_mask.store(0, Ordering::Release);
+        }
         if !live && prev {
             self.shared.release_active_carplay_touches();
         } else if !live {
@@ -278,6 +314,12 @@ impl RealtimeInputBridge {
                 self.shared.release_active_carplay_touches();
             }
         }
+    }
+
+    /// Mirror current held Commander button bitmask (`CarPlayHidState::held_mask()`) atomically
+    /// so `< 1 ms` real-time rotary packets preserve held button chords.
+    pub fn sync_held_buttons(&self, mask: u8) {
+        self.shared.held_buttons_mask.store(mask, Ordering::Release);
     }
 
     /// Drain all queued non-CarPlay UI events (Buttons, Rotary, native Touch) into `out`.
@@ -346,6 +388,11 @@ impl RealtimeInputBridge {
     #[allow(dead_code)]
     pub fn rt_forwarded_batches(&self) -> u64 {
         self.shared.rt_forwarded_batches.load(Ordering::Relaxed)
+    }
+
+    #[allow(dead_code)]
+    pub fn rt_forwarded_rotary(&self) -> u64 {
+        self.shared.rt_forwarded_rotary.load(Ordering::Relaxed)
     }
 }
 
@@ -497,6 +544,10 @@ fn dispatch_rt_batch(raw_batch: &[MzdInputEvent], shared: &SharedState, wake_wr_
         }
         if slice[0].kind == InputKind::Touch as u8 {
             shared.handle_touch_batch_or_queue(slice, wake_wr_fd);
+        } else if slice[0].kind == InputKind::Rotary as u8
+            && slice[0].code == RotaryId::Commander as u8
+        {
+            shared.handle_commander_rotary_or_queue(slice[0], wake_wr_fd);
         } else {
             shared.push_ui_events(slice, wake_wr_fd);
         }
@@ -761,6 +812,74 @@ mod tests {
             vec!["T 0 350 260"],
             "Drop mid-touch must release active CarPlay contacts cleanly"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wave14_rt_bridge_forwards_carplay_commander_rotary_off_vsync_with_held_buttons() {
+        use crate::carplay_hid::HID_MASK_SEL;
+
+        let dir = unique_tmp_dir("rotary");
+        let input_sock_path = dir.join(INPUT_SOCK_FILE);
+        let hid_sock_path = dir.join("hid.sock");
+
+        let mut server = InputServer::bind(&input_sock_path).expect("bind InputServer");
+        let hid_rx = UnixDatagram::bind(&hid_sock_path).expect("bind mock hid.sock");
+        hid_rx.set_nonblocking(true).unwrap();
+
+        let hid_sender = Arc::new(CarPlayHidSender::open_at(hid_sock_path.clone()));
+        let client = InputClient::connect(&input_sock_path).expect("connect InputClient");
+        let bridge = RealtimeInputBridge::spawn(dir.clone(), Some(client), hid_sender, true)
+            .unwrap_or_else(|(e, _)| panic!("spawn RealtimeInputBridge failed: {e}"));
+        wait_for_client(&mut server, Duration::from_secs(1));
+
+        // 1. Main thread DOES NOT call `drain_for_ui()` (simulating blocked DRM VSync wait):
+        //    Commander rotary detents (+1, -2) forward straight to hid.sock in < 25 ms!
+        let t0 = Instant::now();
+        server.broadcast(&MzdInputEvent::rotary(1_000, RotaryId::Commander, 1, 1));
+        server.broadcast(&MzdInputEvent::rotary(1_010, RotaryId::Commander, -2, 2));
+        let pkts = recv_hid_packets(&hid_rx, 3, Duration::from_millis(250));
+        assert!(
+            t0.elapsed() < Duration::from_millis(100),
+            "rt rotary forwarding took {:?}",
+            t0.elapsed()
+        );
+        assert_eq!(
+            pkts,
+            vec!["K 0 0 0 0 0 1", "K 0 0 0 0 0 -1", "K 0 0 0 0 0 -1"]
+        );
+        assert_eq!(bridge.rt_forwarded_rotary(), 3);
+
+        // Held buttons mirrored atomically are preserved across real-time rotary clicks!
+        bridge.sync_held_buttons(HID_MASK_SEL);
+        server.broadcast(&MzdInputEvent::rotary(1_020, RotaryId::Commander, 1, 3));
+        assert_eq!(
+            recv_hid_packets(&hid_rx, 1, Duration::from_millis(250)),
+            vec!["K 1 0 0 0 0 1"]
+        );
+
+        // Zero CarPlay rotary events leak into ui_queue!
+        let mut ui_out = Vec::new();
+        bridge.drain_for_ui(&mut ui_out);
+        assert!(ui_out.is_empty());
+
+        // 2. While `!in_live_carplay`, Commander rotary routes to `ui_queue` and wakes `wake_raw_fd`!
+        bridge.set_live_carplay(false);
+        server.broadcast(&MzdInputEvent::rotary(2_000, RotaryId::Commander, 1, 4));
+        let deadline = Instant::now() + Duration::from_millis(250);
+        while ui_out.is_empty() && Instant::now() < deadline {
+            bridge.drain_for_ui(&mut ui_out);
+            if ui_out.is_empty() {
+                thread::sleep(Duration::from_millis(2));
+            }
+        }
+        assert_eq!(ui_out.len(), 1);
+        assert_eq!(ui_out[0].kind, InputKind::Rotary as u8);
+        assert_eq!(ui_out[0].code, RotaryId::Commander as u8);
+        assert_eq!(ui_out[0].x, 1);
+        assert!(recv_hid_packets(&hid_rx, 1, Duration::from_millis(20)).is_empty());
+
+        drop(bridge);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

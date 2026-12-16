@@ -64,6 +64,7 @@ impl KodoRenderer {
         self.mist_valid = true;
         self.mist_gen = self.mist_gen.wrapping_add(1);
         self.last_mist_day_w = f.day_w;
+        self.last_mist_screen = Some(f.screen);
         self.last_stats.draw_calls += 1;
         self.last_stats.mist_ran = true;
     }

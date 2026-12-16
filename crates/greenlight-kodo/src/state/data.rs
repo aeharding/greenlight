@@ -281,11 +281,11 @@ pub enum SettingRowId {
     CarPlayPairNew,
     CarPlayPairedDevice(usize),
     CarPlayStatus,
+    CarPlayClearPairings,
     // System (core v1.0 + capability-gated USB Key & Amplifier rows, #31/#55)
     SystemUsbKey,
     SystemBootOptions,
     SystemRebootStock,
-    SystemClearPairings,
     SystemAmplifier,
     SystemStorage,
     SystemOsVersion,
@@ -307,8 +307,8 @@ impl SettingRowId {
             (CAT_DISPLAY, DISPLAY_ROW_TIMEZONE) => Some(Self::DisplayTimezone),
             (CAT_CARPLAY, CARPLAY_ROW_PAIR_NEW) => Some(Self::CarPlayPairNew),
             (CAT_CARPLAY, CARPLAY_ROW_COMMANDER_HOME) => Some(Self::CarPlayCommanderHome),
+            (CAT_CARPLAY, CARPLAY_ROW_CLEAR_PAIRINGS) => Some(Self::CarPlayClearPairings),
             (CAT_SYSTEM, SYSTEM_ROW_BOOT_OPTIONS) => Some(Self::SystemBootOptions),
-            (CAT_SYSTEM, SYSTEM_ROW_CLEAR_PAIRINGS) => Some(Self::SystemClearPairings),
             (CAT_SYSTEM, SYSTEM_ROW_STORAGE) => Some(Self::SystemStorage),
             (CAT_SYSTEM, SYSTEM_ROW_OS_VERSION) => Some(Self::SystemOsVersion),
             (CAT_SYSTEM, SYSTEM_ROW_VIP_LINK) => Some(Self::SystemVipLink),
@@ -331,10 +331,10 @@ impl SettingRowId {
             Self::DisplayTimezone => Some((CAT_DISPLAY, DISPLAY_ROW_TIMEZONE)),
             Self::CarPlayPairNew => Some((CAT_CARPLAY, CARPLAY_ROW_PAIR_NEW)),
             Self::CarPlayCommanderHome => Some((CAT_CARPLAY, CARPLAY_ROW_COMMANDER_HOME)),
+            Self::CarPlayClearPairings => Some((CAT_CARPLAY, CARPLAY_ROW_CLEAR_PAIRINGS)),
             Self::SystemBootOptions | Self::SystemRebootStock => {
                 Some((CAT_SYSTEM, SYSTEM_ROW_BOOT_OPTIONS))
             }
-            Self::SystemClearPairings => Some((CAT_SYSTEM, SYSTEM_ROW_CLEAR_PAIRINGS)),
             Self::SystemStorage => Some((CAT_SYSTEM, SYSTEM_ROW_STORAGE)),
             Self::SystemOsVersion => Some((CAT_SYSTEM, SYSTEM_ROW_OS_VERSION)),
             Self::SystemVipLink => Some((CAT_SYSTEM, SYSTEM_ROW_VIP_LINK)),
@@ -761,21 +761,22 @@ pub const DISPLAY_ROW_TIMEZONE: usize = 6;
 
 /// Phones category row indices (`CAT_CARPLAY = 2`):
 /// Row 0 is always `"Pair New Phone ›"`, rows `1..=N` are paired phones (expanding inline),
-/// followed by `"Commander Home"` and `"Status"`.
+/// followed by `"Commander Home"`, `"Status"`, and `"Clear Pairings ›"` at the bottom.
 pub const CARPLAY_ROW_PAIR_NEW: usize = 0;
 /// Canonical index of `"Commander Home"` in static `CARPLAY_ROWS` (and `from_canonical`/`to_canonical`).
 pub const CARPLAY_ROW_COMMANDER_HOME: usize = 1;
+/// Canonical index of `"Clear Pairings"` in static `CARPLAY_ROWS` (always bottom row of `Phones`).
+pub const CARPLAY_ROW_CLEAR_PAIRINGS: usize = 3;
 /// First index where dynamic real paired phone rows are inserted in `Settings -> Phones`.
 pub const CARPLAY_PAIRED_START: usize = 1;
 
 /// System category row indices (`CAT_SYSTEM = 3`).
 /// `Boot Options…` / `Return to Mazda Connect` sits cleanly at the bottom of System.
-pub const SYSTEM_ROW_CLEAR_PAIRINGS: usize = 0;
-pub const SYSTEM_ROW_STORAGE: usize = 1;
-pub const SYSTEM_ROW_OS_VERSION: usize = 2;
-pub const SYSTEM_ROW_VIP_LINK: usize = 3;
-pub const SYSTEM_ROW_BOOT_OPTIONS: usize = 4;
-pub const SYSTEM_ROW_REBOOT_STOCK: usize = 4;
+pub const SYSTEM_ROW_STORAGE: usize = 0;
+pub const SYSTEM_ROW_OS_VERSION: usize = 1;
+pub const SYSTEM_ROW_VIP_LINK: usize = 2;
+pub const SYSTEM_ROW_BOOT_OPTIONS: usize = 3;
+pub const SYSTEM_ROW_REBOOT_STOCK: usize = 3;
 
 const AUDIO_ROWS: &[SettingRow] = &[
     SettingRow {
@@ -877,17 +878,17 @@ const CARPLAY_ROWS: &[SettingRow] = &[
             val: RowText::Static("Standby · MFi Ready"),
         },
     },
-];
-
-const SYSTEM_ROWS: &[SettingRow] = &[
     SettingRow {
-        id: SettingRowId::SystemClearPairings,
+        id: SettingRowId::CarPlayClearPairings,
         label: RowText::Static("Clear Pairings"),
         kind: SettingKind::Action {
             hint: RowText::Static("›"),
             action: SettingsRowAction::ClearPairings,
         },
     },
+];
+
+const SYSTEM_ROWS: &[SettingRow] = &[
     SettingRow {
         id: SettingRowId::SystemStorage,
         label: RowText::Static("Storage"),
