@@ -666,19 +666,21 @@ impl KodoEngine {
         //   once the 240 ms easeOutQuart entry finishes.
         if unified_cp_entry {
             self.springs.cp_w.snap(unified_cp_p);
+            // Snap all 5 native planes to 0.0 first so a rapid `< 200 ms` `<Subscreen> <-> Home ->
+            // CarPlay` transition never stacks 2 active UI planes over NV12 `UNBLUR_EXT_FRAG` and
+            // never leaks stale `home_dive` into `pose_home`.
+            self.springs.home_w.snap(0.0);
+            self.springs.set_w.snap(0.0);
+            self.springs.fm_w.snap(0.0);
+            self.springs.maps_w.snap(0.0);
+            self.springs.standby_w.snap(0.0);
             match keep_outgoing {
                 Some(Screen::Home) => self.springs.home_w.snap(1.0),
                 Some(Screen::Settings) => self.springs.set_w.snap(1.0),
                 Some(Screen::Fm) => self.springs.fm_w.snap(1.0),
                 Some(Screen::Maps) => self.springs.maps_w.snap(1.0),
                 Some(Screen::CarPlayStandby) => self.springs.standby_w.snap(1.0),
-                _ => {
-                    self.springs.home_w.snap(0.0);
-                    self.springs.set_w.snap(0.0);
-                    self.springs.fm_w.snap(0.0);
-                    self.springs.maps_w.snap(0.0);
-                    self.springs.standby_w.snap(0.0);
-                }
+                _ => {}
             }
             if self.carplay_video_ready && self.cp_unblur_elapsed_s >= CARPLAY_UNBLUR_SECS {
                 self.cp_enter_from = None;

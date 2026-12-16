@@ -172,7 +172,11 @@ impl KodoEngine {
             self.springs.dot_lead.snap(clamped_home_idx as f32);
             self.springs.dot_trail.snap(clamped_home_idx as f32);
         }
-        self.go_screen_inner(dest, true, true);
+        // Programmatic `KodoInput::ToggleReturnFromCarPlay` is driven directly by `GuestSubsystems`
+        // (which already calls `sync_local_screen_owner`), so keep `emit_focus_actions = false`
+        // (matching `KodoInput::GoScreen`) to prevent a duplicate `KodoAction::ReturnFromCarPlay`
+        // echo into `cprxd` (`P0-4` non-echo contract).
+        self.go_screen_inner(dest, false, true);
     }
 
     fn go_screen_inner(&mut self, scr: Screen, emit_focus_actions: bool, preserve_home_idx: bool) {

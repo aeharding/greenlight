@@ -32,9 +32,10 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const RECONNECT_POLL_MS: i32 = 150;
+const CONNECT_ERR_LOG_INTERVAL: Duration = Duration::from_secs(5);
 const MAX_UI_QUEUE_LEN: usize = 256;
 const MAX_DRAIN_PER_WAKE: usize = 64;
 
@@ -356,6 +357,9 @@ impl Drop for RealtimeInputBridge {
         if let Some(handle) = self.worker.take() {
             let _ = handle.join();
         }
+        // Release any active CarPlay touch contacts strictly after the worker thread exits so a
+        // clean SIGTERM / shutdown mid-touch never leaves a stuck contact in `cprxd`.
+        self.shared.release_active_carplay_touches();
     }
 }
 
@@ -369,14 +373,39 @@ fn run_rt_input_loop(
     let mut raw_batch: Vec<MzdInputEvent> = Vec::with_capacity(MAX_DRAIN_PER_WAKE);
     let wake_wr_fd = wake_wr.as_raw_fd();
     let stop_rd_fd = stop_rd.as_raw_fd();
+    let mut last_connect_err_log: Option<Instant> = None;
+    let mut suppressed_connect_errs: u64 = 0;
 
     while !shared.stop.load(Ordering::Acquire) {
         if client.is_none() {
             match InputClient::connect(&sock_path) {
                 Ok(c) => {
+                    if last_connect_err_log.is_some() {
+                        crate::gl_log!(
+                            "GL_RT_INPUT_RECONNECTED: path={} suppressed_errs={suppressed_connect_errs}",
+                            sock_path.display()
+                        );
+                        last_connect_err_log = None;
+                        suppressed_connect_errs = 0;
+                    }
                     client = Some(c);
                 }
-                Err(_) => {
+                Err(e) => {
+                    if !shared.stop.load(Ordering::Acquire) {
+                        let now = Instant::now();
+                        if last_connect_err_log.is_none_or(|prev| {
+                            now.saturating_duration_since(prev) >= CONNECT_ERR_LOG_INTERVAL
+                        }) {
+                            crate::gl_warn!(
+                                "GL_RT_INPUT_CONNECT_ERR: path={} err={e} suppressed={suppressed_connect_errs}",
+                                sock_path.display()
+                            );
+                            last_connect_err_log = Some(now);
+                            suppressed_connect_errs = 0;
+                        } else {
+                            suppressed_connect_errs = suppressed_connect_errs.saturating_add(1);
+                        }
+                    }
                     let mut pfd = [libc::pollfd {
                         fd: stop_rd_fd,
                         events: libc::POLLIN,
@@ -400,7 +429,13 @@ fn run_rt_input_loop(
             match inp.try_recv() {
                 Ok(Some(ev)) => raw_batch.push(ev),
                 Ok(None) => break,
-                Err(_) => {
+                Err(e) => {
+                    if !shared.stop.load(Ordering::Acquire) {
+                        crate::gl_warn!(
+                            "GL_RT_INPUT_RECV_ERR: path={} err={e} (reconnecting)",
+                            sock_path.display()
+                        );
+                    }
                     disconnected = true;
                     break;
                 }
@@ -698,13 +733,33 @@ mod tests {
         // Zero stray HID packets while !live_carplay.
         assert!(recv_hid_packets(&hid_rx, 1, Duration::from_millis(20)).is_empty());
 
-        // Drop joins cleanly in < 50 ms.
+        // 5. Drop mid-touch (simulating SIGTERM during active CarPlay touch) joins cleanly in
+        //    < 100 ms AND releases the active CarPlay contact (`T 0 ...`)!
+        bridge.set_live_carplay(true);
+        server.broadcast(&MzdInputEvent::touch(
+            4_000,
+            0,
+            InputPhase::Down,
+            350,
+            260,
+            11,
+        ));
+        assert_eq!(
+            recv_hid_packets(&hid_rx, 1, Duration::from_millis(250)),
+            vec!["T 1 350 260"]
+        );
+
         let drop_t0 = Instant::now();
         drop(bridge);
         assert!(
             drop_t0.elapsed() < Duration::from_millis(100),
             "Drop took {:?}",
             drop_t0.elapsed()
+        );
+        assert_eq!(
+            recv_hid_packets(&hid_rx, 1, Duration::from_millis(250)),
+            vec!["T 0 350 260"],
+            "Drop mid-touch must release active CarPlay contacts cleanly"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

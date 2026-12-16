@@ -1640,7 +1640,13 @@ impl KodoRenderer {
             && f.screen == Screen::CarPlay
             && f.reverse_exit_phase == crate::state::ReverseExitPhase::Idle
             && f.cp_enter_from.is_some()
-            && f.cp_enter_plane_alpha > 0.005;
+            && f.cp_enter_plane_alpha > 0.005
+            // Packed Maps pushes a full-screen 800x480 (384k px) blended canvas rect + cartography:
+            // exclude it during `direct_cp_unblur` so GC2000 stays strictly inside the <= 160k px
+            // NV12 `UNBLUR_EXT_FRAG` fill-rate budget (empty Maps still dissolves cleanly!).
+            && !(direct_cp_unblur
+                && f.cp_enter_from == Some(Screen::Maps)
+                && f.map.pack_loaded);
         let animating_cp_transition = (f.cp_w > 0.001 && f.cp_w < 0.999)
             || entering_cp_dissolve
             || (f.screen == Screen::CarPlay && f.cp_unblur < 0.999);

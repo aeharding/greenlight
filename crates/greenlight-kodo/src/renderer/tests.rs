@@ -2262,6 +2262,79 @@ fn gc2000_fillrate_pass_budget_hard_gate_all_views_and_transitions() {
         "Settings->CarPlay with retained CarPlay blur MUST run 0 Kawase passes"
     );
 
+    // ── E3. RAPID <200ms Settings -> Home -> CarPlay (P1-2) & PACKED MAPS -> CARPLAY (P1-3) ──
+    // Rapid mid-transition `Settings -> Home -> CarPlay` (while `set_w > 0.50`!) must snap non-
+    // outgoing plane weights to 0.0 so `active_ui_planes <= 1` and `pose_home.pos[2] <= 0.0`!
+    engine.handle_input(KodoInput::GoScreen(Screen::Settings), now);
+    for _ in 0..35 {
+        now += dt as f64;
+        engine.step(dt, now);
+    }
+    engine.handle_input(KodoInput::GoScreen(Screen::Home), now);
+    for _ in 0..3 {
+        now += dt as f64;
+        engine.step(dt, now);
+    }
+    assert!(
+        engine.frame().screen_w[1] > 0.50,
+        "sanity: Settings weight still > 0.50 mid-transition into Home"
+    );
+    renderer.set_external_carplay_texture(Some((95, true)));
+    engine.handle_input(KodoInput::CarPlayVideoReady(true), now);
+    engine.handle_input(KodoInput::GoScreen(Screen::CarPlay), now);
+    for _ in 0..20 {
+        now += dt as f64;
+        engine.step(dt, now);
+        assert!(
+            engine.frame().pose_home.pos[2] <= 0.001,
+            "rapid Settings->Home->CarPlay must not leak stale home_dive into pose_home.z ({})",
+            engine.frame().pose_home.pos[2]
+        );
+        renderer.render_frame(&engine, 0);
+        assert_frame_budget(
+            "transition:Rapid_Settings_Home_CarPlay_P1_2",
+            renderer.last_stats(),
+        );
+    }
+
+    // Packed Maps (`pack_loaded == true`) -> CarPlay with live NV12 must exclude the 384k-px
+    // packed map canvas during `direct_cp_unblur` so GC2000 stays strictly inside <= 160k px!
+    engine.handle_input(
+        KodoInput::MapPackChanged {
+            loaded: true,
+            region: crate::state::StackStr::from_str_trunc("Madison"),
+            center_lat: 43.0731,
+            center_lon: -89.4012,
+        },
+        now,
+    );
+    engine.handle_input(KodoInput::GoScreen(Screen::Maps), now);
+    for _ in 0..35 {
+        now += dt as f64;
+        engine.step(dt, now);
+    }
+    renderer.set_external_carplay_texture(Some((96, true)));
+    engine.handle_input(KodoInput::CarPlayVideoReady(true), now);
+    engine.handle_input(KodoInput::GoScreen(Screen::CarPlay), now);
+    for _ in 0..22 {
+        now += dt as f64;
+        engine.step(dt, now);
+        renderer.render_frame(&engine, 0);
+        assert_frame_budget(
+            "transition:PackedMaps_to_CarPlay_P1_3",
+            renderer.last_stats(),
+        );
+    }
+    engine.handle_input(
+        KodoInput::MapPackChanged {
+            loaded: false,
+            region: crate::state::StackStr::from_str_trunc(""),
+            center_lat: 0.0,
+            center_lon: 0.0,
+        },
+        now,
+    );
+
     // Settled CarPlay NV12 shader-variant pre-warm (eliminates Cycle 1 Reverse->CarPlay JIT hitch!)
     assert!(!renderer.are_external_nv12_variants_warmed());
     assert!(renderer.warm_next_external_nv12_variant());

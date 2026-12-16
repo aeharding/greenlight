@@ -3392,7 +3392,10 @@ mod tests {
         assert_eq!(eng.frame().screen, Screen::CarPlay);
         assert_eq!(subsys.modes.screen_owner(), Entity::Controller);
 
-        // Long-press Home inside CarPlay -> returns verbatim to Settings -> Display -> Pane -> Row 2!
+        // Long-press Home inside CarPlay -> returns verbatim to Settings -> Display -> Pane -> Row 2
+        // with ZERO duplicate `KodoAction::ReturnFromCarPlay` and strictly 1 `ChangeModes` command!
+        let _ = eng.drain_actions().count();
+        subsys.outbox_continuity.clear();
         subsys.handle_button(CarKey::Home, true, 5_000, &mut eng, 5.0);
         subsys.tick(5_650, &mut eng, 5.65);
         subsys.handle_button(CarKey::Home, false, 5_700, &mut eng, 5.7);
@@ -3401,6 +3404,20 @@ mod tests {
         assert_eq!(eng.frame().set_zone, SettingsZone::Pane);
         assert_eq!(eng.frame().set_row_idx, 2);
         assert_eq!(subsys.modes.screen_owner(), Entity::Accessory);
+        assert_eq!(
+            eng.drain_actions().count(),
+            0,
+            "ToggleReturnToNative must NOT push duplicate KodoAction::ReturnFromCarPlay"
+        );
+        let change_modes_count = subsys
+            .outbox_continuity
+            .iter()
+            .filter(|c| matches!(c, ContinuityCommand::ChangeModes { .. }))
+            .count();
+        assert_eq!(
+            change_modes_count, 1,
+            "ToggleReturnToNative must emit strictly 1 ChangeModes command (got {change_modes_count})"
+        );
 
         // 3. Short-press Home from Settings -> Home Stop 3 (Settings).
         subsys.handle_button(CarKey::Home, true, 6_000, &mut eng, 6.0);
