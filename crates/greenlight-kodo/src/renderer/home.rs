@@ -30,16 +30,61 @@ impl KodoRenderer {
         engine: &KodoEngine,
         f: &KodoFrameState,
         home_vis: f32,
-        ui_vis: f32,
+        ui_gate: f32,
         day_boost: f32,
     ) {
         let mvp = f.pose_home.to_mvp_800x480();
-        let text_alpha = ui_vis * smoothstep(0.50, 0.90, f.screen_w[0]);
+        let plane_text_gate = ui_gate * smoothstep(0.50, 0.90, f.screen_w[0]);
+        // Cohesive 520 ms 4-stage First Breath choreography (per-stage easeOutCubic, zero Y-lift on ACC-OFF exhale):
+        //   Stage 1 (0-260 ms, u 0.00..0.50): Mist halo & Curved Horizon
+        //   Stage 2 (90-330 ms, u 0.17..0.63): Focal glyph & carrier arcs (+14 -> 0 px lift)
+        //   Stage 3 (150-400 ms, u 0.29..0.77): Hero title (+10 -> 0 px); flanking (+30 ms, u 0.35..0.81)
+        //   Stage 4 (240-520 ms, u 0.46..1.00): Live subtitle & Mercury beads (+6 -> 0 px); Top Bar pure fade
+        let (stage1_horiz, stage2_glyph, stage3_hero, stage3_flank, stage4_sub, revealing) =
+            if f.awake {
+                let u = f.wake_reveal_u.clamp(0.0, 1.0);
+                (
+                    ease_out_cubic_01(u / 0.50),
+                    ease_out_cubic_01((u - 0.17) / 0.46),
+                    ease_out_cubic_01((u - 0.29) / 0.48),
+                    ease_out_cubic_01((u - 0.35) / 0.46),
+                    ease_out_cubic_01((u - 0.46) / 0.54),
+                    u < 0.999,
+                )
+            } else {
+                let hw = smoothstep(0.58, 0.94, f.wake);
+                let wt = f.wake_text.clamp(0.0, 1.0);
+                (hw, wt, wt, wt, wt, false)
+            };
+        let glyph_wake_lift = if revealing {
+            (1.0 - stage2_glyph) * 14.0
+        } else {
+            0.0
+        };
+        let hero_wake_lift = if revealing {
+            (1.0 - stage3_hero) * 10.0
+        } else {
+            0.0
+        };
+        let flank_wake_lift = if revealing {
+            (1.0 - stage3_flank) * 10.0
+        } else {
+            0.0
+        };
+        let sub_wake_lift = if revealing {
+            (1.0 - stage4_sub) * 6.0
+        } else {
+            0.0
+        };
+        let text_alpha = plane_text_gate * stage4_sub;
         let dive = f.dive_s.clamp(0.0, 1.0);
         let dive_e = ease_out_cubic_01(dive);
+        let dive_travel = dive_e + (f.dive_s - dive).clamp(-0.08, 0.08);
         let pair_m = f.pairing_morph_s.clamp(0.0, 1.0);
         let home_fade = 1.0 - smoothstep(0.0, 0.75, dive);
-        let home_a = home_fade * text_alpha;
+        let glyph_a = home_fade * plane_text_gate * stage2_glyph;
+        let hero_a = home_fade * plane_text_gate * stage3_hero;
+        let flank_a = home_fade * plane_text_gate * stage3_flank;
         let devices = engine.paired_devices();
         let any_connected = f.carplay_live;
         let any_connecting = !f.carplay_live
@@ -49,10 +94,7 @@ impl KodoRenderer {
         self.ribbons.clear();
         self.text.clear();
 
-        // 0. Fast-boot ambient radial glow fallback while deferred `fbo_mist` / `mist` / `composite`
-        //    warm on calm post-reveal idle frames (crossfades smoothly out as `mist_fade -> 1.0`,
-        //    zero extra shaders, zero extra draw calls, strictly bounded to `<= 36k px` so total
-        //    Home `blended_ribbon_px` stays `<= 125,000 px` on Vivante GC2000!).
+        // 0. Fallback radial glow ONLY if `fbo_mist` / `mist` / `composite` were not pre-warmed.
         let fb_w = (1.0 - self.mist_fade).clamp(0.0, 1.0)
             * home_vis
             * (1.0 - f.bg_weights[HOME_STOP_FM]).clamp(0.0, 1.0);
@@ -71,14 +113,9 @@ impl KodoRenderer {
             );
         }
 
-        // 1. Shared Curved Kodo Horizon (y = 266) — stays rock-anchored as spatial focus dives down!
-        let horiz_wake = if f.awake {
-            smoothstep(0.28, 0.90, f.wake)
-        } else {
-            smoothstep(0.58, 0.94, f.wake)
-        };
+        // 1. Shared Curved Kodo Horizon (y = 266) — Stage 1 blooms immediately with mist halo!
         let horiz_vis =
-            (1.0 - f.bg_weights[HOME_STOP_FM] * 0.72 * home_fade) * horiz_wake * home_vis;
+            (1.0 - f.bg_weights[HOME_STOP_FM] * 0.72 * home_fade) * stage1_horiz * home_vis;
         if dive <= 0.01 && pair_m <= 0.01 {
             self.ribbons.push_home_horizon(
                 f.bg_weights[HOME_STOP_SETTINGS],
@@ -138,8 +175,8 @@ impl KodoRenderer {
             }
         }
 
-        // 2. Stop-specific organic light sculptures (fade cleanly out on Down-Bump into Device Horizon!)
-        let sculpture_vis = home_vis * (1.0 - smoothstep(0.0, 0.65, dive));
+        // 2. Stop-specific organic light sculptures (Stage 2: fade cleanly in with focal glyph & out on DeviceDive!)
+        let sculpture_vis = home_vis * stage2_glyph * (1.0 - smoothstep(0.0, 0.65, dive));
         if sculpture_vis > 0.015 {
             if f.bg_weights[HOME_STOP_CARPLAY] > 0.03 {
                 let connecting_breath = if f.carplay_status == CarPlayLinkStatus::Connecting {
@@ -181,15 +218,15 @@ impl KodoRenderer {
             }
         }
 
-        // 3. 48-point twin-contour morphing focal glyph at (400, 144) (fades cleanly as Device Horizon rises)
-        if home_a > 0.015 {
+        // 3. 48-point twin-contour morphing focal glyph at (400, 144) (Stage 2: +14 -> 0 px upward lift!)
+        if glyph_a > 0.015 {
             self.ribbons.push_morphing_glyph(
                 &f.glyph_a,
                 &f.glyph_b,
                 400.0,
-                144.0 - dive_e * 32.0,
+                144.0 + glyph_wake_lift - dive_travel * 32.0,
                 f.home_scroll,
-                home_a,
+                glyph_a,
                 f.time_s,
             );
         }
@@ -221,9 +258,12 @@ impl KodoRenderer {
             };
 
             if i == HOME_STOP_CARPLAY && dive > 0.005 {
-                let y = 217.0 + (HORIZON_BREADCRUMB_Y - 217.0) * dive_e;
+                let y = 217.0 + (HORIZON_BREADCRUMB_Y - 217.0) * dive_travel;
                 let sz = (FONT_HOME_HERO + (FONT_MICRO - FONT_HOME_HERO) * dive_e).round();
-                let a = (1.0 + (0.72 - 1.0) * dive_e) * (0.28 + 0.72 * smooth_f) * text_alpha;
+                let a = (1.0 + (0.72 - 1.0) * dive_e)
+                    * (0.28 + 0.72 * smooth_f)
+                    * plane_text_gate
+                    * stage3_hero;
                 self.text.push_text(
                     label,
                     x,
@@ -250,10 +290,15 @@ impl KodoRenderer {
                 continue;
             }
 
-            if home_a <= 0.01 {
+            let (item_a, item_wake_lift) = if i == f.home_idx {
+                (hero_a, hero_wake_lift)
+            } else {
+                (flank_a, flank_wake_lift)
+            };
+            if item_a <= 0.01 {
                 continue;
             }
-            let y = 217.0 + delta * delta * 18.0 - dive_e * 68.0;
+            let y = 217.0 + delta * delta * 18.0 + item_wake_lift - dive_travel * 68.0;
             let z_sc = 1.0 - abs_d.min(1.6) * 0.08;
             let sx = z_sc * arc_a.cos().max(0.62);
             let sy = z_sc;
@@ -264,7 +309,7 @@ impl KodoRenderer {
             let vol_yield = 1.0 - smoothstep(515.0, 620.0, x) * f.vol_alpha.clamp(0.0, 1.0) * 0.96;
             let edge_fade = stop_fade * bezel_fade * vol_yield;
             let op = ((inactive_floor + smooth_f * (1.0 - inactive_floor)) * edge_fade).max(0.0)
-                * home_a;
+                * item_a;
             let weight = if smooth_f > 0.5 {
                 FontWeight::Medium
             } else {
@@ -283,11 +328,11 @@ impl KodoRenderer {
             );
         }
 
-        // 5. Home below-horizon status (smoothly hands off to Spatial Device Horizon on Down-Bump!)
+        // 5. Home below-horizon status (Stage 4: +6 -> 0 px lift; hands off to Device Horizon on Down-Bump/Swipe!)
         let settle_frac = (f.home_scroll - f.home_idx as f32).abs();
         let home_sub_a =
             (1.0 - settle_frac * 1.6).max(0.15) * (1.0 - smoothstep(0.0, 0.45, dive)) * text_alpha;
-        let sub_lift = -dive_e * 46.0;
+        let sub_lift = sub_wake_lift - dive_travel * 46.0;
         if home_sub_a > 0.01 {
             let mut main_str = StackStr::<96>::new();
             let mut sub_str = StackStr::<96>::new();
@@ -394,7 +439,20 @@ impl KodoRenderer {
                             TextAlign::Center,
                             st_col,
                         );
-                        if f.can_down_bump_devices {
+                        let show_lock_hint = is_cp_connecting && f.just_paired_hint;
+                        if show_lock_hint {
+                            // Strictly one-shot hint after a brand-new pair (suppresses down-chevron
+                            // while active so y = 384 never collides with HOME_DOWN_CHEVRON_Y = 386!).
+                            self.text.push_text(
+                                "You can lock your iPhone now",
+                                SCREEN_CENTER_X,
+                                384.0 + sub_lift,
+                                FontWeight::Regular,
+                                FONT_MICRO,
+                                TextAlign::Center,
+                                rgba(RGB_TEXT_HINT, 0.86 * home_sub_a),
+                            );
+                        } else if f.can_down_bump_devices {
                             // Whisper-subtle animated downward chevron STRICTLY when 2+ phones are paired!
                             // (0 or 1 phone collapses cleanly — zero unnecessary chevron!)
                             let bob = (f.time_s * 2.2).sin() * 1.4;
@@ -543,7 +601,8 @@ impl KodoRenderer {
         let dev_layer_a = smoothstep(0.18, 0.96, dive) * text_alpha;
         let carousel_a = dev_layer_a * (1.0 - smoothstep(0.0, 0.48, pair_m));
         if carousel_a > 0.01 {
-            let rise_y = (1.0 - ease_out_quart_01(dive)) * 96.0;
+            let rise_y =
+                (1.0 - ease_out_quart_01(dive) - (f.dive_s - dive).clamp(-0.08, 0.08)) * 96.0;
             let total_stops = devices.len() + 1; // [paired phones..., Pair Phone]
             for idx in 0..total_stops {
                 let dist = idx as f32 - f.dev_pos_s;
@@ -645,10 +704,22 @@ impl KodoRenderer {
                         TextAlign::Center,
                         rgba(RGB_MINT_GLOW, carousel_a),
                     );
+                    if f.just_paired_hint {
+                        self.text.push_text(
+                            "You can lock your iPhone now",
+                            SCREEN_CENTER_X,
+                            358.0 + rise_y * 0.35,
+                            FontWeight::Regular,
+                            FONT_MICRO,
+                            TextAlign::Center,
+                            rgba(RGB_TEXT_HINT, 0.86 * carousel_a),
+                        );
+                    }
+                    let cancel_y = if f.just_paired_hint { 392.0 } else { 362.0 };
                     self.text.push_text(
                         "Cancel",
                         SCREEN_CENTER_X,
-                        362.0 + rise_y * 0.35,
+                        cancel_y + rise_y * 0.35,
                         FontWeight::Regular,
                         FONT_MICRO,
                         TextAlign::Center,
@@ -807,18 +878,15 @@ impl KodoRenderer {
             }
         }
 
-        let merc_vis = (if f.awake { home_vis } else { text_alpha }) * home_fade;
+        let merc_vis = text_alpha * home_fade;
         let use_mercury_shader = merc_vis > 0.015 && !self.mercury.is_uninit();
         if merc_vis > 0.015 && !use_mercury_shader {
-            // Two-shader Ultra-Fast Frame 1 fallback: ultra-lightweight 30-vertex 4-bead Home
-            // indicator (`x = 346, 382, 418, 454; y = 430`) batched into `ribbon` (0 extra shader
-            // compiles, <= 30 verts so worst-case fast-scroll stays strictly within GC2000 budget!).
             let bead_a = merc_vis * day_boost;
             self.ribbons.push_segment(
                 332.0,
-                430.0,
+                430.0 + sub_wake_lift,
                 468.0,
-                430.0,
+                430.0 + sub_wake_lift,
                 1.0,
                 [0.96, 0.98, 1.0, (0.16 * bead_a).min(1.0)],
                 true,
@@ -829,7 +897,7 @@ impl KodoRenderer {
                 let r = 2.6 + foc * 2.4;
                 self.ribbons.push_disc(
                     bx,
-                    430.0,
+                    430.0 + sub_wake_lift,
                     r,
                     [0.96, 0.98, 1.0, ((0.38 + 0.58 * foc) * bead_a).min(1.0)],
                 );
@@ -837,7 +905,14 @@ impl KodoRenderer {
         }
         self.flush_ribbons(&mvp, false);
         if use_mercury_shader {
-            self.draw_mercury_indicator(&mvp, f, merc_vis, day_boost);
+            let merc_mvp = if sub_wake_lift > 0.01 {
+                let mut pose = f.pose_home;
+                pose.pos[1] += sub_wake_lift;
+                pose.to_mvp_800x480()
+            } else {
+                mvp
+            };
+            self.draw_mercury_indicator(&merc_mvp, f, merc_vis, day_boost);
         }
         self.flush_text(&mvp, false);
     }

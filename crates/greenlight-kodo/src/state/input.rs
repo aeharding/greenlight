@@ -64,6 +64,8 @@ impl KodoEngine {
                 self.carplay_fault = fault.filter(|s| !s.is_empty());
                 if self.carplay_fault.is_some() {
                     self.connecting_hold = None;
+                    self.just_paired_hint = false;
+                    self.pending_carplay_foreground = false;
                     for d in &mut self.paired_devices {
                         d.connecting = false;
                     }
@@ -296,13 +298,23 @@ impl KodoEngine {
                 let prev = self.carplay_video_ready;
                 self.carplay_video_ready = ready;
                 if ready && !prev {
-                    if self.screen == Screen::CarPlay
+                    if self.pending_carplay_foreground {
+                        self.pending_carplay_foreground = false;
+                        if self.carplay_live
+                            && self.awake
+                            && self.screen != Screen::Reverse
+                            && !self.hw_reverse_engaged
+                            && !self.pairing_active
+                            && self.confirm.is_none()
+                            && !self.is_lifecycle_op_blocking_input()
+                        {
+                            self.stop_pairing_if_active();
+                            self.close_device_horizon(false);
+                            self.go_screen_silent(Screen::CarPlay);
+                        }
+                    } else if self.screen == Screen::CarPlay
                         && self.reverse_exit_phase == ReverseExitPhase::Idle
                     {
-                        if self.cp_enter_from.is_some() {
-                            self.cp_enter_grace_alpha_at_ready =
-                                self.current_cp_enter_grace_alpha();
-                        }
                         self.cp_unblur_elapsed_s = 0.0;
                     } else if self.reverse_exit_phase == ReverseExitPhase::HoldingCarPlay {
                         self.reverse_exit_phase = ReverseExitPhase::UnblurringCarPlay;

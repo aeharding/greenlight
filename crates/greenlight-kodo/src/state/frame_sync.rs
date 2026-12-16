@@ -10,7 +10,7 @@ use super::{
     MAP_ZOOM_MIN, MapFrameState, MapOrientation, REVERSE_EXIT_BLUR_SECS,
     REVERSE_EXIT_CARPLAY_UNBLUR_SECS, REVERSE_EXIT_NATIVE_DISSOLVE_SECS,
     REVERSE_WARMUP_TIMEOUT_SECS, ReverseExitPhase, SET_ROW_PITCH, SET_VISIBLE_ROWS, Screen,
-    ease_out_cubic, ease_out_quart, reverse_fade_ease_out, smoothstep,
+    ease_out_cubic, ease_out_cubic_01, ease_out_quart, reverse_fade_ease_out, smoothstep,
 };
 
 impl KodoEngine {
@@ -67,8 +67,10 @@ impl KodoEngine {
         let is_rev = self.screen == Screen::Reverse || self.hw_reverse_engaged;
         self.frame.awake = self.awake;
         self.frame.wake = self.springs.wake.v;
+        let wake_u = self.springs.wake.v.clamp(0.0, 1.0);
+        self.frame.wake_reveal_u = wake_u;
         self.frame.wake_text = if self.awake {
-            ((self.springs.wake.v - 0.42) / 0.52).clamp(0.0, 1.0)
+            ease_out_cubic_01((wake_u - 0.46) / 0.54)
         } else {
             ((self.springs.wake.v - 0.48) / 0.50).clamp(0.0, 1.0)
         };
@@ -112,7 +114,7 @@ impl KodoEngine {
             && self.reverse_exit_phase == ReverseExitPhase::Idle
         {
             if self.carplay_video_ready {
-                ease_out_quart(self.cp_unblur_elapsed_s, CARPLAY_UNBLUR_SECS)
+                ease_out_cubic(self.cp_unblur_elapsed_s, CARPLAY_UNBLUR_SECS)
             } else {
                 0.0
             }
@@ -129,6 +131,14 @@ impl KodoEngine {
             None
         };
         self.frame.cp_enter_from = active_cp_enter_from;
+        self.frame.cp_exit_to = if self.screen != Screen::CarPlay
+            && self.screen != Screen::Reverse
+            && self.reverse_exit_phase == ReverseExitPhase::Idle
+        {
+            self.cp_exit_to
+        } else {
+            None
+        };
         self.frame.cp_enter_start_bg_vis = if active_cp_enter_from.is_some() {
             self.cp_enter_start_bg_vis
         } else {
@@ -136,14 +146,14 @@ impl KodoEngine {
         };
         self.frame.cp_enter_plane_alpha = if active_cp_enter_from.is_some() {
             if !self.carplay_video_ready {
-                self.current_cp_enter_grace_alpha()
+                1.0
             } else {
-                self.cp_enter_grace_alpha_at_ready
-                    * (1.0 - smoothstep(0.0, CARPLAY_ENTER_DISSOLVE_END, self.frame.cp_unblur))
+                1.0 - smoothstep(0.0, CARPLAY_ENTER_DISSOLVE_END, self.frame.cp_unblur)
             }
         } else {
             0.0
         };
+        self.frame.pending_carplay_foreground = self.pending_carplay_foreground;
         self.frame.is_24h = self.is_24h_enabled();
         self.frame.ripple = self.ripple_energy;
         self.frame.cp_wave = self.cp_wave;
@@ -198,6 +208,7 @@ impl KodoEngine {
         self.frame.phone_inline_action = self.phone_inline_action;
         self.frame.phone_inline_action_s = self.springs.phone_inline_action_s.v;
         self.frame.can_down_bump_devices = self.can_down_bump_devices();
+        self.frame.just_paired_hint = self.just_paired_hint;
 
         // FMVSS 111: Confirmation overlay, first-boot USB notice & Step-3 op overlay are
         // unconditionally suppressed at 0 ms during Reverse!
@@ -369,13 +380,6 @@ impl KodoEngine {
 
     pub(super) fn sync_frame_from_state(&mut self, poses: ComputedPoses, audio_rms: f32) {
         self.sync_frame_immediate();
-
-        self.frame.wake = self.springs.wake.v;
-        self.frame.wake_text = if self.awake {
-            ((self.springs.wake.v - 0.42) / 0.52).clamp(0.0, 1.0)
-        } else {
-            ((self.springs.wake.v - 0.48) / 0.50).clamp(0.0, 1.0)
-        };
 
         self.frame.screen_w = [
             self.springs.home_w.v,

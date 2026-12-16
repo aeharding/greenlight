@@ -20,12 +20,20 @@ impl KodoRenderer {
         let Some(mist) = self.ensure_mist() else {
             return;
         };
-        // Smoothly breathe atmospheric mist in over ~300 ms once deferred mist/composite finish
-        // warming post-reveal (avoids any visual pop after the 2-shader ultra-fast Frame 1).
-        let eff_wake = if self.mist_fade < 0.999 {
-            f.wake * (0.18 + 0.82 * self.mist_fade.clamp(0.0, 1.0))
+        // Stage 1 of the 520 ms First Breath reveal (`0..260 ms`, `wake_reveal_u: 0.0 -> 0.50`):
+        // map `easeOutCubic(u / 0.50)` directly onto `MIST_FRAG`'s `smoothstep(0.18, 0.96, uWake)`
+        // so the real `fbo_mist` halo blooms smoothly from Frame 1 without altering `MIST_FRAG` GLSL
+        // (preserving Mesa 24.0.9 on-disk shader cache hits!).
+        let stage1_wake = if f.awake {
+            let s1 = crate::state::ease_out_cubic_01(f.wake_reveal_u / 0.50);
+            if s1 <= 0.001 { 0.0 } else { 0.18 + 0.82 * s1 }
         } else {
             f.wake
+        };
+        let eff_wake = if self.mist_fade < 0.999 {
+            stage1_wake * (0.18 + 0.82 * self.mist_fade.clamp(0.0, 1.0))
+        } else {
+            stage1_wake
         };
         let gl = &self.gl;
         unsafe {

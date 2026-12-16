@@ -1658,8 +1658,12 @@ fn issue_28_standby_modes_120s_expiry_ssp_confirm_and_0ms_reverse_preemption() {
             .any(|a| a == KodoAction::ConnectPairedDevice(0))
     );
 
-    // CarPlay connecting after explicit Push seamlessly transitions straight into CarPlay!
+    // CarPlay connecting after explicit Push arms pending foreground while waiting on first IDR,
+    // then seamlessly sweeps straight into CarPlay as soon as CarPlayVideoReady(true) arrives!
     eng.handle_input(KodoInput::CarPlayConnected(true), t + 0.1);
+    assert!(eng.is_pending_carplay_foreground());
+    assert_eq!(eng.frame().screen, Screen::Home);
+    eng.handle_input(KodoInput::CarPlayVideoReady(true), t + 0.15);
     assert_eq!(eng.frame().screen, Screen::CarPlay);
 
     // Mode 3: CarPlay fault displays amber Fault status and RetryCarPlay action
@@ -2628,28 +2632,28 @@ fn issue_43_cold_boot_frame0_black_reveal_early_input_and_reverse_t0_snap() {
     );
     assert_eq!(eng.frame().wake_text, 0.0);
 
-    // 2. begin_cold_boot_reveal(): critically damped (~280-320ms), zero overshoot
+    // 2. begin_cold_boot_reveal(): cohesive 520 ms 4-stage First Breath (zero overshoot)
     eng.begin_cold_boot_reveal();
     assert!(!eng.is_cold_boot_reveal_armed());
     let mut max_wake = 0.0f32;
-    let mut wake_at_320ms = 0.0f32;
+    let mut wake_at_520ms = 0.0f32;
     for i in 1..=36 {
         t += 1.0 / 60.0;
         eng.step(1.0 / 60.0, t);
         let w = eng.frame().wake;
         max_wake = max_wake.max(w);
-        if i == 19 {
-            // 19 / 60s = 316.7 ms
-            wake_at_320ms = w;
+        if i == 32 {
+            // 32 / 60s = 533 ms (>= 520 ms 4-stage reveal)
+            wake_at_520ms = w;
         }
     }
     assert!(
-        wake_at_320ms >= 0.94,
-        "First Breath reveal should settle >=94% by ~317ms: got {wake_at_320ms}"
+        wake_at_520ms >= 0.999,
+        "First Breath 4-stage reveal should reach 1.0 by 520 ms: got {wake_at_520ms}"
     );
     assert!(
         max_wake <= 1.001,
-        "First Breath reveal must be critically damped (zero overshoot): max={max_wake}"
+        "First Breath reveal must have zero overshoot: max={max_wake}"
     );
 
     // 3. Early interactive input during armed cold boot is NEVER swallowed & marks user navigation
@@ -3313,6 +3317,7 @@ fn issue_55_zero_driving_hijack_passive_usb_key_prompt_and_zero_alloc() {
     );
 
     // 2. 100% SILENT inside active CarPlay even while parked!
+    eng.handle_input(KodoInput::CarPlayVideoReady(true), t + 0.03);
     eng.handle_input(KodoInput::CarPlayConnected(true), t + 0.04);
     assert_eq!(eng.frame().screen, Screen::CarPlay);
     eng.handle_input(
@@ -3976,10 +3981,10 @@ fn drive8_single_pass_reverse_transitions_home_carplay_choreography_and_acc_off_
         "Home->CarPlay must hold blurred until fresh CarPlay DMABUF binds"
     );
     eng.handle_input(KodoInput::CarPlayVideoReady(true), t);
-    t = step_frames(&mut eng, 2, 1.0 / 60.0, t); // 33 ms into unified 240 ms easeOutQuart
+    t = step_frames(&mut eng, 3, 1.0 / 60.0, t); // 50 ms into symmetric 320 ms easeOutCubic
     assert!(
         eng.frame().cp_unblur > 0.3 && eng.frame().cp_unblur < 0.55,
-        "33 ms unified entry should be mid-dissolve, got {}",
+        "50 ms unified entry should be mid-dissolve, got {}",
         eng.frame().cp_unblur
     );
     assert!(
@@ -3991,10 +3996,10 @@ fn drive8_single_pass_reverse_transitions_home_carplay_choreography_and_acc_off_
         eng.frame().pose_home.pos[2] < -20.0 && eng.frame().pose_home.rot[0] > 0.03,
         "outgoing Home plane must recede -130 px and hinge +0.14 rad in lockstep with unblur"
     );
-    t = step_frames(&mut eng, 4, 1.0 / 60.0, t); // 100 ms: p >= 0.55 -> foreground dissolved!
+    t = step_frames(&mut eng, 4, 1.0 / 60.0, t); // 117 ms: p >= 0.55 -> foreground dissolved!
     assert!(
         eng.frame().cp_unblur > 0.55 && eng.frame().cp_unblur < 1.0,
-        "100 ms unified entry should be past dissolve end, got {}",
+        "117 ms unified entry should be past dissolve end, got {}",
         eng.frame().cp_unblur
     );
     assert_eq!(
@@ -4002,7 +4007,7 @@ fn drive8_single_pass_reverse_transitions_home_carplay_choreography_and_acc_off_
         0.0,
         "outgoing plane alpha must reach 0.0 once p >= 0.55"
     );
-    t = step_frames(&mut eng, 12, 1.0 / 60.0, t);
+    t = step_frames(&mut eng, 14, 1.0 / 60.0, t);
     assert!((eng.frame().cp_unblur - 1.0).abs() < 1e-4);
     assert_eq!(eng.frame().cp_enter_from, None);
 
@@ -4358,10 +4363,15 @@ fn drive8_zero_crud_spatial_down_bump_boot_latch_and_settings_inline_phones() {
     eng.handle_input(KodoInput::CarPlayConnected(false), t + 0.66);
     eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.68); // explicit connect!
     eng.handle_input(KodoInput::CarPlayConnected(true), t + 0.70);
+    assert!(
+        eng.is_pending_carplay_foreground(),
+        "Explicitly pushing a phone to connect must arm pending foreground until first IDR"
+    );
+    eng.handle_input(KodoInput::CarPlayVideoReady(true), t + 0.72);
     assert_eq!(
         eng.frame().screen,
         Screen::CarPlay,
-        "Explicitly pushing a phone to connect MUST open live CarPlay once connected!"
+        "Explicitly pushing a phone to connect MUST open live CarPlay once first IDR arrives!"
     );
     t = step_frames(&mut eng, 2, 1.0 / 60.0, t + 0.70);
     let _ = t;
@@ -4723,11 +4733,13 @@ fn v1_silicon_p1_active_bt_pairing_never_auto_cancels_on_bouncing_carplay_connec
     );
 
     // Once a brand-new phone finishes pairing (discoverable -> false while still on Pairing Horizon),
-    // its CarPlay connection launches seamlessly into Screen::CarPlay!
+    // its CarPlay connection launches seamlessly into Screen::CarPlay once first IDR binds!
     eng.handle_input(KodoInput::CarPlayConnected(false), t + 2.0);
     eng.set_pairing_state(false, 0.0, false, "Mazda Greenlight");
     let _ = eng.drain_actions().count();
     eng.handle_input(KodoInput::CarPlayConnected(true), t + 2.5);
+    assert!(eng.is_pending_carplay_foreground());
+    eng.handle_input(KodoInput::CarPlayVideoReady(true), t + 2.55);
     assert_eq!(eng.frame().screen, Screen::CarPlay);
     assert!(!eng.frame().pairing_horizon_open);
 }
@@ -5327,8 +5339,11 @@ fn new_bt_device_paired_exits_pairing_ui_and_arms_instant_carplay_launch() {
         "on_new_bt_device_paired must not emit a duplicate CancelBtPairing action"
     );
 
-    // Arriving CarPlay session launches into foreground immediately!
+    // Arriving CarPlay session holds crisp until first IDR, then sweeps into foreground!
     eng.handle_input(KodoInput::CarPlayConnected(true), t + 0.5);
+    assert!(eng.is_pending_carplay_foreground());
+    assert_eq!(eng.frame().screen, Screen::Home);
+    eng.handle_input(KodoInput::CarPlayVideoReady(true), t + 0.6);
     assert_eq!(eng.frame().screen, Screen::CarPlay);
 
     // 2. CarPlayStandby::Pairing: switches cleanly to StandbyMode::DeviceList without interrupting Reverse.
@@ -5551,12 +5566,12 @@ fn wave8_unified_carplay_entry_from_settings_cold_idr_grace_and_stateful_return(
     assert_eq!(saved_row, 2);
 
     // 1. Hot unified entry from Settings -> CarPlay: recedes Settings rail+pane (-130 px, +0.14 rad)
-    //    and dissolves alpha 1 -> 0 over p in 0..0.55 on the single 240 ms easeOutQuart timeline!
+    //    and dissolves alpha 1 -> 0 over p in 0..0.55 on the symmetric 320 ms easeOutCubic timeline!
     eng.handle_input(KodoInput::GoScreen(Screen::CarPlay), t);
     assert_eq!(eng.frame().screen, Screen::CarPlay);
     assert_eq!(eng.frame().cp_enter_from, Some(Screen::Settings));
 
-    t = step_frames(&mut eng, 2, 1.0 / 60.0, t); // ~33 ms -> p ~ 0.43 (mid-dissolve)
+    t = step_frames(&mut eng, 3, 1.0 / 60.0, t); // ~50 ms -> p ~ 0.40 (mid-dissolve)
     let f_mid = eng.frame();
     assert!(
         (f_mid.cp_w - f_mid.cp_unblur).abs() < 1e-4,
@@ -5579,47 +5594,464 @@ fn wave8_unified_carplay_entry_from_settings_cold_idr_grace_and_stateful_return(
         "outgoing plane weight stays pinned while dissolving"
     );
 
-    // Past p >= 0.55 (~83 ms): outgoing plane alpha hits 0.0 and screen_w[1] snaps to 0.0!
+    // Past p >= 0.55 (~117 ms): outgoing plane alpha hits 0.0 and screen_w[1] snaps to 0.0!
     t = step_frames(&mut eng, 4, 1.0 / 60.0, t);
     assert!(eng.frame().cp_unblur >= 0.55);
     assert_eq!(eng.frame().cp_enter_plane_alpha, 0.0);
     assert_eq!(eng.frame().screen_w[1], 0.0);
 
-    // Settled at >= 240 ms: cp_enter_from clears cleanly
-    t = step_frames(&mut eng, 12, 1.0 / 60.0, t);
+    // Settled at >= 320 ms: cp_enter_from clears cleanly
+    t = step_frames(&mut eng, 14, 1.0 / 60.0, t);
     assert!((eng.frame().cp_unblur - 1.0).abs() < 1e-4);
     assert_eq!(eng.frame().cp_enter_from, None);
 
     // 2. Stateful ToggleReturnFromCarPlay restores exact Settings -> Display -> Pane -> Row 2!
     eng.handle_input(KodoInput::ToggleReturnFromCarPlay, t);
-    t = step_frames(&mut eng, 20, 1.0 / 60.0, t);
+    t = step_frames(&mut eng, 22, 1.0 / 60.0, t);
     assert_eq!(eng.frame().screen, Screen::Settings);
     assert_eq!(eng.frame().set_cat_idx, saved_cat);
     assert_eq!(eng.frame().set_zone, saved_zone);
     assert_eq!(eng.frame().set_row_idx, saved_row);
     assert_eq!(eng.frame().home_idx, 1);
 
-    // 3. Cold IDR grace > 350 ms gently eases outgoing plane alpha toward 0.35 (never 0.0!),
-    //    then immediately sweeps p: 0 -> 1 once CarPlayVideoReady(true) arrives!
+    // 3. Wave 12: Cold IDR wait stays CRISP at 1.0 alpha (zero 0.35 dim-and-freeze!),
+    //    then immediately sweeps ONE unbroken 320 ms easeOutCubic once CarPlayVideoReady(true) arrives!
     eng.handle_input(KodoInput::CarPlayVideoReady(false), t);
     eng.handle_input(KodoInput::GoScreen(Screen::CarPlay), t);
-    t = step_frames(&mut eng, 18, 1.0 / 60.0, t); // 300 ms <= 350 ms -> still calm 1.0
+    t = step_frames(&mut eng, 18, 1.0 / 60.0, t); // 300 ms -> still calm 1.0
     assert!((eng.frame().cp_enter_plane_alpha - 1.0).abs() < 1e-4);
     assert_eq!(eng.frame().cp_unblur, 0.0);
 
-    t = step_frames(&mut eng, 18, 1.0 / 60.0, t); // 600 ms > 550 ms -> gently held at 0.35, NOT 0!
+    t = step_frames(&mut eng, 36, 1.0 / 60.0, t); // 900 ms -> STILL crisp 1.0 (zero 0.35 dim!)
     assert!(
-        (eng.frame().cp_enter_plane_alpha - 0.35).abs() < 0.02,
-        "extended cold IDR wait must hold outgoing screen calmly at 0.35 alpha, got {}",
+        (eng.frame().cp_enter_plane_alpha - 1.0).abs() < 1e-4,
+        "Wave 12 cold IDR wait must stay crisp at 1.0 alpha (zero 0.35 dim!), got {}",
         eng.frame().cp_enter_plane_alpha
     );
     assert_eq!(eng.frame().cp_unblur, 0.0);
 
     eng.handle_input(KodoInput::CarPlayVideoReady(true), t);
-    t = step_frames(&mut eng, 2, 1.0 / 60.0, t);
+    t = step_frames(&mut eng, 3, 1.0 / 60.0, t);
     assert!(eng.frame().cp_unblur > 0.30);
-    assert!(eng.frame().cp_enter_plane_alpha < 0.35);
-    let _ = step_frames(&mut eng, 16, 1.0 / 60.0, t);
+    assert!(eng.frame().cp_enter_plane_alpha > 0.05 && eng.frame().cp_enter_plane_alpha < 0.95);
+    let _ = step_frames(&mut eng, 18, 1.0 / 60.0, t);
     assert!((eng.frame().cp_unblur - 1.0).abs() < 1e-4);
     assert_eq!(eng.frame().cp_enter_from, None);
+}
+
+#[test]
+fn wave12_symmetric_320ms_carplay_transitions_3d_pose_all_screens_and_midflight_reversal() {
+    let mut eng = wake_engine();
+    let dt = 1.0 / 60.0;
+    let mut t = 1.0;
+
+    eng.handle_input(KodoInput::CarPlayConnected(true), t);
+    eng.handle_input(KodoInput::CarPlayVideoReady(true), t);
+    t = step_frames(&mut eng, 25, dt, t);
+
+    // 1. Verify symmetric 320 ms easeOutCubic entry AND exit 3D Z/Y/pitch glide across ALL 4 native screens!
+    for screen in [Screen::Home, Screen::Settings, Screen::Fm, Screen::Maps] {
+        eng.handle_input(KodoInput::GoScreen(screen), t);
+        t = step_frames(&mut eng, 25, dt, t);
+        assert_eq!(eng.frame().screen, screen);
+
+        // Entry: Native -> CarPlay
+        eng.handle_input(KodoInput::GoScreen(Screen::CarPlay), t);
+        assert_eq!(eng.frame().cp_enter_from, Some(screen));
+        t = step_frames(&mut eng, 4, dt, t); // 66.7 ms (~0.50 progress)
+        let f_in = eng.frame().clone();
+        let in_pose = match screen {
+            Screen::Home => f_in.pose_home,
+            Screen::Settings => f_in.pose_set_pane,
+            Screen::Fm => f_in.pose_fm,
+            Screen::Maps => f_in.pose_maps,
+            _ => unreachable!(),
+        };
+        assert!(
+            in_pose.pos[2] < -40.0 && in_pose.rot[0] > 0.05,
+            "{screen:?} -> CarPlay entry must recede Z & pitch forward, got pos={:?} rot={:?}",
+            in_pose.pos,
+            in_pose.rot
+        );
+        t = step_frames(&mut eng, 18, dt, t); // settle >= 320 ms
+        assert!((eng.frame().cp_unblur - 1.0).abs() < 1e-4);
+        assert_eq!(eng.frame().cp_enter_from, None);
+
+        // Exit: CarPlay -> Native (exact mirror via `cp_exit_to`!)
+        eng.handle_input(KodoInput::GoScreen(screen), t);
+        assert_eq!(eng.frame().cp_exit_to, Some(screen));
+        assert!(
+            (eng.frame().cp_w - 1.0).abs() < 1e-4,
+            "CarPlay -> {screen:?} exit must start smoothly at cp_w=1.0"
+        );
+        t = step_frames(&mut eng, 4, dt, t); // 66.7 ms -> cp_w ~ 0.50
+        let f_out = eng.frame().clone();
+        let out_pose = match screen {
+            Screen::Home => f_out.pose_home,
+            Screen::Settings => f_out.pose_set_pane,
+            Screen::Fm => f_out.pose_fm,
+            Screen::Maps => f_out.pose_maps,
+            _ => unreachable!(),
+        };
+        assert!(
+            f_out.cp_w > 0.40 && f_out.cp_w < 0.65,
+            "CarPlay -> {screen:?} exit at 67 ms must follow 320 ms easeOutCubic, got cp_w={}",
+            f_out.cp_w
+        );
+        assert!(
+            out_pose.pos[2] < -40.0 && out_pose.rot[0] > 0.05,
+            "CarPlay -> {screen:?} exit must glide symmetrically from -130 px / +0.14 rad, got pos={:?} rot={:?}",
+            out_pose.pos,
+            out_pose.rot
+        );
+        t = step_frames(&mut eng, 18, dt, t); // settle >= 320 ms
+        assert_eq!(eng.frame().cp_w, 0.0);
+        assert_eq!(eng.frame().cp_exit_to, None);
+        let settled_pose = match screen {
+            Screen::Home => eng.frame().pose_home,
+            Screen::Settings => eng.frame().pose_set_rail,
+            Screen::Fm => eng.frame().pose_fm,
+            Screen::Maps => eng.frame().pose_maps,
+            _ => unreachable!(),
+        };
+        assert!(
+            settled_pose.pos[2].abs() < 0.5 && settled_pose.rot[0].abs() < 0.005,
+            "Settled {screen:?} pose must return to (0,0), got {:?}",
+            settled_pose
+        );
+    }
+
+    // 2. Mid-flight reversal: CarPlay -> Settings reversed at 50% back to CarPlay continues smoothly!
+    eng.handle_input(KodoInput::GoScreen(Screen::CarPlay), t);
+    t = step_frames(&mut eng, 22, dt, t);
+    eng.handle_input(KodoInput::GoScreen(Screen::Settings), t);
+    t = step_frames(&mut eng, 4, dt, t);
+    let mid_cp_w = eng.frame().cp_w;
+    assert!(mid_cp_w > 0.35 && mid_cp_w < 0.70);
+    eng.handle_input(KodoInput::GoScreen(Screen::CarPlay), t);
+    assert!(
+        (eng.frame().cp_unblur - mid_cp_w).abs() < 0.05,
+        "mid-flight reversal must preserve visual continuity (mid_cp_w={mid_cp_w}, cp_unblur={})",
+        eng.frame().cp_unblur
+    );
+    t = step_frames(&mut eng, 22, dt, t);
+    assert!((eng.frame().cp_unblur - 1.0).abs() < 1e-4);
+
+    // 3. Explicit cold-IDR safety timeout (4.0 s): returns safely to outgoing screen without getting stuck!
+    eng.handle_input(KodoInput::GoScreen(Screen::Settings), t);
+    t = step_frames(&mut eng, 22, dt, t);
+    eng.handle_input(KodoInput::CarPlayVideoReady(false), t);
+    eng.handle_input(KodoInput::GoScreen(Screen::CarPlay), t);
+    t = step_frames(&mut eng, 180, dt, t); // 3.0 s < 4.0 s -> still crisp at 1.0 alpha
+    assert_eq!(eng.frame().screen, Screen::CarPlay);
+    assert!((eng.frame().cp_enter_plane_alpha - 1.0).abs() < 1e-4);
+    t = step_frames(&mut eng, 70, dt, t); // > 4.0 s -> aborts back to Settings cleanly
+    assert_eq!(eng.frame().screen, Screen::Settings);
+    assert_eq!(eng.frame().cp_enter_from, None);
+    let _ = t;
+}
+
+#[test]
+fn wave12_device_dive_vertical_touch_swipe_down_up_overscroll_and_guards() {
+    let mut eng = wake_engine();
+    let dt = 1.0 / 60.0;
+    let mut t = 1.0;
+
+    // 1. With < 2 paired phones, vertical swipe-down on Home Stop 0 MUST NOT open Device Horizon.
+    eng.set_paired_devices(&[PairedDeviceUi::new("Only iPhone", false, false)]);
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Down,
+            x: 400.0,
+            y: 150.0,
+        },
+        t,
+    );
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Move,
+            x: 402.0,
+            y: 260.0,
+        },
+        t + 0.05,
+    );
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Up,
+            x: 402.0,
+            y: 260.0,
+        },
+        t + 0.08,
+    );
+    t = step_frames(&mut eng, 10, dt, t + 0.1);
+    assert!(!eng.frame().device_horizon_open);
+    assert_eq!(eng.frame().dive_s, 0.0);
+
+    // 2. With 2+ paired phones, 1:1 swipe-down tracks finger (`dy / 160`), overscrolls with rubber band,
+    //    and commits open past 0.35 (56 px)!
+    eng.set_paired_devices(&[
+        PairedDeviceUi::new("Alex's iPhone", false, false),
+        PairedDeviceUi::new("Work iPhone", false, false),
+    ]);
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Down,
+            x: 400.0,
+            y: 140.0,
+        },
+        t,
+    );
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Move,
+            x: 402.0,
+            y: 220.0,
+        },
+        t + 0.05,
+    ); // +80 px -> 0.50
+    assert!(
+        (eng.frame().dive_s - 0.50).abs() < 0.05,
+        "80 px downward swipe must track 1:1 to dive_s ~ 0.50, got {}",
+        eng.frame().dive_s
+    );
+    // Overscroll past 160 px -> rubber-banded above 1.0 but strictly <= 1.08!
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Move,
+            x: 402.0,
+            y: 380.0,
+        },
+        t + 0.10,
+    );
+    assert!(
+        eng.frame().dive_s > 1.00 && eng.frame().dive_s <= 1.08,
+        "overscroll down must rubber-band into (1.0, 1.08], got {}",
+        eng.frame().dive_s
+    );
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Up,
+            x: 402.0,
+            y: 380.0,
+        },
+        t + 0.12,
+    );
+    assert!(eng.frame().device_horizon_open);
+    t = step_frames(&mut eng, 30, dt, t + 0.15);
+    assert!((eng.frame().dive_s - 1.0).abs() < 0.02);
+
+    // 3. Swipe-up inside Device Horizon tracks 1:1 back toward 0.0, cancels if small, commits if <= 0.65!
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Down,
+            x: 400.0,
+            y: 320.0,
+        },
+        t,
+    );
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Move,
+            x: 400.0,
+            y: 290.0,
+        },
+        t + 0.25,
+    ); // slow -30 px -> 0.81
+    assert!(eng.frame().dive_s > 0.75 && eng.frame().dive_s < 0.90);
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Up,
+            x: 400.0,
+            y: 290.0,
+        },
+        t + 0.35,
+    );
+    assert!(
+        eng.frame().device_horizon_open,
+        "small slow upward drag must cancel back open"
+    );
+    t = step_frames(&mut eng, 25, dt, t + 0.40);
+
+    // Full upward swipe closes Device Horizon cleanly
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Down,
+            x: 400.0,
+            y: 340.0,
+        },
+        t,
+    );
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Move,
+            x: 400.0,
+            y: 120.0,
+        },
+        t + 0.12,
+    ); // -220 px -> rubber-band < 0
+    assert!(
+        eng.frame().dive_s < 0.0 && eng.frame().dive_s >= -0.08,
+        "overscroll up must rubber-band into [-0.08, 0.0), got {}",
+        eng.frame().dive_s
+    );
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Up,
+            x: 400.0,
+            y: 120.0,
+        },
+        t + 0.14,
+    );
+    assert!(!eng.frame().device_horizon_open);
+    t = step_frames(&mut eng, 30, dt, t + 0.16);
+    assert!(eng.frame().dive_s.abs() < 0.02);
+
+    // 4. Reverse engagement during an active DeviceDive drag cleanly clears `dive_dragging`!
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Down,
+            x: 400.0,
+            y: 140.0,
+        },
+        t,
+    );
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Move,
+            x: 400.0,
+            y: 220.0,
+        },
+        t + 0.05,
+    );
+    eng.handle_input(KodoInput::ReverseChanged { engaged: true }, t + 0.06);
+    assert_eq!(eng.frame().screen, Screen::Reverse);
+    eng.handle_input(KodoInput::ReverseChanged { engaged: false }, t + 0.10);
+    t = step_frames(&mut eng, 30, dt, t + 0.12);
+    assert!(eng.frame().dive_s.abs() < 0.02);
+    let _ = t;
+}
+
+#[test]
+fn wave12_settings_left_right_always_switches_tabs_clamped_and_exits_adjust_and_phone_expand() {
+    let mut eng = wake_engine();
+    let t = 1.0;
+
+    eng.set_paired_devices(&[
+        PairedDeviceUi::new("Phone A", false, false),
+        PairedDeviceUi::new("Phone B", false, false),
+    ]);
+    eng.handle_input(KodoInput::GoScreen(Screen::Settings), t);
+    let cat_count = eng.settings_cats().len();
+    assert!(cat_count >= 4);
+
+    // 1. In Rail zone: Right/Left switches tabs clamped (no wrap!) and stays in Rail.
+    assert_eq!(eng.frame().set_zone, SettingsZone::Rail);
+    assert_eq!(eng.frame().set_cat_idx, 0);
+    eng.handle_input(KodoInput::KeyPress(HardKey::Left), t + 0.01);
+    assert_eq!(
+        eng.frame().set_cat_idx,
+        0,
+        "Left at tab 0 must clamp (no wrap)"
+    );
+    eng.handle_input(KodoInput::KeyPress(HardKey::Right), t + 0.02);
+    assert_eq!(eng.frame().set_cat_idx, 1);
+    assert_eq!(eng.frame().set_zone, SettingsZone::Rail);
+
+    // 2. Deep in Pane zone (scrolled down to row 3): Right switches tab to cat 2, resets row=0, keeps Pane!
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.03);
+    assert_eq!(eng.frame().set_zone, SettingsZone::Pane);
+    eng.handle_input(KodoInput::CommanderRotate(3), t + 0.04);
+    assert!(eng.frame().set_row_idx >= 2);
+    eng.handle_input(KodoInput::KeyPress(HardKey::Right), t + 0.05);
+    assert_eq!(eng.frame().set_cat_idx, 2);
+    assert_eq!(eng.frame().set_row_idx, 0);
+    assert_eq!(eng.frame().set_zone, SettingsZone::Pane);
+
+    // 3. Inside Adjust slider mode (Display -> Brightness): Right exits Adjust -> Pane & switches tab!
+    eng.handle_input(
+        KodoInput::FocusSettingsCategory(SettingCategoryId::Display),
+        t + 0.06,
+    );
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.07); // Rail -> Pane (row 0 = Brightness slider)
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.08); // Pane -> Adjust
+    assert_eq!(eng.frame().set_zone, SettingsZone::Adjust);
+    let disp_cat = eng.frame().set_cat_idx;
+    eng.handle_input(KodoInput::KeyPress(HardKey::Right), t + 0.09);
+    assert_eq!(eng.frame().set_cat_idx, disp_cat + 1);
+    assert_eq!(eng.frame().set_zone, SettingsZone::Pane);
+
+    // 4. Inside Phones inline expanded row: Right/Left collapses expanded phone row & switches tab!
+    eng.handle_input(
+        KodoInput::FocusSettingsCategory(SettingCategoryId::CarPlay),
+        t + 0.10,
+    );
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.11); // Rail -> Pane (row 0 = Pair New)
+    eng.handle_input(KodoInput::CommanderRotate(1), t + 0.115); // row 1 = Phone A
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.12); // Expand Phone A
+    assert_eq!(eng.frame().expanded_phone_idx, Some(0));
+    let cp_cat = eng.frame().set_cat_idx;
+    eng.handle_input(KodoInput::KeyPress(HardKey::Right), t + 0.13);
+    assert_eq!(eng.frame().expanded_phone_idx, None);
+    assert_eq!(eng.frame().set_cat_idx, cp_cat + 1);
+
+    // 5. Right at final tab clamps without wrapping!
+    for _ in 0..cat_count {
+        eng.handle_input(KodoInput::KeyPress(HardKey::Right), t + 0.20);
+    }
+    assert_eq!(eng.frame().set_cat_idx, cat_count - 1);
+    eng.handle_input(KodoInput::KeyPress(HardKey::Right), t + 0.21);
+    assert_eq!(
+        eng.frame().set_cat_idx,
+        cat_count - 1,
+        "Right at last tab must clamp (no wrap)"
+    );
+}
+
+#[test]
+fn wave12_just_paired_hint_is_strictly_one_shot_and_clears_on_connect_expiry_cancel_or_fault() {
+    let mut eng = wake_engine();
+    let dt = 1.0 / 60.0;
+    let mut t = 1.0;
+
+    // 1. Normal manual connect on an already-paired phone NEVER sets `just_paired_hint`!
+    eng.set_paired_devices(&[PairedDeviceUi::new("Existing iPhone", false, false)]);
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t);
+    assert!(!eng.frame().just_paired_hint);
+
+    // 2. Brand-new phone paired via `on_new_bt_device_paired_named()` sets `just_paired_hint = true`
+    //    AND clears immediately on `CarPlayConnected(true)`!
+    eng.set_paired_devices(&[
+        PairedDeviceUi::new("Existing iPhone", false, false),
+        PairedDeviceUi::new("iPhone SE", false, true),
+    ]);
+    eng.on_new_bt_device_paired_named(Some("iPhone SE"));
+    assert!(eng.frame().just_paired_hint);
+    eng.handle_input(KodoInput::CarPlayConnected(true), t + 0.5);
+    assert!(!eng.frame().just_paired_hint);
+
+    // 3. Also clears cleanly on 10 s connecting_hold expiry if CarPlay never arrives!
+    eng.handle_input(KodoInput::CarPlayConnected(false), t + 1.0);
+    eng.on_new_bt_device_paired_named(Some("iPhone SE"));
+    assert!(eng.frame().just_paired_hint);
+    t = step_frames(&mut eng, 640, dt, t + 1.1); // > 10.0 s
+    assert!(
+        !eng.frame().just_paired_hint,
+        "just_paired_hint must clear when connecting_hold expires"
+    );
+
+    // 4. Also clears on CarPlayFault(Some(_))!
+    eng.on_new_bt_device_paired_named(Some("iPhone SE"));
+    assert!(eng.frame().just_paired_hint);
+    eng.handle_input(
+        KodoInput::CarPlayFault(Some(StackStr::from_str_trunc("Wi-Fi Error"))),
+        t + 0.1,
+    );
+    assert!(!eng.frame().just_paired_hint);
+
+    // 5. Also clears on Cancel / start_pairing_horizon!
+    eng.handle_input(KodoInput::CarPlayFault(None), t + 0.2);
+    eng.on_new_bt_device_paired_named(Some("iPhone SE"));
+    assert!(eng.frame().just_paired_hint);
+    eng.start_pairing_horizon(Screen::Home, false);
+    assert!(!eng.frame().just_paired_hint);
 }

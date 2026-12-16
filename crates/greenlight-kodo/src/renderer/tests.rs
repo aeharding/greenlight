@@ -2365,9 +2365,20 @@ fn gc2000_fillrate_pass_budget_hard_gate_all_views_and_transitions() {
         now,
     );
 
-    // Settled CarPlay NV12 shader-variant pre-warm (eliminates Cycle 1 Reverse->CarPlay JIT hitch!)
+    // Settled CarPlay NV12 shader-variant pre-warm (gated on `deferred_warm_allowed` post-settle
+    // and split across 3 separate calm idle frames: UNBLUR_EXT, REVERSE_EXT, KAWASE_EXT!)
+    for _ in 0..22 {
+        now += dt as f64;
+        engine.step(dt, now);
+        renderer.render_frame(&engine, 0);
+        assert_frame_budget("settled:CarPlay_pre_nv12_warm", renderer.last_stats());
+    }
+    assert!(renderer.is_deferred_warm_allowed());
     assert!(!renderer.are_external_nv12_variants_warmed());
     assert!(renderer.warm_next_external_nv12_variant());
+    assert!(!renderer.are_external_nv12_variants_warmed());
+    assert!(renderer.warm_next_external_nv12_variant());
+    assert!(!renderer.are_external_nv12_variants_warmed());
     assert!(renderer.warm_next_external_nv12_variant());
     assert!(renderer.are_external_nv12_variants_warmed());
     assert!(!renderer.warm_next_external_nv12_variant());
@@ -3109,10 +3120,10 @@ fn drive10_cold_boot_reveal_gates_warm_next_deferred_and_nav_music_muted_badge()
     );
     assert_eq!(renderer.compiled_shader_count(), 0);
 
-    // 2. Begin cold-boot reveal (`wake` ramps 0.0 -> 1.0):
-    //    - Two-shader Ultra-Fast Frame 1 compiles ONLY `ribbon` + `msdf` (+ 4-byte-aligned RGBA8
-    //      MSDF atlas), deferring heavy `mist`, `composite`, `mercury`, and `fbo_mist` off Frame 1
-    //      while still preventing any mid-reveal `msdf_prog` stall when `wake` crosses 0.42!
+    // 2. Begin cold-boot reveal (`wake` ramps 0.0 -> 1.0 over 520 ms 4-stage First Breath):
+    //    - Home fast-path pre-warms the 6 core Home shaders (`ribbon`, `msdf`, `blit_2d`, `mercury`,
+    //      `composite`, `mist`) + `fbo_mist`/`fbo_backdrop` (~7-11 ms warm Mesa 24.0.9 cache) so
+    //      real atmospheric mist halo renders right from Frame 1 with zero delayed pop-in.
     //    - Across EVERY single frame where `wake < 0.999` (including 0.96..0.999!), calling
     //      `warm_next_deferred()` MUST return `false` and compile ZERO additional shaders!
     engine.begin_cold_boot_reveal();
@@ -3122,8 +3133,8 @@ fn drive10_cold_boot_reveal_gates_warm_next_deferred_and_nav_music_muted_badge()
     renderer.render_frame(&engine, 0);
     let core_shader_count = renderer.compiled_shader_count();
     assert_eq!(
-        core_shader_count, 2,
-        "Ultra-fast Frame 1 must compile ONLY 2 shaders (ribbon + msdf), got {core_shader_count}"
+        core_shader_count, 6,
+        "Home fast-path Frame 1 must compile the 6 core Home shaders (ribbon, msdf, blit_2d, mercury, composite, mist), got {core_shader_count}"
     );
     assert!(!renderer.warm_next_deferred());
 
@@ -3740,9 +3751,9 @@ fn walkup3_home_scroll_with_carplay_blur_zero_kawase_skips_mist_and_gates_deferr
         scroll_kawase, 0,
         "Home scrolling onto Stop 0 with CarPlay blur MUST run 0 Kawase passes"
     );
-    assert_eq!(
-        scroll_mist_during_motion, 0,
-        "Active Home scrolling MUST skip offscreen 160x96 mist FBO passes once mist_valid"
+    assert!(
+        scroll_mist_during_motion > 0,
+        "Wave 12: Active Home scrolling keeps 160x96 mist LIVE at 30 Hz (zero debounce snap!)"
     );
     assert_eq!(
         scroll_warm_during_motion, 0,
@@ -4016,9 +4027,10 @@ fn walkup4_two_shader_fast_frame1_and_pipelined_2pass_carplay_transitions() {
     let dt = 1.0 / 60.0;
     let mut now = 0.0f64;
 
-    // 1. Two-shader Ultra-Fast Frame 1: Frame 0 black (0 shaders), `warm_home_fast_path()`
-    //    compiles ONLY 2 shaders (`ribbon` + `msdf`) + RGBA8 MSDF atlas; Home paints with
-    //    `used_fast_home_clear == true` and ZERO mist/composite/mercury compiles during reveal!
+    // 1. Wave 12 Cohesive Frame 1: Frame 0 black (0 shaders), `warm_home_fast_path()` pre-warms
+    //    the 6 core Home shaders + `fbo_mist`/`fbo_backdrop` + `mist_fade = 1.0` (~7-11 ms warm
+    //    Mesa 24.0.9 cache) so real atmospheric mist halo renders right from Frame 1 (ZERO delayed
+    //    halo pop-in!) while blocking all deferred shaders during the 520 ms 4-stage reveal!
     eng.arm_cold_boot_reveal();
     renderer.render_frame(&eng, 0);
     assert_eq!(renderer.compiled_shader_count(), 0);
@@ -4026,50 +4038,51 @@ fn walkup4_two_shader_fast_frame1_and_pipelined_2pass_carplay_transitions() {
     renderer.warm_home_fast_path();
     assert_eq!(
         renderer.compiled_shader_count(),
-        2,
-        "warm_home_fast_path must compile strictly 2 shaders (ribbon + msdf)"
+        6,
+        "warm_home_fast_path must pre-warm the 6 core Home shaders (ribbon, msdf, blit_2d, mercury, composite, mist)"
     );
     eng.begin_cold_boot_reveal();
-    let mut saw_fast_home_clear = false;
-    for _ in 0..80 {
+    let mut saw_real_mist_frame1 = false;
+    for frame_i in 0..80 {
         now += dt as f64;
         eng.step(dt, now);
         renderer.render_frame(&eng, 0);
         let st = renderer.last_stats();
         assert_eq!(
             renderer.compiled_shader_count(),
-            2,
-            "zero deferred shaders may compile during First Breath reveal"
+            6,
+            "zero deferred shaders may compile during 520 ms First Breath reveal"
         );
         assert!(
             st.blended_ribbon_px <= 125_000,
-            "fast-boot Home reveal must stay <= 125k blended ribbon px on GC2000 (got {})",
+            "Home reveal must stay <= 125k blended ribbon px on GC2000 (got {})",
             st.blended_ribbon_px
         );
-        if st.used_fast_home_clear {
-            saw_fast_home_clear = true;
-            assert!(!st.mist_ran);
-            assert_eq!(st.fullscreen_passes, 0);
+        assert!(
+            !st.used_fast_home_clear,
+            "Wave 12 pre-warmed Home Frame 1 must paint real mist halo (no fast_home_clear pop-in)"
+        );
+        if frame_i == 0 && st.mist_ran {
+            saw_real_mist_frame1 = true;
         }
         if eng.frame().wake >= 0.999 {
             break;
         }
     }
     assert!(
-        saw_fast_home_clear,
-        "Home reveal must paint via zero-FBO fast_home_clear_backdrop before deferred warm-up"
+        saw_real_mist_frame1,
+        "Home Frame 1 must execute real 160x96 mist pass immediately (zero delayed halo pop-in!)"
     );
 
-    // 2. Post-reveal settle + deferred warming brings `fbo_mist`, `mercury`, `composite`, `mist`
-    //    and OES shaders online smoothly; mist_fade ramps cleanly to 1.0 while keeping GC2000
-    //    blended_ribbon_px strictly <= 125,000 px on EVERY frame of the fade!
-    for _ in 0..15 {
+    // 2. Post-reveal settle + deferred warming brings remaining blur/OES shaders + VBO slots +
+    //    1x1 pre-draws online cleanly while keeping GC2000 blended_ribbon_px <= 125,000 px!
+    for _ in 0..20 {
         now += dt as f64;
         eng.step(dt, now);
         renderer.render_frame(&eng, 0);
         assert!(
             renderer.last_stats().blended_ribbon_px <= 125_000,
-            "post-reveal fast-clear settle exceeded 125k px (got {})",
+            "post-reveal settle exceeded 125k px (got {})",
             renderer.last_stats().blended_ribbon_px
         );
     }
@@ -4078,17 +4091,17 @@ fn walkup4_two_shader_fast_frame1_and_pipelined_2pass_carplay_transitions() {
         warmed_steps += 1;
     }
     assert!(
-        warmed_steps >= 10 && renderer.is_all_warmed(),
-        "deferred warmer must warm all deferred shaders/FBOs/VBOs cleanly (steps={warmed_steps})"
+        warmed_steps >= 6 && renderer.is_all_warmed(),
+        "deferred warmer must warm remaining shaders/FBOs/VBOs cleanly (steps={warmed_steps})"
     );
-    for ramp_f in 0..25 {
+    for ramp_f in 0..10 {
         now += dt as f64;
         eng.step(dt, now);
         renderer.render_frame(&eng, 0);
         let st = renderer.last_stats();
         assert!(
             st.blended_ribbon_px <= 125_000,
-            "mist_fade ramp frame {ramp_f} exceeded 125k blended ribbon px (got {})",
+            "post-warm frame {ramp_f} exceeded 125k blended ribbon px (got {})",
             st.blended_ribbon_px
         );
     }
@@ -4870,54 +4883,50 @@ fn wave11_mist_frozen_during_native_transitions_and_settings_micro_animations() 
         "expected initial Home mist pass before testing freeze"
     );
 
-    // 1. Home -> Settings transition: `MIST_FRAG` MUST stay frozen on every active transition frame
-    //    AND wait 2 calm frames (`mist_frame_skip = 2`) after settling before resuming!
+    // 1. Wave 12: Home -> Settings transition keeps 160x96 `MIST_FRAG` LIVE at 30 Hz
+    //    (`mist_frame_skip = 1`, zero end-of-motion debounce snap!) and relaxes to 20 Hz when settled.
     eng.handle_input(KodoInput::GoScreen(Screen::Settings), now);
-    let mut saw_transition_frame = false;
-    let mut calm_after_settle = 0usize;
-    let mut first_calm_mist_ran = false;
-    let mut second_calm_mist_ran = false;
-    let mut resumed_mist = false;
-    for _ in 0..70 {
+    let mut trans_frames = 0usize;
+    let mut trans_mist_runs = 0usize;
+    let mut settled_frames = 0usize;
+    let mut settled_mist_runs = 0usize;
+    for _ in 0..80 {
         now += dt as f64;
         eng.step(dt, now);
         let f = eng.frame();
         let in_native_trans = (f.screen_w[0] > 0.005 && f.screen_w[0] < 0.995)
-            || (f.screen_w[2] > 0.005 && f.screen_w[2] < 0.995)
+            || (f.screen_w[1] > 0.005 && f.screen_w[1] < 0.995)
             || f.cam_vel.abs() > 0.01;
         renderer.render_frame(&eng, 0);
         let st = renderer.last_stats();
         if in_native_trans {
-            saw_transition_frame = true;
-            assert!(
-                !st.mist_ran,
-                "MIST_FRAG must stay frozen during Home -> Settings transition"
-            );
-        } else if saw_transition_frame {
-            calm_after_settle += 1;
-            if calm_after_settle == 1 {
-                first_calm_mist_ran = st.mist_ran;
-            } else if calm_after_settle == 2 {
-                second_calm_mist_ran = st.mist_ran;
-            } else if st.mist_ran {
-                resumed_mist = true;
+            trans_frames += 1;
+            if st.mist_ran {
+                trans_mist_runs += 1;
+            }
+        } else if trans_frames > 0 {
+            settled_frames += 1;
+            if st.mist_ran {
+                settled_mist_runs += 1;
             }
         }
     }
     assert!(
-        saw_transition_frame,
-        "expected active Home -> Settings transition frames"
+        trans_frames >= 6 && trans_mist_runs >= 2,
+        "MIST_FRAG must stay live at 30 Hz during Home -> Settings (trans_frames={trans_frames}, mist_runs={trans_mist_runs})"
     );
     assert!(
-        !first_calm_mist_ran && !second_calm_mist_ran,
-        "MIST_FRAG must wait 2 calm frames after settle (`mist_frame_skip = 2`)"
+        trans_mist_runs <= (trans_frames / 2) + 2,
+        "MIST_FRAG during motion must remain paced to <= 30 Hz (trans_frames={trans_frames}, mist_runs={trans_mist_runs})"
     );
     assert!(
-        resumed_mist,
-        "MIST_FRAG must resume cleanly once Settings is settled"
+        settled_frames >= 12
+            && settled_mist_runs >= 2
+            && settled_mist_runs <= (settled_frames / 3) + 2,
+        "settled MIST_FRAG must pace cleanly at ~20 Hz (settled={settled_frames}, mist_runs={settled_mist_runs})"
     );
 
-    // 2. Settings micro-animations: Rail <-> Pane (`rail_act`) and Phones inline expand (`phone_expand_s`)
+    // 2. Settings micro-animations (Rail <-> Pane `rail_act`) keep 160x96 mist smooth (zero snap!)
     eng.handle_input(
         KodoInput::FocusSettingsCategory(SettingCategoryId::CarPlay),
         now,
@@ -4928,7 +4937,8 @@ fn wave11_mist_frozen_during_native_transitions_and_settings_micro_animations() 
         renderer.render_frame(&eng, 0);
     }
     eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), now);
-    let mut saw_rail_anim = false;
+    let mut rail_frames = 0usize;
+    let mut rail_mist_runs = 0usize;
     for _ in 0..25 {
         now += dt as f64;
         eng.step(dt, now);
@@ -4936,36 +4946,36 @@ fn wave11_mist_frozen_during_native_transitions_and_settings_micro_animations() 
         let rail_anim = f.rail_act > 0.005 && f.rail_act < 0.995;
         renderer.render_frame(&eng, 0);
         if rail_anim {
-            saw_rail_anim = true;
-            assert!(
-                !renderer.last_stats().mist_ran,
-                "MIST_FRAG must stay frozen during Settings rail -> pane animation"
-            );
-        }
-    }
-    assert!(saw_rail_anim, "expected active Settings rail_act frames");
-
-    // 3. Home -> FM and Home -> Maps native screen transitions
-    for dest in [Screen::Home, Screen::Fm, Screen::Home, Screen::Maps] {
-        eng.handle_input(KodoInput::GoScreen(dest), now);
-        for _ in 0..35 {
-            now += dt as f64;
-            eng.step(dt, now);
-            let f = eng.frame();
-            let in_trans = f.screen_w.iter().any(|&w| w > 0.005 && w < 0.995)
-                || (f.maps_w > 0.005 && f.maps_w < 0.995)
-                || f.cam_vel.abs() > 0.01;
-            renderer.render_frame(&eng, 0);
-            if in_trans {
-                assert!(
-                    !renderer.last_stats().mist_ran,
-                    "MIST_FRAG must stay frozen during transition to {dest:?}"
-                );
+            rail_frames += 1;
+            if renderer.last_stats().mist_ran {
+                rail_mist_runs += 1;
             }
         }
     }
+    assert!(
+        rail_frames >= 4 && rail_mist_runs >= 1,
+        "Settings rail -> pane animation keeps 30 Hz mist live (frames={rail_frames}, mist_runs={rail_mist_runs})"
+    );
 
-    // 4. Home Device Horizon dive (`dive_s`) on Home Stop 0
+    // 3. Home -> FM and Home -> Maps native screen transitions keep mist smooth & within GC2000 budget
+    for dest in [Screen::Home, Screen::Fm, Screen::Home, Screen::Maps] {
+        eng.handle_input(KodoInput::GoScreen(dest), now);
+        let mut dest_mist = 0usize;
+        for _ in 0..35 {
+            now += dt as f64;
+            eng.step(dt, now);
+            renderer.render_frame(&eng, 0);
+            if renderer.last_stats().mist_ran {
+                dest_mist += 1;
+            }
+        }
+        assert!(
+            dest_mist >= 2,
+            "transition to {dest:?} should update mist smoothly with zero post-settle snap"
+        );
+    }
+
+    // 4. Home Device Horizon dive (`dive_s`) on Home Stop 0 keeps mist smoothly live!
     eng.handle_input(KodoInput::GoScreen(Screen::Home), now);
     eng.handle_input(KodoInput::KeyPress(HardKey::Home), now);
     for _ in 0..45 {
@@ -4979,7 +4989,8 @@ fn wave11_mist_frozen_during_native_transitions_and_settings_micro_animations() 
         "expected Home Stop 0 before Down-Bump"
     );
     eng.handle_input(KodoInput::KeyPress(HardKey::Down), now);
-    let mut saw_dive = false;
+    let mut dive_frames = 0usize;
+    let mut dive_mist = 0usize;
     for _ in 0..25 {
         now += dt as f64;
         eng.step(dt, now);
@@ -4987,16 +4998,15 @@ fn wave11_mist_frozen_during_native_transitions_and_settings_micro_animations() 
         let diving = f.dive_s > 0.005 && f.dive_s < 0.995;
         renderer.render_frame(&eng, 0);
         if diving {
-            saw_dive = true;
-            assert!(
-                !renderer.last_stats().mist_ran,
-                "MIST_FRAG must stay frozen while Home Device Horizon dives"
-            );
+            dive_frames += 1;
+            if renderer.last_stats().mist_ran {
+                dive_mist += 1;
+            }
         }
     }
     assert!(
-        saw_dive,
-        "expected active Home Device Horizon dive_s frames"
+        dive_frames >= 4 && dive_mist >= 1,
+        "Home Device Horizon dive keeps 30 Hz mist live (frames={dive_frames}, mist={dive_mist})"
     );
 }
 
@@ -5069,9 +5079,13 @@ fn wave11_stealth_prewake_dark_warms_all_shaders_fbos_vbos_while_staying_dark() 
         "all 11 GC2000 shaders (including ribbon + msdf!) must be warmed before ACC-ON"
     );
 
-    // 3. Pre-warm external-OES NV12 variants against a registered CODA960 slot BEFORE any CarPlay frame binds!
+    // 3. Pre-warm external-OES NV12 variants against a registered CODA960 slot BEFORE any CarPlay
+    //    frame binds — split across 3 separate calm idle frames (UNBLUR_EXT, REVERSE_EXT, KAWASE_EXT)!
     assert!(!renderer.are_external_nv12_variants_warmed());
     assert!(renderer.warm_next_external_nv12_variant_with_tex(77));
+    assert!(!renderer.are_external_nv12_variants_warmed());
+    assert!(renderer.warm_next_external_nv12_variant_with_tex(77));
+    assert!(!renderer.are_external_nv12_variants_warmed());
     assert!(renderer.warm_next_external_nv12_variant_with_tex(77));
     assert!(renderer.are_external_nv12_variants_warmed());
     assert!(!renderer.warm_next_external_nv12_variant_with_tex(77));
@@ -5153,5 +5167,180 @@ fn wave11_p1_2_predraw_preserves_live_blur_and_backdrop_cache_when_already_popul
     assert!(
         !renderer.last_stats().backdrop_composited,
         "already-cached fbo_backdrop must stay valid across warm_next_predraw_step()"
+    );
+}
+
+#[test]
+fn wave12_nv12_prewarm_gated_on_deferred_warm_allowed_and_carplay_exit_mist_unfreezes_early() {
+    use crate::state::KodoInput;
+
+    let _guard = mock_gl::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut renderer = KodoRenderer::new(
+        mock_gl::make_gl(mock_gl::MODE_GLES2_GC2000),
+        MsdfAtlas::builtin(),
+    )
+    .expect("KodoRenderer::new");
+    let mut eng = KodoEngine::new_live();
+    let dt = 1.0 / 60.0;
+    let mut now = 0.0f64;
+
+    // 1. Settle Home and finish core deferred warming (leaving NV12 variants unwarmed).
+    for _ in 0..60 {
+        now += dt as f64;
+        eng.step(dt, now);
+        renderer.render_frame(&eng, 0);
+    }
+    while renderer.warm_next_deferred() {}
+    assert!(renderer.is_all_warmed());
+    assert!(renderer.is_deferred_warm_allowed());
+    assert!(!renderer.are_external_nv12_variants_warmed());
+
+    // 2. Active Home scrolling MUST block `warm_next_external_nv12_variant_with_tex()` (kills the
+    //    Walk-Up #7 49.8 ms ungated 2-shader NV12 compile hitch!).
+    eng.handle_input(KodoInput::CommanderRotate(1), now);
+    for _ in 0..8 {
+        now += dt as f64;
+        eng.step(dt, now);
+        renderer.render_frame(&eng, 0);
+        assert!(
+            !renderer.is_deferred_warm_allowed(),
+            "active Home scroll must disable deferred_warm_allowed"
+        );
+        assert!(
+            !renderer.warm_next_external_nv12_variant_with_tex(91),
+            "NV12 prewarm MUST return false while scrolling!"
+        );
+    }
+    assert!(!renderer.are_external_nv12_variants_warmed());
+
+    // 3. Once Home settles calm for > SCROLL_SETTLE_HOLD_FRAMES, NV12 prewarm runs strictly 1
+    //    shader per frame across 3 separate frames (0b001 -> 0b011 -> 0b111).
+    for _ in 0..55 {
+        now += dt as f64;
+        eng.step(dt, now);
+        renderer.render_frame(&eng, 0);
+    }
+    assert!(renderer.is_deferred_warm_allowed());
+    assert!(renderer.warm_next_external_nv12_variant_with_tex(91));
+    assert!(!renderer.are_external_nv12_variants_warmed());
+    assert!(renderer.warm_next_external_nv12_variant_with_tex(91));
+    assert!(!renderer.are_external_nv12_variants_warmed());
+    assert!(renderer.warm_next_external_nv12_variant_with_tex(91));
+    assert!(renderer.are_external_nv12_variants_warmed());
+
+    // 4. CarPlay -> Settings exit unfreezes `MIST_FRAG` mid-exit once `cp_w < 0.85` (zero end-of-exit snap)
+    //    while staying frozen on Frame 0/1 during pipelined K1/K2 capture (`cp_w >= 0.85`)!
+    eng.handle_input(KodoInput::CarPlayConnected(true), now);
+    eng.handle_input(KodoInput::CarPlayVideoReady(true), now);
+    renderer.set_external_carplay_texture(Some((91, true)));
+    eng.handle_input(KodoInput::GoScreen(Screen::CarPlay), now);
+    for _ in 0..30 {
+        now += dt as f64;
+        eng.step(dt, now);
+        renderer.render_frame(&eng, 0);
+    }
+    assert_eq!(eng.frame().screen, Screen::CarPlay);
+
+    eng.handle_input(KodoInput::GoScreen(Screen::Settings), now);
+    let mut saw_mid_exit_mist = false;
+    for frame_i in 0..24 {
+        now += dt as f64;
+        eng.step(dt, now);
+        let cp_w = eng.frame().cp_w;
+        renderer.render_frame(&eng, 0);
+        let st = renderer.last_stats();
+        if frame_i == 0 {
+            assert!(
+                !st.mist_ran,
+                "Frame 0 of CarPlay -> Settings (K1 capture) must keep mist frozen"
+            );
+        }
+        if cp_w > 0.05 && cp_w < 0.85 && st.mist_ran {
+            saw_mid_exit_mist = true;
+        }
+    }
+    assert!(
+        saw_mid_exit_mist,
+        "CarPlay -> Settings exit MUST unfreeze MIST_FRAG once cp_w < 0.85 so mist blends smoothly"
+    );
+}
+
+#[test]
+fn wave12_just_paired_lock_hint_renders_only_one_shot_and_suppresses_home_chevron() {
+    use crate::state::{HardKey, KodoInput, PairedDeviceUi};
+
+    let _guard = mock_gl::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut renderer = KodoRenderer::new(
+        mock_gl::make_gl(mock_gl::MODE_GLES2_GC2000),
+        MsdfAtlas::builtin(),
+    )
+    .expect("KodoRenderer::new");
+    let mut eng = KodoEngine::new_live();
+    let dt = 1.0 / 60.0;
+    let mut now = 0.0f64;
+
+    let step_settle = |eng: &mut KodoEngine, now: &mut f64| {
+        for _ in 0..45 {
+            *now += dt as f64;
+            eng.step(dt, *now);
+        }
+    };
+
+    // 1. Two paired phones, normal connecting state (`just_paired_hint == false`):
+    //    Home Stop 0 renders down-chevron and ZERO "You can lock your iPhone now" hint.
+    eng.set_paired_devices(&[
+        PairedDeviceUi::new("Alex's iPhone", false, false),
+        PairedDeviceUi::new("iPhone SE", false, true),
+    ]);
+    step_settle(&mut eng, &mut now);
+    renderer.render_frame(&eng, 0);
+    let normal_text_verts = renderer.last_stats().text_verts;
+    let normal_ribbon_verts = renderer.last_stats().ribbon_verts;
+    assert!(!eng.frame().just_paired_hint);
+
+    // 2. Brand-new paired phone (`on_new_bt_device_paired_named`):
+    //    "You can lock your iPhone now" (23 non-space glyphs = 138 verts) appears AND down-chevron
+    //    is suppressed (`ribbon_verts < normal_ribbon_verts`) to guarantee zero overlap at y=384!
+    eng.on_new_bt_device_paired_named(Some("iPhone SE"));
+    step_settle(&mut eng, &mut now);
+    assert!(eng.frame().just_paired_hint);
+    renderer.render_frame(&eng, 0);
+    let hint_text_verts = renderer.last_stats().text_verts;
+    let hint_ribbon_verts = renderer.last_stats().ribbon_verts;
+    assert_eq!(
+        hint_text_verts.saturating_sub(normal_text_verts),
+        23 * 6,
+        "Home Stop 0 must add exact 23-glyph 'You can lock your iPhone now' hint (normal={normal_text_verts}, hint={hint_text_verts})"
+    );
+    assert!(
+        hint_ribbon_verts < normal_ribbon_verts,
+        "down-chevron must be suppressed while just_paired_hint is active (normal={normal_ribbon_verts}, hint={hint_ribbon_verts})"
+    );
+
+    // 3. Inside Device Horizon (`HardKey::Down`), hint also renders cleanly (+23 glyphs) above Cancel!
+    eng.handle_input(KodoInput::KeyPress(HardKey::Down), now);
+    step_settle(&mut eng, &mut now);
+    assert!(eng.frame().device_horizon_open);
+    renderer.render_frame(&eng, 0);
+    let dev_hint_verts = renderer.last_stats().text_verts;
+
+    // Clear hint via CarPlayConnected(false) + re-set connecting without `just_paired_hint`:
+    eng.handle_input(
+        KodoInput::CarPlayFault(Some(crate::state::StackStr::from_str_trunc("x"))),
+        now,
+    );
+    eng.handle_input(KodoInput::CarPlayFault(None), now + 0.01);
+    eng.set_paired_devices(&[
+        PairedDeviceUi::new("Alex's iPhone", false, false),
+        PairedDeviceUi::new("iPhone SE", false, true),
+    ]);
+    step_settle(&mut eng, &mut now);
+    assert!(!eng.frame().just_paired_hint);
+    renderer.render_frame(&eng, 0);
+    let dev_plain_verts = renderer.last_stats().text_verts;
+    assert_eq!(
+        dev_hint_verts.saturating_sub(dev_plain_verts),
+        23 * 6,
+        "Device Horizon connecting state must add exact 23-glyph lock hint (plain={dev_plain_verts}, hint={dev_hint_verts})"
     );
 }

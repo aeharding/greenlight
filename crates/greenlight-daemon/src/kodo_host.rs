@@ -875,7 +875,9 @@ pub mod linux_gles {
                     && (settled_home_idle || settled_direct_cp || settled_stealth_dark)
                 {
                     self.renderer.warm_next_deferred();
-                } else if !self.renderer.are_external_nv12_variants_warmed() {
+                } else if !self.renderer.are_external_nv12_variants_warmed()
+                    && self.renderer.is_deferred_warm_allowed()
+                {
                     if settled_direct_cp {
                         self.renderer.warm_next_external_nv12_variant();
                     } else if (settled_home_idle || settled_stealth_dark)

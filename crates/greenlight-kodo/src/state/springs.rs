@@ -190,7 +190,7 @@ impl KodoSprings {
             map_recenter_w: Spring::new(0.0, 180.0, 26.8),
             standby_w: Spring::new(0.0, 155.0, 24.2),
             standby_row_y: Spring::new(STANDBY_ROW_TOP, 210.0, 28.2),
-            dive_s: Spring::new(0.0, 155.0, 22.0),
+            dive_s: Spring::new(0.0, 180.0, 25.0),
             dev_pos_s: Spring::new(0.0, 165.0, 22.0),
             pairing_morph_s: Spring::new(0.0, 150.0, 22.0),
             phone_expand_s: Spring::new(0.0, 185.0, 23.0),
@@ -251,7 +251,8 @@ impl KodoSprings {
     ///
     /// When `home_dragging` is true, `home_scroll.v` stays 1:1 pinned to the finger while its
     /// banking velocity decays smoothly, and `dot_lead.v` remains locked to the finger.
-    pub fn step_all(&mut self, dt: f32, home_dragging: bool) {
+    /// When `dive_dragging` is true, `dive_s.v` stays 1:1 pinned to the vertical swipe finger.
+    pub fn step_all(&mut self, dt: f32, home_dragging: bool, dive_dragging: bool) {
         if home_dragging {
             self.home_scroll.vel *= (-self.home_scroll.d * dt).exp();
             self.home_scroll.v = self.home_scroll.target;
@@ -279,7 +280,12 @@ impl KodoSprings {
         step_spring(&mut self.map_recenter_w, dt);
         step_spring(&mut self.standby_w, dt);
         step_spring(&mut self.standby_row_y, dt);
-        step_spring(&mut self.dive_s, dt);
+        if dive_dragging {
+            self.dive_s.v = self.dive_s.target;
+            self.dive_s.vel = 0.0;
+        } else {
+            step_spring(&mut self.dive_s, dt);
+        }
         step_spring(&mut self.dev_pos_s, dt);
         step_spring(&mut self.pairing_morph_s, dt);
         step_spring(&mut self.phone_expand_s, dt);

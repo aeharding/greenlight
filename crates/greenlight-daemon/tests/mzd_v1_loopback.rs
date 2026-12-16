@@ -806,34 +806,33 @@ fn frame_xrgb_stats(pixels: &[u32]) -> (f64, f64, f64) {
 /// Measure `(avg_luma, nonblack_pct)` in the B3 confirm right-column action band
 /// (`x = 440..720`, `y = 128..356`), which captures the vertical action stack + unclipped
 /// Kodo Luminous Beam cleanly when a Kodo confirmation modal renders.
-fn action_band_xrgb_stats(pixels: &[u32]) -> (f64, f64) {
-    let mut sum_luma = 0.0f64;
-    let mut nonblack = 0usize;
+fn action_band_diff_pct(baseline: &[u32], current: &[u32]) -> f64 {
+    let mut changed = 0usize;
     let mut total = 0usize;
     for y in 128..356 {
         let row = y * 800;
-        if row + 720 > pixels.len() {
+        if row + 720 > baseline.len() || row + 720 > current.len() {
             break;
         }
-        for &px in &pixels[row + 440..row + 720] {
-            let r = ((px >> 16) & 0xff) as f64;
-            let g = ((px >> 8) & 0xff) as f64;
-            let b = (px & 0xff) as f64;
-            let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-            sum_luma += luma;
-            if luma > 12.0 {
-                nonblack += 1;
+        for x in 440..720 {
+            let p0 = baseline[row + x];
+            let p1 = current[row + x];
+            let l0 = 0.2126 * ((p0 >> 16) & 0xff) as f64
+                + 0.7152 * ((p0 >> 8) & 0xff) as f64
+                + 0.0722 * (p0 & 0xff) as f64;
+            let l1 = 0.2126 * ((p1 >> 16) & 0xff) as f64
+                + 0.7152 * ((p1 >> 8) & 0xff) as f64
+                + 0.0722 * (p1 & 0xff) as f64;
+            if (l1 - l0).abs() > 6.0 {
+                changed += 1;
             }
             total += 1;
         }
     }
     if total == 0 {
-        return (0.0, 0.0);
+        return 0.0;
     }
-    (
-        sum_luma / total as f64,
-        (nonblack as f64) * 100.0 / (total as f64),
-    )
+    (changed as f64) * 100.0 / (total as f64)
 }
 
 fn capture_mzd_vm_png(vm_bin: &Path, run_dir: &Path, out_png: &Path) -> (String, Vec<u8>) {
@@ -1243,10 +1242,11 @@ fn mzd_vm_live_greenlightd_usb_os_bundle_modal_insert_motion_reverse_and_remove(
     while Instant::now() < deadline && dpy_shm.current_seq() < 5 {
         thread::sleep(Duration::from_millis(15));
     }
-    thread::sleep(Duration::from_millis(250));
+    // Let the 520 ms First Breath reveal finish settling before capturing the Home baseline.
+    thread::sleep(Duration::from_millis(620));
     assert!(dpy_shm.read_latest_xrgb(&mut pixels).is_some());
-    let (home_luma, home_nonblack, _) = frame_xrgb_stats(&pixels);
-    let (_, home_band_nonblack) = action_band_xrgb_stats(&pixels);
+    let home_pixels = pixels.clone();
+    let (home_luma, home_nonblack, _) = frame_xrgb_stats(&home_pixels);
     let has_gles_kodo = home_luma > 8.0 && home_nonblack > 10.0;
 
     let sample_bundle = |sha: &str| UsbBundleInfo {
@@ -1275,19 +1275,19 @@ fn mzd_vm_live_greenlightd_usb_os_bundle_modal_insert_motion_reverse_and_remove(
     );
     if has_gles_kodo {
         let deadline = Instant::now() + Duration::from_secs(2);
-        let mut band_nonblack = 0.0;
+        let mut band_diff = 0.0;
         while Instant::now() < deadline {
             if dpy_shm.read_latest_xrgb(&mut pixels).is_some() {
-                band_nonblack = action_band_xrgb_stats(&pixels).1;
-                if band_nonblack > home_band_nonblack + 3.0 {
+                band_diff = action_band_diff_pct(&home_pixels, &pixels);
+                if band_diff > 15.0 {
                     break;
                 }
             }
             thread::sleep(Duration::from_millis(20));
         }
         assert!(
-            band_nonblack > home_band_nonblack + 3.0,
-            "expected Kodo USB OS modal action band to render above Home baseline (home={home_band_nonblack:.1}%, modal={band_nonblack:.1}%)"
+            band_diff > 15.0,
+            "expected Kodo USB OS modal action band to diverge cleanly from Home baseline (diff={band_diff:.1}%)"
         );
     } else {
         thread::sleep(Duration::from_millis(250));
@@ -1324,19 +1324,19 @@ fn mzd_vm_live_greenlightd_usb_os_bundle_modal_insert_motion_reverse_and_remove(
     );
     if has_gles_kodo {
         let deadline = Instant::now() + Duration::from_secs(2);
-        let mut band_nonblack = 100.0;
+        let mut band_diff = 100.0;
         while Instant::now() < deadline {
             if dpy_shm.read_latest_xrgb(&mut pixels).is_some() {
-                band_nonblack = action_band_xrgb_stats(&pixels).1;
-                if band_nonblack <= home_band_nonblack + 1.5 {
+                band_diff = action_band_diff_pct(&home_pixels, &pixels);
+                if band_diff <= 6.0 {
                     break;
                 }
             }
             thread::sleep(Duration::from_millis(20));
         }
         assert!(
-            band_nonblack <= home_band_nonblack + 1.5,
-            "moving vehicle (speed > 0) must hide USB OS modal cleanly (home={home_band_nonblack:.1}%, moving={band_nonblack:.1}%)"
+            band_diff <= 6.0,
+            "moving vehicle (speed > 0) must hide USB OS modal cleanly (diff={band_diff:.1}%)"
         );
     }
 
@@ -1354,19 +1354,19 @@ fn mzd_vm_live_greenlightd_usb_os_bundle_modal_insert_motion_reverse_and_remove(
     );
     if has_gles_kodo {
         let deadline = Instant::now() + Duration::from_secs(2);
-        let mut band_nonblack = 0.0;
+        let mut band_diff = 0.0;
         while Instant::now() < deadline {
             if dpy_shm.read_latest_xrgb(&mut pixels).is_some() {
-                band_nonblack = action_band_xrgb_stats(&pixels).1;
-                if band_nonblack > home_band_nonblack + 3.0 {
+                band_diff = action_band_diff_pct(&home_pixels, &pixels);
+                if band_diff > 15.0 {
                     break;
                 }
             }
             thread::sleep(Duration::from_millis(20));
         }
         assert!(
-            band_nonblack > home_band_nonblack + 3.0,
-            "returning to Park with un-dismissed USB bundle must re-present modal (home={home_band_nonblack:.1}%, parked={band_nonblack:.1}%)"
+            band_diff > 15.0,
+            "returning to Park with un-dismissed USB bundle must re-present modal (diff={band_diff:.1}%)"
         );
     }
 
@@ -1418,19 +1418,19 @@ fn mzd_vm_live_greenlightd_usb_os_bundle_modal_insert_motion_reverse_and_remove(
     );
     if has_gles_kodo {
         let deadline = Instant::now() + Duration::from_secs(2);
-        let mut band_nonblack = 100.0;
+        let mut band_diff = 100.0;
         while Instant::now() < deadline {
             if dpy_shm.read_latest_xrgb(&mut pixels).is_some() {
-                band_nonblack = action_band_xrgb_stats(&pixels).1;
-                if band_nonblack <= home_band_nonblack + 1.5 {
+                band_diff = action_band_diff_pct(&home_pixels, &pixels);
+                if band_diff <= 6.0 {
                     break;
                 }
             }
             thread::sleep(Duration::from_millis(20));
         }
         assert!(
-            band_nonblack <= home_band_nonblack + 1.5,
-            "usb_bundle remove must auto-dismiss USB OS modal (home={home_band_nonblack:.1}%, after_remove={band_nonblack:.1}%)"
+            band_diff <= 6.0,
+            "usb_bundle remove must auto-dismiss USB OS modal (diff={band_diff:.1}%)"
         );
     }
     assert!(!injector.read_state().is_drm_failover());
@@ -1447,7 +1447,7 @@ fn mzd_vm_live_greenlightd_usb_os_bundle_modal_insert_motion_reverse_and_remove(
         let deadline = Instant::now() + Duration::from_secs(2);
         while Instant::now() < deadline {
             if dpy_shm.read_latest_xrgb(&mut pixels).is_some()
-                && action_band_xrgb_stats(&pixels).1 > home_band_nonblack + 3.0
+                && action_band_diff_pct(&home_pixels, &pixels) > 15.0
             {
                 break;
             }
@@ -1493,19 +1493,19 @@ fn mzd_vm_live_greenlightd_usb_os_bundle_modal_insert_motion_reverse_and_remove(
     );
     if has_gles_kodo {
         let deadline = Instant::now() + Duration::from_secs(2);
-        let mut band_nonblack = 100.0;
+        let mut band_diff = 100.0;
         while Instant::now() < deadline {
             if dpy_shm.read_latest_xrgb(&mut pixels).is_some() {
-                band_nonblack = action_band_xrgb_stats(&pixels).1;
-                if band_nonblack <= home_band_nonblack + 1.5 {
+                band_diff = action_band_diff_pct(&home_pixels, &pixels);
+                if band_diff <= 6.0 {
                     break;
                 }
             }
             thread::sleep(Duration::from_millis(20));
         }
         assert!(
-            band_nonblack <= home_band_nonblack + 1.5,
-            "Commander Push on Try must dismiss modal cleanly (home={home_band_nonblack:.1}%, post_try={band_nonblack:.1}%)"
+            band_diff <= 6.0,
+            "Commander Push on Try must dismiss modal cleanly (diff={band_diff:.1}%)"
         );
     }
     assert!(!injector.read_state().is_drm_failover());
@@ -1523,7 +1523,7 @@ fn mzd_vm_live_greenlightd_usb_os_bundle_modal_insert_motion_reverse_and_remove(
         let deadline = Instant::now() + Duration::from_secs(2);
         while Instant::now() < deadline {
             if dpy_shm.read_latest_xrgb(&mut pixels).is_some()
-                && action_band_xrgb_stats(&pixels).1 > home_band_nonblack + 3.0
+                && action_band_diff_pct(&home_pixels, &pixels) > 15.0
             {
                 break;
             }
@@ -1569,19 +1569,19 @@ fn mzd_vm_live_greenlightd_usb_os_bundle_modal_insert_motion_reverse_and_remove(
     );
     if has_gles_kodo {
         let deadline = Instant::now() + Duration::from_secs(2);
-        let mut band_nonblack = 100.0;
+        let mut band_diff = 100.0;
         while Instant::now() < deadline {
             if dpy_shm.read_latest_xrgb(&mut pixels).is_some() {
-                band_nonblack = action_band_xrgb_stats(&pixels).1;
-                if band_nonblack <= home_band_nonblack + 1.5 {
+                band_diff = action_band_diff_pct(&home_pixels, &pixels);
+                if band_diff <= 6.0 {
                     break;
                 }
             }
             thread::sleep(Duration::from_millis(20));
         }
         assert!(
-            band_nonblack <= home_band_nonblack + 1.5,
-            "Commander Push on Install must dismiss single-screen modal directly (home={home_band_nonblack:.1}%, post_install={band_nonblack:.1}%)"
+            band_diff <= 6.0,
+            "Commander Push on Install must dismiss single-screen modal directly (diff={band_diff:.1}%)"
         );
     }
     assert!(!injector.read_state().is_drm_failover());

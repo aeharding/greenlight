@@ -33,16 +33,17 @@ pub const REVERSE_EXIT_CARPLAY_UNBLUR_SECS: f32 = 0.240;
 pub const REVERSE_EXIT_NATIVE_DISSOLVE_SECS: f32 = 0.220;
 /// Safety ceiling (`4.0 s`) for holding blurred Reverse while waiting for fresh CarPlay DMABUF.
 pub const REVERSE_EXIT_HOLD_TIMEOUT_SECS: f32 = 4.0;
-/// Unified Greenlight -> CarPlay rack-focus entry duration (`240 ms easeOutQuart`, `1.18x -> 1.00x`).
-pub const CARPLAY_UNBLUR_SECS: f32 = 0.240;
+/// Unified Greenlight -> CarPlay rack-focus entry duration (`320 ms easeOutCubic`, `1.18x -> 1.00x`).
+pub const CARPLAY_UNBLUR_SECS: f32 = 0.320;
+/// Symmetric CarPlay -> Greenlight rack-focus exit duration (`320 ms easeOutCubic`, exact mirror of entry).
+pub const CARPLAY_EXIT_SECS: f32 = 0.320;
 /// Normalized unified entry progress at which the outgoing Greenlight plane finishes dissolving (`0.0 -> 0.55`).
 pub const CARPLAY_ENTER_DISSOLVE_END: f32 = 0.55;
-/// Cold IDR grace window (`350 ms`) holding Greenlight calm & fully visible while waiting for first DMABUF.
-pub const CARPLAY_ENTER_GRACE_SECS: f32 = 0.350;
-/// Gentle ease duration (`200 ms`) past cold IDR grace down to `CARPLAY_ENTER_GRACE_MIN_ALPHA`.
-pub const CARPLAY_ENTER_GRACE_FADE_SECS: f32 = 0.200;
-/// Minimum calm visibility alpha (`0.35`) if cold CarPlay IDR takes >350 ms (never blanks!).
-pub const CARPLAY_ENTER_GRACE_MIN_ALPHA: f32 = 0.35;
+/// Safety fallback timeout (`4.0 s`) holding outgoing Greenlight screen crisp at `1.0` alpha while
+/// waiting for explicit `FocusCarPlay` first IDR before cleanly aborting back to outgoing screen.
+pub const CARPLAY_ENTER_HOLD_TIMEOUT_SECS: f32 = 4.0;
+/// Cohesive 4-stage First Breath cold-boot & ACC-ON reveal duration (`520 ms`, per-stage `easeOutCubic`).
+pub const WAKE_REVEAL_SECS: f32 = 0.520;
 /// Maximum warm-up grace window (`1.5 s`) suppressing "Camera Signal Unavailable" while ADV7182 locks.
 pub const REVERSE_WARMUP_TIMEOUT_SECS: f32 = 1.50;
 /// Issue #58 ACC-OFF Horizon Exhale duration (`220 ms` cubic ease-in-out; fits `<= 250 ms` quiesce).
@@ -1153,6 +1154,9 @@ pub struct KodoFrameState {
     pub time_s: f32,
     pub awake: bool,
     pub wake: f32,
+    /// Linear `0.0..=1.0` progress across the cohesive `520 ms` 4-stage First Breath reveal
+    /// (`1.0` once settled; matches `wake` during ACC-OFF exhale).
+    pub wake_reveal_u: f32,
     pub wake_text: f32,
     /// Issue #1 smooth night-driving compositor black scrim (`0.0..=1.0`; forced `0.0` in Reverse).
     pub night_scrim_alpha: f32,
@@ -1188,14 +1192,18 @@ pub struct KodoFrameState {
     pub carplay_video_ready: bool,
     /// Outgoing native screen simultaneously receding & dissolving during unified `Greenlight -> CarPlay` entry.
     pub cp_enter_from: Option<Screen>,
+    /// Destination native screen simultaneously gliding forward during symmetric `CarPlay -> Greenlight` exit.
+    pub cp_exit_to: Option<Screen>,
     /// CarPlay bokeh visibility (`0.0..=1.0`) captured at the moment `Greenlight -> CarPlay` began
     /// (`1.0` from Home Stop 0, `0.0` from Settings / FM / Maps / Standby / Home Stops 1..3).
     pub cp_enter_start_bg_vis: f32,
     /// Outgoing native plane opacity during unified `Greenlight -> CarPlay` entry (`1.0 -> 0.0` over `p: 0..0.55`;
-    /// holds `1.0` during `<= 350 ms` cold IDR grace, easing gently to `0.35` if slow).
+    /// holds completely crisp at `1.0` while waiting for first DMABUF IDR — zero mid-animation dim-and-pause!).
     pub cp_enter_plane_alpha: f32,
-    /// CarPlay rack-focus un-blur (`0.0` = blurred 1.18x hold, `1.0` = crisp 1.00x CarPlay over `240 ms easeOutQuart`).
+    /// CarPlay rack-focus un-blur (`0.0` = blurred 1.18x hold, `1.0` = crisp 1.00x CarPlay over `320 ms easeOutCubic`).
     pub cp_unblur: f32,
+    /// True when CarPlay session is live and queued to foreground as soon as first real video IDR binds.
+    pub pending_carplay_foreground: bool,
 
     pub cam_z: f32,
     pub cam_vel: f32,
@@ -1250,6 +1258,9 @@ pub struct KodoFrameState {
     pub phone_inline_action: usize,
     pub phone_inline_action_s: f32,
     pub can_down_bump_devices: bool,
+    /// Strictly one-shot hint (`"You can lock your iPhone now"`) set ONLY after a brand-new BT
+    /// pairing completes and cleared immediately once CarPlay connects or the handoff hold expires.
+    pub just_paired_hint: bool,
 
     // Reusable Zero-Box Confirmation Overlay (#28, #29, #55; 0 ms Reverse preempted!)
     pub confirm_active: Option<ConfirmKind>,
@@ -1341,6 +1352,7 @@ impl Default for KodoFrameState {
             time_s: 0.0,
             awake: true,
             wake: 1.0,
+            wake_reveal_u: 1.0,
             wake_text: 1.0,
             night_scrim_alpha: 0.0,
             screen: Screen::Home,
@@ -1364,9 +1376,11 @@ impl Default for KodoFrameState {
             cold_reverse_boot: false,
             carplay_video_ready: true,
             cp_enter_from: None,
+            cp_exit_to: None,
             cp_enter_start_bg_vis: 0.0,
             cp_enter_plane_alpha: 0.0,
             cp_unblur: 0.0,
+            pending_carplay_foreground: false,
             cam_z: 1.0,
             cam_vel: 0.0,
             cam_pose: [0.0; 4],
@@ -1412,6 +1426,7 @@ impl Default for KodoFrameState {
             phone_inline_action: 0,
             phone_inline_action_s: 0.0,
             can_down_bump_devices: false,
+            just_paired_hint: false,
             confirm_active: None,
             confirm_visual: None,
             confirm_w: 0.0,

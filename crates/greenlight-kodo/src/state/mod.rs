@@ -52,8 +52,8 @@ pub use mzd_protocol::{
 };
 pub use pose::{
     ComputedPoses, PERSPECTIVE_PX, PIVOT_X, PIVOT_Y, compute_3d_poses, compute_3d_poses_with_entry,
-    compute_3d_poses_with_recede, hinge_pose_x, pose_to_mvp_800x480, proj_plane_3d,
-    project_plane_point_800x480,
+    compute_3d_poses_with_recede, compute_3d_poses_with_transitions, hinge_pose_x,
+    pose_to_mvp_800x480, proj_plane_3d, project_plane_point_800x480,
 };
 pub use settings::settings_row_screen_y;
 pub use springs::{
@@ -91,9 +91,11 @@ pub struct KodoEngine {
     pub(crate) carplay_live: bool,
     pub(crate) awake: bool,
     pub(crate) cold_boot_reveal_armed: bool,
-    /// Anchors every step across the ~280-320 ms cold-boot First Breath reveal (`wake < 0.995`)
+    /// Anchors every step across the `520 ms` 4-stage First Breath reveal (`wake < 0.995`)
     /// to `<= 1/60 s` so early kernel scheduling jitter never teleports or skips multiple reveal frames.
     pub(crate) cold_boot_reveal_step_clamps: u8,
+    /// Elapsed seconds along the deterministic `520 ms` 4-stage First Breath reveal (`0..=0.520`).
+    pub(crate) wake_reveal_elapsed_s: f32,
     pub(crate) deep_sleep_requested: bool,
     pub(crate) pending_sleep_after_reverse: bool,
     pub(crate) screen: Screen,
@@ -110,10 +112,14 @@ pub struct KodoEngine {
     /// Set `true` when the user explicitly requests connecting/switching to a phone so CarPlay
     /// opens seamlessly as soon as that connection becomes live.
     pub(crate) explicit_launch_pending: bool,
+    /// Set `true` when live CarPlay should foreground cleanly upon first bound video IDR frame
+    /// (`CarPlayVideoReady(true)`), keeping Settings/Home crisp at `1.0` alpha with zero blank/dim pause.
+    pub(crate) pending_carplay_foreground: bool,
 
     // Home, Spatial Device Horizon & In-Place Pairing (Drive #8)
     pub(crate) home_idx: usize,
     pub(crate) home_dragging: bool,
+    pub(crate) dive_dragging: bool,
     pub(crate) device_horizon_open: bool,
     pub(crate) dev_idx: usize,
     pub(crate) pairing_horizon_open: bool,
@@ -131,6 +137,9 @@ pub struct KodoEngine {
     /// Calm 10 s UI handoff hold `(phone_name, remaining_s)` keeping `"Starting CarPlay…"` /
     /// `"Connecting…"` steady across BT ACL drop -> Wi-Fi CarPlay attach and explicit `Connect`.
     pub(crate) connecting_hold: Option<(StackStr<32>, f32)>,
+    /// One-shot hint (`"You can lock your iPhone now"`) armed strictly after a brand-new BT pairing
+    /// completes; cleared immediately once CarPlay connects or `connecting_hold` expires/cancels.
+    pub(crate) just_paired_hint: bool,
 
     // Settings -> Phones Inline Row Expansion (zero modals!)
     pub(crate) expanded_phone_idx: Option<usize>,
@@ -186,9 +195,10 @@ pub struct KodoEngine {
     pub(crate) reverse_exit_elapsed_s: f32,
     pub(crate) carplay_video_ready: bool,
     pub(crate) cp_enter_from: Option<Screen>,
+    pub(crate) cp_exit_to: Option<Screen>,
+    pub(crate) cp_exit_elapsed_s: f32,
     pub(crate) cp_enter_start_bg_vis: f32,
     pub(crate) cp_enter_wait_s: f32,
-    pub(crate) cp_enter_grace_alpha_at_ready: f32,
     pub(crate) cp_unblur_elapsed_s: f32,
     /// Exact native screen & Home stop saved on entering CarPlay for stateful Long-Press Home return.
     pub(crate) carplay_return_target: CarPlayReturnTarget,
@@ -288,6 +298,7 @@ impl KodoEngine {
             awake: true,
             cold_boot_reveal_armed: false,
             cold_boot_reveal_step_clamps: 0,
+            wake_reveal_elapsed_s: 0.0,
             deep_sleep_requested: false,
             pending_sleep_after_reverse: false,
             screen: Screen::Home,
@@ -296,8 +307,10 @@ impl KodoEngine {
             cold_reverse_boot: false,
             boot_auto_launch_armed: true,
             explicit_launch_pending: false,
+            pending_carplay_foreground: false,
             home_idx: 0,
             home_dragging: false,
+            dive_dragging: false,
             device_horizon_open: false,
             dev_idx: 0,
             pairing_horizon_open: false,
@@ -313,6 +326,7 @@ impl KodoEngine {
             pairing_expired: false,
             bt_adapter_name: StackStr::from_str_trunc("Mazda Greenlight"),
             connecting_hold: None,
+            just_paired_hint: false,
             expanded_phone_idx: None,
             expanded_phone_name: StackStr::new(),
             phone_inline_action: 0,
@@ -355,9 +369,10 @@ impl KodoEngine {
             reverse_exit_elapsed_s: 0.0,
             carplay_video_ready: true,
             cp_enter_from: None,
+            cp_exit_to: None,
+            cp_exit_elapsed_s: 0.0,
             cp_enter_start_bg_vis: 0.0,
             cp_enter_wait_s: 0.0,
-            cp_enter_grace_alpha_at_ready: 1.0,
             cp_unblur_elapsed_s: 0.0,
             carplay_return_target: CarPlayReturnTarget::default(),
             acc_off_exhale_elapsed_s: 0.0,
@@ -468,24 +483,27 @@ impl KodoEngine {
         }
         self.cold_boot_reveal_armed = true;
         self.cold_boot_reveal_step_clamps = 0;
+        self.wake_reveal_elapsed_s = 0.0;
         self.awake = true;
         self.springs.wake.snap(0.0);
         self.sync_frame_immediate();
     }
 
     /// Release the cold-boot hold right after Frame-0 VSYNC (synchronized with backlight lift)
-    /// to run the fast ~280-320 ms critically-damped First Breath reveal (`wake: 0.0 -> 1.0`,
+    /// to run the cohesive `520 ms` 4-stage First Breath reveal (`wake: 0.0 -> 1.0`,
     /// zero overshoot). Safe to call idempotently or when already revealed.
     pub fn begin_cold_boot_reveal(&mut self) {
         if self.hw_reverse_engaged || self.screen == Screen::Reverse {
             self.cold_boot_reveal_armed = false;
             self.cold_boot_reveal_step_clamps = 0;
+            self.wake_reveal_elapsed_s = WAKE_REVEAL_SECS;
             self.springs.wake.snap(1.0);
             self.sync_frame_immediate();
             return;
         }
         if self.cold_boot_reveal_armed || self.springs.wake.v < 0.05 {
             self.cold_boot_reveal_step_clamps = 48;
+            self.wake_reveal_elapsed_s = 0.0;
         }
         self.cold_boot_reveal_armed = false;
         self.awake = true;
@@ -497,6 +515,25 @@ impl KodoEngine {
 
     pub fn is_cold_boot_reveal_armed(&self) -> bool {
         self.cold_boot_reveal_armed
+    }
+
+    /// Queue seamless foreground CarPlay entry strictly once the first real video IDR binds
+    /// (`CarPlayVideoReady(true)`), holding the current native screen crisp at `1.0` alpha.
+    pub fn arm_pending_carplay_foreground(&mut self) {
+        self.pending_carplay_foreground = true;
+        self.sync_frame_immediate();
+    }
+
+    /// Cancel any queued video-ready CarPlay foreground launch.
+    pub fn clear_pending_carplay_foreground(&mut self) {
+        if self.pending_carplay_foreground {
+            self.pending_carplay_foreground = false;
+            self.sync_frame_immediate();
+        }
+    }
+
+    pub fn is_pending_carplay_foreground(&self) -> bool {
+        self.pending_carplay_foreground
     }
 
     /// Returns the currently latched Volume HUD stream while the slider is visible

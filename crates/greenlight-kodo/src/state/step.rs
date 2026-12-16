@@ -3,16 +3,16 @@
 use super::touch::DragMode;
 use super::{
     ACC_OFF_EXHALE_SECS, AudioSource, AudioStream, CARPLAY_ENTER_DISSOLVE_END,
-    CARPLAY_ENTER_GRACE_FADE_SECS, CARPLAY_ENTER_GRACE_MIN_ALPHA, CARPLAY_ENTER_GRACE_SECS,
-    CARPLAY_UNBLUR_SECS, FmMode, HOME_STOP_CARPLAY, KodoAction, KodoEngine, KodoFrameState,
-    MapOrientation, REVERSE_ENTRY_TRANSITION_SECS, REVERSE_EXIT_BLUR_SECS,
-    REVERSE_EXIT_CARPLAY_UNBLUR_SECS, REVERSE_EXIT_HOLD_TIMEOUT_SECS,
-    REVERSE_EXIT_NATIVE_DISSOLVE_SECS, REVERSE_WARMUP_TIMEOUT_SECS, ReverseExitPhase,
-    SET_ROW_PITCH, SET_ROW_TOP, SET_VISIBLE_ROWS, STANDBY_ROW_PITCH, STANDBY_ROW_TOP, Screen,
-    SettingsZone, StandbyMode, VOL_ENTER_SECS, VOL_EXIT_SECS, VOL_HOLD_ACTIVE_SECS,
-    VOL_HOLD_MUTED_SECS, VOL_PEARL_OFF_LUMA, VOL_PEARL_ON_LUMA, VolHudPhase, acc_off_exhale_wake,
-    compute_3d_poses_with_entry, ease_out_cubic_01, ease_out_quart, freq_to_x,
-    get_vol_stream_colors, preset_center_x, settings_cat_x, smoothstep, station_for_freq,
+    CARPLAY_ENTER_HOLD_TIMEOUT_SECS, CARPLAY_EXIT_SECS, CARPLAY_UNBLUR_SECS, FmMode,
+    HOME_STOP_CARPLAY, KodoAction, KodoEngine, KodoFrameState, MapOrientation,
+    REVERSE_ENTRY_TRANSITION_SECS, REVERSE_EXIT_BLUR_SECS, REVERSE_EXIT_CARPLAY_UNBLUR_SECS,
+    REVERSE_EXIT_HOLD_TIMEOUT_SECS, REVERSE_EXIT_NATIVE_DISSOLVE_SECS, REVERSE_WARMUP_TIMEOUT_SECS,
+    ReverseExitPhase, SET_ROW_PITCH, SET_ROW_TOP, SET_VISIBLE_ROWS, STANDBY_ROW_PITCH,
+    STANDBY_ROW_TOP, Screen, SettingsZone, StandbyMode, VOL_ENTER_SECS, VOL_EXIT_SECS,
+    VOL_HOLD_ACTIVE_SECS, VOL_HOLD_MUTED_SECS, VOL_PEARL_OFF_LUMA, VOL_PEARL_ON_LUMA, VolHudPhase,
+    WAKE_REVEAL_SECS, acc_off_exhale_wake, compute_3d_poses_with_transitions, ease_out_cubic,
+    ease_out_cubic_01, freq_to_x, get_vol_stream_colors, preset_center_x, settings_cat_x,
+    station_for_freq,
 };
 
 impl KodoEngine {
@@ -61,6 +61,7 @@ impl KodoEngine {
             *rem = (*rem - dt).max(0.0);
             if *rem <= 0.0 {
                 self.connecting_hold = None;
+                self.just_paired_hint = false;
                 for d in &mut self.paired_devices {
                     d.connecting = false;
                 }
@@ -170,10 +171,11 @@ impl KodoEngine {
             }
         }
 
-        // Unified Greenlight -> CarPlay rack-focus entry (exact mirror of CarPlay -> Greenlight):
-        // - Cold IDR grace (`!carplay_video_ready`): hold `p = 0.0` (keep outgoing Greenlight plane
-        //   calm & visible; if > 350 ms gently ease toward 0.35 alpha instead of blanking).
-        // - Once `carplay_video_ready == true`: drive ONE single `240 ms easeOutQuart` timeline
+        // Unified Greenlight -> CarPlay rack-focus entry (`320 ms easeOutCubic`, exact 1:1 mirror of exit):
+        // - Cold IDR wait (`!carplay_video_ready` on explicit FocusCarPlay): hold `p = 0.0` with
+        //   outgoing plane completely crisp at `1.0` alpha (zero mid-animation dim-and-pause!),
+        //   aborting safely back to outgoing screen if video still hasn't arrived after 4.0 s.
+        // - Once `carplay_video_ready == true`: drive ONE single `320 ms easeOutCubic` timeline
         //   (`p: 0.0 -> 1.0`) unblurring CarPlay `1.18x -> 1.00x` while simultaneously receding
         //   (`tz: 0 -> -130`, `rx: +0.14 rad`) and dissolving the outgoing plane over `p: 0..0.55`.
         if self.screen == Screen::CarPlay && self.reverse_exit_phase == ReverseExitPhase::Idle {
@@ -181,23 +183,42 @@ impl KodoEngine {
                 self.cp_unblur_elapsed_s = (self.cp_unblur_elapsed_s + dt).min(CARPLAY_UNBLUR_SECS);
             } else {
                 self.cp_unblur_elapsed_s = 0.0;
-                if self.cp_enter_from.is_some() {
-                    self.cp_enter_wait_s = (self.cp_enter_wait_s + dt).min(10.0);
+                if let Some(from_screen) = self.cp_enter_from {
+                    self.cp_enter_wait_s =
+                        (self.cp_enter_wait_s + dt).min(CARPLAY_ENTER_HOLD_TIMEOUT_SECS + 1.0);
+                    if self.cp_enter_wait_s >= CARPLAY_ENTER_HOLD_TIMEOUT_SECS {
+                        self.go_screen_silent(from_screen);
+                    }
                 }
             }
         } else if self.screen != Screen::Reverse {
             self.cp_enter_from = None;
             self.cp_enter_start_bg_vis = 0.0;
             self.cp_enter_wait_s = 0.0;
-            self.cp_enter_grace_alpha_at_ready = 1.0;
             self.cp_unblur_elapsed_s = 0.0;
         }
+
+        // Symmetric `320 ms easeOutCubic` CarPlay -> Greenlight exit timeline.
+        let active_cp_exit = if self.cp_exit_to.is_some()
+            && self.screen != Screen::CarPlay
+            && self.screen != Screen::Reverse
+            && self.reverse_exit_phase == ReverseExitPhase::Idle
+        {
+            self.cp_exit_elapsed_s = (self.cp_exit_elapsed_s + dt).min(CARPLAY_EXIT_SECS);
+            Some(ease_out_cubic(self.cp_exit_elapsed_s, CARPLAY_EXIT_SECS))
+        } else {
+            if self.cp_exit_to.is_some() {
+                self.cp_exit_to = None;
+                self.cp_exit_elapsed_s = 0.0;
+            }
+            None
+        };
 
         let unified_cp_entry = self.screen == Screen::CarPlay
             && self.reverse_exit_phase == ReverseExitPhase::Idle
             && self.cp_enter_from.is_some();
         let unified_cp_p = if unified_cp_entry && self.carplay_video_ready {
-            ease_out_quart(self.cp_unblur_elapsed_s, CARPLAY_UNBLUR_SECS)
+            ease_out_cubic(self.cp_unblur_elapsed_s, CARPLAY_UNBLUR_SECS)
         } else {
             0.0
         };
@@ -628,11 +649,16 @@ impl KodoEngine {
         self.springs.c_bb.target = cols.col_b[2];
 
         // Integrate all springs
-        self.springs.step_all(dt, self.home_dragging);
+        self.springs
+            .step_all(dt, self.home_dragging, self.dive_dragging);
 
-        // Issue #58: Deterministic 220 ms cubic ease-in-out ACC-OFF Horizon Exhale (`1.0 -> 0.0`)
-        // fitting cleanly inside Mazda's `<= 250 ms` storage quiesce window.
-        if !self.awake && !self.cold_boot_reveal_armed {
+        // Cohesive 520 ms 4-stage First Breath reveal (`awake && !cold_boot_reveal_armed`) vs
+        // Issue #58 deterministic 220 ms cubic ease-in-out ACC-OFF Horizon Exhale (`1.0 -> 0.0`).
+        if self.awake && !self.cold_boot_reveal_armed {
+            self.wake_reveal_elapsed_s = (self.wake_reveal_elapsed_s + dt).min(WAKE_REVEAL_SECS);
+            let u = (self.wake_reveal_elapsed_s / WAKE_REVEAL_SECS).clamp(0.0, 1.0);
+            self.springs.wake.snap(u);
+        } else if !self.awake && !self.cold_boot_reveal_armed {
             self.acc_off_exhale_elapsed_s =
                 (self.acc_off_exhale_elapsed_s + dt).min(ACC_OFF_EXHALE_SECS);
             let w = acc_off_exhale_wake(
@@ -640,6 +666,7 @@ impl KodoEngine {
                 self.acc_off_exhale_start_wake,
             );
             self.springs.wake.snap(w);
+            self.wake_reveal_elapsed_s = w.clamp(0.0, 1.0) * WAKE_REVEAL_SECS;
         }
 
         // Guarantee 0ms Reverse modal/inline suppression & 1:1 Home finger-drag backdrops stay exact
@@ -687,19 +714,26 @@ impl KodoEngine {
                 self.cp_enter_from = None;
                 self.cp_enter_start_bg_vis = 0.0;
                 self.cp_enter_wait_s = 0.0;
-                self.cp_enter_grace_alpha_at_ready = 1.0;
+            }
+        } else if let Some(exit_p) = active_cp_exit {
+            let cp_w_now = (1.0 - exit_p).clamp(0.0, 1.0);
+            self.springs.cp_w.snap(cp_w_now);
+            if self.cp_exit_elapsed_s >= CARPLAY_EXIT_SECS {
+                self.cp_exit_to = None;
+                self.cp_exit_elapsed_s = 0.0;
+                self.springs.cp_w.snap(0.0);
             }
         }
 
-        // Compute 3D projective poses (subtle -3% Z-recede on ACC-OFF exhale; unified -130 px / +0.14 rad
-        // horizon recede on outgoing Greenlight plane during `Greenlight -> CarPlay` entry).
+        // Compute 3D projective poses (subtle -3% Z-recede on ACC-OFF exhale; symmetric -130 px / +0.14 rad
+        // horizon glide on BOTH `Greenlight -> CarPlay` entry AND `CarPlay -> Greenlight` exit!).
         let exhale_recede = if !self.awake && !self.cold_boot_reveal_armed {
             let wt = ((self.springs.wake.v - 0.48) / 0.50).clamp(0.0, 1.0);
             1.0 - wt
         } else {
             0.0
         };
-        let poses = compute_3d_poses_with_entry(
+        let poses = compute_3d_poses_with_transitions(
             &self.springs,
             exhale_recede,
             if unified_cp_entry {
@@ -708,6 +742,7 @@ impl KodoEngine {
                 None
             },
             unified_cp_p,
+            self.cp_exit_to,
         );
         self.springs.cam_roll.target = poses.cam_target_roll;
         self.springs.cam_yaw.target = poses.cam_target_yaw;
@@ -726,22 +761,6 @@ impl KodoEngine {
 
         self.sync_frame_from_state(poses, audio_rms);
         &self.frame
-    }
-
-    /// Current calm opacity (`1.0` for `<= 350 ms`, easing gently to `0.35` if slow) during cold
-    /// CarPlay IDR grace while `!carplay_video_ready`.
-    #[inline]
-    pub(crate) fn current_cp_enter_grace_alpha(&self) -> f32 {
-        if self.cp_enter_wait_s <= CARPLAY_ENTER_GRACE_SECS {
-            1.0
-        } else {
-            let t = smoothstep(
-                0.0,
-                CARPLAY_ENTER_GRACE_FADE_SECS,
-                self.cp_enter_wait_s - CARPLAY_ENTER_GRACE_SECS,
-            );
-            1.0 - (1.0 - CARPLAY_ENTER_GRACE_MIN_ALPHA) * t
-        }
     }
 
     /// Unified Concept #7 visibility scalar (`0.0` hidden, `easeOutCubic(t)` entering, `1.0` shown, `1-t` exiting).

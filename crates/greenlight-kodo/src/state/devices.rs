@@ -121,6 +121,7 @@ impl KodoEngine {
         self.pairing_expired = false;
         self.standby_wait_elapsed_s = 0.0;
         self.explicit_launch_pending = true;
+        self.just_paired_hint = true;
         if let Some(name) = paired_name.map(str::trim).filter(|s| !s.is_empty()) {
             let stack_name = StackStr::from_str_trunc(name);
             self.connecting_hold = Some((stack_name, CONNECT_HANDOFF_HOLD_SECS));
@@ -251,6 +252,7 @@ impl KodoEngine {
             return;
         }
         self.disarm_boot_auto_launch();
+        self.pending_carplay_foreground = false;
         self.home_idx = HOME_STOP_CARPLAY;
         self.device_horizon_open = true;
         self.pairing_horizon_open = false;
@@ -281,8 +283,10 @@ impl KodoEngine {
             return;
         }
         self.disarm_boot_auto_launch();
+        self.pending_carplay_foreground = false;
         self.collapse_expanded_phone(true);
         self.connecting_hold = None;
+        self.just_paired_hint = false;
         let from_other_screen = self.screen != Screen::Home;
         if from_other_screen {
             self.go_screen(Screen::Home);
@@ -307,6 +311,7 @@ impl KodoEngine {
             self.springs.pairing_morph_s.target = 1.0;
         }
         self.push_action(KodoAction::StartBtPairing);
+        self.sync_frame_immediate();
     }
 
     /// Exit the bloomed Pairing Horizon cleanly back to `Settings -> Phones`, Spatial Device Horizon,
@@ -363,6 +368,8 @@ impl KodoEngine {
         };
         let name = dev.name;
         self.connecting_hold = None;
+        self.just_paired_hint = false;
+        self.pending_carplay_foreground = false;
         self.paired_devices[idx].connected = false;
         self.paired_devices[idx].connecting = false;
         self.explicit_launch_pending = false;
@@ -397,7 +404,9 @@ impl KodoEngine {
             .is_some_and(|(hold_name, _)| hold_name == expected_name)
         {
             self.connecting_hold = None;
+            self.just_paired_hint = false;
         }
+        self.pending_carplay_foreground = false;
         self.paired_devices.remove(idx);
         if was_connected || self.paired_devices.is_empty() {
             self.carplay_live = false;
@@ -503,6 +512,8 @@ impl KodoEngine {
             }
         }
         self.explicit_launch_pending = false;
+        self.just_paired_hint = false;
+        self.pending_carplay_foreground = false;
         self.standby_wait_elapsed_s = STANDBY_RECONNECT_HINT_SECS;
         self.rebuild_carplay_settings_rows();
         self.push_action(KodoAction::CancelBtConnect);
@@ -511,8 +522,10 @@ impl KodoEngine {
 
     pub(crate) fn enter_carplay_standby(&mut self, force_pairing: bool) {
         self.disarm_boot_auto_launch();
+        self.pending_carplay_foreground = false;
         self.collapse_expanded_phone(true);
         self.connecting_hold = None;
+        self.just_paired_hint = false;
         if !force_pairing && self.carplay_fault.is_some() {
             self.standby_mode = StandbyMode::Fault;
             self.go_screen(Screen::CarPlayStandby);
@@ -556,6 +569,7 @@ impl KodoEngine {
         if connected {
             self.carplay_fault = None;
             self.connecting_hold = None;
+            self.just_paired_hint = false;
             for d in &mut self.paired_devices {
                 d.connecting = false;
             }
@@ -584,14 +598,24 @@ impl KodoEngine {
             if can_launch {
                 self.explicit_launch_pending = false;
                 self.boot_auto_launch_armed = false;
-                self.stop_pairing_if_active();
-                self.close_device_horizon(false);
-                self.go_screen(Screen::CarPlay);
+                if self.live_mode && !self.carplay_video_ready {
+                    // Hold Settings/Home completely crisp at 1.0 alpha until the first real
+                    // CODA960 DMABUF IDR binds (`CarPlayVideoReady(true)`), eliminating the
+                    // ~0.5-1.7 s blank/dim mid-animation pause!
+                    self.pending_carplay_foreground = true;
+                } else {
+                    self.pending_carplay_foreground = false;
+                    self.stop_pairing_if_active();
+                    self.close_device_horizon(false);
+                    self.go_screen(Screen::CarPlay);
+                }
             } else {
+                self.pending_carplay_foreground = false;
                 // Whisper-quiet emerald arrival shimmer without hijacking the active screen!
                 self.cp_wave = -0.18;
             }
         } else {
+            self.pending_carplay_foreground = false;
             // Only reset standby reconnect hint timer on a real live -> disconnected drop;
             // explicit `disconnect_paired_device()` already set `carplay_live = false` and
             // settled `standby_wait_elapsed_s` so Home Stop 0 shows calm "Paired" without

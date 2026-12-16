@@ -44,11 +44,15 @@ pub(crate) enum DragMode {
     Vol,
     HomeSwipe,
     DeviceSwipe,
+    DeviceDive,
     SetScroll,
     SetSlider,
     FmWave,
     MapPan,
 }
+
+/// Vertical drag distance (`160 px`) for 1:1 full `0.0 -> 1.0` Home <-> Device Horizon dive.
+const FULL_DIVE_PX: f32 = 160.0;
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct TouchDrag {
@@ -64,6 +68,7 @@ pub(crate) struct TouchDrag {
     pub moved: bool,
     pub mode: DragMode,
     pub home_start_scroll: f32,
+    pub dive_start: f32,
     pub scroll_start_y: f32,
     pub slider_cat_idx: usize,
     pub slider_row_idx: usize,
@@ -85,11 +90,23 @@ impl KodoEngine {
             self.set_awake(true);
             return;
         }
+        // Any touch on a non-CarPlay native screen (Settings, FM, Maps, Home stops 1..3, or
+        // Device/Pairing Horizons) cancels a pending CarPlay auto-foreground so the driver stays
+        // cleanly in control of the visible screen.
+        if self.pending_carplay_foreground
+            && (self.screen != Screen::Home
+                || self.home_idx != HOME_STOP_CARPLAY
+                || self.device_horizon_open
+                || self.pairing_horizon_open)
+        {
+            self.pending_carplay_foreground = false;
+        }
 
         // Mid-glide iOS touch catch: touching while gliding catches right at current visual offset.
         if self.screen == Screen::Home {
             self.springs.home_scroll.vel = 0.0;
             self.springs.dev_pos_s.vel = 0.0;
+            self.springs.dive_s.vel = 0.0;
         }
         if self.screen == Screen::Settings && y >= SETTINGS_PANE_TOP_Y {
             self.springs.set_scroll_y.vel = 0.0;
@@ -117,6 +134,7 @@ impl KodoEngine {
             } else {
                 self.springs.home_scroll.v
             },
+            dive_start: self.springs.dive_s.v,
             scroll_start_y: self.springs.set_scroll_y.v,
             slider_cat_idx: 0,
             slider_row_idx: 0,
@@ -248,6 +266,27 @@ impl KodoEngine {
                 self.apply_map_pan_screen_delta(dx, dy);
                 self.drag = Some(drag);
                 return;
+            } else if self.screen == Screen::Home
+                && !self.pairing_horizon_open
+                && dy.abs() > dx.abs() * 1.15
+                && ((!self.device_horizon_open
+                    && self.home_idx == HOME_STOP_CARPLAY
+                    && self.can_down_bump_devices()
+                    && dy > 0.0
+                    && (160.0..=640.0).contains(&drag.x0)
+                    && (70.0..=405.0).contains(&drag.y0))
+                    || (self.device_horizon_open && drag.y0 >= 64.0))
+            {
+                drag.mode = DragMode::DeviceDive;
+                drag.moved = true;
+                self.dive_dragging = true;
+                self.disarm_boot_auto_launch();
+                self.pending_carplay_foreground = false;
+                if !self.device_horizon_open {
+                    let idx = self.primary_display_device_index().unwrap_or(0);
+                    self.dev_idx = idx;
+                    self.springs.dev_pos_s.snap(idx as f32);
+                }
             } else if self.screen == Screen::Home && dx.abs() > dy.abs() {
                 if self.pairing_horizon_open {
                     // Stay calm during Bluetooth pairing view
@@ -294,6 +333,22 @@ impl KodoEngine {
             }
         }
 
+        if drag.mode == DragMode::DeviceDive {
+            let raw = drag.dive_start + dy / FULL_DIVE_PX;
+            let s = if raw < 0.0 {
+                rubber_band(raw, 0.22).max(-0.08)
+            } else if raw > 1.0 {
+                (1.0 + rubber_band(raw - 1.0, 0.22)).min(1.08)
+            } else {
+                raw
+            };
+            self.springs.dive_s.v = s;
+            self.springs.dive_s.target = s;
+            self.springs.dive_s.vel = 0.0;
+            self.drag = Some(drag);
+            return;
+        }
+
         if drag.mode == DragMode::DeviceSwipe {
             let max_stop = self.paired_devices.len() as f32;
             let raw = drag.home_start_scroll - dx / 250.0;
@@ -336,6 +391,7 @@ impl KodoEngine {
                 self.home_idx = nearest;
                 if nearest != 0 {
                     self.disarm_boot_auto_launch();
+                    self.pending_carplay_foreground = false;
                 }
             }
             self.sync_home_drag_backdrops();
@@ -368,6 +424,7 @@ impl KodoEngine {
             return;
         };
         self.home_dragging = false;
+        self.dive_dragging = false;
         self.map_dragging = false;
 
         let idle_ms = (now_s - d.last_t) * 1000.0;
@@ -388,6 +445,22 @@ impl KodoEngine {
                 // Smooth iOS inertial deceleration on 1-finger map drag release (#24)
                 self.map_pan_vx_px = rel_vx.clamp(-2000.0, 2000.0);
                 self.map_pan_vy_px = rel_vy.clamp(-2000.0, 2000.0);
+                return;
+            }
+            DragMode::DeviceDive => {
+                let s = self.springs.dive_s.v;
+                let commit_open = if is_cancel {
+                    self.device_horizon_open
+                } else if !self.device_horizon_open {
+                    s >= 0.35 || (rel_vy >= 380.0 && s >= 0.08)
+                } else {
+                    !(s <= 0.65 || (rel_vy <= -380.0 && s <= 0.92))
+                };
+                self.device_horizon_open = commit_open;
+                self.pairing_horizon_open = false;
+                self.springs.dive_s.target = if commit_open { 1.0 } else { 0.0 };
+                self.springs.pairing_morph_s.target = 0.0;
+                self.springs.dive_s.vel = (rel_vy / FULL_DIVE_PX).clamp(-8.0, 8.0) * 0.85;
                 return;
             }
             DragMode::DeviceSwipe => {
@@ -444,7 +517,9 @@ impl KodoEngine {
             DragMode::FmWave | DragMode::Tap => {}
         }
 
-        if is_cancel {
+        let tap_dx = x - d.x0;
+        let tap_dy = y - d.y0;
+        if is_cancel || (tap_dx * tap_dx + tap_dy * tap_dy) > (22.0 * 22.0) {
             return;
         }
 

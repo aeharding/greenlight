@@ -1358,7 +1358,7 @@ impl KodoRenderer {
             && !modal_animating;
         let calm_settled_frame =
             !in_rev_now && !vol_visible_now && (settled_home_for_warm || settled_cp_for_warm);
-        if any_motion_for_warm {
+        if any_motion_for_warm && !settled_cp_for_warm {
             self.scroll_settle_hold_frames = SCROLL_SETTLE_HOLD_FRAMES;
         }
         if settled_stealth_dark {
@@ -1395,22 +1395,20 @@ impl KodoRenderer {
             return;
         }
 
-        // Two-shader Ultra-Fast Frame 1 (Walk-Up #4 P0):
-        // Compile ONLY the 2 tiny Home shaders (`ribbon` + `msdf`) + 4-byte-aligned RGBA8 MSDF
-        // atlas on the very first non-black Home frame. Heavy `mist`, `composite`, `mercury`, and
-        // `fbo_mist` stay deferred until calm post-reveal idle frames via `warm_next_deferred()`,
-        // slashing ~1.5-2.0 s off Mesa 22.3.6 ARMv7 boot-to-paint while `msdf_prog` still never
-        // stalls mid-reveal as `wake` crosses 0.42!
+        // Cohesive Home Frame-1 pre-warm (Mesa 24.0.9 warm cache: ~7-11 ms total):
+        // warm `ribbon`, `msdf`, `fbo_mist`, `mist`, `blit_2d`, `mercury`, `fbo_backdrop`, and
+        // `composite` before Frame 1 paints so the real atmospheric halo and mercury beads bloom
+        // from Frame 1 with zero delayed 18-frame `mist_fade` pop-in!
         // Frame 0 (`is_pure_black_frame`) still returns above with 0 shaders / 0 draw calls (#43).
         if f.screen == Screen::Home
             && !in_rev_now
             && (self.ribbon_prog.is_uninit()
                 || self.tex_msdf.is_uninit()
-                || self.msdf_prog.is_uninit())
+                || self.msdf_prog.is_uninit()
+                || !self.is_mist_composite_ready()
+                || self.mercury.is_uninit())
         {
-            let _ = self.ensure_ribbon();
-            let _ = self.ensure_tex_msdf();
-            let _ = self.ensure_msdf();
+            self.warm_home_fast_path();
         }
 
         // ------------------------------------------------------------------
@@ -1660,7 +1658,11 @@ impl KodoRenderer {
         let reverse_dissolve_native = !in_reverse_screen
             && f.reverse_exit_phase == crate::state::ReverseExitPhase::DissolvingToNative;
 
-        let mist_vis = smoothstep(0.18, 0.96, f.wake);
+        let mist_vis = if f.awake {
+            crate::state::ease_out_cubic_01(f.wake_reveal_u / 0.50)
+        } else {
+            smoothstep(0.18, 0.96, f.wake)
+        };
         let has_sharp_cp = self.has_sharp_carplay_surface();
         let has_live_cp = self.has_live_carplay_surface();
         let eff_cp_bg_vis = self.effective_cp_bg_vis(f);
@@ -1792,7 +1794,12 @@ impl KodoRenderer {
             && has_live_cp
             && self.blur_valid
             && !self.blur_holds_reverse
-            && eff_cp_bg_vis >= 0.99;
+            && (eff_cp_bg_vis >= 0.99
+                || (f.cp_w > 0.001
+                    && f.carplay_live
+                    && f.home_idx == crate::state::HOME_STOP_CARPLAY
+                    && !f.device_horizon_open
+                    && !f.pairing_horizon_open));
 
         let mist_eligible = !fast_home_clear_backdrop
             && !direct_crisp_cp
@@ -1808,27 +1815,32 @@ impl KodoRenderer {
             let day_w_changed = (f.day_w - self.last_mist_day_w).abs() > 0.005;
             let mist_fading_in = self.mist_fade < 0.999;
             let mist_force_now = !self.mist_valid || f.wake < 0.999 || day_w_changed;
-            let freeze_mist = active_scroll
-                || native_motion_active
-                || animating_cp_transition
+            // Keep `160x96` `MIST_FRAG` (`~0.35 ms` GPU) LIVE during Home/Settings scroll and
+            // native transitions AND unfreeze during `CarPlay -> Greenlight` exit once `cp_w < 0.85`
+            // (after K1/K2) so color/halo glides continuously with zero end-of-motion debounce snap!
+            let freeze_cp_mist =
+                animating_cp_transition && (f.screen == Screen::CarPlay || f.cp_w >= 0.85);
+            let freeze_mist = freeze_cp_mist
                 || modal_animating
                 || pending_k2_stage
                 || (cp_bokeh_covers_home && !day_w_changed && f.wake >= 0.999);
+            let mist_motion_30hz = active_scroll
+                || native_motion_active
+                || (f.screen != Screen::CarPlay && f.cp_w > 0.001 && f.cp_w < 0.85);
+            let next_skip = if mist_motion_30hz { 1 } else { 2 };
             if mist_force_now && !(self.mist_valid && freeze_mist) {
                 self.run_mist_pass(f);
-                self.mist_frame_skip = 2;
+                self.mist_frame_skip = next_skip;
             } else if freeze_mist {
-                // Freeze offscreen 160x96 mist FBO resolve during scrolling, native screen/Settings
-                // transitions, CarPlay <-> Home transitions, and settled CarPlay-bokeh Home Stop 0!
-                // Hold `mist_frame_skip = 2` so unfreezing waits 2 calm frames instead of firing
-                // MIST_FRAG on the exact settle frame alongside `fbo_backdrop` recomposite!
-                self.mist_frame_skip = 2;
+                // Clear skip counter so the very first unfrozen frame refreshes mist immediately
+                // (zero 2-frame debounce snap after exit!).
+                self.mist_frame_skip = 0;
             } else if mist_fading_in {
                 self.run_mist_pass(f);
                 self.mist_frame_skip = 1;
             } else if self.mist_frame_skip == 0 {
                 self.run_mist_pass(f);
-                self.mist_frame_skip = 2;
+                self.mist_frame_skip = next_skip;
             } else {
                 self.mist_frame_skip -= 1;
             }
@@ -2022,7 +2034,8 @@ impl KodoRenderer {
         } else {
             mist_vis * cp_att * confirm_att
         };
-        let ui_vis = f.wake_text * confirm_att * native_reveal * cp_att;
+        let ui_gate = confirm_att * native_reveal * cp_att;
+        let ui_vis = f.wake_text * ui_gate;
         let top_bar_vis = if entering_cp_dissolve {
             f.wake_text * confirm_att * native_reveal * f.cp_enter_plane_alpha.clamp(0.0, 1.0)
         } else {
@@ -2031,12 +2044,12 @@ impl KodoRenderer {
         let day_boost = 1.0 + 0.25 * f.day_w;
 
         // ------------------------------------------------------------------
-        // PASS 5: HOME 3D HORIZON PLANE (Z=1; 180 ms easeOutCubic exhale into CarPlay!)
+        // PASS 5: HOME 3D HORIZON PLANE (Z=1; symmetric 320 ms easeOutCubic + 4-stage First Breath!)
         // ------------------------------------------------------------------
         let home_vis = smoothstep(0.50, 0.90, f.screen_w[0]) * plane_gate;
         if home_vis > 0.015 {
             self.last_stats.active_ui_planes += 1;
-            self.draw_home_plane(engine, f, home_vis, ui_vis, day_boost);
+            self.draw_home_plane(engine, f, home_vis, ui_gate, day_boost);
         }
 
         // ------------------------------------------------------------------

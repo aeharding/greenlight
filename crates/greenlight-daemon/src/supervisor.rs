@@ -722,14 +722,14 @@ fn drain_subsys_directives(
 
 /// Returns `true` when post-Frame-1 background subsystems (`gl-oem-icons`, `MapRuntime`,
 /// `UsbAudioPlayer`, `gl-usb-scan`, DMABUF/Continuity/UDP sockets) may initialize without stealing
-/// CPU or eMMC bandwidth from the ~280 ms First Breath cold-boot reveal animation.
+/// CPU or eMMC bandwidth from the 520 ms 4-stage First Breath cold-boot reveal animation.
 fn should_start_deferred_boot_subsystems(
     wake: f32,
     awake: bool,
     rev_hw: bool,
     reveal_elapsed: Duration,
 ) -> bool {
-    rev_hw || !awake || wake >= 0.995 || reveal_elapsed >= Duration::from_millis(450)
+    rev_hw || !awake || wake >= 0.995 || reveal_elapsed >= Duration::from_millis(650)
 }
 
 fn enter_boot_menu_ack_error_notice(status: AckStatus, detail: &str) -> Option<&str> {
@@ -4246,7 +4246,8 @@ mod tests {
         let mut audio_player = UsbAudioPlayer::new();
         let mut engine = KodoEngine::new_live();
 
-        // Enter live CarPlay foreground
+        // Enter live CarPlay foreground (SessionState + first real H.264 IDR frame)
+        engine.handle_input(KodoInput::CarPlayVideoReady(true), 0.9);
         subsys.on_continuity_event(
             ContinuityEvent::SessionState {
                 connected: true,
@@ -4513,6 +4514,7 @@ mod tests {
             None,
             0.5,
         );
+        engine.handle_input(KodoInput::CarPlayVideoReady(true), 0.45);
         subsys.on_continuity_event(
             ContinuityEvent::SessionState {
                 connected: true,
@@ -4703,6 +4705,10 @@ mod tests {
             3.5,
         );
         assert!(subsys.modes.carplay_connected());
+        assert!(subsys.is_pending_carplay_foreground());
+        assert_eq!(engine.frame().screen, Screen::Home);
+        engine.handle_input(KodoInput::CarPlayVideoReady(true), 3.6);
+        assert!(subsys.on_video_stream_live(true, 3_600, &mut engine, 3.6));
         assert_eq!(engine.frame().screen, Screen::CarPlay);
         assert!(!subsys.is_pairing_handoff_active());
         assert!(
@@ -5033,8 +5039,8 @@ mod tests {
 
     #[test]
     fn walkup4_p1_3_prepare_cold_boot_engine_arms_fast_280ms_reveal_and_guards_rev_and_sleep() {
-        // 1. Normal Home cold boot: arms cold_boot_reveal so begin_cold_boot_reveal() engages the
-        //    fast WAKE_REVEAL_K (~280 ms) spring instead of slow WAKE_SLEEP_K (~700 ms)!
+        // 1. Normal Home cold boot: arms cold_boot_reveal so begin_cold_boot_reveal() executes
+        //    the cohesive 520 ms 4-stage First Breath choreography cleanly without overshoot!
         let mut eng = KodoEngine::new_live();
         assert!(prepare_cold_boot_engine(
             &mut eng, false, false, false, false
@@ -5045,16 +5051,17 @@ mod tests {
         eng.begin_cold_boot_reveal();
         eng.step(1.0 / 60.0, 0.016);
         assert!(
-            eng.frame().wake > 0.04,
-            "fast WAKE_REVEAL_K spring must jump > 0.04 on Frame 1 (got {:.4}; slow WAKE_SLEEP_K is ~0.011)",
-            eng.frame().wake
+            eng.frame().wake > 0.025 && eng.frame().wake_reveal_u > 0.025,
+            "cohesive 520 ms First Breath reveal must advance cleanly on Frame 1 (got wake={:.4}, u={:.4})",
+            eng.frame().wake,
+            eng.frame().wake_reveal_u
         );
-        for i in 2..=22 {
+        for i in 2..=32 {
             eng.step(1.0 / 60.0, i as f64 / 60.0);
         }
         assert!(
-            eng.frame().wake > 0.90,
-            "fast First Breath reveal must cross 0.90 within ~360 ms (got {:.4})",
+            eng.frame().wake >= 0.999,
+            "cohesive 520 ms First Breath reveal must settle by 533 ms (got {:.4})",
             eng.frame().wake
         );
 
@@ -5085,8 +5092,8 @@ mod tests {
 
     #[test]
     fn wave8_cold_boot_deferred_subsystems_waits_for_first_breath_settle() {
-        // Active normal First Breath reveal (wake < 0.995, elapsed < 450 ms): keep main thread
-        // uncontested so Frame 1 -> Frame 18 run at locked 60.0 fps!
+        // Active normal First Breath reveal (wake < 0.995, elapsed < 650 ms): keep main thread
+        // uncontested so the entire 520 ms 4-stage reveal runs at locked 60.0 fps!
         assert!(!should_start_deferred_boot_subsystems(
             0.0,
             true,
@@ -5097,13 +5104,13 @@ mod tests {
             0.75,
             true,
             false,
-            Duration::from_millis(200),
+            Duration::from_millis(450),
         ));
         assert!(!should_start_deferred_boot_subsystems(
             0.994,
             true,
             false,
-            Duration::from_millis(449),
+            Duration::from_millis(649),
         ));
 
         // Fires immediately once wake settles >= 0.995:
@@ -5111,14 +5118,14 @@ mod tests {
             0.995,
             true,
             false,
-            Duration::from_millis(280),
+            Duration::from_millis(520),
         ));
-        // Bounded 450 ms fallback cap:
+        // Bounded 650 ms fallback cap (clears Stage 4 at 520 ms with 130 ms headroom):
         assert!(should_start_deferred_boot_subsystems(
             0.50,
             true,
             false,
-            Duration::from_millis(450),
+            Duration::from_millis(650),
         ));
         // Reverse engaged or display asleep fires immediately (no reveal running):
         assert!(should_start_deferred_boot_subsystems(
@@ -5269,6 +5276,7 @@ mod tests {
             connected: true,
             connecting: false,
         };
+        engine.handle_input(KodoInput::CarPlayVideoReady(true), 9.9);
         subsys.on_continuity_event(
             ContinuityEvent::SessionState {
                 connected: true,
@@ -5404,7 +5412,9 @@ mod tests {
             }]
         );
 
-        // 6. t=52.000 s: Real target Phone B ("iPhone") connects -> IMMEDIATELY takes foreground!
+        // 6. t=52.000 s: Real target Phone B ("iPhone") connects -> arms pending foreground
+        //    (keeping native crisp until first IDR), then sweeps unbroken into CarPlay on IDR!
+        engine.handle_input(KodoInput::CarPlayVideoReady(false), 51.9);
         subsys.on_continuity_event(
             ContinuityEvent::SessionState {
                 connected: true,
@@ -5415,11 +5425,16 @@ mod tests {
             &mut engine,
             52.0,
         );
+        assert!(subsys.is_pending_carplay_foreground());
+        assert_eq!(engine.frame().screen, Screen::Home);
+        engine.handle_input(KodoInput::CarPlayVideoReady(true), 52.45);
+        assert!(subsys.on_video_stream_live(true, 52_450, &mut engine, 52.45));
         assert_eq!(
             engine.frame().screen,
             Screen::CarPlay,
-            "newly paired Phone B must immediately take foreground CarPlay once connected"
+            "newly paired Phone B must sweep unbroken into foreground CarPlay once first IDR arrives"
         );
+        assert!(!subsys.is_pending_carplay_foreground());
         assert!(!subsys.is_pairing_handoff_active());
     }
 

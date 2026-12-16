@@ -637,13 +637,23 @@ impl KodoRenderer {
         }
     }
 
-    /// Pre-compile ONLY the 2 tiny Home fast-boot shaders (`ribbon` + `msdf`) and upload the
-    /// 4-byte-aligned `RGBA8` MSDF atlas so cold-boot Frame 1 paints real Kodo Home in `< 300 ms`
-    /// while deferring heavy `mist`, `composite`, `mercury`, and `fbo_mist` to quiet idle frames!
+    /// Pre-compile the Home cold-boot shaders (`ribbon`, `msdf`, `mist`, `blit_2d`, `mercury`,
+    /// `composite`) + `fbo_mist` / `fbo_backdrop` + 4-byte-aligned `RGBA8` MSDF atlas (~7-11 ms
+    /// total on warm Mesa 24.0.9 cache) so Frame 1 ALREADY renders the real atmospheric halo and
+    /// mercury indicator with zero delayed 18-frame `mist_fade` pop-in and faster `guest-warmed`!
     pub fn warm_home_fast_path(&mut self) {
         let _ = self.ensure_ribbon();
         let _ = self.ensure_tex_msdf();
         let _ = self.ensure_msdf();
+        let _ = self.ensure_fbo_mist();
+        let _ = self.ensure_blit_2d();
+        let _ = self.ensure_fbo_backdrop();
+        let _ = self.ensure_mercury();
+        let _ = self.ensure_composite();
+        let _ = self.ensure_mist();
+        if self.is_mist_composite_ready() {
+            self.mist_fade = 1.0;
+        }
     }
 
     /// Pre-compile ONLY the single-pass `GL_TEXTURE_2D` Reverse camera blit shader (`vs_fullscreen`
@@ -1024,8 +1034,12 @@ impl KodoRenderer {
     /// Pre-warm one external-OES NV12 shader variant step using an explicit `GL_TEXTURE_EXTERNAL_OES`
     /// texture bound by the host (e.g., an already-registered prewarmed CODA960 DMABUF slot while
     /// settled idle on Home or in stealth Pre-Wake BEFORE the first CarPlay IDR arrives!).
+    ///
+    /// Strictly gated on `self.deferred_warm_allowed` (matching `warm_next_deferred()`) and split
+    /// across 3 separate calm idle frames (`UNBLUR_EXT`, `REVERSE_EXT`, `KAWASE_EXT`) so active
+    /// Home/Settings scrolling never hits a multi-shader NV12 ISA compile hitch!
     pub fn warm_next_external_nv12_variant_with_tex(&mut self, cp_tex: GLuint) -> bool {
-        if self.ext_nv12_warmed_mask == 0b11 || cp_tex == 0 {
+        if !self.deferred_warm_allowed || self.ext_nv12_warmed_mask == 0b111 || cp_tex == 0 {
             return false;
         }
         if !(self.gl.is_gles && self.gl.has_external_oes) {
@@ -1035,10 +1049,10 @@ impl KodoRenderer {
             return false;
         };
 
-        // Step 1 (`0b01`): Warm `UNBLUR_EXT_FRAG` + `REVERSE_EXT_FRAG` FIRST so the very first
-        // `Home -> CarPlay` attach and settled direct CarPlay blit hit 0 cold NV12 ISA compiles!
-        if (self.ext_nv12_warmed_mask & 0b01) == 0 {
-            self.ext_nv12_warmed_mask |= 0b01;
+        // Step 1 (`0b001`): Warm `UNBLUR_EXT_FRAG` on its own calm idle frame so first
+        // `Home/Settings -> CarPlay` attach hits 0 cold NV12 ISA compiles.
+        if (self.ext_nv12_warmed_mask & 0b001) == 0 {
+            self.ext_nv12_warmed_mask |= 0b001;
             if let Some(unblur_ext) = self.ensure_unblur_ext() {
                 let gl = &self.gl;
                 unsafe {
@@ -1060,6 +1074,13 @@ impl KodoRenderer {
                     (gl.viewport)(0, 0, SCREEN_W as GLsizei, SCREEN_H as GLsizei);
                 }
             }
+            return true;
+        }
+
+        // Step 2 (`0b010`): Warm `REVERSE_EXT_FRAG` on its own calm idle frame so settled direct
+        // CarPlay blit & Reverse OES hit 0 cold NV12 ISA compiles.
+        if (self.ext_nv12_warmed_mask & 0b010) == 0 {
+            self.ext_nv12_warmed_mask |= 0b010;
             if let Some(rev_ext) = self.ensure_reverse_ext() {
                 let gl = &self.gl;
                 unsafe {
@@ -1082,10 +1103,10 @@ impl KodoRenderer {
             return true;
         }
 
-        // Step 2 (`0b10`): Warm `KAWASE_EXT_FRAG` so the very first `CarPlay -> Home` K1 capture
+        // Step 3 (`0b100`): Warm `KAWASE_EXT_FRAG` so the very first `CarPlay -> Home` K1 capture
         // hits 0 cold NV12 ISA compiles!
-        if (self.ext_nv12_warmed_mask & 0b10) == 0 {
-            self.ext_nv12_warmed_mask |= 0b10;
+        if (self.ext_nv12_warmed_mask & 0b100) == 0 {
+            self.ext_nv12_warmed_mask |= 0b100;
             if let Some(kawase_ext) = self.ensure_kawase_ext() {
                 let gl = &self.gl;
                 unsafe {
@@ -1116,6 +1137,13 @@ impl KodoRenderer {
         false
     }
 
+    /// Returns `true` when the most recently rendered frame is calm & settled and permits
+    /// incremental deferred shader/FBO/NV12 prewarming without risking a mid-scroll hitch.
+    #[inline]
+    pub fn is_deferred_warm_allowed(&self) -> bool {
+        self.deferred_warm_allowed
+    }
+
     /// Returns `true` once all 1x1-pixel offscreen pre-draw passes (`KAWASE_FRAG`, `COMPOSITE_FRAG`,
     /// `VOL_VEIL_FRAG`, `MIST_FRAG`, `BLIT_2D_FRAG`, `MERCURY_FRAG` across `fbo_blur_a`/`b`/`c`,
     /// `fbo_backdrop`, and `fbo_mist`) have completed.
@@ -1126,7 +1154,7 @@ impl KodoRenderer {
     /// Returns `true` once all external-OES NV12 shader variants (`unblur_ext` + `reverse_ext` +
     /// `kawase_ext`) have been pre-warmed against a real NV12 DMABUF surface.
     pub fn are_external_nv12_variants_warmed(&self) -> bool {
-        self.ext_nv12_warmed_mask == 0b11
+        self.ext_nv12_warmed_mask == 0b111
     }
 
     /// Returns `true` once all applicable shader programs, FBOs, and the MSDF atlas are warmed.

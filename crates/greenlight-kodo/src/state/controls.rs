@@ -46,6 +46,7 @@ impl KodoEngine {
                 }
                 if self.device_horizon_open {
                     self.disarm_boot_auto_launch();
+                    self.pending_carplay_foreground = false;
                     let max_idx = self.paired_devices.len() as i32; // includes "Pair Phone" stop
                     let clamped = ((self.dev_idx as i32) + delta).clamp(0, max_idx) as usize;
                     if clamped == self.dev_idx {
@@ -64,10 +65,12 @@ impl KodoEngine {
                     self.home_idx = clamped;
                     if self.home_idx != 0 {
                         self.disarm_boot_auto_launch();
+                        self.pending_carplay_foreground = false;
                     }
                 }
             }
             Screen::Maps => {
+                self.pending_carplay_foreground = false;
                 if self.map_pack_loaded {
                     self.nudge_map_zoom(delta as f32);
                 }
@@ -86,6 +89,7 @@ impl KodoEngine {
             }
             Screen::Settings => {
                 self.disarm_boot_auto_launch();
+                self.pending_carplay_foreground = false;
                 match self.set_zone {
                     SettingsZone::Rail => {
                         if self.settings.is_empty() {
@@ -150,6 +154,7 @@ impl KodoEngine {
                 }
             }
             Screen::Fm => {
+                self.pending_carplay_foreground = false;
                 if self.audio_source == AudioSource::Usb {
                     if !self.usb_tracks.is_empty() {
                         let len = self.usb_tracks.len() as i32;
@@ -352,6 +357,7 @@ impl KodoEngine {
                 }
             },
             Screen::Fm => {
+                self.pending_carplay_foreground = false;
                 if self.audio_source == AudioSource::Usb {
                     if !self.usb_tracks.is_empty() {
                         self.usb_playing = !self.usb_playing;
@@ -475,6 +481,7 @@ impl KodoEngine {
                     return;
                 }
                 self.disarm_boot_auto_launch();
+                self.pending_carplay_foreground = false;
                 match self.screen {
                     Screen::CarPlay | Screen::CarPlayStandby => {
                         self.home_idx = HOME_STOP_CARPLAY;
@@ -656,6 +663,8 @@ impl KodoEngine {
                     if self.map_pack_loaded {
                         self.apply_map_pan_screen_delta(85.0, 0.0);
                     }
+                } else if self.screen == Screen::Settings {
+                    self.step_settings_category(-1);
                 } else {
                     self.cmd_rotate(-1);
                 }
@@ -676,10 +685,38 @@ impl KodoEngine {
                     if self.map_pack_loaded {
                         self.apply_map_pan_screen_delta(-85.0, 0.0);
                     }
+                } else if self.screen == Screen::Settings {
+                    self.step_settings_category(1);
                 } else {
                     self.cmd_rotate(1);
                 }
             }
+        }
+    }
+
+    /// Switch Settings category tabs via Commander Left/Right bump regardless of scroll position or
+    /// `Rail`/`Pane`/`Adjust` zone (clamped at ends, zero wrap-around, auto-exits `Adjust` and
+    /// collapses any inline-expanded phone row while preserving `Rail` vs `Pane` browse context).
+    fn step_settings_category(&mut self, delta: i32) {
+        if self.settings.is_empty() || delta == 0 {
+            return;
+        }
+        self.ripple_energy = 1.0;
+        self.disarm_boot_auto_launch();
+        self.pending_carplay_foreground = false;
+        let max_cat = (self.settings.len() - 1) as i32;
+        let clamped = ((self.set_cat_idx as i32) + delta).clamp(0, max_cat) as usize;
+        if clamped == self.set_cat_idx {
+            self.springs.cat_x.vel += (delta as f32) * 320.0;
+        } else {
+            self.collapse_expanded_phone(true);
+            self.set_cat_idx = clamped;
+            self.set_row_idx = 0;
+            self.set_scroll_idx = 0;
+            if self.set_zone == SettingsZone::Adjust {
+                self.set_zone = SettingsZone::Pane;
+            }
+            self.sync_settings_scroll(true);
         }
     }
 

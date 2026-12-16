@@ -159,12 +159,24 @@ pub fn compute_3d_poses_with_recede(springs: &KodoSprings, recede: f32) -> Compu
 
 /// Unified 3D spatial choreography with ACC-OFF recede AND unified `Greenlight -> CarPlay` entry
 /// recede (`-130 px` Z-recede, `+10 px` Y drift, `+0.14 rad` horizon tilt on whichever outgoing
-/// native plane `cp_enter_from` is simultaneously dissolving into CarPlay — exact mirror of exit!).
+/// native plane `cp_enter_from` is simultaneously dissolving into CarPlay).
 pub fn compute_3d_poses_with_entry(
     springs: &KodoSprings,
     recede: f32,
     cp_enter_from: Option<Screen>,
     cp_enter_p: f32,
+) -> ComputedPoses {
+    compute_3d_poses_with_transitions(springs, recede, cp_enter_from, cp_enter_p, None)
+}
+
+/// Unified 3D spatial choreography supporting symmetric `-130 px / +0.14 rad <-> 0` glides in
+/// BOTH directions across all native planes (`Home`, `Settings`, `FM`, `Maps`, `CarPlayStandby`).
+pub fn compute_3d_poses_with_transitions(
+    springs: &KodoSprings,
+    recede: f32,
+    cp_enter_from: Option<Screen>,
+    cp_enter_p: f32,
+    cp_exit_to: Option<Screen>,
 ) -> ComputedPoses {
     let z_recede = -28.0 * recede.clamp(0.0, 1.0);
     let ep = cp_enter_p.clamp(0.0, 1.0);
@@ -188,8 +200,10 @@ pub fn compute_3d_poses_with_entry(
     let bank = (-scroll_vel * 0.022).clamp(-0.06, 0.06);
     let home_cp = if cp_enter_from == Some(Screen::Home) {
         ep
-    } else {
+    } else if cp_exit_to.is_none() || cp_exit_to == Some(Screen::Home) {
         cp_w
+    } else {
+        0.0
     };
     let home = hinge_pose_x(
         266.0,
@@ -208,6 +222,8 @@ pub fn compute_3d_poses_with_entry(
     let cat_bank = (-springs.cat_x.vel * 0.00011).clamp(-0.045, 0.045) * set_w;
     let set_ep = if cp_enter_from == Some(Screen::Settings) {
         ep
+    } else if cp_exit_to == Some(Screen::Settings) {
+        cp_w
     } else {
         0.0
     };
@@ -236,6 +252,8 @@ pub fn compute_3d_poses_with_entry(
     let fm_dist = (1.0 - fm_w).max(0.0);
     let fm_ep = if cp_enter_from == Some(Screen::Fm) {
         ep
+    } else if cp_exit_to == Some(Screen::Fm) {
+        cp_w
     } else {
         0.0
     };
@@ -253,6 +271,8 @@ pub fn compute_3d_poses_with_entry(
     let maps_dist = (1.0 - maps_w).max(0.0);
     let maps_ep = if cp_enter_from == Some(Screen::Maps) {
         ep
+    } else if cp_exit_to == Some(Screen::Maps) {
+        cp_w
     } else {
         0.0
     };
@@ -270,6 +290,8 @@ pub fn compute_3d_poses_with_entry(
     let standby_dist = (1.0 - standby_w).max(0.0);
     let standby_ep = if cp_enter_from == Some(Screen::CarPlayStandby) {
         ep
+    } else if cp_exit_to == Some(Screen::CarPlayStandby) {
+        cp_w
     } else {
         0.0
     };
