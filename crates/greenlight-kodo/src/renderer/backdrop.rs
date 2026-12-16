@@ -1,9 +1,16 @@
 //! PASS 1–4: Quarter-res atmospheric mist, 3-level Dual-Kawase blur pyramid, and base composite.
 
-use super::{BLUR_A_H, BLUR_A_W, FboTarget, KodoRenderer};
+use super::{
+    BLUR_A_H, BLUR_A_W, BackdropCacheKey, Blit2dProgram, CompositeProgram, FboTarget, KodoRenderer,
+};
 use crate::renderer::gl::*;
 use crate::state::KodoFrameState;
 use crate::{SCREEN_H, SCREEN_W};
+
+#[inline]
+fn q1000(v: f32) -> u16 {
+    (v.clamp(0.0, 4.0) * 1000.0).round() as u16
+}
 
 impl KodoRenderer {
     pub(super) fn run_mist_pass(&mut self, f: &KodoFrameState) {
@@ -47,6 +54,7 @@ impl KodoRenderer {
             self.draw_static_2d_strip(self.vbo_fs_quad);
         }
         self.mist_valid = true;
+        self.mist_gen = self.mist_gen.wrapping_add(1);
         self.last_mist_day_w = f.day_w;
         self.last_stats.draw_calls += 1;
         self.last_stats.mist_ran = true;
@@ -115,6 +123,7 @@ impl KodoRenderer {
             0.0,
             vib_gain,
         );
+        self.blur_b_gen = self.blur_b_gen.wrapping_add(1);
         self.last_stats.draw_calls += 1;
         self.last_stats.kawase_passes = self.last_stats.kawase_passes.saturating_add(1);
         true
@@ -317,11 +326,86 @@ impl KodoRenderer {
         self.last_stats.fullscreen_passes += 1;
     }
 
+    fn draw_blit_2d(&mut self, target_fbo: GLuint, tex: GLuint, blit: Blit2dProgram) {
+        let gl = &self.gl;
+        unsafe {
+            (gl.bind_framebuffer)(GL_FRAMEBUFFER, target_fbo);
+            (gl.viewport)(0, 0, SCREEN_W as GLsizei, SCREEN_H as GLsizei);
+            (gl.disable)(GL_BLEND);
+            (gl.use_program)(blit.prog);
+            (gl.active_texture)(GL_TEXTURE0);
+            (gl.bind_texture)(GL_TEXTURE_2D, tex);
+            (gl.uniform_1i)(blit.u_tex, 0);
+            self.draw_static_2d_strip(self.vbo_fs_quad);
+        }
+        self.last_stats.used_blit_2d = true;
+        self.last_stats.draw_calls += 1;
+        self.last_stats.fullscreen_passes += 1;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_composite_to_fbo(
+        &self,
+        comp: CompositeProgram,
+        dst_fbo: GLuint,
+        dst_w: GLsizei,
+        dst_h: GLsizei,
+        mist_tex_2d: GLuint,
+        cp_tex_2d: GLuint,
+        blur_tex_2d: GLuint,
+        rev_tex_2d: GLuint,
+        effective_cp_w: f32,
+        effective_cp_bg_vis: f32,
+        wake: f32,
+        day_w: f32,
+        t0: f32,
+        t1: f32,
+        t2: f32,
+        t3: f32,
+    ) {
+        let gl = &self.gl;
+        unsafe {
+            (gl.bind_framebuffer)(GL_FRAMEBUFFER, dst_fbo);
+            (gl.viewport)(0, 0, dst_w, dst_h);
+            (gl.disable)(GL_BLEND);
+            (gl.use_program)(comp.prog);
+
+            (gl.active_texture)(GL_TEXTURE0);
+            (gl.bind_texture)(GL_TEXTURE_2D, mist_tex_2d);
+            (gl.uniform_1i)(comp.u_mist_tex, 0);
+
+            (gl.active_texture)(GL_TEXTURE1);
+            (gl.bind_texture)(GL_TEXTURE_2D, cp_tex_2d);
+            (gl.uniform_1i)(comp.u_cp_sharp, 1);
+
+            (gl.active_texture)(GL_TEXTURE0 + 2);
+            (gl.bind_texture)(GL_TEXTURE_2D, blur_tex_2d);
+            (gl.uniform_1i)(comp.u_cp_blur, 2);
+
+            (gl.active_texture)(GL_TEXTURE0 + 3);
+            (gl.bind_texture)(GL_TEXTURE_2D, rev_tex_2d);
+            (gl.uniform_1i)(comp.u_rev_tex, 3);
+
+            (gl.uniform_1f)(comp.u_cp_w, effective_cp_w);
+            (gl.uniform_1f)(comp.u_cp_bg_vis, effective_cp_bg_vis);
+            (gl.uniform_1f)(comp.u_wake, wake);
+            (gl.uniform_1f)(comp.u_day_w, day_w);
+            (gl.uniform_1f)(comp.u_rev_w, 0.0);
+            if comp.u_transition >= 0 {
+                (gl.uniform_4f)(comp.u_transition, t0, t1, t2, t3);
+            }
+
+            self.draw_static_2d_strip(self.vbo_fs_quad);
+            (gl.active_texture)(GL_TEXTURE0);
+        }
+    }
+
     pub(super) fn draw_base_composite(
         &mut self,
         f: &KodoFrameState,
         target_fbo: GLuint,
         transition: [f32; 4],
+        unblur_fade_from_dark: f32,
         force_direct_cp_blit: bool,
     ) {
         let has_sharp_cp = self.has_sharp_carplay_surface();
@@ -329,6 +413,15 @@ impl KodoRenderer {
         let unblurring_cp = transition[1] > 0.5 && transition[3] <= 0.001;
         let unblurring_from_rev = unblurring_cp
             && f.reverse_exit_phase == crate::state::ReverseExitPhase::UnblurringCarPlay;
+        let fade_from_dark = if unblurring_cp && !unblurring_from_rev {
+            unblur_fade_from_dark.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        #[cfg(test)]
+        {
+            self.last_stats.unblur_fade_from_dark = fade_from_dark;
+        }
 
         // Effective optical CarPlay un-blur weight (`0.0` = serene blurred hold until fresh DMABUF
         // binds or while a B3 Confirm / USB Overlay is active, `1.0` = crisp 1.00x live CarPlay!).
@@ -386,9 +479,11 @@ impl KodoRenderer {
             .map(|(_, b, _)| b.tex)
             .unwrap_or(self.tex_carplay);
 
-        // Vivante GC2000 60.0 FPS dedicated 2-texture optical rack-focus un-blur (`Home -> CarPlay`
-        // and `Reverse -> CarPlay`): samples ONLY `uCarPlayBlur` (`80x48` 2D) + `uCarPlaySharp`
+        // Vivante GC2000 60.0 FPS dedicated 2-texture optical rack-focus un-blur (`Home/Settings/Native
+        // -> CarPlay` and `Reverse -> CarPlay`): samples ONLY `uCarPlayBlur` (`80x48` 2D) + `uCarPlaySharp`
         // (NV12 `samplerExternalOES`) with zero `uMistTex`/smoke/modal branches!
+        // `uParams.w` carries `fade_from_dark` (`0.0` on Home Stop 0 / Reverse, `1.0` on Settings/FM/Maps)
+        // so dark native screens smoothly lift CarPlay out of obsidian instead of snapping blurred bokeh.
         if unblurring_cp
             && let Some((cp_tex, true)) = self.external_carplay_tex
             && let Some(unblur_ext) = self.ensure_unblur_ext()
@@ -413,7 +508,7 @@ impl KodoRenderer {
                     optical_cp_w,
                     transition[1],
                     transition[2],
-                    0.0,
+                    fade_from_dark,
                 );
 
                 self.draw_static_2d_strip(self.vbo_fs_quad);
@@ -444,26 +539,45 @@ impl KodoRenderer {
         } else {
             0.0
         };
+        // Only force CarPlay bokeh to `1.0` when entering CarPlay without an outgoing native plane
+        // (e.g. cold attach or post-Reverse). During unified `cp_enter_from.is_some()` cold-IDR wait
+        // (`166-366 ms`), Settings / FM / Maps / Home Stops 1..3 keep `effective_cp_bg_vis == 0.0`
+        // (calm dark mist), while Home Stop 0 preserves `1.0` via `holding_home_for_cp_idr`.
+        let force_cp_bg = f.screen == crate::state::Screen::CarPlay && f.cp_enter_from.is_none();
         let effective_cp_bg_vis = if unblurring_cp {
             1.0
-        } else if has_sharp_cp && (self.blur_valid || f.screen == crate::state::Screen::CarPlay) {
+        } else if has_sharp_cp && (self.blur_valid || force_cp_bg) {
             self.effective_cp_bg_vis(f)
-                .max(if f.screen == crate::state::Screen::CarPlay {
-                    1.0
-                } else {
-                    0.0
-                })
+                .max(if force_cp_bg { 1.0 } else { 0.0 })
         } else if self.retained_cp_blur {
             f.cp_bg_vis
                 .max(f.cp_w)
-                .max(if f.screen == crate::state::Screen::CarPlay {
-                    1.0
-                } else {
-                    0.0
-                })
+                .max(if force_cp_bg { 1.0 } else { 0.0 })
         } else {
             0.0
         };
+        #[cfg(test)]
+        {
+            self.last_stats.effective_cp_bg_vis = effective_cp_bg_vis;
+        }
+
+        // Vivante GC2000 60.0 FPS Fast-Path 3 (Pure Mist Direct Blit, 0 extra passes):
+        // When no CarPlay underlay, B3 modal scrim, or Reverse dissolve is active (Settings,
+        // non-CarPlay Home, FM, empty Maps, Standby, or Settings->CarPlay cold-IDR wait), sample
+        // `fbo_mist` directly with the 1-sampler, 0-branch `BLIT_2D_FRAG` (avoids 120-line 4-sampler
+        // `COMPOSITE_FRAG` register pressure on GC2000!).
+        let cp_underlay_vis = effective_cp_w.max(effective_cp_bg_vis * f.wake);
+        if !unblurring_cp
+            && cp_underlay_vis <= 0.01
+            && modal_scrim_w <= 0.001
+            && transition[3] <= 0.001
+            && self.mist_valid
+            && let Some(fbo_mist) = self.fbo_mist.get()
+            && let Some(blit) = self.ensure_blit_2d()
+        {
+            self.draw_blit_2d(target_fbo, fbo_mist.tex, blit);
+            return;
+        }
 
         let Some(comp) = self.ensure_composite() else {
             return;
@@ -483,47 +597,81 @@ impl KodoRenderer {
             .unwrap_or(self.tex_carplay);
         let transition_z = if blur_only_cp { 1.0 } else { transition[2] };
 
-        let gl = &self.gl;
-        unsafe {
-            (gl.bind_framebuffer)(GL_FRAMEBUFFER, target_fbo);
-            (gl.viewport)(0, 0, SCREEN_W as GLsizei, SCREEN_H as GLsizei);
-            (gl.disable)(GL_BLEND);
-            (gl.use_program)(comp.prog);
-
-            (gl.active_texture)(GL_TEXTURE0);
-            (gl.bind_texture)(GL_TEXTURE_2D, mist_tex_2d);
-            (gl.uniform_1i)(comp.u_mist_tex, 0);
-
-            (gl.active_texture)(GL_TEXTURE1);
-            (gl.bind_texture)(GL_TEXTURE_2D, cp_tex_2d);
-            (gl.uniform_1i)(comp.u_cp_sharp, 1);
-
-            (gl.active_texture)(GL_TEXTURE0 + 2);
-            (gl.bind_texture)(GL_TEXTURE_2D, blur_tex_2d);
-            (gl.uniform_1i)(comp.u_cp_blur, 2);
-
-            (gl.active_texture)(GL_TEXTURE0 + 3);
-            (gl.bind_texture)(GL_TEXTURE_2D, rev_tex_2d);
-            (gl.uniform_1i)(comp.u_rev_tex, 3);
-
-            (gl.uniform_1f)(comp.u_cp_w, effective_cp_w);
-            (gl.uniform_1f)(comp.u_cp_bg_vis, effective_cp_bg_vis);
-            (gl.uniform_1f)(comp.u_wake, f.wake);
-            (gl.uniform_1f)(comp.u_day_w, f.day_w);
-            (gl.uniform_1f)(comp.u_rev_w, 0.0);
-            if comp.u_transition >= 0 {
-                (gl.uniform_4f)(
-                    comp.u_transition,
+        // Vivante GC2000 60.0 FPS Fast-Path 4 (Cached 160x96 Pre-Composited Blur-Only Backdrop):
+        // Every input on blur-only frames (`uMistTex` 160x96, `uCarPlayBlur` 80x48, `vig` 160x96)
+        // has resolution <= 160x96 (25x fewer pixels than 800x480!). Pre-compositing into `160x96`
+        // `fbo_backdrop` (< 0.25 ms, cached at 0 Hz on settled Home bokeh!) and blitting with
+        // 1-sampler 0-branch `BLIT_2D_FRAG` saves ~3.5-5.0 ms/frame and locks Home at 60.0 fps!
+        let lowres_backdrop_eligible =
+            !unblurring_cp && (blur_only_cp || effective_cp_w <= 0.001) && self.mist_valid;
+        if lowres_backdrop_eligible
+            && let (Some(fbo_bg), Some(blit)) = (self.ensure_fbo_backdrop(), self.ensure_blit_2d())
+        {
+            let cache_key = BackdropCacheKey {
+                mist_tex: mist_tex_2d,
+                blur_tex: blur_tex_2d,
+                mist_gen: self.mist_gen,
+                blur_b_gen: self.blur_b_gen,
+                cp_w_q: q1000(effective_cp_w),
+                cp_bg_vis_q: q1000(effective_cp_bg_vis),
+                wake_q: q1000(f.wake),
+                day_w_q: q1000(f.day_w),
+                modal_w_q: q1000(transition[0]),
+                zoom_q: q1000(transition[1]),
+                smoke_q: q1000(transition_z),
+                dissolve_q: q1000(transition[3]),
+            };
+            if self.fbo_backdrop_cache != Some(cache_key) {
+                self.draw_composite_to_fbo(
+                    comp,
+                    fbo_bg.fbo,
+                    fbo_bg.w,
+                    fbo_bg.h,
+                    mist_tex_2d,
+                    cp_tex_2d,
+                    blur_tex_2d,
+                    rev_tex_2d,
+                    effective_cp_w,
+                    effective_cp_bg_vis,
+                    f.wake,
+                    f.day_w,
                     transition[0],
                     transition[1],
                     transition_z,
                     transition[3],
                 );
+                self.fbo_backdrop_cache = Some(cache_key);
+                self.last_stats.draw_calls += 1;
+                self.last_stats.backdrop_composited = true;
             }
-
-            self.draw_static_2d_strip(self.vbo_fs_quad);
-            (gl.active_texture)(GL_TEXTURE0);
+            self.draw_blit_2d(target_fbo, fbo_bg.tex, blit);
+            return;
         }
+
+        // Full-res 800x480 fallback (`GL_TEXTURE_2D` sharp CarPlay SW/desktop preview & un-blur):
+        let comp_t0 = if unblurring_cp {
+            fade_from_dark
+        } else {
+            transition[0]
+        };
+        self.draw_composite_to_fbo(
+            comp,
+            target_fbo,
+            SCREEN_W as GLsizei,
+            SCREEN_H as GLsizei,
+            mist_tex_2d,
+            cp_tex_2d,
+            blur_tex_2d,
+            rev_tex_2d,
+            effective_cp_w,
+            effective_cp_bg_vis,
+            f.wake,
+            f.day_w,
+            comp_t0,
+            transition[1],
+            transition_z,
+            transition[3],
+        );
         self.last_stats.draw_calls += 1;
         self.last_stats.fullscreen_passes += 1;
     }

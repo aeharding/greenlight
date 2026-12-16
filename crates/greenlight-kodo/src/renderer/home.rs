@@ -143,7 +143,7 @@ impl KodoRenderer {
         if sculpture_vis > 0.015 {
             if f.bg_weights[HOME_STOP_CARPLAY] > 0.03 {
                 let connecting_breath = if f.carplay_status == CarPlayLinkStatus::Connecting {
-                    0.92 + 0.16 * (f.time_s * 5.3407).sin()
+                    0.92 + 0.16 * (f.time_s * 2.1).sin()
                 } else {
                     1.0
                 };

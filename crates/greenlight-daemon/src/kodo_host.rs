@@ -270,6 +270,7 @@ pub mod linux_gles {
         profile_init: bool,
         profile_frames_logged: u8,
         frames_swapped: u32,
+        post_warm_frames: u8,
     }
 
     impl KodoGlesHost {
@@ -417,7 +418,14 @@ pub mod linux_gles {
                 profile_init: profile,
                 profile_frames_logged: 0,
                 frames_swapped: 0,
+                post_warm_frames: 0,
             })
+        }
+
+        /// True once all deferred Kodo GLES2 shaders/FBOs/VBOs have warmed AND at least one full
+        /// post-warm frame has rendered + swapped (faulting hot `.text`/`.rodata` pages into RAM).
+        pub fn is_post_warm_ready(&self) -> bool {
+            self.renderer.is_all_warmed() && self.post_warm_frames >= 1
         }
 
         /// True when backed by real Linux DRM/KMS hardware (`imx-drm` LVDS); false in `mzd-vm`.
@@ -811,6 +819,9 @@ pub mod linux_gles {
                 }
             }
             self.frames_swapped = self.frames_swapped.saturating_add(1);
+            if self.renderer.is_all_warmed() {
+                self.post_warm_frames = self.post_warm_frames.saturating_add(1);
+            }
             let frame = engine.frame();
             // Flush any deferred CarPlay DMABUF `eglDestroyImageKHR` + FD closes strictly once
             // `CarPlay <-> Home` transition has settled (never stalls a transition frame!).

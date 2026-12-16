@@ -12,11 +12,11 @@ use core::mem::size_of;
 use std::time::Instant;
 
 use super::{
-    BLUR_A_H, BLUR_A_W, BLUR_B_H, BLUR_B_W, BLUR_C_H, BLUR_C_W, CompositeProgram, FboTarget,
-    INIT_PRIMARY_RIBBON_VBO_VERTS, INIT_PRIMARY_TEXT_VBO_VERTS, INIT_SECONDARY_RIBBON_VBO_VERTS,
-    INIT_SECONDARY_TEXT_VBO_VERTS, KawaseProgram, KodoRenderer, MIST_H, MIST_W, MercuryProgram,
-    MistProgram, MsdfProgram, ReverseExtProgram, RibbonProgram, UnblurExtProgram, VolVeilProgram,
-    create_fbo, create_rgba_texture, shaders,
+    BLUR_A_H, BLUR_A_W, BLUR_B_H, BLUR_B_W, BLUR_C_H, BLUR_C_W, Blit2dProgram, CompositeProgram,
+    FboTarget, INIT_PRIMARY_RIBBON_VBO_VERTS, INIT_PRIMARY_TEXT_VBO_VERTS,
+    INIT_SECONDARY_RIBBON_VBO_VERTS, INIT_SECONDARY_TEXT_VBO_VERTS, KawaseProgram, KodoRenderer,
+    MIST_H, MIST_W, MercuryProgram, MistProgram, MsdfProgram, ReverseExtProgram, RibbonProgram,
+    UnblurExtProgram, VolVeilProgram, create_fbo, create_rgba_texture, shaders,
 };
 use crate::msdf::{MSDF_FRAG_SRC, MSDF_VERT_SRC, TextVertex};
 use crate::renderer::geometry::RibbonVertex;
@@ -253,6 +253,41 @@ impl KodoRenderer {
                     Err(e) => {
                         eprintln!("KODO_SHADER_ERR(composite): {e}");
                         self.composite = LazySlot::Failed;
+                        None
+                    }
+                }
+            }
+        }
+    }
+
+    pub(super) fn ensure_blit_2d(&mut self) -> Option<Blit2dProgram> {
+        match self.blit_2d {
+            LazySlot::Ready(p) => Some(p),
+            LazySlot::Failed => None,
+            LazySlot::Uninit => {
+                let Some(vs) = self.ensure_fullscreen_vs() else {
+                    self.blit_2d = LazySlot::Failed;
+                    return None;
+                };
+                let t0 = Instant::now();
+                match self.gl.compile_program_with_vert(
+                    "blit_2d",
+                    vs,
+                    shaders::BLIT_2D_FRAG,
+                    &[(0, "aPos")],
+                ) {
+                    Ok(prog) => {
+                        let p = Blit2dProgram {
+                            u_tex: self.gl.uniform_loc(prog, "uTex"),
+                            prog,
+                        };
+                        self.log_lazy_ms("blit_2d", t0);
+                        self.blit_2d = LazySlot::Ready(p);
+                        Some(p)
+                    }
+                    Err(e) => {
+                        eprintln!("KODO_SHADER_ERR(blit_2d): {e}");
+                        self.blit_2d = LazySlot::Failed;
                         None
                     }
                 }
@@ -497,6 +532,29 @@ impl KodoRenderer {
         }
     }
 
+    pub(super) fn ensure_fbo_backdrop(&mut self) -> Option<FboTarget> {
+        match self.fbo_backdrop {
+            LazySlot::Ready(f) => Some(f),
+            LazySlot::Failed => None,
+            LazySlot::Uninit => {
+                let t0 = Instant::now();
+                match create_fbo(&self.gl, MIST_W, MIST_H) {
+                    Ok(f) => {
+                        self.log_lazy_ms("fbo_backdrop", t0);
+                        self.fbo_backdrop = LazySlot::Ready(f);
+                        self.fbo_backdrop_cache = None;
+                        Some(f)
+                    }
+                    Err(e) => {
+                        eprintln!("KODO_FBO_ERR(fbo_backdrop): {e}");
+                        self.fbo_backdrop = LazySlot::Failed;
+                        None
+                    }
+                }
+            }
+        }
+    }
+
     pub(super) fn ensure_blur_fbos(&mut self) -> Option<(FboTarget, FboTarget, FboTarget)> {
         match self.fbo_blur_abc {
             LazySlot::Ready(fbos) => Some(fbos),
@@ -616,6 +674,14 @@ impl KodoRenderer {
         // 1. Deferred Home atmospheric resources (smoothly fade in post-reveal, fastest-first!)
         if self.fbo_mist.is_uninit() {
             let _ = self.ensure_fbo_mist();
+            return true;
+        }
+        if self.blit_2d.is_uninit() {
+            let _ = self.ensure_blit_2d();
+            return true;
+        }
+        if self.fbo_backdrop.is_uninit() {
+            let _ = self.ensure_fbo_backdrop();
             return true;
         }
         if self.mercury.is_uninit() {
@@ -799,6 +865,7 @@ impl KodoRenderer {
             + usize::from(self.kawase.is_ready())
             + usize::from(self.kawase_ext.is_ready())
             + usize::from(self.composite.is_ready())
+            + usize::from(self.blit_2d.is_ready())
             + usize::from(self.unblur_ext.is_ready())
             + usize::from(self.reverse_ext.is_ready())
             + usize::from(self.ribbon_prog.is_ready())

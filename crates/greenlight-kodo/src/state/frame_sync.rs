@@ -129,6 +129,11 @@ impl KodoEngine {
             None
         };
         self.frame.cp_enter_from = active_cp_enter_from;
+        self.frame.cp_enter_start_bg_vis = if active_cp_enter_from.is_some() {
+            self.cp_enter_start_bg_vis
+        } else {
+            0.0
+        };
         self.frame.cp_enter_plane_alpha = if active_cp_enter_from.is_some() {
             if !self.carplay_video_ready {
                 self.current_cp_enter_grace_alpha()

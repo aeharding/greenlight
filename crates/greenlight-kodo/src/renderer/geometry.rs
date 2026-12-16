@@ -736,7 +736,7 @@ impl RibbonBatcher {
         ];
         let steps = 28usize;
         for k in 0..3 {
-            let p = (t_sec * 0.14 + (k as f32) / 3.0).rem_euclid(1.0);
+            let p = (t_sec * 0.055 + (k as f32) / 3.0).rem_euclid(1.0);
             let base_rad = 68.0 + p * 168.0;
             let life_alpha =
                 smoothstep(0.0, 0.22, p) * smoothstep(1.0, 0.38, p) * 0.18 * weight * day_boost;
@@ -748,7 +748,7 @@ impl RibbonBatcher {
                 // Extend slightly below horizontal so smoothstep(0.18, -0.35, sin_a) fades both ends to 0.0
                 let u = i as f32 / steps as f32;
                 let ang = -PI * 1.12 + u * (PI * 1.24);
-                let wave = 4.2 * (ang * 3.0 + t_sec * 0.85 - base_rad * 0.022).sin();
+                let wave = 4.2 * (ang * 3.0 + t_sec * 0.30 - base_rad * 0.022).sin();
                 let rad = base_rad + wave;
                 let sin_a = ang.sin();
                 let upper_mask = smoothstep(0.18, -0.35, sin_a);

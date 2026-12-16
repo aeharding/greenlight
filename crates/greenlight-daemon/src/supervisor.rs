@@ -34,7 +34,7 @@ use crate::pairing::{
 use crate::subsystems::unix_ipc::ContinuityIpcBridge;
 use crate::subsystems::{
     DaemonDirective, GuestSubsystems, button_router_config_from_env, mazda_nav_step_to_gain_db,
-    try_load_oem_icons_in,
+    normalize_device_name, try_load_oem_icons_in,
 };
 use greenlight_carplay::{ContinuityCommand, ContinuityEvent, NightModeOverride};
 use greenlight_compositor::projection_shm::{self, ShmPixelFormat};
@@ -113,6 +113,97 @@ fn connected_bt_mac(devices: &[BluetoothDevice]) -> Option<String> {
         .iter()
         .find(|d| d.connected)
         .map(|d| d.address.clone())
+}
+
+/// Resolve the active CarPlay phone's Bluetooth MAC even when iOS has turned off its Bluetooth
+/// ACL during live wireless CarPlay (`disableBluetooth`), strictly excluding `exclude_mac`.
+///
+/// Priority:
+/// 1. Normalized device-name match against `live_device_name` (from `ContinuityEvent::SessionState`),
+///    folding curly/straight apostrophes (`’` vs `'`).
+/// 2. Tracked `tracked_mac` captured when the current CarPlay session went live.
+/// 3. Any currently BT-connected device other than `exclude_mac`.
+/// 4. If `exclude_mac` is set and exactly one other paired device exists, that sole other device.
+fn resolve_active_carplay_bt_mac(
+    devices: &[BluetoothDevice],
+    tracked_mac: Option<&str>,
+    live_device_name: Option<&str>,
+    exclude_mac: Option<&str>,
+) -> Option<String> {
+    let not_excluded = |mac: &str| exclude_mac.is_none_or(|ex| !mac.eq_ignore_ascii_case(ex));
+
+    if let Some(live_norm) = live_device_name.and_then(normalize_device_name)
+        && let Some(dev) = devices.iter().find(|d| {
+            not_excluded(&d.address)
+                && normalize_device_name(&d.name).as_deref() == Some(live_norm.as_str())
+        })
+    {
+        return Some(dev.address.clone());
+    }
+
+    if let Some(mac) = tracked_mac.filter(|m| !m.is_empty() && not_excluded(m))
+        && (devices.is_empty() || devices.iter().any(|d| d.address.eq_ignore_ascii_case(mac)))
+    {
+        return Some(mac.to_string());
+    }
+
+    if let Some(dev) = devices
+        .iter()
+        .find(|d| d.connected && not_excluded(&d.address))
+    {
+        return Some(dev.address.clone());
+    }
+
+    if exclude_mac.is_some() {
+        let mut others = devices.iter().filter(|d| not_excluded(&d.address));
+        if let (Some(sole), None) = (others.next(), others.next()) {
+            return Some(sole.address.clone());
+        }
+    }
+
+    None
+}
+
+/// Identify the exact newly bonded / re-paired device from `HalEvent::Bluetooth` so post-bond
+/// `ConnectSession { bt_mac }` and `explicit_connect_target` bind strictly to the new phone.
+fn find_newly_paired_device<'a>(
+    baseline: Option<&HashMap<String, bool>>,
+    ssp_accepted_addr: Option<&str>,
+    devices: &'a [BluetoothDevice],
+    brand_new_phone: bool,
+    ssp_repair_done: bool,
+    same_phone_reconnected: bool,
+    mzdd_closed_early_on_bond: bool,
+) -> Option<&'a BluetoothDevice> {
+    if brand_new_phone
+        && let Some(base) = baseline
+        && let Some(dev) = devices
+            .iter()
+            .find(|d| !base.contains_key(&d.address.to_ascii_uppercase()))
+    {
+        return Some(dev);
+    }
+    if ssp_repair_done
+        && let Some(mac) = ssp_accepted_addr
+        && let Some(dev) = devices.iter().find(|d| d.address.eq_ignore_ascii_case(mac))
+    {
+        return Some(dev);
+    }
+    if same_phone_reconnected
+        && let Some(base) = baseline
+        && let Some(dev) = devices
+            .iter()
+            .find(|d| d.connected && base.get(&d.address.to_ascii_uppercase()) == Some(&false))
+    {
+        return Some(dev);
+    }
+    if mzdd_closed_early_on_bond {
+        return devices
+            .iter()
+            .find(|d| d.connected)
+            .or_else(|| (devices.len() == 1).then_some(&devices[0]));
+    }
+    None
 }
 
 /// Returns `true` when forgetting `addr` removes the last remaining paired Bluetooth phone.
@@ -392,6 +483,13 @@ struct BtPairingSync {
     explicit_cancel: bool,
 }
 
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct BtPairEventOutcome {
+    new_phone_paired: bool,
+    paired_mac: Option<String>,
+    paired_name: Option<String>,
+}
+
 impl BtPairingSync {
     fn on_start_pairing(&mut self, devices: &[BluetoothDevice], now: Instant) {
         self.baseline_devices = Some(snapshot_bt_devices(devices));
@@ -424,10 +522,11 @@ impl BtPairingSync {
         devices: &[BluetoothDevice],
         fault: Option<&str>,
         now: Instant,
+        now_ms: u64,
         elapsed_s: f64,
         subsys: &mut GuestSubsystems,
         engine: &mut KodoEngine,
-    ) -> bool {
+    ) -> BtPairEventOutcome {
         if discoverable {
             self.requested_at = None;
         } else {
@@ -474,6 +573,24 @@ impl BtPairingSync {
             || ssp_repair_done
             || same_phone_reconnected
             || mzdd_closed_early_on_bond;
+        let paired_device = if new_phone_paired {
+            find_newly_paired_device(
+                self.baseline_devices.as_ref(),
+                self.ssp_accepted_addr.as_deref(),
+                devices,
+                brand_new_phone,
+                ssp_repair_done,
+                same_phone_reconnected,
+                mzdd_closed_early_on_bond,
+            )
+        } else {
+            None
+        };
+        let paired_mac = paired_device.map(|d| d.address.clone());
+        let paired_name = paired_device
+            .map(|d| d.name.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let paired_connected = paired_device.is_some_and(|d| d.connected);
         let pre_ack_grace = !discoverable
             && fault.is_none()
             && !new_phone_paired
@@ -482,23 +599,35 @@ impl BtPairingSync {
             && self
                 .requested_at
                 .is_some_and(|t| now.saturating_duration_since(t) < PAIRING_ACK_GRACE);
-        if new_phone_paired
-            || (self.last_discoverable && !discoverable)
-            || (!discoverable && !pre_ack_grace && subsys.is_bt_pairing_active())
-        {
+        if new_phone_paired {
             self.baseline_devices = None;
             self.ssp_accepted_addr = None;
             self.requested_at = None;
-            if new_phone_paired && discoverable {
+            if discoverable {
                 self.cancel_grace_until = Some(now + PAIRING_ACK_GRACE);
                 subsys.push_hal(HalCommand::BtCancelPairing);
             }
-            if subsys.is_bt_pairing_active() {
-                subsys.on_set_pairing_mode(false);
+            // Do NOT send `SetPairingMode(false)` or flush `SetRadioCoex(true)` on bare
+            // `Bonded=true`: keep WL1285Q BT airtime open (`bt_coex_state=1`) through post-SSP
+            // SDP + iAP2 and target `ConnectSession` strictly at the newly bonded phone!
+            subsys.on_new_phone_paired(
+                paired_mac.clone(),
+                paired_name.clone(),
+                paired_connected,
+                now_ms,
+            );
+        } else {
+            if (self.last_discoverable && !discoverable)
+                || (!discoverable && !pre_ack_grace && subsys.is_bt_pairing_active())
+            {
+                self.baseline_devices = None;
+                self.ssp_accepted_addr = None;
+                self.requested_at = None;
+                if subsys.is_bt_pairing_active() {
+                    subsys.on_set_pairing_mode(false);
+                }
             }
-            if new_phone_paired {
-                subsys.on_explicit_carplay_connect_requested();
-            }
+            subsys.on_bt_devices_observed(devices, now_ms);
         }
         let timed_out_now = self.last_discoverable
             && !discoverable
@@ -534,9 +663,13 @@ impl BtPairingSync {
             elapsed_s,
         );
         if new_phone_paired {
-            engine.on_new_bt_device_paired();
+            engine.on_new_bt_device_paired_named(paired_name.as_deref());
         }
-        new_phone_paired
+        BtPairEventOutcome {
+            new_phone_paired,
+            paired_mac,
+            paired_name,
+        }
     }
 }
 
@@ -847,6 +980,38 @@ impl BootWaterfall {
             detail: detail.map(str::to_string),
         });
     }
+}
+
+/// Atomically create `<run_dir>/guest-warmed` once all deferred Kodo shaders/FBOs/VBOs have
+/// warmed and rendered at least 1 post-warm frame (faulting hot `.text`/`.rodata` pages cleanly
+/// into RAM) so `/init` can release `mmcblk0p4 remount,rw` and `mzd-vpu` prewarm without
+/// stalling `greenlightd`!
+///
+/// Best-effort no-op (`Ok(false)`) when `run_dir` does not exist (desktop/headless tests);
+/// uses `create_new(true)` + atomic `rename(2)` so symlinks can never be followed or clobbered.
+fn stamp_guest_warmed_marker(run_dir: &std::path::Path) -> std::io::Result<bool> {
+    if !run_dir.is_dir() {
+        return Ok(false);
+    }
+    let pid = std::process::id();
+    let final_path = run_dir.join("guest-warmed");
+    let tmp_path = run_dir.join(format!(".guest-warmed.{pid}.tmp"));
+    let _ = std::fs::remove_file(&tmp_path);
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp_path)?;
+    if let Err(e) = std::io::Write::write_all(&mut f, format!("pid={pid}\n").as_bytes()) {
+        drop(f);
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    drop(f);
+    if let Err(e) = std::fs::rename(&tmp_path, &final_path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    Ok(true)
 }
 
 /// Configure `KodoEngine` initial boot state strictly before `DisplayBackend::open()`:
@@ -1380,6 +1545,7 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
     //    `< 0.5 ms` overhead and zero competing spawns!
     let reveal_started_at = Instant::now();
     let mut deferred_boot_started = false;
+    let mut guest_warmed_emitted = false;
     let mut oem_icons_rx: Option<mpsc::Receiver<Option<greenlight_carplay::OemIconSet>>> = None;
     let mut video_ipc: Option<PacedDmabufClient> = None;
     let mut proj_reader: Option<projection_shm::linux::ProjectionShmReader> = None;
@@ -1410,6 +1576,7 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
     let mut bt_pairing = BtPairingSync::default();
     let mut pending_ssp_addr: Option<String> = None;
     let mut active_connect_bt_mac: Option<String> = None;
+    let mut last_active_carplay_bt_mac: Option<String> = None;
     let mut drm_yield = DrmYieldTracker::default();
 
     let mut rev_hw = init_rev;
@@ -1833,21 +2000,27 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                         fault,
                         ..
                     } => {
-                        let new_phone_paired = bt_pairing.on_bt_event(
+                        let outcome = bt_pairing.on_bt_event(
                             &adapter_name,
                             discoverable,
                             remaining_s,
                             &devices,
                             fault.as_deref(),
                             now,
+                            now_ms,
                             elapsed_s,
                             &mut subsys,
                             &mut engine,
                         );
-                        if new_phone_paired {
+                        if outcome.new_phone_paired {
+                            if let Some(ref mac) = outcome.paired_mac {
+                                active_connect_bt_mac = Some(mac.clone());
+                            }
                             gl_log!(
-                                "BT_NEW_PHONE_PAIRED: devices={} discoverable={discoverable}",
-                                devices.len()
+                                "BT_NEW_PHONE_PAIRED: devices={} discoverable={discoverable} mac={} name='{}'",
+                                devices.len(),
+                                outcome.paired_mac.as_deref().unwrap_or("<unknown>"),
+                                outcome.paired_name.as_deref().unwrap_or("<unnamed>")
                             );
                         }
                         bt_devices = devices;
@@ -2115,8 +2288,15 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
             last_carplay_live = carplay_live;
             hid_sender.reset_session_log();
             if carplay_live {
+                last_active_carplay_bt_mac = resolve_active_carplay_bt_mac(
+                    &bt_devices,
+                    active_connect_bt_mac.as_deref(),
+                    subsys.last_carplay_device(),
+                    None,
+                );
                 active_connect_bt_mac = None;
             } else {
+                last_active_carplay_bt_mac = None;
                 last_carplay_edge_luma = None;
                 if let Some(b) = backend.as_mut() {
                     b.reset_carplay_to_black();
@@ -2665,8 +2845,14 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                 KodoAction::StartBtPairing => {
                     active_connect_bt_mac = None;
                     bt_pairing.on_start_pairing(&bt_devices, now);
-                    let active_mac = connected_bt_mac(&bt_devices);
+                    let active_mac = resolve_active_carplay_bt_mac(
+                        &bt_devices,
+                        last_active_carplay_bt_mac.as_deref(),
+                        subsys.last_carplay_device(),
+                        None,
+                    );
                     if carplay_live {
+                        last_active_carplay_bt_mac = None;
                         teardown_local_carplay_video(
                             &mut backend,
                             video_ipc.as_ref(),
@@ -2698,6 +2884,7 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                 KodoAction::ConnectPairedDevice(idx) => {
                     if let Some(dev) = bt_devices.get(idx) {
                         let mac = dev.address.clone();
+                        let target_name = dev.name.clone();
                         active_connect_bt_mac = Some(mac.clone());
                         let active_other_mac = if carplay_live {
                             teardown_local_carplay_video(
@@ -2710,7 +2897,14 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                                 &mut engine,
                                 elapsed_s,
                             );
-                            connected_bt_mac(&bt_devices).filter(|a| !a.eq_ignore_ascii_case(&mac))
+                            let prev = resolve_active_carplay_bt_mac(
+                                &bt_devices,
+                                last_active_carplay_bt_mac.as_deref(),
+                                subsys.last_carplay_device(),
+                                Some(&mac),
+                            );
+                            last_active_carplay_bt_mac = None;
+                            prev
                         } else {
                             None
                         };
@@ -2719,13 +2913,18 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                         // `HalCommand::BtConnect` race with `cprxd` iAP2 RFCOMM!).
                         subsys.on_connect_carplay_session(
                             Some(mac),
+                            Some(target_name),
                             active_other_mac.clone(),
                             carplay_live,
                             now_ms,
                             &mut engine,
                             elapsed_s,
                         );
-                        if let Some(old_mac) = active_other_mac {
+                        if let Some(old_mac) = active_other_mac
+                            && bt_devices
+                                .iter()
+                                .any(|d| d.address.eq_ignore_ascii_case(&old_mac) && d.connected)
+                        {
                             let _ = mzd.send_cmd(HalCommand::BtDisconnect { address: old_mac });
                         }
                     }
@@ -3140,6 +3339,29 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                                 host.is_drm_kms() && telem.missed_vsync,
                                 in_transition,
                             );
+                            if !guest_warmed_emitted && host.is_post_warm_ready() {
+                                guest_warmed_emitted = true;
+                                let elapsed_ms = boot_t.elapsed().as_millis();
+                                let marker_path = mzd.run_dir().join("guest-warmed");
+                                match stamp_guest_warmed_marker(mzd.run_dir()) {
+                                    Ok(stamped) => {
+                                        gl_log!(
+                                            "GREENLIGHT_KODO_WARMED: elapsed_ms={elapsed_ms} backend={backend_tag} stamped={stamped} marker={}",
+                                            marker_path.display()
+                                        );
+                                    }
+                                    Err(e) => {
+                                        gl_warn!(
+                                            "GREENLIGHT_KODO_WARMED_MARKER_ERR: elapsed_ms={elapsed_ms} marker={} err={e}",
+                                            marker_path.display()
+                                        );
+                                    }
+                                }
+                                waterfall.emit_custom(
+                                    "kodo_warmed",
+                                    Some(&format!("backend={backend_tag},exec_ms={elapsed_ms}")),
+                                );
+                            }
                             if let Some(buf_idx) = bound_dmabuf_idx {
                                 dmabuf_frames_presented += 1;
                                 if !rev_hw {
@@ -3194,6 +3416,29 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                         frame_start: now,
                     });
                     if presented {
+                        if !guest_warmed_emitted {
+                            guest_warmed_emitted = true;
+                            let elapsed_ms = boot_t.elapsed().as_millis();
+                            let marker_path = mzd.run_dir().join("guest-warmed");
+                            match stamp_guest_warmed_marker(mzd.run_dir()) {
+                                Ok(stamped) => {
+                                    gl_log!(
+                                        "GREENLIGHT_KODO_WARMED: elapsed_ms={elapsed_ms} backend={backend_tag} stamped={stamped} marker={}",
+                                        marker_path.display()
+                                    );
+                                }
+                                Err(e) => {
+                                    gl_warn!(
+                                        "GREENLIGHT_KODO_WARMED_MARKER_ERR: elapsed_ms={elapsed_ms} marker={} err={e}",
+                                        marker_path.display()
+                                    );
+                                }
+                            }
+                            waterfall.emit_custom(
+                                "kodo_warmed",
+                                Some(&format!("backend={backend_tag},exec_ms={elapsed_ms}")),
+                            );
+                        }
                         fps_tracker.record_frame(0, 0, 0, false, false, false);
                         if proj_frame_updated && !rev_hw && in_live_carplay {
                             waterfall.emit_stage(BootStage::FirstIdrOnGlass, Some("cpu_shm"));
@@ -4104,17 +4349,22 @@ mod tests {
         subsys.outbox_continuity.clear();
 
         // mzdd confirms discoverable=true with existing phones only (not a new phone!).
-        assert!(!bt_pairing.on_bt_event(
-            "Mazda Greenlight",
-            true,
-            118,
-            &initial_phones,
-            None,
-            t0 + Duration::from_millis(200),
-            1.5,
-            &mut subsys,
-            &mut engine,
-        ));
+        assert!(
+            !bt_pairing
+                .on_bt_event(
+                    "Mazda Greenlight",
+                    true,
+                    118,
+                    &initial_phones,
+                    None,
+                    t0 + Duration::from_millis(200),
+                    1_500,
+                    1.5,
+                    &mut subsys,
+                    &mut engine,
+                )
+                .new_phone_paired
+        );
         assert!(subsys.is_bt_pairing_active());
         assert!(engine.frame().pairing_active);
         assert!(engine.frame().pairing_horizon_open);
@@ -4148,46 +4398,46 @@ mod tests {
         assert!(engine.frame().pairing_horizon_open);
         subsys.outbox_continuity.clear();
 
-        // 3. Brand-new Phone B pairs! cprxd sends WifiCredentialsSent -> RadioPriority(true)
-        //    slightly before HalEvent::Bluetooth arrives with discoverable STILL true!
-        subsys.on_continuity_event(
-            ContinuityEvent::RadioPriority {
-                wifi_priority: true,
-            },
-            3_000,
-            &mut engine,
-            3.0,
-        );
-        assert!(subsys.outbox_hal.is_empty());
-
+        // 3. Brand-new Phone B completes bare BlueZ SSP bond (`Bonded=true`, `discoverable=true`)!
+        //    Wave 10 invariant: stop BT discoverability (`BtCancelPairing`), keep WL1285Q BT
+        //    airtime open (`SetRadioCoex(false)`, ZERO premature `SetRadioCoex(true)` or
+        //    `SetPairingMode(false)`!), and emit targeted `ConnectSession { bt_mac: Some(MAC_B) }`!
         let all_phones = vec![phone_a.clone(), phone_prev.clone(), phone_b.clone()];
-        assert!(bt_pairing.on_bt_event(
+        let paired_out = bt_pairing.on_bt_event(
             "Mazda Greenlight",
             true,
             95,
             &all_phones,
             None,
             t0 + Duration::from_millis(3_050),
+            3_050,
             3.05,
             &mut subsys,
             &mut engine,
-        ));
+        );
+        assert!(paired_out.new_phone_paired);
+        assert_eq!(
+            paired_out.paired_mac.as_deref(),
+            Some(phone_b.address.as_str())
+        );
 
-        // Verify exact wire handoff: BtCancelPairing -> deferred SetRadioCoex(true) + SetPairingMode(false)
         assert!(!subsys.is_bt_pairing_active());
+        assert!(subsys.is_pairing_handoff_active());
         assert_eq!(
             subsys.outbox_hal.drain(..).collect::<Vec<_>>(),
             vec![
                 HalCommand::BtCancelPairing,
                 HalCommand::SetRadioCoex {
-                    wifi_priority: true,
+                    wifi_priority: false,
                 },
             ],
-            "new phone paired must cancel BT discoverability and immediately flush deferred SetRadioCoex(true)"
+            "new phone paired must cancel BT discoverability and keep BT coex=1 open through SDP/iAP2"
         );
         assert_eq!(
             subsys.outbox_continuity.drain(..).collect::<Vec<_>>(),
-            vec![ContinuityCommand::SetPairingMode { active: false }]
+            vec![ContinuityCommand::ConnectSession {
+                bt_mac: Some(phone_b.address.clone()),
+            }]
         );
         assert!(!engine.frame().pairing_active);
         assert!(!engine.frame().pairing_horizon_open);
@@ -4196,21 +4446,39 @@ mod tests {
 
         // 4. Stale in-flight HalEvent::Bluetooth(discoverable=true) 50 ms later MUST NOT re-enable
         //    Kodo pairing_active before mzdd finishes processing BtCancelPairing!
-        assert!(!bt_pairing.on_bt_event(
-            "Mazda Greenlight",
-            true,
-            94,
-            &all_phones,
-            None,
-            t0 + Duration::from_millis(3_100),
-            3.10,
-            &mut subsys,
-            &mut engine,
-        ));
+        assert!(
+            !bt_pairing
+                .on_bt_event(
+                    "Mazda Greenlight",
+                    true,
+                    94,
+                    &all_phones,
+                    None,
+                    t0 + Duration::from_millis(3_100),
+                    3_100,
+                    3.10,
+                    &mut subsys,
+                    &mut engine,
+                )
+                .new_phone_paired
+        );
         assert!(!engine.frame().pairing_active);
         assert!(!engine.frame().pairing_horizon_open);
 
-        // 5. CarPlay Wi-Fi session arrives -> IMMEDIATELY launches into Screen::CarPlay!
+        // 5. Post-bond premature RadioPriority(true) at +220 ms is HELD by the 2.5 s SDP/iAP2
+        //    guard, then flushes cleanly when target Phone B connects CarPlay & launches Screen::CarPlay!
+        subsys.on_continuity_event(
+            ContinuityEvent::RadioPriority {
+                wifi_priority: true,
+            },
+            3_270,
+            &mut engine,
+            3.27,
+        );
+        assert!(
+            subsys.outbox_hal.is_empty(),
+            "post-bond +220 ms RadioPriority(true) must stay deferred during SDP/iAP2 shield"
+        );
         subsys.on_continuity_event(
             ContinuityEvent::SessionState {
                 connected: true,
@@ -4223,6 +4491,16 @@ mod tests {
         );
         assert!(subsys.modes.carplay_connected());
         assert_eq!(engine.frame().screen, Screen::CarPlay);
+        assert!(!subsys.is_pairing_handoff_active());
+        assert!(
+            subsys.outbox_hal.iter().any(|c| matches!(
+                c,
+                HalCommand::SetRadioCoex {
+                    wifi_priority: true
+                }
+            )),
+            "deferred SetRadioCoex(true) must flush cleanly once target Phone B connects"
+        );
     }
 
     #[test]
@@ -4242,6 +4520,7 @@ mod tests {
             &[],
             None,
             t0 + Duration::from_millis(100),
+            100,
             0.1,
             &mut subsys,
             &mut engine,
@@ -4258,6 +4537,7 @@ mod tests {
             &[],
             None,
             t0 + Duration::from_millis(600),
+            600,
             0.6,
             &mut subsys,
             &mut engine,
@@ -4279,6 +4559,7 @@ mod tests {
             &[],
             None,
             t0 + Duration::from_millis(2_100),
+            2_100,
             2.1,
             &mut subsys,
             &mut engine,
@@ -4290,6 +4571,7 @@ mod tests {
             &[],
             None,
             t0 + Duration::from_secs(122),
+            122_000,
             122.0,
             &mut subsys,
             &mut engine,
@@ -4308,6 +4590,7 @@ mod tests {
             &[],
             None,
             t0 + Duration::from_secs(123),
+            123_000,
             123.0,
             &mut subsys,
             &mut engine,
@@ -4331,6 +4614,7 @@ mod tests {
             &[],
             None,
             t0 + Duration::from_secs(251),
+            251_000,
             251.0,
             &mut subsys,
             &mut engine,
@@ -4366,17 +4650,22 @@ mod tests {
         subsys.on_set_pairing_mode(true);
         // Pre-ack grace holds through `mzdd`'s <= 3 s BlueZ startup retry window (`discoverable=false`,
         // `fault=None`), while `fault=Some(...)` drops out immediately!
-        assert!(!bt_pairing.on_bt_event(
-            "Mazda Greenlight",
-            false,
-            0,
-            &existing,
-            None,
-            t0 + Duration::from_millis(3_000),
-            3.0,
-            &mut subsys,
-            &mut engine,
-        ));
+        assert!(
+            !bt_pairing
+                .on_bt_event(
+                    "Mazda Greenlight",
+                    false,
+                    0,
+                    &existing,
+                    None,
+                    t0 + Duration::from_millis(3_000),
+                    3_000,
+                    3.0,
+                    &mut subsys,
+                    &mut engine,
+                )
+                .new_phone_paired
+        );
         assert!(
             engine.frame().pairing_active,
             "pre-ack grace must cover mzdd's <= 3 s BlueZ startup retry window"
@@ -4388,20 +4677,25 @@ mod tests {
             connected: false,
             connecting: false,
         }];
-        assert!(!bt_pairing.on_bt_event(
-            "Mazda Greenlight",
-            true,
-            120,
-            &dropped,
-            None,
-            t0 + Duration::from_millis(3_200),
-            3.2,
-            &mut subsys,
-            &mut engine,
-        ));
+        assert!(
+            !bt_pairing
+                .on_bt_event(
+                    "Mazda Greenlight",
+                    true,
+                    120,
+                    &dropped,
+                    None,
+                    t0 + Duration::from_millis(3_200),
+                    3_200,
+                    3.2,
+                    &mut subsys,
+                    &mut engine,
+                )
+                .new_phone_paired
+        );
         assert!(engine.frame().pairing_active);
 
-        // `cprxd` sends RadioPriority(true) while still in pairing -> held by PAIR_COEX_1!
+        // Stale pre-bond `RadioPriority(true)` during pairing -> held by PAIR_COEX_1!
         subsys.on_continuity_event(
             ContinuityEvent::RadioPriority {
                 wifi_priority: true,
@@ -4411,6 +4705,7 @@ mod tests {
             3.3,
         );
         subsys.outbox_hal.clear();
+        subsys.outbox_continuity.clear();
 
         // 2. User accepts SSP and re-pairs the EXACT SAME MAC -> BT reconnects!
         bt_pairing.on_ssp_accepted("02:00:00:00:00:aa");
@@ -4420,19 +4715,20 @@ mod tests {
             connected: true,
             connecting: false,
         }];
-        let paired = bt_pairing.on_bt_event(
+        let outcome = bt_pairing.on_bt_event(
             "Mazda Greenlight",
             true,
             95,
             &repaired,
             None,
             t0 + Duration::from_secs(5),
+            5_000,
             5.0,
             &mut subsys,
             &mut engine,
         );
         assert!(
-            paired,
+            outcome.new_phone_paired,
             "same-phone re-pairing must be detected even though MAC was already in baseline"
         );
         assert!(!engine.frame().pairing_active);
@@ -4445,15 +4741,34 @@ mod tests {
             "must cancel discoverability when same-phone re-pair finishes"
         );
         assert!(
-            subsys.outbox_hal.iter().any(|c| matches!(
+            !subsys.outbox_hal.iter().any(|c| matches!(
                 c,
                 HalCommand::SetRadioCoex {
                     wifi_priority: true
                 }
             )),
-            "must flush deferred Wi-Fi coex priority right after re-pair exits pairing mode"
+            "must NOT prematurely flush SetRadioCoex(true) on bare Bonded=true during SDP/iAP2"
         );
-        // Dropping BT ACL next for Wi-Fi handoff stays calmly in Connecting via 10 s hold!
+        assert_eq!(
+            subsys.outbox_continuity.drain(..).collect::<Vec<_>>(),
+            vec![ContinuityCommand::ConnectSession {
+                bt_mac: Some("02:00:00:00:00:AA".into()),
+            }],
+            "must send ConnectSession targeted at re-paired phone without premature SetPairingMode(false)"
+        );
+        subsys.outbox_hal.clear();
+        // Post-bond `RadioPriority(true)` during SDP/iAP2 -> held until BT ACL detaches after >= 500 ms!
+        subsys.on_continuity_event(
+            ContinuityEvent::RadioPriority {
+                wifi_priority: true,
+            },
+            5_400,
+            &mut engine,
+            5.4,
+        );
+        assert!(subsys.outbox_hal.is_empty());
+        // Dropping BT ACL next (1.0 s post-bond: iAP2 WifiCredentialsSent + LMP_DETACH) flushes
+        // deferred SetRadioCoex(true) cleanly AND stays calmly in Connecting via 10 s hold!
         bt_pairing.on_bt_event(
             "Mazda Greenlight",
             false,
@@ -4461,9 +4776,19 @@ mod tests {
             &dropped,
             None,
             t0 + Duration::from_secs(6),
+            6_000,
             6.0,
             &mut subsys,
             &mut engine,
+        );
+        assert!(
+            subsys.outbox_hal.iter().any(|c| matches!(
+                c,
+                HalCommand::SetRadioCoex {
+                    wifi_priority: true
+                }
+            )),
+            "clean post-iAP2 BT ACL drop must flush deferred SetRadioCoex(true)"
         );
         assert!(
             engine.is_device_carplay_connecting(0),
@@ -4481,6 +4806,7 @@ mod tests {
             &dropped,
             Some("Bluetooth adapter unavailable"),
             t0 + Duration::from_millis(10_200),
+            10_200,
             10.2,
             &mut subsys,
             &mut engine,
@@ -4618,5 +4944,287 @@ mod tests {
             &[phone_a, phone_b],
             "02:00:00:00:00:aa",
         ));
+    }
+
+    #[test]
+    fn wave10_stamp_guest_warmed_marker_atomic_and_nonexistent_dir_noop() {
+        let base =
+            std::env::temp_dir().join(format!("greenlight-w10-warmed-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+
+        // 1. Missing directory: clean best-effort no-op (`Ok(false)`), zero error/creation!
+        let missing = base.join("does-not-exist");
+        assert!(!stamp_guest_warmed_marker(&missing).unwrap());
+        assert!(!missing.exists());
+
+        // 2. Existing run_dir: atomically creates regular non-symlink `guest-warmed` with zero leftover .tmp!
+        std::fs::create_dir_all(&base).unwrap();
+        assert!(stamp_guest_warmed_marker(&base).unwrap());
+        let marker = base.join("guest-warmed");
+        let meta = std::fs::symlink_metadata(&marker).unwrap();
+        assert!(meta.file_type().is_file() && !meta.file_type().is_symlink());
+        let body = std::fs::read_to_string(&marker).unwrap();
+        assert_eq!(body, format!("pid={}\n", std::process::id()));
+        let entries: Vec<_> = std::fs::read_dir(&base)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .collect();
+        assert_eq!(
+            entries.len(),
+            1,
+            "atomic rename must leave zero .tmp files behind"
+        );
+
+        // 3. Pre-existing symlink at `guest-warmed`: atomic rename replaces the symlink itself
+        //    without following or clobbering the symlink target!
+        #[cfg(unix)]
+        {
+            let target = base.join("untouched-target");
+            std::fs::write(&target, "SAFE\n").unwrap();
+            std::fs::remove_file(&marker).unwrap();
+            std::os::unix::fs::symlink(&target, &marker).unwrap();
+            assert!(stamp_guest_warmed_marker(&base).unwrap());
+            let meta2 = std::fs::symlink_metadata(&marker).unwrap();
+            assert!(meta2.file_type().is_file() && !meta2.file_type().is_symlink());
+            assert_eq!(std::fs::read_to_string(&target).unwrap(), "SAFE\n");
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn wave10_pair_new_phone_while_phone_a_live_protects_bt_coex_and_blocks_hijack() {
+        let mut engine = KodoEngine::new_live();
+        engine.begin_cold_boot_reveal();
+        for i in 1..=60 {
+            engine.step(1.0 / 60.0, i as f64 / 60.0);
+        }
+        let mut subsys = GuestSubsystems::new(ButtonRouterConfig::default(), None);
+        let mut bt_pairing = BtPairingSync::default();
+        let t0 = Instant::now();
+
+        // Phone A ("Alexander’s iPhone") is live on CarPlay Wi-Fi with BT ACL already OFF!
+        let phone_a = BluetoothDevice {
+            address: "02:00:00:00:00:17".into(),
+            name: "Alexander's iPhone".into(),
+            connected: false,
+            connecting: false,
+        };
+        let phone_b_se = BluetoothDevice {
+            address: "02:00:00:00:00:5E".into(),
+            name: "iPhone".into(),
+            connected: true,
+            connecting: false,
+        };
+        subsys.on_continuity_event(
+            ContinuityEvent::SessionState {
+                connected: true,
+                device_name: Some("Alexander\u{2019}s iPhone".into()),
+                wireless: true,
+            },
+            10_000,
+            &mut engine,
+            10.0,
+        );
+        assert_eq!(engine.frame().screen, Screen::CarPlay);
+
+        // 1. User taps "Pair New Phone" while Phone A is live with BT ACL OFF:
+        //    `resolve_active_carplay_bt_mac` MUST still resolve Phone A's MAC (matching curly vs
+        //    straight apostrophe) instead of passing `bt_mac: None`!
+        let active_mac = resolve_active_carplay_bt_mac(
+            std::slice::from_ref(&phone_a),
+            None,
+            subsys.last_carplay_device(),
+            None,
+        );
+        assert_eq!(active_mac.as_deref(), Some("02:00:00:00:00:17"));
+
+        bt_pairing.on_start_pairing(std::slice::from_ref(&phone_a), t0);
+        subsys.on_set_pairing_mode(true);
+        subsys.on_disconnect_carplay_session(active_mac, false, true, 40_470, &mut engine, 40.47);
+        subsys.push_hal(HalCommand::BtStartPairing);
+        subsys.outbox_hal.clear();
+        subsys.outbox_continuity.clear();
+
+        // mzdd confirms discoverable=true.
+        assert!(
+            !bt_pairing
+                .on_bt_event(
+                    "Mazda Greenlight",
+                    true,
+                    120,
+                    std::slice::from_ref(&phone_a),
+                    None,
+                    t0 + Duration::from_millis(200),
+                    40_670,
+                    40.67,
+                    &mut subsys,
+                    &mut engine,
+                )
+                .new_phone_paired
+        );
+
+        // 2. t=48.868 s: Phone B (iPhone SE) completes bare BlueZ SSP bond (`Bonded=true`,
+        //    `discoverable=true`) BEFORE post-SSP SDP / iAP2 RFCOMM ch 19!
+        let both_phones = vec![phone_a.clone(), phone_b_se.clone()];
+        let out = bt_pairing.on_bt_event(
+            "Mazda Greenlight",
+            true,
+            111,
+            &both_phones,
+            None,
+            t0 + Duration::from_millis(8_398),
+            48_868,
+            48.868,
+            &mut subsys,
+            &mut engine,
+        );
+        assert!(out.new_phone_paired);
+        assert_eq!(out.paired_mac.as_deref(), Some("02:00:00:00:00:5E"));
+        assert_eq!(out.paired_name.as_deref(), Some("iPhone"));
+
+        // MUST emit BtCancelPairing + SetRadioCoex(false) + ConnectSession(Phone B) with
+        // ZERO SetPairingMode(false) and ZERO SetRadioCoex(true)!
+        let hal_cmds: Vec<_> = subsys.outbox_hal.drain(..).collect();
+        assert_eq!(
+            hal_cmds,
+            vec![
+                HalCommand::BtCancelPairing,
+                HalCommand::SetRadioCoex {
+                    wifi_priority: false,
+                },
+            ]
+        );
+        let cont_cmds: Vec<_> = subsys.outbox_continuity.drain(..).collect();
+        assert_eq!(
+            cont_cmds,
+            vec![ContinuityCommand::ConnectSession {
+                bt_mac: Some("02:00:00:00:00:5E".into()),
+            }]
+        );
+        assert_eq!(engine.frame().carplay_device_name.as_str(), "iPhone");
+
+        // 3. t=49.088 s (+220 ms): premature RadioPriority(true) MUST NOT slam bt_coex_state=0!
+        subsys.on_continuity_event(
+            ContinuityEvent::RadioPriority {
+                wifi_priority: true,
+            },
+            49_088,
+            &mut engine,
+            49.088,
+        );
+        assert!(
+            subsys.outbox_hal.is_empty(),
+            "WL1285Q BT airtime must remain protected at +220 ms so SE SDP never hits ETIMEDOUT 110"
+        );
+
+        // 4. t=49.587 s: Even if old Phone A reconnects over mDNS, greenlightd MUST refuse to
+        //    foreground Phone A and MUST keep pairing handoff + explicit connect bound to Phone B!
+        subsys.on_continuity_event(
+            ContinuityEvent::SessionState {
+                connected: true,
+                device_name: Some("Alexander\u{2019}s iPhone".into()),
+                wireless: true,
+            },
+            49_587,
+            &mut engine,
+            49.587,
+        );
+        assert_ne!(
+            engine.frame().screen,
+            Screen::CarPlay,
+            "previously disconnected Phone A must NEVER hijack foreground while waiting for newly paired Phone B"
+        );
+        assert!(subsys.is_carplay_backgrounded());
+        assert!(subsys.is_pairing_handoff_active());
+        assert!(
+            subsys.outbox_hal.is_empty(),
+            "wrong phone connecting must NOT flush deferred SetRadioCoex(true) early"
+        );
+
+        // 5. t=51.400 s (after 2.5 s SDP/iAP2 shield): deferred SetRadioCoex(true) flushes on tick!
+        subsys.tick(51_400, &mut engine, 51.4);
+        assert_eq!(
+            subsys.outbox_hal.drain(..).collect::<Vec<_>>(),
+            vec![HalCommand::SetRadioCoex {
+                wifi_priority: true,
+            }]
+        );
+
+        // 6. t=52.000 s: Real target Phone B ("iPhone") connects -> IMMEDIATELY takes foreground!
+        subsys.on_continuity_event(
+            ContinuityEvent::SessionState {
+                connected: true,
+                device_name: Some("iPhone".into()),
+                wireless: true,
+            },
+            52_000,
+            &mut engine,
+            52.0,
+        );
+        assert_eq!(
+            engine.frame().screen,
+            Screen::CarPlay,
+            "newly paired Phone B must immediately take foreground CarPlay once connected"
+        );
+        assert!(!subsys.is_pairing_handoff_active());
+    }
+
+    #[test]
+    fn wave10_hotswap_resolves_live_phone_mac_when_bt_acl_off_and_target_bt_on() {
+        // Exact t=103.042 s scenario: Phone A is live on Wi-Fi CarPlay with BT ACL OFF, while
+        // Phone B's BT ACL is ON! Hot-swapping onto Phone B MUST resolve Phone A's MAC (never
+        // `None`, which previously caused cprxd to drop Phone B's BT ACL!).
+        let phone_a = BluetoothDevice {
+            address: "02:00:00:00:00:17".into(),
+            name: "Alexander's iPhone".into(),
+            connected: false,
+            connecting: false,
+        };
+        let phone_b = BluetoothDevice {
+            address: "02:00:00:00:00:5E".into(),
+            name: "iPhone".into(),
+            connected: true,
+            connecting: false,
+        };
+        let devices = vec![phone_a.clone(), phone_b.clone()];
+
+        // Resolves Phone A via normalized name match (curly vs straight apostrophe) excluding Phone B.
+        assert_eq!(
+            resolve_active_carplay_bt_mac(
+                &devices,
+                None,
+                Some("Alexander\u{2019}s iPhone"),
+                Some("02:00:00:00:00:5e"),
+            )
+            .as_deref(),
+            Some("02:00:00:00:00:17")
+        );
+
+        // Even with NO live device name and NO tracked MAC, sole other paired device != target resolves Phone A!
+        assert_eq!(
+            resolve_active_carplay_bt_mac(&devices, None, None, Some("02:00:00:00:00:5E"))
+                .as_deref(),
+            Some("02:00:00:00:00:17")
+        );
+
+        // With 3 phones and anonymous name, tracked `last_active_carplay_bt_mac` still resolves Phone A!
+        let phone_c = BluetoothDevice {
+            address: "02:00:00:00:00:CC".into(),
+            name: "Guest Phone".into(),
+            connected: false,
+            connecting: false,
+        };
+        let three = vec![phone_a, phone_b, phone_c];
+        assert_eq!(
+            resolve_active_carplay_bt_mac(
+                &three,
+                Some("02:00:00:00:00:17"),
+                None,
+                Some("02:00:00:00:00:5E"),
+            )
+            .as_deref(),
+            Some("02:00:00:00:00:17")
+        );
     }
 }

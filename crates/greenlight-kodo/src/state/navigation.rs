@@ -209,11 +209,20 @@ impl KodoEngine {
                     home_idx: self.home_idx,
                 };
                 self.cp_enter_from = Some(prev_screen);
+                let raw_bg_vis = self.springs.cp_bg_vis.v.clamp(0.0, 1.0);
+                self.cp_enter_start_bg_vis = if raw_bg_vis < 0.005 {
+                    0.0
+                } else if raw_bg_vis > 0.995 {
+                    1.0
+                } else {
+                    raw_bg_vis
+                };
                 self.cp_enter_wait_s = 0.0;
                 self.cp_enter_grace_alpha_at_ready = 1.0;
                 self.springs.cp_w.snap(0.0);
             } else {
                 self.cp_enter_from = None;
+                self.cp_enter_start_bg_vis = 0.0;
                 self.cp_enter_wait_s = 0.0;
                 self.cp_enter_grace_alpha_at_ready = 1.0;
             }
@@ -223,6 +232,7 @@ impl KodoEngine {
             }
         } else if scr != Screen::CarPlay {
             self.cp_enter_from = None;
+            self.cp_enter_start_bg_vis = 0.0;
             self.cp_enter_wait_s = 0.0;
             self.cp_enter_grace_alpha_at_ready = 1.0;
         }

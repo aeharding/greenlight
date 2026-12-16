@@ -2241,19 +2241,39 @@ fn gc2000_fillrate_pass_budget_hard_gate_all_views_and_transitions() {
         if st.kawase_ran {
             set_to_cp_kawase += 1;
         }
-        if frame_i >= 10 && engine.frame().cp_unblur >= crate::state::CARPLAY_ENTER_DISSOLVE_END {
+        if frame_i < 9 {
+            assert!(
+                st.effective_cp_bg_vis <= 0.001,
+                "Settings->CarPlay cold-IDR wait frame {frame_i} must keep dark mist (no instant blur pop; got {})",
+                st.effective_cp_bg_vis
+            );
+            assert!(
+                st.used_blit_2d && !st.backdrop_composited,
+                "Settings->CarPlay cold-IDR wait frame {frame_i} must direct-blit fbo_mist via BLIT_2D_FRAG ({st:?})"
+            );
+        } else if frame_i >= 10
+            && engine.frame().cp_unblur >= crate::state::CARPLAY_ENTER_DISSOLVE_END
+        {
             assert!(
                 !st.mist_ran && st.active_ui_planes == 0 && st.draw_calls <= 1,
                 "Settings->CarPlay unblur after dissolve (p >= 0.55) must be 1 single-pass draw with 0 mist & 0 Settings planes ({st:?})"
             );
+            if engine.frame().cp_unblur < 0.999 {
+                assert!(
+                    st.unblur_fade_from_dark >= 0.99,
+                    "Settings->CarPlay UNBLUR_EXT must smoothly reveal from dark obsidian (got {})",
+                    st.unblur_fade_from_dark
+                );
+            }
         } else if frame_i >= 10 && engine.frame().cp_unblur > 0.001 {
             assert!(
                 !st.mist_ran
                     && st.kawase_passes == 0
                     && st.fullscreen_passes == 1
                     && st.fullscreen_blended_passes == 0
-                    && st.active_ui_planes == 1,
-                "Settings->CarPlay unified dissolve (p < 0.55) must draw exactly 1 receding plane over UNBLUR_EXT with 0 mist/kawase ({st:?})"
+                    && st.active_ui_planes == 1
+                    && st.unblur_fade_from_dark >= 0.99,
+                "Settings->CarPlay unified dissolve (p < 0.55) must draw 1 receding plane over dark-revealing UNBLUR_EXT with 0 mist/kawase ({st:?})"
             );
         }
     }
@@ -2906,7 +2926,8 @@ fn drive7_retained_carplay_blur_exhale_and_issue60_zero_alloc() {
         maps_stats
     );
 
-    // 4. #60c CarPlay carrier arcs are mathematically continuous across t=4.0s wrap!
+    // 4. #60c CarPlay carrier arcs are mathematically continuous across t=4.0s wrap AND move at
+    //    the calm, unhurried Wave 10 shimmer pace (~2.5-2.8x slower than original 0.14/0.85 rates)!
     let mut b1 = RibbonBatcher::new(4096);
     let mut b2 = RibbonBatcher::new(4096);
     b1.push_carplay_carrier_arcs([0.22, 0.78, 0.56], 3.999, 1.0, 1.0);
@@ -2914,14 +2935,29 @@ fn drive7_retained_carplay_blur_exhale_and_issue60_zero_alloc() {
     assert_eq!(b1.vertices().len(), b2.vertices().len());
     for (v1, v2) in b1.vertices().iter().zip(b2.vertices().iter()) {
         assert!(
-            (v1.x - v2.x).abs() < 0.5 && (v1.y - v2.y).abs() < 0.5,
-            "carrier arcs must have ZERO 4.0 s jump seam: ({}, {}) vs ({}, {})",
+            (v1.x - v2.x).abs() < 0.2 && (v1.y - v2.y).abs() < 0.2,
+            "carrier arcs must have ZERO 4.0 s jump seam and calm pace: ({}, {}) vs ({}, {})",
             v1.x,
             v1.y,
             v2.x,
             v2.y
         );
     }
+    let mut b_slow0 = RibbonBatcher::new(4096);
+    let mut b_slow1 = RibbonBatcher::new(4096);
+    b_slow0.push_carplay_carrier_arcs([0.22, 0.78, 0.56], 1.0, 1.0, 1.0);
+    b_slow1.push_carplay_carrier_arcs([0.22, 0.78, 0.56], 2.0, 1.0, 1.0);
+    assert_eq!(b_slow0.vertices().len(), b_slow1.vertices().len());
+    let max_1s_shift = b_slow0
+        .vertices()
+        .iter()
+        .zip(b_slow1.vertices().iter())
+        .map(|(v0, v1)| (v1.x - v0.x).hypot(v1.y - v0.y))
+        .fold(0.0f32, f32::max);
+    assert!(
+        max_1s_shift > 1.0 && max_1s_shift < 14.0,
+        "Wave 10 carrier arcs must shimmer calmly (1 s max vertex shift={max_1s_shift:.2} px, old fast rate was ~25+ px)"
+    );
 
     // 5. #58 ACC-OFF Horizon Exhale renders spark at mid-collapse and reaches pure black at 220 ms
     engine.handle_input(KodoInput::GoScreen(Screen::Home), now);
@@ -3110,9 +3146,10 @@ fn drive10_cold_boot_reveal_gates_warm_next_deferred_and_nav_music_muted_badge()
     );
     assert!(engine.frame().wake >= 0.999);
 
-    // 3. Post-reveal settle window (12 calm settled frames): deferred warming stays gated for the
-    //    remaining 11 frames after the first >= 0.999 frame, then activates cleanly!
-    for settle_i in 0..11 {
+    // 3. Post-reveal settle window (2 calm settled frames = ~33 ms): deferred warming stays gated
+    //    on the first >= 0.999 frame, then activates cleanly on frame 2 so all shaders/FBOs/VBOs
+    //    finish warming in ~230 ms BEFORE `/init` releases `mmcblk0p4 remount,rw` & `mzd-vpu`!
+    for settle_i in 0..1 {
         assert!(
             !renderer.warm_next_deferred(),
             "warm_next_deferred() must wait through post-reveal settle frame {settle_i}"
@@ -4280,5 +4317,277 @@ fn wave8_home_live_state_only_subtitles_and_clean_connecting_copy() {
     assert!(
         dh_conn_verts < 330,
         "Device Horizon connecting must omit 'Tap Use CarPlay on iPhone' (got {dh_conn_verts} verts)"
+    );
+}
+
+#[test]
+fn wave10_settings_cp_dark_reveal_and_blit2d_cached_fbo_backdrop() {
+    use crate::state::{KodoInput, Screen, UsbOsBundleUi};
+
+    let _guard = mock_gl::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut renderer = KodoRenderer::new(
+        mock_gl::make_gl(mock_gl::MODE_GLES2_GC2000),
+        MsdfAtlas::builtin(),
+    )
+    .expect("KodoRenderer::new");
+    let mut eng = KodoEngine::new_live();
+    let dt = 1.0 / 60.0;
+    let mut now = 0.0f64;
+
+    // 1. Settle cold-boot wake reveal + 2-frame settle hold, then warm all deferred shaders/FBOs/VBOs
+    //    cleanly (including BLIT_2D_FRAG & 160x96 fbo_backdrop).
+    eng.begin_cold_boot_reveal();
+    for _ in 0..75 {
+        now += dt as f64;
+        eng.step(dt, now);
+        renderer.render_frame(&eng, 0);
+    }
+    assert!(eng.frame().wake >= 0.999);
+    while renderer.warm_next_deferred() {}
+    assert!(renderer.is_all_warmed());
+
+    // 2. Settled Home (`carplay_live = false`) & settled Settings: direct `BLIT_2D_FRAG` over
+    //    `fbo_mist` with ZERO `fbo_backdrop` extra pass and ZERO 4-sampler COMPOSITE_FRAG!
+    for _ in 0..5 {
+        now += dt as f64;
+        eng.step(dt, now);
+        renderer.render_frame(&eng, 0);
+        let st = renderer.last_stats();
+        assert!(
+            st.used_blit_2d && !st.backdrop_composited,
+            "non-CarPlay Home must direct-blit fbo_mist via BLIT_2D_FRAG ({st:?})"
+        );
+        assert_eq!(st.fullscreen_passes, 1);
+        assert_eq!(st.fullscreen_blended_passes, 0);
+    }
+
+    eng.handle_input(KodoInput::GoScreen(Screen::Settings), now);
+    for _ in 0..35 {
+        now += dt as f64;
+        eng.step(dt, now);
+        renderer.render_frame(&eng, 0);
+    }
+    let st_set = renderer.last_stats();
+    assert!(
+        st_set.used_blit_2d && !st_set.backdrop_composited,
+        "settled Settings must direct-blit fbo_mist via BLIT_2D_FRAG ({st_set:?})"
+    );
+
+    // 3. Enter live external-OES CarPlay, exit to Home Stop 0, detach DMABUF (retained bokeh):
+    //    - Settled Home (`carplay_live = true`) pre-composites `160x96 fbo_backdrop` ONCE, then
+    //      hits `0 Hz` cache hits (`!backdrop_composited`, `!mist_ran`, `used_blit_2d == true`)!
+    eng.handle_input(KodoInput::CarPlayConnected(true), now);
+    renderer.set_external_carplay_texture(Some((77, true)));
+    eng.handle_input(KodoInput::CarPlayVideoReady(true), now);
+    eng.handle_input(KodoInput::GoScreen(Screen::CarPlay), now);
+    for _ in 0..25 {
+        now += dt as f64;
+        eng.step(dt, now);
+        renderer.render_frame(&eng, 0);
+    }
+    assert_eq!(eng.frame().screen, Screen::CarPlay);
+
+    eng.handle_input(KodoInput::GoScreen(Screen::Home), now);
+    for f_i in 0..65 {
+        now += dt as f64;
+        eng.step(dt, now);
+        if f_i == 4 {
+            renderer.snapshot_carplay_blur_before_detach(0.0);
+            renderer.set_external_carplay_texture(None);
+            eng.handle_input(KodoInput::CarPlayVideoReady(false), now);
+        }
+        renderer.render_frame(&eng, 0);
+    }
+    // First settled frame may still finalize `cp_w`; render 1 settle frame then verify 0 Hz caching!
+    now += dt as f64;
+    eng.step(dt, now);
+    renderer.render_frame(&eng, 0);
+    for frame_i in 0..15 {
+        now += dt as f64;
+        eng.step(dt, now);
+        renderer.render_frame(&eng, 0);
+        let st = renderer.last_stats();
+        assert!(
+            st.used_blit_2d && !st.backdrop_composited && !st.mist_ran && st.kawase_passes == 0,
+            "settled Home with CarPlay bokeh frame {frame_i} must hit 0 Hz cached 160x96 fbo_backdrop + BLIT_2D_FRAG ({st:?})"
+        );
+        assert_eq!(st.fullscreen_passes, 1);
+        assert_eq!(st.fullscreen_blended_passes, 0);
+    }
+
+    // 4. Cache invalidation proof: opening a B3 modal or toggling day mode invalidates `fbo_backdrop`
+    //    cleanly (`backdrop_composited == true`), then settles right back to `0 Hz` cache hits!
+    let bundle = UsbOsBundleUi::new("Greenlight", "2.1.0", "sha256-w10-cache", true);
+    eng.handle_input(KodoInput::UsbOsBundleChanged(Some(bundle)), now);
+    let mut saw_modal_recomposite = false;
+    for _ in 0..45 {
+        now += dt as f64;
+        eng.step(dt, now);
+        renderer.render_frame(&eng, 0);
+        let st = renderer.last_stats();
+        assert!(st.used_blit_2d);
+        if st.backdrop_composited {
+            saw_modal_recomposite = true;
+        }
+    }
+    assert!(
+        saw_modal_recomposite,
+        "B3 modal inhale must invalidate & re-composite 160x96 fbo_backdrop"
+    );
+    eng.handle_input(KodoInput::UsbOsBundleChanged(None), now);
+    for _ in 0..45 {
+        now += dt as f64;
+        eng.step(dt, now);
+        renderer.render_frame(&eng, 0);
+    }
+
+    // 5. `Home Stop 0 -> CarPlay`: preserves bokeh (`effective_cp_bg_vis >= 0.99`) during cold-IDR
+    //    wait and keeps `unblur_fade_from_dark == 0.0` (bit-exact unchanged!) once IDR binds.
+    eng.handle_input(KodoInput::GoScreen(Screen::CarPlay), now);
+    for wait_i in 0..6 {
+        now += dt as f64;
+        eng.step(dt, now);
+        renderer.render_frame(&eng, 0);
+        let st = renderer.last_stats();
+        assert!(
+            st.effective_cp_bg_vis >= 0.99,
+            "Home Stop 0 -> CarPlay wait frame {wait_i} must keep bokeh visible (got {})",
+            st.effective_cp_bg_vis
+        );
+    }
+    renderer.set_external_carplay_texture(Some((78, true)));
+    eng.handle_input(KodoInput::CarPlayVideoReady(true), now);
+    let mut saw_home_unblur = false;
+    for _ in 0..20 {
+        now += dt as f64;
+        eng.step(dt, now);
+        renderer.render_frame(&eng, 0);
+        let st = renderer.last_stats();
+        if st.sampled_ext_carplay_composite {
+            saw_home_unblur = true;
+            assert_eq!(
+                st.unblur_fade_from_dark, 0.0,
+                "Home Stop 0 -> CarPlay must keep fade_from_dark == 0.0"
+            );
+        }
+    }
+    assert!(saw_home_unblur);
+
+    // 6. `Settings / FM / Maps / Home Stop 2 -> CarPlay`: ZERO instant-blur pop during cold-IDR
+    //    wait (`effective_cp_bg_vis == 0.0`), and `unblur_fade_from_dark == 1.0` during unblur!
+    for origin in [Screen::Settings, Screen::Fm, Screen::Maps] {
+        eng.handle_input(KodoInput::GoScreen(origin), now);
+        for f_i in 0..35 {
+            now += dt as f64;
+            eng.step(dt, now);
+            if f_i == 4 {
+                renderer.snapshot_carplay_blur_before_detach(0.0);
+                renderer.set_external_carplay_texture(None);
+                eng.handle_input(KodoInput::CarPlayVideoReady(false), now);
+            }
+            renderer.render_frame(&eng, 0);
+        }
+        eng.handle_input(KodoInput::GoScreen(Screen::CarPlay), now);
+        assert_eq!(
+            eng.frame().cp_enter_start_bg_vis,
+            0.0,
+            "{origin:?} -> CarPlay must capture cp_enter_start_bg_vis == 0.0"
+        );
+        for wait_i in 0..10 {
+            now += dt as f64;
+            eng.step(dt, now);
+            renderer.render_frame(&eng, 0);
+            let st = renderer.last_stats();
+            assert!(
+                st.effective_cp_bg_vis < 0.01,
+                "{origin:?} -> CarPlay cold-IDR wait frame {wait_i} must NOT snap blurred CarPlay (got {})",
+                st.effective_cp_bg_vis
+            );
+            assert!(
+                st.used_blit_2d && !st.backdrop_composited,
+                "{origin:?} -> CarPlay cold-IDR wait must stay on pure fbo_mist BLIT_2D_FRAG"
+            );
+        }
+        renderer.set_external_carplay_texture(Some((79, true)));
+        eng.handle_input(KodoInput::CarPlayVideoReady(true), now);
+        let mut saw_dark_unblur = false;
+        for _ in 0..22 {
+            now += dt as f64;
+            eng.step(dt, now);
+            renderer.render_frame(&eng, 0);
+            let st = renderer.last_stats();
+            if st.sampled_ext_carplay_composite {
+                saw_dark_unblur = true;
+                assert_eq!(
+                    st.unblur_fade_from_dark, 1.0,
+                    "{origin:?} -> CarPlay UNBLUR_EXT must fade smoothly from dark (uParams.w == 1.0)"
+                );
+            }
+        }
+        assert!(
+            saw_dark_unblur,
+            "{origin:?} -> CarPlay must execute UNBLUR_EXT dark reveal"
+        );
+    }
+
+    // 6b. `Home Stop 2 (Maps) -> CarPlay`: `cp_enter_from == Some(Home)` with `cp_bg_vis == 0.0`
+    //     also keeps dark mist during cold-IDR wait and sets `unblur_fade_from_dark == 1.0`!
+    eng.handle_input(KodoInput::GoScreen(Screen::Home), now);
+    for f_i in 0..65 {
+        now += dt as f64;
+        eng.step(dt, now);
+        if f_i == 4 {
+            renderer.snapshot_carplay_blur_before_detach(0.0);
+            renderer.set_external_carplay_texture(None);
+            eng.handle_input(KodoInput::CarPlayVideoReady(false), now);
+        }
+        renderer.render_frame(&eng, 0);
+    }
+    eng.handle_input(KodoInput::CommanderRotate(2), now); // Home Stop 2 (Maps)
+    for _ in 0..45 {
+        now += dt as f64;
+        eng.step(dt, now);
+        renderer.render_frame(&eng, 0);
+    }
+    eng.handle_input(KodoInput::GoScreen(Screen::CarPlay), now);
+    assert_eq!(eng.frame().cp_enter_start_bg_vis, 0.0);
+    for _ in 0..6 {
+        now += dt as f64;
+        eng.step(dt, now);
+        renderer.render_frame(&eng, 0);
+        let st = renderer.last_stats();
+        assert!(st.effective_cp_bg_vis < 0.01);
+        assert!(st.used_blit_2d && !st.backdrop_composited);
+    }
+    renderer.set_external_carplay_texture(Some((80, true)));
+    eng.handle_input(KodoInput::CarPlayVideoReady(true), now);
+    let mut saw_home_stop2_dark = false;
+    for _ in 0..22 {
+        now += dt as f64;
+        eng.step(dt, now);
+        renderer.render_frame(&eng, 0);
+        let st = renderer.last_stats();
+        if st.sampled_ext_carplay_composite {
+            saw_home_stop2_dark = true;
+            assert_eq!(st.unblur_fade_from_dark, 1.0);
+        }
+    }
+    assert!(saw_home_stop2_dark);
+
+    // 7. Disconnect (`reset_carplay_to_black`): invalidates `fbo_backdrop` cache cleanly and returns
+    //    Home to pure-mist `BLIT_2D_FRAG`!
+    eng.handle_input(KodoInput::GoScreen(Screen::Home), now);
+    eng.handle_input(KodoInput::CarPlayConnected(false), now);
+    eng.handle_input(KodoInput::CarPlayVideoReady(false), now);
+    renderer.reset_carplay_to_black();
+    for _ in 0..35 {
+        now += dt as f64;
+        eng.step(dt, now);
+        renderer.render_frame(&eng, 0);
+    }
+    let st_disc = renderer.last_stats();
+    assert!(
+        st_disc.used_blit_2d && !st_disc.backdrop_composited,
+        "post-disconnect Home must return cleanly to pure-mist BLIT_2D_FRAG ({st_disc:?})"
     );
 }

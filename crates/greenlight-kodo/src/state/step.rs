@@ -187,6 +187,7 @@ impl KodoEngine {
             }
         } else if self.screen != Screen::Reverse {
             self.cp_enter_from = None;
+            self.cp_enter_start_bg_vis = 0.0;
             self.cp_enter_wait_s = 0.0;
             self.cp_enter_grace_alpha_at_ready = 1.0;
             self.cp_unblur_elapsed_s = 0.0;
@@ -684,6 +685,7 @@ impl KodoEngine {
             }
             if self.carplay_video_ready && self.cp_unblur_elapsed_s >= CARPLAY_UNBLUR_SECS {
                 self.cp_enter_from = None;
+                self.cp_enter_start_bg_vis = 0.0;
                 self.cp_enter_wait_s = 0.0;
                 self.cp_enter_grace_alpha_at_ready = 1.0;
             }

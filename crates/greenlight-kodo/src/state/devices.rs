@@ -109,12 +109,23 @@ impl KodoEngine {
     /// Arms `explicit_launch_pending` and a calm 10 s handoff hold so Home Stop 0 shows steady
     /// `"Starting CarPlay…"` until Wireless CarPlay attaches over Wi-Fi.
     pub fn on_new_bt_device_paired(&mut self) {
+        self.on_new_bt_device_paired_named(None);
+    }
+
+    /// Exit active Bluetooth pairing UI cleanly after a brand-new or re-paired phone completes
+    /// pairing, locking the calm 10 s `"Starting CarPlay…"` handoff hold onto `paired_name` when
+    /// known so multi-phone pairing never displays a previously-paired phone's name.
+    pub fn on_new_bt_device_paired_named(&mut self, paired_name: Option<&str>) {
         self.pairing_active = false;
         self.pairing_remaining_s = 0.0;
         self.pairing_expired = false;
         self.standby_wait_elapsed_s = 0.0;
         self.explicit_launch_pending = true;
-        if let Some(p_idx) = self.primary_display_device_index()
+        if let Some(name) = paired_name.map(str::trim).filter(|s| !s.is_empty()) {
+            let stack_name = StackStr::from_str_trunc(name);
+            self.connecting_hold = Some((stack_name, CONNECT_HANDOFF_HOLD_SECS));
+            self.carplay_device_name = stack_name;
+        } else if let Some(p_idx) = self.primary_display_device_index()
             && let Some(dev) = self.paired_devices.get(p_idx)
         {
             self.connecting_hold = Some((dev.name, CONNECT_HANDOFF_HOLD_SECS));
@@ -226,6 +237,12 @@ impl KodoEngine {
     /// or input off untouched Home Stop 0 so background auto-connect never hijacks the driver).
     pub fn disarm_boot_auto_launch(&mut self) {
         self.boot_auto_launch_armed = false;
+    }
+
+    /// Disarm pending explicit CarPlay auto-launch (e.g. when a previously-disconnected phone
+    /// reconnects over mDNS while waiting for a different newly paired or user-selected phone).
+    pub fn disarm_explicit_launch(&mut self) {
+        self.explicit_launch_pending = false;
     }
 
     /// Drop smoothly below Home Stop 0's Curved Horizon into the Spatial Device Horizon (`dive_s -> 1.0`).

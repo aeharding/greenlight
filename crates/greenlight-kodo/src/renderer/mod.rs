@@ -311,6 +311,31 @@ struct UnblurExtProgram {
     u_params: GLint,
 }
 
+#[derive(Clone, Copy)]
+struct Blit2dProgram {
+    prog: GLuint,
+    u_tex: GLint,
+}
+
+/// Exact quantized input key for the `160x96` pre-composited `fbo_backdrop` cache.
+/// Covers 100% of inputs read by `COMPOSITE_FRAG` on blur-only frames so settled Home bokeh
+/// hits `0 Hz` offscreen passes while any mist/blur/weight/day/modal change re-composites in `< 0.25 ms`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct BackdropCacheKey {
+    pub(super) mist_tex: GLuint,
+    pub(super) blur_tex: GLuint,
+    pub(super) mist_gen: u64,
+    pub(super) blur_b_gen: u64,
+    pub(super) cp_w_q: u16,
+    pub(super) cp_bg_vis_q: u16,
+    pub(super) wake_q: u16,
+    pub(super) day_w_q: u16,
+    pub(super) modal_w_q: u16,
+    pub(super) zoom_q: u16,
+    pub(super) smoke_q: u16,
+    pub(super) dissolve_q: u16,
+}
+
 /// Pipelined 2-pass Kawase bokeh capture stage (`K1 160x96` on Frame 0 alongside direct CarPlay
 /// blit -> `K2 80x48` with baked vibrancy on Frame 1 -> `<= 1` offscreen FBO resolve/frame!).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -423,6 +448,11 @@ pub struct FrameDrawStats {
     pub active_ui_planes: u8,
     /// `true` when full-screen 800x480 `UNBLUR_EXT_FRAG` (NV12 external-OES + 80x48 blur mix) executed.
     pub sampled_ext_carplay_composite: bool,
+    /// `true` when full-screen 800x480 Pass 3 ran ultra-lightweight 1-sampler `BLIT_2D_FRAG`.
+    pub used_blit_2d: bool,
+    /// `true` when the `160x96` `fbo_backdrop` pre-composite ran this frame (cache miss);
+    /// `false` on `0 Hz` cache hit or direct `fbo_mist` blit!
+    pub backdrop_composited: bool,
     /// `true` when quarter-res `MIST_FRAG` FBO pass executed this frame.
     pub mist_ran: bool,
     /// `true` when scissor-clipped `VOL_VEIL_FRAG` frosted right wing executed this frame
@@ -432,6 +462,12 @@ pub struct FrameDrawStats {
     /// fillrate hard-gate tests; zero cost in release builds!).
     #[cfg(test)]
     pub blended_ribbon_px: u32,
+    /// Effective `uCpBgVis` passed to base composite this frame (test observability for cold-IDR wait).
+    #[cfg(test)]
+    pub effective_cp_bg_vis: f32,
+    /// Dark-obsidian reveal weight passed in `UNBLUR_EXT_FRAG` `uParams.w` / `COMPOSITE_FRAG` unblur.
+    #[cfg(test)]
+    pub unblur_fade_from_dark: f32,
 }
 
 pub struct KodoRenderer {
@@ -447,6 +483,7 @@ pub struct KodoRenderer {
     kawase: LazySlot<KawaseProgram>,
     kawase_ext: LazySlot<KawaseProgram>,
     composite: LazySlot<CompositeProgram>,
+    blit_2d: LazySlot<Blit2dProgram>,
     unblur_ext: LazySlot<UnblurExtProgram>,
     reverse_ext: LazySlot<ReverseExtProgram>,
     ribbon_prog: LazySlot<RibbonProgram>,
@@ -455,6 +492,7 @@ pub struct KodoRenderer {
     msdf_prog: LazySlot<MsdfProgram>,
 
     fbo_mist: LazySlot<FboTarget>,
+    fbo_backdrop: LazySlot<FboTarget>,
     fbo_blur_abc: LazySlot<(FboTarget, FboTarget, FboTarget)>,
 
     tex_msdf: LazySlot<GLuint>,
@@ -488,6 +526,12 @@ pub struct KodoRenderer {
     /// True once `fbo_mist` has rendered at least one valid frame so active Home/Settings scroll
     /// frames can skip the 160x96 offscreen FBO resolve and calm frames can throttle to ~20 Hz.
     mist_valid: bool,
+    /// Monotonic generation bumped on every `run_mist_pass()` write to `fbo_mist`.
+    mist_gen: u64,
+    /// Monotonic generation bumped on every write or invalidation of `fbo_blur_b`.
+    blur_b_gen: u64,
+    /// Cached key describing the exact inputs currently baked into `160x96` `fbo_backdrop`.
+    fbo_backdrop_cache: Option<BackdropCacheKey>,
     /// Smooth `0.0 -> 1.0` post-boot mist fade-in once deferred `fbo_mist` + `mist` + `composite`
     /// finish warming on quiet idle frames (eliminates any pop after 2-shader ultra-fast Frame 1).
     mist_fade: f32,
@@ -595,6 +639,7 @@ impl KodoRenderer {
             kawase: LazySlot::Uninit,
             kawase_ext: LazySlot::Uninit,
             composite: LazySlot::Uninit,
+            blit_2d: LazySlot::Uninit,
             unblur_ext: LazySlot::Uninit,
             reverse_ext: LazySlot::Uninit,
             ribbon_prog: LazySlot::Uninit,
@@ -602,6 +647,7 @@ impl KodoRenderer {
             vol_veil: LazySlot::Uninit,
             msdf_prog: LazySlot::Uninit,
             fbo_mist: LazySlot::Uninit,
+            fbo_backdrop: LazySlot::Uninit,
             fbo_blur_abc: LazySlot::Uninit,
             tex_msdf: LazySlot::Uninit,
             tex_carplay,
@@ -622,6 +668,9 @@ impl KodoRenderer {
             blur_vib_q: -1,
             carplay_dirty: false,
             mist_valid: false,
+            mist_gen: 0,
+            blur_b_gen: 0,
+            fbo_backdrop_cache: None,
             mist_fade: 0.0,
             mist_frame_skip: 0,
             last_mist_day_w: -1.0,
@@ -671,11 +720,15 @@ impl KodoRenderer {
         self.has_sharp_carplay_surface() || self.retained_cp_blur
     }
 
-    /// Returns `true` when deferred atmospheric mist + composite FBO/shaders are warmed and ready
-    /// to blend over the 2-shader ultra-fast Home clear backdrop.
+    /// Returns `true` when deferred atmospheric mist + composite + `blit_2d` + `fbo_backdrop`
+    /// resources are warmed and ready to blend over the 2-shader ultra-fast Home clear backdrop.
     #[inline]
     pub(super) fn is_mist_composite_ready(&self) -> bool {
-        self.fbo_mist.is_ready() && self.mist.is_ready() && self.composite.is_ready()
+        self.fbo_mist.is_ready()
+            && self.mist.is_ready()
+            && self.composite.is_ready()
+            && self.blit_2d.is_ready()
+            && self.fbo_backdrop.is_ready()
     }
 
     /// Capture the current live CarPlay texture into the renderer-owned 80x48 Kawase blur FBO
@@ -838,6 +891,8 @@ impl KodoRenderer {
         self.blur_valid = false;
         self.blur_stage = CarPlayBlurStage::Empty;
         self.retained_cp_blur = false;
+        self.blur_b_gen = self.blur_b_gen.wrapping_add(1);
+        self.fbo_backdrop_cache = None;
         self.carplay_dirty = false;
         self.vol_frost_valid = false;
         self.skip_bg_cp_bind = false;
@@ -1225,11 +1280,13 @@ impl KodoRenderer {
         let any_motion_for_warm = active_scroll || modal_animating || f.cam_vel.abs() > 0.01;
 
         // Gate `warm_next_deferred()` cleanly off startup/wake reveal AND interactive scrolling:
-        // - Any frame with `wake < 0.999` arms a 12-frame (~200 ms) post-reveal settle hold.
+        // - Any frame with `wake < 0.999` arms a brief 2-frame (~33 ms) post-reveal settle hold so
+        //   all warm Mesa 24.0.9 shaders/FBOs/VBOs finish warming in ~230 ms BEFORE `/init` kicks
+        //   off `mmcblk0p4 remount,rw` and `mzd-vpu` prewarm (eliminates 740 ms / 368 ms freezes!).
         // - Any active Home/Settings scroll, camera motion, or modal animation arms a 12-frame
         //   post-scroll settle hold so rapid multi-detent knob spins never hit cold shader compiles.
         // - `warm_next_deferred()` runs ONLY on genuinely calm settled idle frames!
-        const WAKE_SETTLE_HOLD_FRAMES: u8 = 12;
+        const WAKE_SETTLE_HOLD_FRAMES: u8 = 2;
         const SCROLL_SETTLE_HOLD_FRAMES: u8 = 12;
         let vol_visible_now =
             f.vol_phase != crate::state::VolHudPhase::Hidden || f.vol_alpha > 0.015;
@@ -1329,6 +1386,8 @@ impl KodoRenderer {
                 self.blur_valid = false;
                 self.blur_stage = CarPlayBlurStage::Empty;
                 self.retained_cp_blur = false;
+                self.blur_b_gen = self.blur_b_gen.wrapping_add(1);
+                self.fbo_backdrop_cache = None;
             }
         }
 
@@ -1814,6 +1873,12 @@ impl KodoRenderer {
             [modal_w, 0.0, 0.0, 0.0]
         };
 
+        let unblur_fade_from_dark = if direct_cp_unblur && f.cp_enter_from.is_some() {
+            (1.0 - f.cp_enter_start_bg_vis).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+
         if settled_opaque_maps || pure_black_backdrop || fast_home_clear_backdrop {
             let gl = &self.gl;
             let (bg_r, bg_g, bg_b) = if settled_opaque_maps && f.map.pack_loaded {
@@ -1844,6 +1909,7 @@ impl KodoRenderer {
                 f,
                 target_fbo,
                 composite_transition,
+                unblur_fade_from_dark,
                 kawase_capture_fast_blit,
             );
         }
@@ -2215,14 +2281,20 @@ impl Drop for KodoRenderer {
     fn drop(&mut self) {
         let gl = &self.gl;
         unsafe {
-            let mut fbos = [0u32; 4];
+            let mut fbos = [0u32; 5];
             let mut fbo_n = 0usize;
-            let mut texs = [0u32; 8];
+            let mut texs = [0u32; 9];
             let mut tex_n = 0usize;
             if let Some(m) = self.fbo_mist.get() {
                 fbos[fbo_n] = m.fbo;
                 fbo_n += 1;
                 texs[tex_n] = m.tex;
+                tex_n += 1;
+            }
+            if let Some(bg) = self.fbo_backdrop.get() {
+                fbos[fbo_n] = bg.fbo;
+                fbo_n += 1;
+                texs[tex_n] = bg.tex;
                 tex_n += 1;
             }
             if let Some((a, b, c)) = self.fbo_blur_abc.get() {
@@ -2262,6 +2334,9 @@ impl Drop for KodoRenderer {
                 (gl.delete_program)(p.prog);
             }
             if let Some(p) = self.composite.get() {
+                (gl.delete_program)(p.prog);
+            }
+            if let Some(p) = self.blit_2d.get() {
                 (gl.delete_program)(p.prog);
             }
             if let Some(p) = self.unblur_ext.get() {

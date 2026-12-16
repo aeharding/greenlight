@@ -1188,6 +1188,9 @@ pub struct KodoFrameState {
     pub carplay_video_ready: bool,
     /// Outgoing native screen simultaneously receding & dissolving during unified `Greenlight -> CarPlay` entry.
     pub cp_enter_from: Option<Screen>,
+    /// CarPlay bokeh visibility (`0.0..=1.0`) captured at the moment `Greenlight -> CarPlay` began
+    /// (`1.0` from Home Stop 0, `0.0` from Settings / FM / Maps / Standby / Home Stops 1..3).
+    pub cp_enter_start_bg_vis: f32,
     /// Outgoing native plane opacity during unified `Greenlight -> CarPlay` entry (`1.0 -> 0.0` over `p: 0..0.55`;
     /// holds `1.0` during `<= 350 ms` cold IDR grace, easing gently to `0.35` if slow).
     pub cp_enter_plane_alpha: f32,
@@ -1361,6 +1364,7 @@ impl Default for KodoFrameState {
             cold_reverse_boot: false,
             carplay_video_ready: true,
             cp_enter_from: None,
+            cp_enter_start_bg_vis: 0.0,
             cp_enter_plane_alpha: 0.0,
             cp_unblur: 0.0,
             cam_z: 1.0,

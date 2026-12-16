@@ -251,7 +251,8 @@ void main() {
         return;
     }
 
-    // Reverse Exit Phase 3 -> CarPlay (240 ms easeOutQuart single-pass rack-focus 1.06x -> 1.00x)
+    // Reverse Exit Phase 3 -> CarPlay / Greenlight -> CarPlay (240 ms easeOutQuart rack-focus un-blur;
+    // uTransition.x carries `fade_from_dark` (`0.0` from Home Stop 0 / Reverse, `1.0` from dark native screens)).
     if (uTransition.y > 0.5 && uTransition.w <= 0.001) {
         float t = clamp(uCpW, 0.0, 1.0);
         float zoom = mix(uTransition.y, 1.0, t);
@@ -259,7 +260,8 @@ void main() {
         vec2 zoomedTop = clamp((uvTop - 0.5) / zoom + 0.5, 0.0, 1.0);
         vec3 blurCol = texture2D(uCarPlayBlur, zoomedFbo).rgb * (1.0 - clamp(uTransition.z, 0.0, 1.0) * (1.0 - t));
         vec3 sharpCol = texture2D(uCarPlaySharp, zoomedTop).rgb;
-        gl_FragColor = vec4(mix(blurCol, sharpCol, t), 1.0);
+        float reveal = mix(1.0, smoothstep(0.0, 0.65, t), clamp(uTransition.x, 0.0, 1.0));
+        gl_FragColor = vec4(mix(blurCol, sharpCol, t) * reveal, 1.0);
         return;
     }
 
@@ -327,9 +329,13 @@ void main() {
 "#;
 
 /// Pass 3b (ARMv7 Etnaviv zero-copy CODA960 EGLImage): Dedicated lightweight 2-texture optical
-/// rack-focus un-blur (`Home -> CarPlay` and `Reverse -> CarPlay`, 240 ms easeOutQuart).
+/// rack-focus un-blur (`Home/Settings/Native -> CarPlay` and `Reverse -> CarPlay`, 240 ms easeOutQuart).
 /// Samples ONLY `uCarPlayBlur` (`80x48` 2D) + `uCarPlaySharp` (NV12 `samplerExternalOES`) with
 /// zero `uMistTex`, zero smoke/vignette/modal branches -> locked 60.0 fps on Vivante GC2000!
+/// `uParams = (t, zoomStart, smoke, fadeFromDark)`:
+/// - `Home Stop 0 -> CarPlay` & `Reverse -> CarPlay`: `fadeFromDark = 0.0` (`reveal = 1.0`, bit-exact!).
+/// - `Settings / FM / Maps / Home Stop 1..3 -> CarPlay`: `fadeFromDark = 1.0` (`reveal = smoothstep(0.0, 0.65, t)`),
+///   smoothly lifting CarPlay out of dark obsidian as the outgoing native plane recedes over `0..0.55`.
 pub const UNBLUR_EXT_FRAG: &str = r#"
 #extension GL_OES_EGL_image_external : require
 #ifdef GL_ES
@@ -354,7 +360,29 @@ void main() {
     vec2 zoomedTop = clamp((uvTop - 0.5) / zoom + 0.5, 0.0, 1.0);
     vec3 blurCol = texture2D(uCarPlayBlur, zoomedFbo).rgb * (1.0 - clamp(uParams.z, 0.0, 1.0) * (1.0 - t));
     vec3 sharpCol = texture2D(uCarPlaySharp, zoomedTop).rgb;
-    gl_FragColor = vec4(mix(blurCol, sharpCol, t), 1.0);
+    float reveal = mix(1.0, smoothstep(0.0, 0.65, t), clamp(uParams.w, 0.0, 1.0));
+    gl_FragColor = vec4(mix(blurCol, sharpCol, t) * reveal, 1.0);
+}
+"#;
+
+/// Pass 3d: Ultra-lightweight 1-sampler, 0-branch full-screen 2D backdrop blit (max Vivante GC2000
+/// shader core occupancy, saving ~3.5-5.0 ms/frame vs 4-sampler 5-branch `COMPOSITE_FRAG`!).
+/// Samples either `fbo_mist` directly (pure-mist Settings / non-CarPlay Home) or the cached
+/// `160x96` `fbo_backdrop` (settled Home CarPlay bokeh, CarPlay -> Native dissolve, B3 Modal).
+pub const BLIT_2D_FRAG: &str = r#"
+#ifdef GL_ES
+#ifdef GL_FRAGMENT_PRECISION_HIGH
+precision highp float;
+#else
+precision mediump float;
+#endif
+#endif
+
+varying vec2 vUv;
+uniform sampler2D uTex;
+
+void main() {
+    gl_FragColor = vec4(texture2D(uTex, vUv).rgb, 1.0);
 }
 "#;
 
