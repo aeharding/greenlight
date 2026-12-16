@@ -13,16 +13,18 @@ use greenlight_carplay::modes::ResourceTransfer;
 use greenlight_carplay::{
     BenchLocationFeed, BorrowReason, ButtonRouter, ButtonRouterConfig, CallStatus,
     CallTimerTracker, CarPlayHidAction, CarPlayRouteGuidance, CarPlayRouteState, CarPlayUiUrl,
-    CommanderHomeMapping, ContinuityCommand, ContinuityEvent, Entity, FavoritesMapping,
-    MAX_NAV_GAIN_DB, MIN_NAV_GAIN_DB, ModeArbitrator, ModeChangeRequest, ModeEffect,
-    ModeTransferType, NativeDestination, NightModeOverride, NightModeSync, NmeaSentenceMask,
-    OemIconSet, ResourceConstraint, RouteAction, encode_nmea_bundle,
+    CommanderHomeMapping, ContinuityCommand, ContinuityEvent, Entity, FavoritesMapping, GnssFix,
+    GnssFixQuality as CarPlayGnssFixQuality, MAX_NAV_GAIN_DB, MIN_NAV_GAIN_DB, ModeArbitrator,
+    ModeChangeRequest, ModeEffect, ModeTransferType, NativeDestination, NightModeOverride,
+    NightModeSync, NmeaSentenceMask, OemIconSet, ResourceConstraint, RouteAction, encode_gpgga,
+    encode_gphdt, encode_gprmc, encode_gpvtg, encode_nmea_bundle, verify_nmea_sentence,
 };
 use greenlight_kodo::state::{
     HOME_STOP_CARPLAY, HardKey, KodoEngine, KodoInput, LifecycleOpState, Screen, StackStr,
 };
 use mzd_protocol::{
-    AudioStream as MzdAudioStream, BluetoothDevice, CarKey, HalCommand, HudGuidanceSource,
+    AudioStream as MzdAudioStream, BluetoothDevice, CarKey, GnssFixObservation,
+    GnssFixQuality as MzdGnssFixQuality, HalCommand, HudGuidanceSource,
 };
 use std::collections::VecDeque;
 use std::fs::{self, OpenOptions};
@@ -45,7 +47,162 @@ pub const PAIRING_HANDOFF_EARLY_DROP_MIN_MS: u64 = 500;
 pub const PAIRING_HANDOFF_TIMEOUT_MS: u64 = 15_000;
 /// Hard upper bound (`ms`) for a targeted explicit connect (`ConnectPairedDevice` / `new_phone_paired`).
 pub const EXPLICIT_CONNECT_TARGET_TIMEOUT_MS: u64 = 20_000;
+/// Window (`ms`) after receiving a valid Layer-1 hardware GNSS fix during which opt-in
+/// `BenchLocationFeed` stays suppressed so real vehicle GNSS always takes precedence.
+pub const REAL_GNSS_BENCH_SUPPRESS_MS: u64 = 10_000;
 const MAX_OUTBOX_LEN: usize = 64;
+
+/// Native offline Maps action produced by [`GuestSubsystems::on_gnss_fix`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum GnssMapsAction {
+    Fix {
+        lat_deg: f64,
+        lon_deg: f64,
+        heading_deg: f32,
+        speed_mps: f32,
+        horizontal_accuracy_m: f32,
+        timestamp_ms: u64,
+    },
+    Lost,
+    None,
+}
+
+/// Convert a validated Layer-1 [`GnssFixObservation`] (`EvtGnssFix` `0x0017`) into a
+/// `greenlight_carplay::GnssFix` for CarPlay iAP2 `LocationInformation`.
+///
+/// Fails closed (`None`) whenever `obs.fix_quality == Invalid` or coordinates are missing /
+/// out of WGS84 bounds (`[-90..=90]`, `[-180..=180]`), preventing indoor antenna-open invalid
+/// epochs from ever reaching `cprxd` or iOS `locationd`.
+pub fn gnss_obs_to_carplay_fix(obs: &GnssFixObservation, fallback_utc_ms: u64) -> Option<GnssFix> {
+    if !obs.has_valid_fix() {
+        return None;
+    }
+    let lat_e7 = obs.lat_e7?;
+    let lon_e7 = obs.lon_e7?;
+    if !(-900_000_000..=900_000_000).contains(&lat_e7)
+        || !(-1_800_000_000..=1_800_000_000).contains(&lon_e7)
+    {
+        return None;
+    }
+    let fix_quality = match obs.fix_quality {
+        MzdGnssFixQuality::Invalid => return None,
+        MzdGnssFixQuality::Gps => CarPlayGnssFixQuality::GpsFix,
+        MzdGnssFixQuality::Dgps => CarPlayGnssFixQuality::DgpsFix,
+        MzdGnssFixQuality::DeadReckoning => CarPlayGnssFixQuality::DeadReckoning,
+    };
+    let timestamp_utc_ms = obs
+        .utc_ms
+        .filter(|&ms| ms >= 0)
+        .map_or(fallback_utc_ms, |ms| ms as u64);
+    let latitude_deg = f64::from(lat_e7) * 1e-7;
+    let longitude_deg = f64::from(lon_e7) * 1e-7;
+    let altitude_m = obs.alt_mm.map_or(0.0, |mm| (mm as f32) * 1e-3);
+    let geoid_separation_m = obs.geoid_sep_mm.map_or(0.0, |mm| (mm as f32) * 1e-3);
+    let speed_kph = obs.speed_cm_s.map_or(0.0, |cm_s| (cm_s as f32) * 0.036);
+    let heading_deg = obs
+        .heading_mdeg
+        .map_or(0.0, |mdeg| ((mdeg as f32) * 1e-3).rem_euclid(360.0));
+    let hdop = obs.hdop_e2.map_or(1.0, |h| (h as f32) * 0.01);
+
+    let fix = GnssFix {
+        timestamp_utc_ms,
+        latitude_deg,
+        longitude_deg,
+        altitude_m,
+        geoid_separation_m,
+        speed_kph,
+        heading_deg,
+        satellites: obs.satellites.min(99),
+        hdop,
+        fix_quality,
+    };
+    fix.has_valid_finite_position().then_some(fix)
+}
+
+/// Build the canonical `\r\n`-terminated NMEA-0183 sentence bundle for `cprxd`'s
+/// `ContinuityCommand::SendLocation` matching iOS's active [`NmeaSentenceMask`].
+///
+/// Prefers Layer-1's checksum-verified `$GP*`/`$GN*` raw sentences (`$xxGGA`, `$xxRMC` already
+/// 1024-week rollover-normalized by `mzdd`, `$xxVTG`, `$xxHDT`) and cleanly synthesizes any
+/// requested-but-absent sentence (e.g. `$GPHDT` when Mazda's ST Teseo II omits HDT yet provides
+/// valid `heading_mdeg`, or minimal synthetic fixes without NMEA TLVs). Never fabricates a
+/// 1970 `$GPRMC` when `obs.utc_ms` is absent or a fake `0.0°` `$GPHDT` when heading is absent.
+pub fn build_carplay_nmea_sentences(
+    obs: &GnssFixObservation,
+    fix: &GnssFix,
+    mask: NmeaSentenceMask,
+) -> Vec<String> {
+    let mut raw_gga: Option<String> = None;
+    let mut raw_rmc: Option<String> = None;
+    let mut raw_vtg: Option<String> = None;
+    let mut raw_hdt: Option<String> = None;
+
+    for sentence in &obs.nmea_sentences {
+        let trimmed = sentence.trim_end_matches(['\r', '\n']);
+        if !verify_nmea_sentence(trimmed) {
+            continue;
+        }
+        let Some(rest) = trimmed.strip_prefix('$') else {
+            continue;
+        };
+        let Some((tag, _)) = rest.split_once(',') else {
+            continue;
+        };
+        if tag.len() != 5 {
+            continue;
+        }
+        // Only accept GPS (`GP`) and combined GNSS (`GN`) talkers matching `cprxd`'s allowlist.
+        if !matches!(&tag[0..2], "GP" | "GN") {
+            continue;
+        }
+        let body = rest.split_once('*').map_or(rest, |(b, _)| b);
+        let canonical = format!("{trimmed}\r\n");
+        match &tag[2..5] {
+            "GGA" => {
+                // Never forward a quality-0 GGA sentence to iOS `locationd`.
+                if body
+                    .split(',')
+                    .nth(6)
+                    .is_some_and(|q| !q.is_empty() && q != "0")
+                {
+                    raw_gga = Some(canonical);
+                }
+            }
+            "RMC" => {
+                // Never forward a Void (`V`) RMC sentence to iOS `locationd`.
+                if body.split(',').nth(2) == Some("A") {
+                    raw_rmc = Some(canonical);
+                }
+            }
+            "VTG" => raw_vtg = Some(canonical),
+            "HDT" => raw_hdt = Some(canonical),
+            _ => {}
+        }
+    }
+
+    let mut out = Vec::with_capacity(4);
+    if mask.gpgga {
+        out.push(raw_gga.unwrap_or_else(|| encode_gpgga(fix)));
+    }
+    if mask.gprmc {
+        if let Some(rmc) = raw_rmc {
+            out.push(rmc);
+        } else if obs.utc_ms.is_some() {
+            out.push(encode_gprmc(fix));
+        }
+    }
+    if mask.gpvtg {
+        out.push(raw_vtg.unwrap_or_else(|| encode_gpvtg(fix)));
+    }
+    if mask.gphdt {
+        if let Some(hdt) = raw_hdt {
+            out.push(hdt);
+        } else if obs.heading_mdeg.is_some() {
+            out.push(encode_gphdt(fix));
+        }
+    }
+    out
+}
 
 /// Normalize a Bluetooth / CarPlay device display name for cross-subsystem comparison
 /// (trims whitespace, folds Unicode curly apostrophes `’`/`‘` to ASCII `'`, lowercases).
@@ -471,6 +628,9 @@ pub struct GuestSubsystems {
     bench_loc_feed: Option<BenchLocationFeed>,
     location_streaming: bool,
     location_mask: NmeaSentenceMask,
+    gnss_fix_valid: bool,
+    last_real_gnss_ms: Option<u64>,
+    last_gnss_heading_deg: f32,
 
     pub outbox_continuity: VecDeque<ContinuityCommand>,
     pub outbox_hal: VecDeque<HalCommand>,
@@ -515,6 +675,9 @@ impl GuestSubsystems {
             bench_loc_feed,
             location_streaming: false,
             location_mask: NmeaSentenceMask::default(),
+            gnss_fix_valid: false,
+            last_real_gnss_ms: None,
+            last_gnss_heading_deg: 0.0,
             outbox_continuity: VecDeque::new(),
             outbox_hal: VecDeque::new(),
             outbox_directives: VecDeque::new(),
@@ -1957,6 +2120,72 @@ impl GuestSubsystems {
     }
 
     /// 60 Hz non-blocking timer tick (AC Home pulse release, long-press timers, call timer, bench GNSS).
+    /// Ingest a Layer-1 `HalEvent::GnssFix` (`0x0017`) epoch from Mazda's onboard ST Teseo II
+    /// GNSS receiver (`mzd-kit#22` -> `cprxd#3` & offline Maps).
+    ///
+    /// - Valid fixes (`fix_quality > 0` with finite WGS84 coordinates):
+    ///   - Forward to `cprxd` via `ContinuityCommand::SendLocation` ONLY when iOS has requested
+    ///     location streaming (`LocationControl { active: true }`), reusing Layer-1's verified
+    ///     rollover-normalized NMEA sentences and synthesizing missing masked sentences (e.g.
+    ///     `$GPHDT` when heading is valid).
+    ///   - Return [`GnssMapsAction::Fix`] so Greenlight's native offline Maps cursor & guidance
+    ///     engine follow the real vehicle position smoothly.
+    /// - Invalid fixes (`fix_quality == Invalid`, e.g., indoor bench with open antenna):
+    ///   - NEVER forward to `cprxd` and NEVER spam logs at 1 Hz; emit a single `MapGpsLost` edge
+    ///     only when transitioning out of a previously valid lock.
+    pub fn on_gnss_fix(&mut self, obs: &GnssFixObservation, now_ms: u64) -> GnssMapsAction {
+        let fallback_utc_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as u64);
+        let Some(fix) = gnss_obs_to_carplay_fix(obs, fallback_utc_ms) else {
+            if self.gnss_fix_valid {
+                self.gnss_fix_valid = false;
+                gl_log!("GNSS_FIX_STATE: locked=false");
+                return GnssMapsAction::Lost;
+            }
+            return GnssMapsAction::None;
+        };
+
+        if !self.gnss_fix_valid {
+            self.gnss_fix_valid = true;
+            gl_log!(
+                "GNSS_FIX_STATE: locked=true quality={:?} sats={} nmea={}",
+                obs.fix_quality,
+                obs.satellites,
+                obs.nmea_sentences.len()
+            );
+        }
+        self.last_real_gnss_ms = Some(now_ms);
+        if let Some(mdeg) = obs.heading_mdeg {
+            self.last_gnss_heading_deg = ((mdeg as f32) * 1e-3).rem_euclid(360.0);
+        }
+
+        if self.location_streaming {
+            let nmea_sentences = build_carplay_nmea_sentences(obs, &fix, self.location_mask);
+            if !nmea_sentences.is_empty() {
+                self.push_continuity(ContinuityCommand::SendLocation {
+                    fix,
+                    nmea_sentences,
+                });
+            }
+        }
+
+        let speed_mps = obs
+            .speed_cm_s
+            .map_or(0.0, |cm_s| ((cm_s as f32) * 0.01).clamp(0.0, 120.0));
+        let horizontal_accuracy_m = obs
+            .hdop_e2
+            .map_or(10.0, |h| ((h as f32) * 0.01 * 5.0).clamp(1.0, 200.0));
+        GnssMapsAction::Fix {
+            lat_deg: fix.latitude_deg,
+            lon_deg: fix.longitude_deg,
+            heading_deg: self.last_gnss_heading_deg,
+            speed_mps,
+            horizontal_accuracy_m,
+            timestamp_ms: obs.observed_mono_ms.max(now_ms),
+        }
+    }
+
     pub fn tick(&mut self, now_ms: u64, engine: &mut KodoEngine, now_s: f64) {
         let mut flush_handoff_coex = false;
         let mut handoff_expired = false;
@@ -2010,7 +2239,11 @@ impl GuestSubsystems {
             );
         }
 
+        let real_gnss_active = self
+            .last_real_gnss_ms
+            .is_some_and(|t| now_ms.saturating_sub(t) < REAL_GNSS_BENCH_SUPPRESS_MS);
         if self.location_streaming
+            && !real_gnss_active
             && let Some(ref mut feed) = self.bench_loc_feed
             && let Some(fix) = feed.tick(now_ms)
         {
@@ -3842,5 +4075,184 @@ mod tests {
         );
         assert_eq!(eng.frame().screen, Screen::CarPlay);
         assert_eq!(subsys.modes.screen_owner(), Entity::Controller);
+    }
+
+    #[test]
+    fn wave11b_gnss_fix_forwards_to_carplay_only_when_valid_and_streaming_and_updates_maps() {
+        let mut eng = KodoEngine::new_live();
+        let mut subsys = GuestSubsystems::new(ButtonRouterConfig::default(), None);
+
+        let valid_obs = GnssFixObservation {
+            observed_mono_ms: 42_500,
+            utc_ms: Some(1_775_845_797_000),
+            fix_quality: MzdGnssFixQuality::Gps,
+            satellites: 9,
+            lat_e7: Some(430_730_510),
+            lon_e7: Some(-894_012_300),
+            alt_mm: Some(265_400),
+            geoid_sep_mm: Some(-34_200),
+            speed_cm_s: Some(1_250), // 12.5 m/s = 45.0 km/h
+            heading_mdeg: Some(180_250),
+            hdop_e2: Some(95),
+            nmea_sentences: vec![
+                // Valid checksum-verified $GPGGA and $GPRMC (no \r\n, matching mzd-protocol wire)
+                greenlight_carplay::format_nmea_sentence(
+                    "GPGGA,182957.00,4304.3831,N,08924.0738,W,1,09,0.95,265.4,M,-34.2,M,,",
+                )
+                .trim_end()
+                .to_owned(),
+                greenlight_carplay::format_nmea_sentence(
+                    "GPRMC,182957.00,A,4304.3831,N,08924.0738,W,24.30,180.25,100426,,,A",
+                )
+                .trim_end()
+                .to_owned(),
+                greenlight_carplay::format_nmea_sentence("GPVTG,180.25,T,,M,24.30,N,45.00,K,A")
+                    .trim_end()
+                    .to_owned(),
+            ],
+        };
+
+        // 1. Indoor antenna-open invalid fix (fix_quality == Invalid): MUST NOT emit SendLocation
+        //    even if iOS has LocationControl { active: true }, and MUST NOT spam MapGpsLost!
+        subsys.on_continuity_event(
+            ContinuityEvent::LocationControl {
+                active: true,
+                mask: NmeaSentenceMask::iap2_standard(),
+            },
+            1_000,
+            &mut eng,
+            1.0,
+        );
+        let invalid_obs = GnssFixObservation::default();
+        assert_eq!(
+            subsys.on_gnss_fix(&invalid_obs, 1_100),
+            GnssMapsAction::None
+        );
+        assert!(
+            subsys.outbox_continuity.is_empty(),
+            "invalid indoor GNSS fix (fix_quality == 0) must never emit SendLocation"
+        );
+
+        // 2. Valid fix with LocationControl { active: false }: updates Maps only, zero SendLocation!
+        subsys.on_continuity_event(
+            ContinuityEvent::LocationControl {
+                active: false,
+                mask: NmeaSentenceMask::iap2_standard(),
+            },
+            1_200,
+            &mut eng,
+            1.2,
+        );
+        match subsys.on_gnss_fix(&valid_obs, 1_300) {
+            GnssMapsAction::Fix {
+                lat_deg,
+                lon_deg,
+                heading_deg,
+                speed_mps,
+                ..
+            } => {
+                assert!((lat_deg - 43.073_051).abs() < 1e-6);
+                assert!((lon_deg + 89.401_230).abs() < 1e-6);
+                assert!((heading_deg - 180.25).abs() < 1e-2);
+                assert!((speed_mps - 12.5).abs() < 1e-2);
+            }
+            other => panic!("expected GnssMapsAction::Fix, got {other:?}"),
+        }
+        assert!(
+            subsys.outbox_continuity.is_empty(),
+            "LocationControl active=false must not emit SendLocation"
+        );
+
+        // 3. Valid fix with LocationControl { active: true, mask: iap2_standard (GGA+RMC+HDT) }:
+        //    forwards verified raw $GPGGA + $GPRMC (with \r\n), filters out unrequested $GPVTG,
+        //    and synthesizes $GPHDT from valid heading_mdeg!
+        subsys.on_continuity_event(
+            ContinuityEvent::LocationControl {
+                active: true,
+                mask: NmeaSentenceMask::iap2_standard(),
+            },
+            1_400,
+            &mut eng,
+            1.4,
+        );
+        let _ = subsys.on_gnss_fix(&valid_obs, 1_500);
+        let cmds: Vec<_> = subsys.outbox_continuity.drain(..).collect();
+        assert_eq!(cmds.len(), 1);
+        match &cmds[0] {
+            ContinuityCommand::SendLocation {
+                fix,
+                nmea_sentences,
+            } => {
+                assert_eq!(fix.fix_quality, CarPlayGnssFixQuality::GpsFix);
+                assert_eq!(fix.satellites, 9);
+                assert_eq!(fix.timestamp_utc_ms, 1_775_845_797_000);
+                assert!((fix.speed_kph - 45.0).abs() < 0.05);
+                assert_eq!(nmea_sentences.len(), 3, "expected [GPGGA, GPRMC, GPHDT]");
+                assert!(nmea_sentences[0].starts_with("$GPGGA,"));
+                assert!(nmea_sentences[1].starts_with("$GPRMC,"));
+                assert!(
+                    nmea_sentences[2].starts_with("$GPHDT,180.3,T*"),
+                    "unexpected HDT: {}",
+                    nmea_sentences[2]
+                );
+                for s in nmea_sentences {
+                    assert!(s.ends_with("\r\n"), "canonical CRLF expected: {s:?}");
+                    assert!(verify_nmea_sentence(s), "checksum must verify: {s:?}");
+                }
+            }
+            other => panic!("expected SendLocation, got {other:?}"),
+        }
+
+        // 4. Multi-constellation $GNGGA/$GNRMC accepted; unsupported $GLGGA/corrupt checksum/void
+        //    sentences rejected cleanly with safe fallback; missing heading suppresses synthetic $GPHDT!
+        let mut gn_obs = valid_obs.clone();
+        gn_obs.heading_mdeg = None;
+        gn_obs.nmea_sentences = vec![
+            greenlight_carplay::format_nmea_sentence(
+                "GNGGA,182958.00,4304.3831,N,08924.0738,W,2,11,0.90,265.4,M,-34.2,M,,",
+            )
+            .trim_end()
+            .to_owned(),
+            "$GPRMC,182958.00,V,4304.3831,N,08924.0738,W,0.0,0.0,100426,,,N*00".to_owned(),
+            greenlight_carplay::format_nmea_sentence(
+                "GLGGA,182958.00,4304.3831,N,08924.0738,W,1,08,1.1,265.4,M,-34.2,M,,",
+            )
+            .trim_end()
+            .to_owned(),
+        ];
+        // Stopped (heading_mdeg == None): Maps preserves last valid heading (180.25) instead of snapping to 0!
+        match subsys.on_gnss_fix(&gn_obs, 2_500) {
+            GnssMapsAction::Fix { heading_deg, .. } => {
+                assert!((heading_deg - 180.25).abs() < 1e-2);
+            }
+            other => panic!("expected Fix preserving heading, got {other:?}"),
+        }
+        match subsys.outbox_continuity.pop_front() {
+            Some(ContinuityCommand::SendLocation { nmea_sentences, .. }) => {
+                assert_eq!(
+                    nmea_sentences.len(),
+                    2,
+                    "expected [$GNGGA, synthesized $GPRMC] and NO fake $GPHDT when heading is absent"
+                );
+                assert!(nmea_sentences[0].starts_with("$GNGGA,"));
+                assert!(nmea_sentences[1].starts_with("$GPRMC,"));
+                assert!(verify_nmea_sentence(&nmea_sentences[0]));
+                assert!(verify_nmea_sentence(&nmea_sentences[1]));
+            }
+            other => panic!("expected SendLocation, got {other:?}"),
+        }
+
+        // 5. Transition valid -> invalid emits MapGpsLost ONCE and zero SendLocation; repeated
+        //    invalid ticks emit GnssMapsAction::None (zero spam).
+        assert_eq!(
+            subsys.on_gnss_fix(&invalid_obs, 3_500),
+            GnssMapsAction::Lost
+        );
+        assert!(subsys.outbox_continuity.is_empty());
+        assert_eq!(
+            subsys.on_gnss_fix(&invalid_obs, 4_500),
+            GnssMapsAction::None
+        );
+        assert!(subsys.outbox_continuity.is_empty());
     }
 }

@@ -33,8 +33,8 @@ use crate::pairing::{
 };
 use crate::subsystems::unix_ipc::ContinuityIpcBridge;
 use crate::subsystems::{
-    DaemonDirective, GuestSubsystems, button_router_config_from_env, mazda_nav_step_to_gain_db,
-    normalize_device_name, try_load_oem_icons_in,
+    DaemonDirective, GnssMapsAction, GuestSubsystems, button_router_config_from_env,
+    mazda_nav_step_to_gain_db, normalize_device_name, try_load_oem_icons_in,
 };
 use greenlight_carplay::{ContinuityCommand, ContinuityEvent, NightModeOverride};
 use greenlight_compositor::projection_shm::{self, ShmPixelFormat};
@@ -1077,6 +1077,57 @@ fn flush_guest_storage_barrier(
     match async_storage.as_mut() {
         Some(flusher) => flusher.flush_sync(storage),
         None => storage.flush(),
+    }
+}
+
+/// Route a [`GnssMapsAction`] from Layer-1 `HalEvent::GnssFix` into `MapRuntime` (when spawned)
+/// or directly into `KodoEngine` during early boot so native Maps stays live from Frame 1.
+fn apply_gnss_maps_action(
+    action: GnssMapsAction,
+    map_rt: &mut Option<MapRuntime>,
+    engine: &mut KodoEngine,
+    elapsed_s: f64,
+) {
+    match action {
+        GnssMapsAction::Fix {
+            lat_deg,
+            lon_deg,
+            heading_deg,
+            speed_mps,
+            horizontal_accuracy_m,
+            timestamp_ms,
+        } => {
+            if let Some(ref mut rt) = *map_rt
+                && let Some(coord) = GeoCoord::new(lat_deg, lon_deg)
+                && let Ok(fix) = GpsFix::new(
+                    coord,
+                    speed_mps,
+                    heading_deg,
+                    horizontal_accuracy_m,
+                    timestamp_ms,
+                )
+            {
+                let _ = rt.on_gps_fix(fix, engine, elapsed_s);
+            } else {
+                engine.handle_input(
+                    KodoInput::MapGpsFix {
+                        lat_deg,
+                        lon_deg,
+                        heading_deg,
+                        speed_mps,
+                    },
+                    elapsed_s,
+                );
+            }
+        }
+        GnssMapsAction::Lost => {
+            if let Some(ref mut rt) = *map_rt {
+                rt.on_gps_lost(engine, elapsed_s);
+            } else {
+                engine.handle_input(KodoInput::MapGpsLost, elapsed_s);
+            }
+        }
+        GnssMapsAction::None => {}
     }
 }
 
@@ -2218,6 +2269,10 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                             info.can_install
                         );
                         engine.handle_input(KodoInput::UsbOsBundleChanged(ui), elapsed_s);
+                    }
+                    HalEvent::GnssFix(obs) => {
+                        let action = subsys.on_gnss_fix(&obs, now_ms);
+                        apply_gnss_maps_action(action, &mut map_rt, &mut engine, elapsed_s);
                     }
                     _ => {}
                 },
@@ -5522,5 +5577,34 @@ mod tests {
         ));
         assert!(!awake_eng.frame().awake);
         assert_eq!(awake_eng.frame().wake, 0.0);
+    }
+
+    #[test]
+    fn wave11b_apply_gnss_maps_action_updates_kodo_gps_lock_and_loss() {
+        let mut eng = KodoEngine::new_live();
+        let mut map_rt: Option<MapRuntime> = None;
+        assert!(!eng.frame().map.gps_valid);
+
+        apply_gnss_maps_action(
+            GnssMapsAction::Fix {
+                lat_deg: 43.073_051,
+                lon_deg: -89.401_230,
+                heading_deg: 180.25,
+                speed_mps: 12.5,
+                horizontal_accuracy_m: 4.75,
+                timestamp_ms: 42_500,
+            },
+            &mut map_rt,
+            &mut eng,
+            1.0,
+        );
+        eng.step(1.0 / 60.0, 1.016);
+        assert!(eng.frame().map.gps_valid);
+        assert!((eng.frame().map.camera_lat - 43.073_051).abs() < 1e-6);
+        assert!((eng.frame().map.camera_lon + 89.401_230).abs() < 1e-6);
+
+        apply_gnss_maps_action(GnssMapsAction::Lost, &mut map_rt, &mut eng, 2.0);
+        eng.step(1.0 / 60.0, 2.016);
+        assert!(!eng.frame().map.gps_valid);
     }
 }
