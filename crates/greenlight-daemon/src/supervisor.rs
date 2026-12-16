@@ -39,8 +39,11 @@ use crate::subsystems::{
 use greenlight_carplay::{ContinuityCommand, ContinuityEvent, NightModeOverride};
 use greenlight_compositor::projection_shm::{self, ShmPixelFormat};
 use greenlight_compositor::ui::{HardwareStatus, SCREEN_H, SCREEN_W};
-use greenlight_daemon::multitouch::{MultiTouchRouter, TouchTimestampClock};
+use greenlight_daemon::multitouch::{
+    MultiTouchRouter, TouchTimestampClock, same_ts_touch_batch_len,
+};
 use greenlight_daemon::profiler::{BootProfiler, BootStage};
+use greenlight_daemon::realtime_input::RealtimeInputBridge;
 use greenlight_kodo::state::{
     AudioSource, AudioStream as KodoAudioStream, CARPLAY_ROW_COMMANDER_HOME, CAT_CARPLAY,
     CAT_DISPLAY, DISPLAY_ROW_AUDIO_BREATH, DISPLAY_ROW_AUTO_SCREEN_OFF, DISPLAY_ROW_ILLUMINATION,
@@ -112,6 +115,16 @@ fn connected_bt_mac(devices: &[BluetoothDevice]) -> Option<String> {
         .map(|d| d.address.clone())
 }
 
+/// Returns `true` when forgetting `addr` removes the last remaining paired Bluetooth phone.
+/// Used as belt-and-suspenders alongside `cprxd`'s per-MAC HAP teardown so forgetting the sole
+/// paired phone always issues `ClearPairings` (zero orphaned controllers in `homekit.bin` and
+/// never leaving `user_disconnected=true` armed with 0 paired phones).
+fn is_forgetting_last_bt_device(devices: &[BluetoothDevice], addr: &str) -> bool {
+    !devices
+        .iter()
+        .any(|d| !d.address.eq_ignore_ascii_case(addr))
+}
+
 fn resolve_camera_shm_path() -> PathBuf {
     if let Some(p) = std::env::var_os("MZD_CAM_SHM").filter(|v| !v.is_empty()) {
         return PathBuf::from(p);
@@ -135,9 +148,13 @@ fn sync_carplay_hid_live(
     live: bool,
     carplay_hid: &mut CarPlayHidState,
     multitouch: &mut MultiTouchRouter,
+    input_bridge: Option<&RealtimeInputBridge>,
     hid_sender: &CarPlayHidSender,
     ui_rec: &FlightEmitter,
 ) {
+    if let Some(bridge) = input_bridge {
+        bridge.set_live_carplay(live);
+    }
     if !live
         && multitouch.any_down()
         && let Some(lift_pkt) = multitouch.release_all_for_carplay()
@@ -146,6 +163,80 @@ fn sync_carplay_hid_live(
     }
     if let Some(rel) = carplay_hid.set_live(live) {
         emit_carplay_hid_report(hid_sender, ui_rec, rel);
+    }
+}
+
+/// Batch-aware dispatcher for 16-byte Layer-1 `/run/mzd/input.sock` slices.
+///
+/// Groups simultaneous multi-touch contacts sharing a non-zero `ts_ms` via
+/// `same_ts_touch_batch_len` so 2-finger pinch gestures emit atomic `"MT"` frames without
+/// dropping slot 1, while preserving strict chronological order across Buttons/Rotary/Touch.
+#[allow(clippy::too_many_arguments)]
+fn dispatch_mzd_input_batch<F>(
+    events: &[MzdInputEvent],
+    now: Instant,
+    now_ms: u64,
+    elapsed_s: f64,
+    in_live_carplay: &mut bool,
+    touch_clock: &mut TouchTimestampClock,
+    multitouch: &mut MultiTouchRouter,
+    input_bridge: Option<&RealtimeInputBridge>,
+    native_touch_down: &mut bool,
+    carplay_hid: &mut CarPlayHidState,
+    hid_sender: &CarPlayHidSender,
+    ui_rec: &FlightEmitter,
+    subsys: &mut GuestSubsystems,
+    mut audio_player: Option<&mut UsbAudioPlayer>,
+    engine: &mut KodoEngine,
+    compute_in_live_carplay: &F,
+) where
+    F: Fn(&KodoEngine) -> bool,
+{
+    let mut idx = 0;
+    while idx < events.len() {
+        let n = same_ts_touch_batch_len(&events[idx..]);
+        let slice = &events[idx..idx + n];
+        idx += n;
+
+        if should_skip_l1_input(slice[0].flags) {
+            continue;
+        }
+        if slice[0].kind == InputKind::Touch as u8 && *in_live_carplay {
+            *native_touch_down = false;
+            if let Some(bridge) = input_bridge {
+                bridge.forward_carplay_touch_batch(slice, now_ms);
+            } else {
+                let ev_us = touch_clock.resolve_us(slice[0].ts_ms, now_ms);
+                let mt = multitouch.process_touch_batch(slice, ev_us, true, false);
+                if let Some(ref pre) = mt.pre_up_hid {
+                    hid_sender.send(pre);
+                }
+                if let Some(ref pkt) = mt.primary_hid {
+                    hid_sender.send(pkt);
+                }
+            }
+            continue;
+        }
+        for &inp in slice {
+            dispatch_mzd_input_event(
+                inp,
+                now,
+                now_ms,
+                elapsed_s,
+                in_live_carplay,
+                touch_clock,
+                multitouch,
+                input_bridge,
+                native_touch_down,
+                carplay_hid,
+                hid_sender,
+                ui_rec,
+                subsys,
+                audio_player.as_deref_mut(),
+                engine,
+                compute_in_live_carplay,
+            );
+        }
     }
 }
 
@@ -163,12 +254,13 @@ fn dispatch_mzd_input_event<F>(
     in_live_carplay: &mut bool,
     touch_clock: &mut TouchTimestampClock,
     multitouch: &mut MultiTouchRouter,
+    input_bridge: Option<&RealtimeInputBridge>,
     native_touch_down: &mut bool,
     carplay_hid: &mut CarPlayHidState,
     hid_sender: &CarPlayHidSender,
     ui_rec: &FlightEmitter,
     subsys: &mut GuestSubsystems,
-    audio_player: &mut UsbAudioPlayer,
+    audio_player: Option<&mut UsbAudioPlayer>,
     engine: &mut KodoEngine,
     compute_in_live_carplay: &F,
 ) where
@@ -217,6 +309,7 @@ fn dispatch_mzd_input_event<F>(
                         *in_live_carplay,
                         carplay_hid,
                         multitouch,
+                        input_bridge,
                         hid_sender,
                         ui_rec,
                     );
@@ -234,12 +327,16 @@ fn dispatch_mzd_input_event<F>(
             let ev_us = touch_clock.resolve_us(inp.ts_ms, now_ms);
             if *in_live_carplay {
                 *native_touch_down = false;
-                let mt = multitouch.process_single_slot(slot, down, x, y, ev_us, true, false);
-                if let Some(ref pre) = mt.pre_up_hid {
-                    hid_sender.send(pre);
-                }
-                if let Some(ref pkt) = mt.primary_hid {
-                    hid_sender.send(pkt);
+                if let Some(bridge) = input_bridge {
+                    bridge.forward_carplay_touch_batch(&[inp], now_ms);
+                } else {
+                    let mt = multitouch.process_single_slot(slot, down, x, y, ev_us, true, false);
+                    if let Some(ref pre) = mt.pre_up_hid {
+                        hid_sender.send(pre);
+                    }
+                    if let Some(ref pkt) = mt.primary_hid {
+                        hid_sender.send(pkt);
+                    }
                 }
             } else {
                 if multitouch.any_down()
@@ -271,6 +368,7 @@ fn dispatch_mzd_input_event<F>(
                             *in_live_carplay,
                             carplay_hid,
                             multitouch,
+                            input_bridge,
                             hid_sender,
                             ui_rec,
                         );
@@ -447,7 +545,7 @@ fn drain_subsys_directives(
     carplay_hid: &mut CarPlayHidState,
     hid_sender: &CarPlayHidSender,
     ui_rec: &FlightEmitter,
-    audio_player: &mut UsbAudioPlayer,
+    mut audio_player: Option<&mut UsbAudioPlayer>,
     engine: &mut KodoEngine,
     elapsed_s: f64,
 ) {
@@ -463,9 +561,21 @@ fn drain_subsys_directives(
                     emit_carplay_hid_report(hid_sender, ui_rec, rep);
                 }
             }
-            DaemonDirective::StopNativeUsbAudio => audio_player.yield_to_projection(),
-            DaemonDirective::PauseNativeUsbAudio => audio_player.on_transient_focus_lost(),
-            DaemonDirective::ResumeNativeUsbAudio => audio_player.on_transient_focus_regained(),
+            DaemonDirective::StopNativeUsbAudio => {
+                if let Some(ap) = audio_player.as_deref_mut() {
+                    ap.yield_to_projection();
+                }
+            }
+            DaemonDirective::PauseNativeUsbAudio => {
+                if let Some(ap) = audio_player.as_deref_mut() {
+                    ap.on_transient_focus_lost();
+                }
+            }
+            DaemonDirective::ResumeNativeUsbAudio => {
+                if let Some(ap) = audio_player.as_deref_mut() {
+                    ap.on_transient_focus_regained();
+                }
+            }
             DaemonDirective::ForwardToKodo(hk) => {
                 engine.handle_input(KodoInput::KeyPress(hk), elapsed_s);
             }
@@ -474,6 +584,18 @@ fn drain_subsys_directives(
             }
         }
     }
+}
+
+/// Returns `true` when post-Frame-1 background subsystems (`gl-oem-icons`, `MapRuntime`,
+/// `UsbAudioPlayer`, `gl-usb-scan`, DMABUF/Continuity/UDP sockets) may initialize without stealing
+/// CPU or eMMC bandwidth from the ~280 ms First Breath cold-boot reveal animation.
+fn should_start_deferred_boot_subsystems(
+    wake: f32,
+    awake: bool,
+    rev_hw: bool,
+    reveal_elapsed: Duration,
+) -> bool {
+    rev_hw || !awake || wake >= 0.995 || reveal_elapsed >= Duration::from_millis(450)
 }
 
 fn enter_boot_menu_ack_error_notice(status: AckStatus, detail: &str) -> Option<&str> {
@@ -1251,69 +1373,26 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
         engine.begin_cold_boot_reveal();
     }
 
-    // Push initial Guest display preferences to `mzdd` once connected.
-    push_display_prefs_to_mzdd(storage.settings(), &mut mzd);
-
-    // 4. Post-Frame-1 deferred startup (strictly AFTER real Frame 1 swaps + backlight reveals!):
-    //    - Load/materialize Mazda OEM return icons on a 1-shot background thread (`gl-oem-icons`)
-    //      so neither Frame 1 nor the 60 Hz First Breath reveal stalls 67 ms on disk/CRC I/O.
-    //    - Connect strictly as non-blocking clients to L1-bound DMABUF sockets (`video.sock`,
-    //      `camera.sock`) and `cprxd`-bound `/run/cprxd/{control,hid}.sock`.
-    //    - Start Offline Maps loader, USB Audio player, control UDP listener, and USB scanner.
-    let (oem_tx, oem_rx) = mpsc::sync_channel(1);
-    let oem_run_dir = mzd.run_dir().to_path_buf();
-    let mut oem_icons_rx: Option<mpsc::Receiver<Option<greenlight_carplay::OemIconSet>>> =
-        match thread::Builder::new()
-            .name("gl-oem-icons".into())
-            .spawn(move || {
-                let _ = oem_tx.send(try_load_oem_icons_in(&oem_run_dir));
-            }) {
-            Ok(_) => Some(oem_rx),
-            Err(e) => {
-                gl_warn!("CARPLAY_OEM_ICONS_THREAD_ERR: {e} (loading inline)");
-                subsys.set_oem_icons(try_load_oem_icons_in(mzd.run_dir()));
-                None
-            }
-        };
-
-    let mut video_ipc = Some(PacedDmabufClient::new(resolve_video_sock_path()));
-    if camera_ipc.is_none() && backend_is_gles {
-        camera_ipc = Some(PacedDmabufClient::new(resolve_camera_sock_path()));
-    }
-    let proj_reader = std::env::var_os("MZD_PROJECTION_SHM")
-        .filter(|v| !v.is_empty())
-        .and_then(|p| projection_shm::linux::ProjectionShmReader::open_readonly(p.as_ref()).ok());
-    if cam_reader.is_none() {
-        cam_reader =
-            projection_shm::linux::ProjectionShmReader::open_readonly(&camera_shm_path).ok();
-    }
+    // 4. Defer non-critical background startup (`gl-oem-icons`, `MapRuntime`, `UsbAudioPlayer`,
+    //    `gl-usb-scan`, `video.sock`, `camera.sock`, `cprxd`, UDP `glctl`, `push_display_prefs`)
+    //    strictly until AFTER the ~280 ms First Breath reveal settles (`wake >= 0.995` or
+    //    `>= 450 ms` / Reverse / sleep) so Frame 1 -> Frame 18 own the compositor thread with
+    //    `< 0.5 ms` overhead and zero competing spawns!
+    let reveal_started_at = Instant::now();
+    let mut deferred_boot_started = false;
+    let mut oem_icons_rx: Option<mpsc::Receiver<Option<greenlight_carplay::OemIconSet>>> = None;
+    let mut video_ipc: Option<PacedDmabufClient> = None;
+    let mut proj_reader: Option<projection_shm::linux::ProjectionShmReader> = None;
     let mut last_cam_shm_retry: Option<Instant> = None;
-
-    let mut continuity_bridge = ContinuityIpcBridge::connect_default();
-    if continuity_bridge.is_connected() {
-        subsys.on_continuity_connected();
-    }
-    let hid_sender = CarPlayHidSender::open();
+    let mut continuity_bridge: Option<ContinuityIpcBridge> = None;
+    let hid_sender = Arc::new(CarPlayHidSender::open());
     let mut carplay_hid = CarPlayHidState::default();
     let mut multitouch = MultiTouchRouter::new();
     let mut touch_clock = TouchTimestampClock::new();
-    let mut map_rt = MapRuntime::spawn_native();
-    let mut audio_player = UsbAudioPlayer::new();
-
+    let mut input_bridge: Option<RealtimeInputBridge> = None;
+    let mut map_rt: Option<MapRuntime> = None;
+    let mut audio_player: Option<UsbAudioPlayer> = None;
     let udp_events: Arc<Mutex<VecDeque<UiEvent>>> = Arc::new(Mutex::new(VecDeque::new()));
-    input::spawn_control_udp_thread(Arc::clone(&udp_events));
-
-    // Background removable-USB audio scanner (strictly off the 60 Hz compositor thread,
-    // fail-closed against internal CMU flash `/dev/mmcblk*` / `/dev/mtd*`).
-    #[cfg(target_os = "linux")]
-    if let Err(e) = thread::Builder::new().name("gl-usb-scan".into()).spawn(|| {
-        loop {
-            let _ = media::refresh_usb_music_cache();
-            thread::sleep(Duration::from_secs(2));
-        }
-    }) {
-        gl_warn!("GREENLIGHT_USB_SCAN_THREAD_ERR: {e}");
-    }
 
     gl_log!("=== GREENLIGHT_CMU_SUPERVISOR_RUNNING ===");
 
@@ -1374,6 +1453,102 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
         let now_ms = mono_now_ms();
         let elapsed_s = boot_t.elapsed().as_secs_f64();
 
+        // 5a-0. One-shot post-reveal subsystem startup: runs strictly AFTER First Breath reveal
+        //       settles (`wake >= 0.995` or `>= 450 ms` / Reverse / sleep) so Frame 1 -> Frame 18
+        //       run with zero competing thread/socket spawns inside `greenlightd`.
+        if !deferred_boot_started
+            && should_start_deferred_boot_subsystems(
+                engine.frame().wake,
+                engine.frame().awake,
+                rev_hw,
+                reveal_started_at.elapsed(),
+            )
+        {
+            deferred_boot_started = true;
+            push_display_prefs_to_mzdd(storage.settings(), &mut mzd);
+
+            let (oem_tx, oem_rx) = mpsc::sync_channel(1);
+            let oem_run_dir = mzd.run_dir().to_path_buf();
+            oem_icons_rx =
+                match thread::Builder::new()
+                    .name("gl-oem-icons".into())
+                    .spawn(move || {
+                        let _ = oem_tx.send(try_load_oem_icons_in(&oem_run_dir));
+                    }) {
+                    Ok(_) => Some(oem_rx),
+                    Err(e) => {
+                        gl_warn!("CARPLAY_OEM_ICONS_THREAD_ERR: {e} (loading inline)");
+                        subsys.set_oem_icons(try_load_oem_icons_in(mzd.run_dir()));
+                        None
+                    }
+                };
+
+            video_ipc = Some(PacedDmabufClient::new(resolve_video_sock_path()));
+            if camera_ipc.is_none() && backend_is_gles {
+                camera_ipc = Some(PacedDmabufClient::new(resolve_camera_sock_path()));
+            }
+            proj_reader = std::env::var_os("MZD_PROJECTION_SHM")
+                .filter(|v| !v.is_empty())
+                .and_then(|p| {
+                    projection_shm::linux::ProjectionShmReader::open_readonly(p.as_ref()).ok()
+                });
+            if cam_reader.is_none() {
+                cam_reader =
+                    projection_shm::linux::ProjectionShmReader::open_readonly(&camera_shm_path)
+                        .ok();
+            }
+
+            let cb = ContinuityIpcBridge::connect_default();
+            if cb.is_connected() {
+                subsys.on_continuity_connected();
+            }
+            continuity_bridge = Some(cb);
+
+            let mut rt = MapRuntime::spawn_native();
+            rt.set_reverse_engaged(rev_hw);
+            map_rt = Some(rt);
+            audio_player = Some(UsbAudioPlayer::new());
+            input::spawn_control_udp_thread(Arc::clone(&udp_events));
+
+            // Hand `/run/mzd/input.sock` to the real-time `gl-input-rt` thread so 100 Hz CarPlay
+            // touch flings & 2-finger pinch gestures forward in `< 1 ms` off VSync!
+            let taken_input = mzd.take_input_client();
+            match RealtimeInputBridge::spawn(
+                mzd.run_dir().to_path_buf(),
+                taken_input,
+                Arc::clone(&hid_sender),
+                false,
+            ) {
+                Ok(bridge) => {
+                    input_bridge = Some(bridge);
+                }
+                Err((e, returned_input)) => {
+                    gl_warn!(
+                        "GREENLIGHT_RT_INPUT_SPAWN_ERR: {e} (falling back to 60Hz input drain)"
+                    );
+                    mzd.restore_input_client(returned_input);
+                }
+            }
+
+            // Background removable-USB audio scanner (strictly off the 60 Hz compositor thread,
+            // fail-closed against internal CMU flash `/dev/mmcblk*` / `/dev/mtd*`).
+            #[cfg(target_os = "linux")]
+            if let Err(e) = thread::Builder::new().name("gl-usb-scan".into()).spawn(|| {
+                loop {
+                    let _ = media::refresh_usb_music_cache();
+                    thread::sleep(Duration::from_secs(2));
+                }
+            }) {
+                gl_warn!("GREENLIGHT_USB_SCAN_THREAD_ERR: {e}");
+            }
+
+            gl_log!(
+                "GREENLIGHT_POST_REVEAL_SUBSYSTEMS_READY: wake={:.3} rev_hw={rev_hw} elapsed_ms={}",
+                engine.frame().wake,
+                reveal_started_at.elapsed().as_millis()
+            );
+        }
+
         // 5a. 150 ms-paced auto-reconnect for `mzdd` & L1-bound DMABUF producers.
         mzd.maybe_reconnect();
         mzd.tick_heartbeat();
@@ -1424,13 +1599,16 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
         let eff_rev = snap.is_reverse() || rev_override;
         if eff_rev != rev_hw {
             rev_hw = eff_rev;
-            map_rt.set_reverse_engaged(rev_hw);
+            if let Some(ref mut rt) = map_rt {
+                rt.set_reverse_engaged(rev_hw);
+            }
             subsys.on_reverse_changed(rev_hw, now_ms, &mut engine, elapsed_s);
             if rev_hw {
                 sync_carplay_hid_live(
                     false,
                     &mut carplay_hid,
                     &mut multitouch,
+                    input_bridge.as_ref(),
                     &hid_sender,
                     &ui_rec,
                 );
@@ -1796,24 +1974,26 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
             }
         }
         cont_batch.clear();
-        let cont_poll = continuity_bridge.poll_events(&mut cont_batch, 32);
-        if cont_poll.connected {
-            subsys.on_continuity_connected();
-        }
-        if cont_poll.unix_disconnected {
-            if last_carplay_live {
-                teardown_local_carplay_video(
-                    &mut backend,
-                    video_ipc.as_ref(),
-                    &mut shm_has_frame,
-                    &mut last_proj_seq,
-                    &mut last_carplay_edge_luma,
-                    &mut last_cp_video_ready,
-                    &mut engine,
-                    elapsed_s,
-                );
+        if let Some(ref mut cb) = continuity_bridge {
+            let cont_poll = cb.poll_events(&mut cont_batch, 32);
+            if cont_poll.connected {
+                subsys.on_continuity_connected();
             }
-            subsys.on_continuity_disconnected(now_ms, &mut engine, elapsed_s);
+            if cont_poll.unix_disconnected {
+                if last_carplay_live {
+                    teardown_local_carplay_video(
+                        &mut backend,
+                        video_ipc.as_ref(),
+                        &mut shm_has_frame,
+                        &mut last_proj_seq,
+                        &mut last_carplay_edge_luma,
+                        &mut last_cp_video_ready,
+                        &mut engine,
+                        elapsed_s,
+                    );
+                }
+                subsys.on_continuity_disconnected(now_ms, &mut engine, elapsed_s);
+            }
         }
         for cev in cont_batch.drain(..) {
             subsys.on_continuity_event(cev, now_ms, &mut engine, elapsed_s);
@@ -1847,7 +2027,7 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                             let defer_egl_destroy = ef.screen == Screen::CarPlay
                                 || ef.cp_w > 0.001
                                 || ef.cp_unblur > 0.001
-                                || ef.home_carplay_exhale > 0.001;
+                                || ef.cp_enter_from.is_some();
                             let _ = host.clear_dmabufs_preserving_blur(
                                 Some(vipc),
                                 day_w,
@@ -1948,6 +2128,9 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
         // Camera DMABUF binding, lazy read-only `/run/mzd/camera.shm` open & signal state.
         let cam_visible_pre = rev_hw || engine.frame().screen == Screen::Reverse;
         if cam_reader.is_none()
+            && !camera_ipc
+                .as_ref()
+                .is_some_and(PacedDmabufClient::is_connected)
             && last_cam_shm_retry.is_none_or(|t| t.elapsed() >= CAM_SHM_RETRY_INTERVAL)
         {
             last_cam_shm_retry = Some(Instant::now());
@@ -1998,16 +2181,18 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
         }
 
         // 5f. Poll native USB audio & advance 60 Hz Guest subsystem timers.
-        if let Some((lib_gen, tracks)) = media::cached_usb_library_if_newer(last_usb_lib_gen) {
-            last_usb_lib_gen = lib_gen;
-            audio_player.load_tracks(tracks);
-        }
-        let (_audio_playing, _audio_progress) = audio_player.poll();
-        let usb_rms = audio_player.live_rms();
-        let usb_rms_bits = usb_rms.map(f32::to_bits);
-        if usb_rms_bits != last_usb_rms_bits {
-            last_usb_rms_bits = usb_rms_bits;
-            engine.handle_input(KodoInput::ExternalAudioRms(usb_rms), elapsed_s);
+        if let Some(ref mut ap) = audio_player {
+            if let Some((lib_gen, tracks)) = media::cached_usb_library_if_newer(last_usb_lib_gen) {
+                last_usb_lib_gen = lib_gen;
+                ap.load_tracks(tracks);
+            }
+            let (_audio_playing, _audio_progress) = ap.poll();
+            let usb_rms = ap.live_rms();
+            let usb_rms_bits = usb_rms.map(f32::to_bits);
+            if usb_rms_bits != last_usb_rms_bits {
+                last_usb_rms_bits = usb_rms_bits;
+                engine.handle_input(KodoInput::ExternalAudioRms(usb_rms), elapsed_s);
+            }
         }
         subsys.tick(now_ms, &mut engine, elapsed_s);
 
@@ -2028,34 +2213,41 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
             in_live_carplay,
             &mut carplay_hid,
             &mut multitouch,
+            input_bridge.as_ref(),
             &hid_sender,
             &ui_rec,
         );
 
         // 5g. Drain 16-byte binary `/run/mzd/input.sock` events (zero JSON, zero allocs!).
+        // When `RealtimeInputBridge` is active, live CarPlay touches have already been forwarded
+        // in `< 1 ms` off VSync; here we drain Buttons, Rotary, and native Kodo UI touches.
         // Flush button directives inline after each button event so a button press (e.g. Dismiss
         // Cancel / Back on a modal) and a rotary spin arriving in the same 16 ms frame execute in
         // strict chronological arrival order!
-        mzd.drain_input(&mut input_batch);
-        for inp in input_batch.drain(..) {
-            dispatch_mzd_input_event(
-                inp,
-                now,
-                now_ms,
-                elapsed_s,
-                &mut in_live_carplay,
-                &mut touch_clock,
-                &mut multitouch,
-                &mut native_touch_down,
-                &mut carplay_hid,
-                &hid_sender,
-                &ui_rec,
-                &mut subsys,
-                &mut audio_player,
-                &mut engine,
-                &compute_in_live_carplay,
-            );
+        if let Some(ref bridge) = input_bridge {
+            bridge.drain_for_ui(&mut input_batch);
+        } else {
+            mzd.drain_input(&mut input_batch);
         }
+        dispatch_mzd_input_batch(
+            &input_batch,
+            now,
+            now_ms,
+            elapsed_s,
+            &mut in_live_carplay,
+            &mut touch_clock,
+            &mut multitouch,
+            input_bridge.as_ref(),
+            &mut native_touch_down,
+            &mut carplay_hid,
+            &hid_sender,
+            &ui_rec,
+            &mut subsys,
+            audio_player.as_mut(),
+            &mut engine,
+            &compute_in_live_carplay,
+        );
+        input_batch.clear();
 
         // 5h. Drain local UDP bench/HIL `glctl` events (`127.0.0.1:49875`).
         let mut udp_batch = Vec::new();
@@ -2096,7 +2288,7 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                             &mut carplay_hid,
                             &hid_sender,
                             &ui_rec,
-                            &mut audio_player,
+                            audio_player.as_mut(),
                             &mut engine,
                             elapsed_s,
                         );
@@ -2105,21 +2297,26 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                             in_live_carplay,
                             &mut carplay_hid,
                             &mut multitouch,
+                            input_bridge.as_ref(),
                             &hid_sender,
                             &ui_rec,
                         );
                     }
                 }
                 UiEvent::Touch { slot, down, x, y } => {
-                    let ev_us = touch_clock.resolve_us(0, now_ms);
                     if in_live_carplay {
-                        let mt =
-                            multitouch.process_single_slot(slot, down, x, y, ev_us, true, false);
-                        if let Some(ref pre) = mt.pre_up_hid {
-                            hid_sender.send(pre);
-                        }
-                        if let Some(ref pkt) = mt.primary_hid {
-                            hid_sender.send(pkt);
+                        if let Some(ref bridge) = input_bridge {
+                            bridge.forward_carplay_single_slot(slot, down, x, y, now_ms);
+                        } else {
+                            let ev_us = touch_clock.resolve_us(0, now_ms);
+                            let mt = multitouch
+                                .process_single_slot(slot, down, x, y, ev_us, true, false);
+                            if let Some(ref pre) = mt.pre_up_hid {
+                                hid_sender.send(pre);
+                            }
+                            if let Some(ref pkt) = mt.primary_hid {
+                                hid_sender.send(pkt);
+                            }
                         }
                     } else if slot == 0 {
                         let kind = if down {
@@ -2145,6 +2342,7 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                             in_live_carplay,
                             &mut carplay_hid,
                             &mut multitouch,
+                            input_bridge.as_ref(),
                             &hid_sender,
                             &ui_rec,
                         );
@@ -2163,6 +2361,7 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                         in_live_carplay,
                         &mut carplay_hid,
                         &mut multitouch,
+                        input_bridge.as_ref(),
                         &hid_sender,
                         &ui_rec,
                     );
@@ -2175,8 +2374,11 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                     rev_override = on;
                 }
                 UiEvent::SetRadioMode(on) => {
-                    if on && audio_player.is_playing() {
-                        audio_player.stop();
+                    if on
+                        && let Some(ref mut ap) = audio_player
+                        && ap.is_playing()
+                    {
+                        ap.stop();
                     }
                     apply_radio_mode_to_kodo(&mut engine, on, elapsed_s);
                     subsys.sync_local_screen_owner(
@@ -2190,6 +2392,7 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                         in_live_carplay,
                         &mut carplay_hid,
                         &mut multitouch,
+                        input_bridge.as_ref(),
                         &hid_sender,
                         &ui_rec,
                     );
@@ -2334,23 +2537,37 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                             horizontal_accuracy_m: 5.0,
                             timestamp_ms: now_ms,
                         };
-                        map_rt.on_gps_fix(fix, &mut engine, elapsed_s);
+                        if let Some(ref mut rt) = map_rt {
+                            rt.on_gps_fix(fix, &mut engine, elapsed_s);
+                        }
                     }
                 }
-                UiEvent::MapGpsClear => map_rt.on_gps_lost(&mut engine, elapsed_s),
-                UiEvent::MapLoadPack(p) => map_rt.request_load_pack_path(p.into()),
-                UiEvent::MapDemo(cmd) => match cmd.as_str() {
-                    "madison" => map_rt.request_bench_madison_fixture(),
-                    "route" => {
-                        let _ = map_rt.start_bench_madison_sample_route(&mut engine, elapsed_s);
+                UiEvent::MapGpsClear => {
+                    if let Some(ref mut rt) = map_rt {
+                        rt.on_gps_lost(&mut engine, elapsed_s);
                     }
-                    "clear" | "off" => {
-                        let c = map_rt.clear_pack_and_route(&mut engine, elapsed_s);
-                        subsys.on_native_nav_cancelled(c.is_some());
+                }
+                UiEvent::MapLoadPack(p) => {
+                    if let Some(ref mut rt) = map_rt {
+                        rt.request_load_pack_path(p.into());
                     }
-                    "rescan" => map_rt.request_rescan(),
-                    _ => {}
-                },
+                }
+                UiEvent::MapDemo(cmd) => {
+                    if let Some(ref mut rt) = map_rt {
+                        match cmd.as_str() {
+                            "madison" => rt.request_bench_madison_fixture(),
+                            "route" => {
+                                let _ = rt.start_bench_madison_sample_route(&mut engine, elapsed_s);
+                            }
+                            "clear" | "off" => {
+                                let c = rt.clear_pack_and_route(&mut engine, elapsed_s);
+                                subsys.on_native_nav_cancelled(c.is_some());
+                            }
+                            "rescan" => rt.request_rescan(),
+                            _ => {}
+                        }
+                    }
+                }
             }
         }
 
@@ -2360,7 +2577,7 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
             &mut carplay_hid,
             &hid_sender,
             &ui_rec,
-            &mut audio_player,
+            audio_player.as_mut(),
             &mut engine,
             elapsed_s,
         );
@@ -2383,19 +2600,26 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                     });
                 }
                 KodoAction::SetAudioSource(src) => {
-                    if src != AudioSource::Usb && audio_player.is_playing() {
-                        audio_player.stop();
+                    if src != AudioSource::Usb
+                        && let Some(ref mut ap) = audio_player
+                        && ap.is_playing()
+                    {
+                        ap.stop();
                     }
                 }
                 KodoAction::UsbSetPlaying(play) => {
-                    if play {
-                        audio_player.play_index(engine.frame().usb_idx);
-                    } else {
-                        audio_player.pause();
+                    if let Some(ref mut ap) = audio_player {
+                        if play {
+                            ap.play_index(engine.frame().usb_idx);
+                        } else {
+                            ap.pause();
+                        }
                     }
                 }
                 KodoAction::UsbSelectTrack(idx) => {
-                    audio_player.play_index(idx);
+                    if let Some(ref mut ap) = audio_player {
+                        ap.play_index(idx);
+                    }
                 }
                 KodoAction::SetVolume {
                     stream,
@@ -2551,6 +2775,8 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                 KodoAction::ForgetPairedDevice { index, name } => {
                     if let Some(dev) = bt_devices.get(index).filter(|d| d.name == name.as_str()) {
                         let addr = dev.address.clone();
+                        let forgetting_last_device =
+                            is_forgetting_last_bt_device(&bt_devices, &addr);
                         active_connect_bt_mac = None;
                         if carplay_live {
                             teardown_local_carplay_video(
@@ -2564,14 +2790,23 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                                 elapsed_s,
                             );
                         }
-                        subsys.on_forget_carplay_device(
-                            Some(addr.clone()),
-                            None,
-                            carplay_live,
-                            now_ms,
-                            &mut engine,
-                            elapsed_s,
-                        );
+                        if forgetting_last_device {
+                            subsys.on_clear_carplay_pairings(
+                                carplay_live,
+                                now_ms,
+                                &mut engine,
+                                elapsed_s,
+                            );
+                        } else {
+                            subsys.on_forget_carplay_device(
+                                Some(addr.clone()),
+                                None,
+                                carplay_live,
+                                now_ms,
+                                &mut engine,
+                                elapsed_s,
+                            );
+                        }
                         let _ = mzd.send_cmd(HalCommand::BtForget { address: addr });
                     }
                 }
@@ -2677,17 +2912,42 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
             let _ = mzd.send_cmd(HalCommand::SetVolumeHudHold { active: hud_hold });
         }
 
-        while let Some(cmd) = subsys.outbox_continuity.pop_front() {
-            if continuity_bridge.send_command(now_ms, cmd) {
-                subsys.on_continuity_disconnected(now_ms, &mut engine, elapsed_s);
+        if let Some(ref mut cb) = continuity_bridge {
+            while let Some(cmd) = subsys.outbox_continuity.pop_front() {
+                if cb.send_command(now_ms, cmd) {
+                    subsys.on_continuity_disconnected(now_ms, &mut engine, elapsed_s);
+                }
             }
         }
-        for acmd in audio_player.drain_hal_commands() {
-            let _ = mzd.send_cmd(acmd);
+        if let Some(ref mut ap) = audio_player {
+            for acmd in ap.drain_hal_commands() {
+                let _ = mzd.send_cmd(acmd);
+            }
         }
         while let Some(cmd) = subsys.outbox_hal.pop_front() {
             let _ = mzd.send_cmd(cmd);
         }
+
+        // Re-sync live CarPlay HID/RT-touch focus right after `engine.step()` + `KodoAction`
+        // dispatch (before `drmModePageFlip` blocks) so CarPlay entry/exit arms or disarms
+        // `gl-input-rt` immediately with zero 16.6 ms stale-mode window.
+        let carplay_live_post = subsys.modes.carplay_connected();
+        let modal_overlay_post = !rev_hw
+            && (engine.frame().confirm_active.is_some()
+                || !matches!(engine.frame().lifecycle_op_visible, LifecycleOpState::Idle));
+        in_live_carplay = !rev_hw
+            && !modal_overlay_post
+            && engine.frame().screen == Screen::CarPlay
+            && carplay_live_post
+            && !screen_off;
+        sync_carplay_hid_live(
+            in_live_carplay,
+            &mut carplay_hid,
+            &mut multitouch,
+            input_bridge.as_ref(),
+            &hid_sender,
+            &ui_rec,
+        );
 
         // 5k. Update SHM fallback camera texture if DMABUF inactive, Auto Pearl/Night right-edge luma,
         //     Offline Maps viewport, and present at locked 60 Hz VSYNC.
@@ -2841,13 +3101,18 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
             }
         }
 
-        map_rt.poll_loader(&mut engine, elapsed_s);
-        map_rt.sync_carplay_tbt_owner(subsys.is_carplay_tbt_active(), &mut engine, elapsed_s);
-        let map_frame = map_rt.prepare_viewport_frame(&engine);
+        let map_frame = if let Some(ref mut rt) = map_rt {
+            rt.poll_loader(&mut engine, elapsed_s);
+            rt.sync_carplay_tbt_owner(subsys.is_carplay_tbt_active(), &mut engine, elapsed_s);
+            rt.prepare_viewport_frame(&engine)
+        } else {
+            None
+        };
 
+        let ui_wake_fd = input_bridge.as_ref().map(RealtimeInputBridge::wake_raw_fd);
         if drm_yield != DrmYieldTracker::Owned {
             // DRM master cooperatively yielded to `mzdd` / `mzd-vm`; poll gently until failover clears.
-            mzd.wait_readable(16);
+            mzd.wait_readable_with_extra(16, ui_wake_fd);
         } else {
             match &mut backend {
                 Some(DisplayBackend::KodoGles(host)) => {
@@ -2855,7 +3120,7 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                     let ef = engine.frame();
                     let in_transition = (ef.cp_w > 0.001 && ef.cp_w < 0.999)
                         || (ef.cp_unblur > 0.001 && ef.cp_unblur < 0.999)
-                        || ef.home_carplay_exhale > 0.001
+                        || ef.cp_enter_from.is_some()
                         || ef.reverse_exit_phase != ReverseExitPhase::Idle;
                     match host.render_and_swap_with_camera(
                         &engine,
@@ -2905,7 +3170,7 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                                 if elapsed < target {
                                     let rem_ms = (target - elapsed).as_millis().min(15) as i32;
                                     if rem_ms > 0 {
-                                        mzd.wait_readable(rem_ms);
+                                        mzd.wait_readable_with_extra(rem_ms, ui_wake_fd);
                                     }
                                 }
                             }
@@ -2936,7 +3201,7 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                     }
                 }
                 None => {
-                    mzd.wait_readable(16);
+                    mzd.wait_readable_with_extra(16, ui_wake_fd);
                 }
             }
         }
@@ -3543,6 +3808,7 @@ mod tests {
             in_live_carplay,
             &mut carplay_hid,
             &mut multitouch,
+            None,
             &hid_sender,
             &ui_rec,
         );
@@ -3568,12 +3834,13 @@ mod tests {
                 &mut in_live_carplay,
                 &mut touch_clock,
                 &mut multitouch,
+                None,
                 &mut native_touch_down,
                 &mut carplay_hid,
                 &hid_sender,
                 &ui_rec,
                 &mut subsys,
-                &mut audio_player,
+                Some(&mut audio_player),
                 &mut engine,
                 &compute_live,
             );
@@ -3618,12 +3885,13 @@ mod tests {
                 &mut in_live_carplay,
                 &mut touch_clock,
                 &mut multitouch,
+                None,
                 &mut native_touch_down,
                 &mut carplay_hid,
                 &hid_sender,
                 &ui_rec,
                 &mut subsys,
-                &mut audio_player,
+                Some(&mut audio_player),
                 &mut engine,
                 &compute_live,
             );
@@ -3662,12 +3930,13 @@ mod tests {
             &mut in_live_carplay,
             &mut touch_clock,
             &mut multitouch,
+            None,
             &mut native_touch_down,
             &mut carplay_hid,
             &hid_sender,
             &ui_rec,
             &mut subsys,
-            &mut audio_player,
+            Some(&mut audio_player),
             &mut engine,
             &compute_live,
         );
@@ -3683,12 +3952,13 @@ mod tests {
             &mut in_live_carplay,
             &mut touch_clock,
             &mut multitouch,
+            None,
             &mut native_touch_down,
             &mut carplay_hid,
             &hid_sender,
             &ui_rec,
             &mut subsys,
-            &mut audio_player,
+            Some(&mut audio_player),
             &mut engine,
             &compute_live,
         );
@@ -3703,6 +3973,7 @@ mod tests {
             in_live_carplay,
             &mut carplay_hid,
             &mut multitouch,
+            None,
             &hid_sender,
             &ui_rec,
         );
@@ -3718,12 +3989,13 @@ mod tests {
                 &mut in_live_carplay,
                 &mut touch_clock,
                 &mut multitouch,
+                None,
                 &mut native_touch_down,
                 &mut carplay_hid,
                 &hid_sender,
                 &ui_rec,
                 &mut subsys,
-                &mut audio_player,
+                Some(&mut audio_player),
                 &mut engine,
                 &compute_live,
             );
@@ -3734,6 +4006,7 @@ mod tests {
             false,
             &mut carplay_hid,
             &mut multitouch,
+            None,
             &hid_sender,
             &ui_rec,
         );
@@ -4269,5 +4542,81 @@ mod tests {
         ));
         assert!(!sleep_eng.is_cold_boot_reveal_armed());
         assert!(!sleep_eng.frame().awake);
+    }
+
+    #[test]
+    fn wave8_cold_boot_deferred_subsystems_waits_for_first_breath_settle() {
+        // Active normal First Breath reveal (wake < 0.995, elapsed < 450 ms): keep main thread
+        // uncontested so Frame 1 -> Frame 18 run at locked 60.0 fps!
+        assert!(!should_start_deferred_boot_subsystems(
+            0.0,
+            true,
+            false,
+            Duration::from_millis(0),
+        ));
+        assert!(!should_start_deferred_boot_subsystems(
+            0.75,
+            true,
+            false,
+            Duration::from_millis(200),
+        ));
+        assert!(!should_start_deferred_boot_subsystems(
+            0.994,
+            true,
+            false,
+            Duration::from_millis(449),
+        ));
+
+        // Fires immediately once wake settles >= 0.995:
+        assert!(should_start_deferred_boot_subsystems(
+            0.995,
+            true,
+            false,
+            Duration::from_millis(280),
+        ));
+        // Bounded 450 ms fallback cap:
+        assert!(should_start_deferred_boot_subsystems(
+            0.50,
+            true,
+            false,
+            Duration::from_millis(450),
+        ));
+        // Reverse engaged or display asleep fires immediately (no reveal running):
+        assert!(should_start_deferred_boot_subsystems(
+            0.0,
+            true,
+            true,
+            Duration::from_millis(0),
+        ));
+        assert!(should_start_deferred_boot_subsystems(
+            0.0,
+            false,
+            false,
+            Duration::from_millis(0),
+        ));
+    }
+
+    #[test]
+    fn wave8_forget_last_bt_device_detects_sole_vs_multi_phone_case_insensitively() {
+        let phone_a = BluetoothDevice {
+            address: "02:00:00:00:00:AA".into(),
+            name: "Phone A".into(),
+            connected: false,
+            connecting: false,
+        };
+        let phone_b = BluetoothDevice {
+            address: "02:00:00:00:00:BB".into(),
+            name: "Phone B".into(),
+            connected: false,
+            connecting: false,
+        };
+        assert!(is_forgetting_last_bt_device(
+            std::slice::from_ref(&phone_a),
+            "02:00:00:00:00:aa",
+        ));
+        assert!(!is_forgetting_last_bt_device(
+            &[phone_a, phone_b],
+            "02:00:00:00:00:aa",
+        ));
     }
 }

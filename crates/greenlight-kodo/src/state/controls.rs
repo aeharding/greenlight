@@ -485,6 +485,10 @@ impl KodoEngine {
                             self.stop_pairing_if_active();
                             self.close_device_horizon(false);
                             self.home_idx = HOME_STOP_CARPLAY;
+                        } else if self.carplay_live && self.home_idx != HOME_STOP_SETTINGS {
+                            self.go_screen(Screen::CarPlay);
+                        } else {
+                            self.home_idx = HOME_STOP_CARPLAY;
                         }
                     }
                     Screen::Fm => {
@@ -524,7 +528,7 @@ impl KodoEngine {
                     if self.screen == Screen::Reverse {
                         self.exit_reverse_to(Screen::CarPlay);
                     } else {
-                        self.screen = Screen::CarPlay;
+                        self.go_screen_silent(Screen::CarPlay);
                     }
                     self.push_action(KodoAction::FocusCarPlay {
                         deep_link_maps: true,

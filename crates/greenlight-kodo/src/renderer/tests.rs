@@ -1932,8 +1932,9 @@ fn gc2000_fillrate_pass_budget_hard_gate_all_views_and_transitions() {
             "GC2000 HARD GATE FAILED [{label}]: 4-pass Kawase + 3-tex NV12 COMPOSITE_EXT stacked on same VSync! ({stats:?})"
         );
         assert!(
-            !(stats.sampled_ext_carplay_composite && stats.active_ui_planes > 0),
-            "GC2000 HARD GATE FAILED [{label}]: 3D UI plane stacked on top of 800x480 NV12 COMPOSITE_EXT! ({stats:?})"
+            !(stats.sampled_ext_carplay_composite && stats.active_ui_planes > 0)
+                || (!stats.kawase_ran && !stats.mist_ran && stats.blended_ribbon_px <= 160_000),
+            "GC2000 HARD GATE FAILED [{label}]: 3D UI plane stacked over NV12 without unified UNBLUR_EXT budget! ({stats:?})"
         );
     };
 
@@ -2240,10 +2241,19 @@ fn gc2000_fillrate_pass_budget_hard_gate_all_views_and_transitions() {
         if st.kawase_ran {
             set_to_cp_kawase += 1;
         }
-        if frame_i >= 10 && engine.frame().cp_unblur > 0.001 {
+        if frame_i >= 10 && engine.frame().cp_unblur >= crate::state::CARPLAY_ENTER_DISSOLVE_END {
             assert!(
                 !st.mist_ran && st.active_ui_planes == 0 && st.draw_calls <= 1,
-                "Settings->CarPlay unblur after DMABUF bind must be 1 single-pass draw with 0 mist & 0 Settings planes ({st:?})"
+                "Settings->CarPlay unblur after dissolve (p >= 0.55) must be 1 single-pass draw with 0 mist & 0 Settings planes ({st:?})"
+            );
+        } else if frame_i >= 10 && engine.frame().cp_unblur > 0.001 {
+            assert!(
+                !st.mist_ran
+                    && st.kawase_passes == 0
+                    && st.fullscreen_passes == 1
+                    && st.fullscreen_blended_passes == 0
+                    && st.active_ui_planes == 1,
+                "Settings->CarPlay unified dissolve (p < 0.55) must draw exactly 1 receding plane over UNBLUR_EXT with 0 mist/kawase ({st:?})"
             );
         }
     }
@@ -3864,8 +3874,9 @@ fn walkup3_bt_acl_shows_connecting_with_wifi_hint_and_connected_strictly_on_carp
     renderer.render_frame(&eng, 0);
     let live_connected_verts = renderer.last_stats().text_verts;
     assert!(
-        bt_acl_connecting_verts > live_connected_verts + 150,
-        "Connecting state must render the calm Wi-Fi handoff hint (connecting={} vs connected={})",
+        bt_acl_connecting_verts > live_connected_verts
+            && bt_acl_connecting_verts < live_connected_verts + 100,
+        "Connecting state must show clean 'Starting CarPlay…' without verbose iPhone hint (connecting={} vs connected={})",
         bt_acl_connecting_verts,
         live_connected_verts
     );
@@ -4030,27 +4041,171 @@ fn walkup4_two_shader_fast_frame1_and_pipelined_2pass_carplay_transitions() {
         assert_eq!(st.fullscreen_blended_passes, 0);
     }
 
-    // 4. Re-enter `Home -> CarPlay` once fresh IDR binds: dedicated 2-tex `UNBLUR_EXT_FRAG`!
+    // 4. Re-enter `Home -> CarPlay` once fresh IDR binds: unified 240 ms timeline over dedicated
+    //    2-tex `UNBLUR_EXT_FRAG` — receding Home dissolves over p: 0..0.55 (active_ui_planes == 1,
+    //    0 Kawase, 0 Mist), then pure 1-draw-call UNBLUR_EXT_FRAG for p >= 0.55!
     renderer.set_external_carplay_texture(Some((88, true)));
     eng.handle_input(KodoInput::GoScreen(Screen::CarPlay), now);
-    let mut saw_unblur_ext = false;
+    let mut saw_dissolve_ext = false;
+    let mut saw_pure_unblur_ext = false;
     for _ in 0..25 {
         now += dt as f64;
         eng.step(dt, now);
         renderer.render_frame(&eng, 0);
         let st = renderer.last_stats();
-        if eng.frame().cp_unblur > 0.001 && eng.frame().cp_unblur < 0.999 {
-            saw_unblur_ext = true;
+        let p = eng.frame().cp_unblur;
+        if p > 0.001 && p < 0.999 {
             assert!(
                 st.sampled_ext_carplay_composite,
                 "Home -> CarPlay rack-focus unblur must use UNBLUR_EXT_FRAG"
             );
-            assert_eq!(st.draw_calls, 1);
             assert_eq!(st.fullscreen_passes, 1);
             assert_eq!(st.fullscreen_blended_passes, 0);
+            assert_eq!(st.kawase_passes, 0);
             assert!(!st.mist_ran);
-            assert_eq!(st.active_ui_planes, 0);
+            if p < crate::state::CARPLAY_ENTER_DISSOLVE_END {
+                saw_dissolve_ext = true;
+                assert_eq!(
+                    st.active_ui_planes, 1,
+                    "outgoing Home plane must recede cleanly over UNBLUR_EXT during p < 0.55"
+                );
+            } else {
+                saw_pure_unblur_ext = true;
+                assert_eq!(st.draw_calls, 1);
+                assert_eq!(st.active_ui_planes, 0);
+            }
         }
     }
-    assert!(saw_unblur_ext);
+    assert!(
+        saw_dissolve_ext,
+        "must render unified receding Home dissolve for p < 0.55"
+    );
+    assert!(
+        saw_pure_unblur_ext,
+        "must drop to 1-draw-call UNBLUR_EXT for p >= 0.55"
+    );
+}
+
+#[test]
+fn wave8_home_live_state_only_subtitles_and_clean_connecting_copy() {
+    use crate::state::{AudioSource, KodoInput, PairedDeviceUi, Screen, UsbDriveState, UsbTrack};
+
+    let _guard = mock_gl::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut renderer = KodoRenderer::new(
+        mock_gl::make_gl(mock_gl::MODE_GLES2_GC2000),
+        MsdfAtlas::builtin(),
+    )
+    .expect("KodoRenderer::new");
+    let mut eng = KodoEngine::new_live();
+    let dt = 1.0 / 60.0;
+    let mut now = 0.0f64;
+
+    let step_settle = |eng: &mut KodoEngine, now: &mut f64| {
+        for _ in 0..45 {
+            *now += dt as f64;
+            eng.step(dt, *now);
+        }
+    };
+
+    // 1. Settings Stop 3: visible arc titles (`|i - 3| <= 2.2`) are Stop 1 ("FM Radio", 7) +
+    //    Stop 2 ("Maps", 4) + Stop 3 ("Settings", 8) = 19 non-space glyphs (114 verts), with
+    //    ZERO below-horizon subtitle ("Display · Audio · Vehicle" removed!).
+    step_settle(&mut eng, &mut now);
+    eng.handle_input(KodoInput::CommanderRotate(3), now); // Settings Stop 3
+    step_settle(&mut eng, &mut now);
+    renderer.render_frame(&eng, 0);
+    let settings_verts = renderer.last_stats().text_verts;
+    assert_eq!(
+        settings_verts,
+        19 * 6,
+        "Settings Stop 3 must emit 0 below-horizon subtitle glyphs (got {settings_verts})"
+    );
+
+    // 2. Maps Stop 2 when idle / no pack: all 4 titles visible (`CarPlay` 7 + `FM Radio` 7 +
+    //    `Maps` 4 + `Settings` 8 = 26 glyphs = 156 verts), ZERO below-horizon subtitle!
+    eng.handle_input(KodoInput::CommanderRotate(-1), now); // Maps Stop 2
+    step_settle(&mut eng, &mut now);
+    renderer.render_frame(&eng, 0);
+    let maps_idle_verts = renderer.last_stats().text_verts;
+    assert_eq!(
+        maps_idle_verts,
+        26 * 6,
+        "idle Maps Stop 2 must emit 0 below-horizon subtitle glyphs (got {maps_idle_verts})"
+    );
+
+    // 3. USB Audio Stop 1 when empty (no tracks): all 4 titles visible (`CarPlay` 7 +
+    //    `USB Audio` 8 + `Maps` 4 + `Settings` 8 = 27 glyphs = 162 verts), ZERO subtitle!
+    eng.handle_input(KodoInput::CommanderRotate(-1), now); // Audio Stop 1
+    eng.handle_input(KodoInput::SetAudioSource(AudioSource::Usb), now);
+    step_settle(&mut eng, &mut now);
+    renderer.render_frame(&eng, 0);
+    let usb_empty_verts = renderer.last_stats().text_verts;
+    assert_eq!(
+        usb_empty_verts,
+        27 * 6,
+        "empty USB Audio Stop 1 must emit 0 below-horizon subtitle glyphs (got {usb_empty_verts})"
+    );
+
+    // Adding a live USB track DOES render a live subtitle cleanly!
+    let track = UsbTrack::new(
+        "Midnight Run",
+        "Kodo",
+        "Drive",
+        "FLAC",
+        210.0,
+        42.0,
+        0.7,
+        118.0,
+    );
+    eng.set_usb_tracks(UsbDriveState::Ready, &[track]);
+    step_settle(&mut eng, &mut now);
+    renderer.render_frame(&eng, 0);
+    let usb_live_verts = renderer.last_stats().text_verts;
+    assert!(
+        usb_live_verts > usb_empty_verts + 60,
+        "active USB track must show live track subtitle (live={usb_live_verts}, empty={usb_empty_verts})"
+    );
+
+    // 4. FM Radio without RDS: all 4 titles (26 glyphs) + live frequency "89.9 MHz" (7 non-space)
+    //    = 33 glyphs (198 verts) — ZERO static "FM Stereo" / "Live RDS" 2nd line!
+    eng.handle_input(KodoInput::SetAudioSource(AudioSource::Fm), now);
+    eng.set_tuned_freq_silent(89_900);
+    eng.clear_live_rds();
+    step_settle(&mut eng, &mut now);
+    renderer.render_frame(&eng, 0);
+    let fm_no_rds_verts = renderer.last_stats().text_verts;
+    assert_eq!(
+        fm_no_rds_verts,
+        33 * 6,
+        "FM Radio without RDS must emit only live frequency with zero static 'FM Stereo' filler (fm={fm_no_rds_verts})"
+    );
+    // Live RDS PS + RT adds live station text cleanly!
+    eng.set_live_rds(89_900, Some("KODO FM"), None, Some("Night Drive"), true);
+    step_settle(&mut eng, &mut now);
+    renderer.render_frame(&eng, 0);
+    let fm_rds_verts = renderer.last_stats().text_verts;
+    assert!(
+        fm_rds_verts > fm_no_rds_verts + 60,
+        "live RDS must render station + radio text cleanly (rds={fm_rds_verts}, no_rds={fm_no_rds_verts})"
+    );
+
+    // 5. Device Horizon connecting view (2 paired phones) omits "Tap Use CarPlay on iPhone" cleanly!
+    eng.handle_input(KodoInput::CommanderRotate(-1), now); // CarPlay Stop 0
+    eng.set_paired_devices(&[
+        PairedDeviceUi::new("Alex", true, true),
+        PairedDeviceUi::new("Jordan", false, false),
+    ]);
+    step_settle(&mut eng, &mut now);
+    assert_eq!(eng.frame().screen, Screen::Home);
+    eng.handle_input(KodoInput::KeyPress(crate::state::HardKey::Down), now); // Open Device Horizon
+    step_settle(&mut eng, &mut now);
+    assert!(eng.frame().device_horizon_open);
+    renderer.render_frame(&eng, 0);
+    let dh_conn_verts = renderer.last_stats().text_verts;
+    // "CarPlay"(7) + "Alex"(4) + "Jordan"(6) + "Starting CarPlay…"(16) + "Cancel"(6) + "Pair New"(7)
+    // = ~46 non-space glyphs (~276 verts); old "Tap Use CarPlay on iPhone" added +126 verts (~402)!
+    assert!(
+        dh_conn_verts < 330,
+        "Device Horizon connecting must omit 'Tap Use CarPlay on iPhone' (got {dh_conn_verts} verts)"
+    );
 }

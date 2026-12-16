@@ -3,7 +3,7 @@
 //! and GLSL `projPlane3D` identically.
 
 use super::springs::KodoSprings;
-use super::Pose3D;
+use super::{Pose3D, Screen};
 
 pub const PERSPECTIVE_PX: f32 = 900.0;
 pub const PIVOT_X: f32 = 400.0;
@@ -120,24 +120,12 @@ fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
 
 /// Exact rigid-body 3D hinge around horizontal line `y = hinge_y`
 /// (pinned 1:1 in both `Pose3D::to_mvp_800x480` and GLSL `projPlane3D`).
-pub fn hinge_pose_x(
-    hinge_y: f32,
-    tx: f32,
-    ty: f32,
-    tz: f32,
-    rx: f32,
-    ry: f32,
-    rz: f32,
-) -> Pose3D {
+pub fn hinge_pose_x(hinge_y: f32, tx: f32, ty: f32, tz: f32, rx: f32, ry: f32, rz: f32) -> Pose3D {
     let dy = hinge_y - PIVOT_Y;
     let (sy, cy) = ry.sin_cos();
     let (sx, cx) = rx.sin_cos();
     Pose3D {
-        pos: [
-            tx - dy * sx * sy,
-            ty + dy * (1.0 - cx),
-            tz - dy * sx * cy,
-        ],
+        pos: [tx - dy * sx * sy, ty + dy * (1.0 - cx), tz - dy * sx * cy],
         rot: [rx, ry, rz],
     }
 }
@@ -166,7 +154,20 @@ pub fn compute_3d_poses(springs: &KodoSprings) -> ComputedPoses {
 /// Same unified 3D spatial choreography with optional Issue #58 ACC-OFF subtle `-3%` Z-recede
 /// (`recede` in `0.0..=1.0`, `tz = -28.0 * recede` at `perspective = 900 px` -> `0.97x` scale).
 pub fn compute_3d_poses_with_recede(springs: &KodoSprings, recede: f32) -> ComputedPoses {
+    compute_3d_poses_with_entry(springs, recede, None, 0.0)
+}
+
+/// Unified 3D spatial choreography with ACC-OFF recede AND unified `Greenlight -> CarPlay` entry
+/// recede (`-130 px` Z-recede, `+10 px` Y drift, `+0.14 rad` horizon tilt on whichever outgoing
+/// native plane `cp_enter_from` is simultaneously dissolving into CarPlay — exact mirror of exit!).
+pub fn compute_3d_poses_with_entry(
+    springs: &KodoSprings,
+    recede: f32,
+    cp_enter_from: Option<Screen>,
+    cp_enter_p: f32,
+) -> ComputedPoses {
     let z_recede = -28.0 * recede.clamp(0.0, 1.0);
+    let ep = cp_enter_p.clamp(0.0, 1.0);
     let home_w = springs.home_w.v.clamp(0.0, 1.0);
     let set_w = springs.set_w.v.clamp(0.0, 1.0);
     let fm_w = springs.fm_w.v.clamp(0.0, 1.0);
@@ -185,12 +186,17 @@ pub fn compute_3d_poses_with_recede(springs: &KodoSprings, recede: f32) -> Compu
     // Home Horizon Crest (Z=1, hinged right on Home's horizon y=266)
     let home_dive = (set_w + fm_w + maps_w + standby_w).min(1.0);
     let bank = (-scroll_vel * 0.022).clamp(-0.06, 0.06);
+    let home_cp = if cp_enter_from == Some(Screen::Home) {
+        ep
+    } else {
+        cp_w
+    };
     let home = hinge_pose_x(
         266.0,
         0.0,
-        cp_w * 10.0 - home_dive * 10.0,
-        -cp_w * 130.0 + home_dive * 110.0 + z_recede,
-        cp_w * 0.14 - home_dive * 0.26,
+        home_cp * 10.0 - home_dive * 10.0,
+        -home_cp * 130.0 + home_dive * 110.0 + z_recede,
+        home_cp * 0.14 - home_dive * 0.26,
         bank,
         0.0,
     );
@@ -200,13 +206,18 @@ pub fn compute_3d_poses_with_recede(springs: &KodoSprings, recede: f32) -> Compu
     let in_rail = springs.rail_act.v.clamp(0.0, 1.0);
     let in_pane = 1.0 - in_rail;
     let cat_bank = (-springs.cat_x.vel * 0.00011).clamp(-0.045, 0.045) * set_w;
+    let set_ep = if cp_enter_from == Some(Screen::Settings) {
+        ep
+    } else {
+        0.0
+    };
 
     let set_rail = hinge_pose_x(
         126.0,
         0.0,
-        -set_dist * 20.0 - in_pane * 4.0,
-        -set_dist * 260.0 - in_pane * 38.0 + z_recede,
-        set_dist * 0.31 + in_pane * 0.16,
+        -set_dist * 20.0 - in_pane * 4.0 + set_ep * 10.0,
+        -set_dist * 260.0 - in_pane * 38.0 - set_ep * 130.0 + z_recede,
+        set_dist * 0.31 + in_pane * 0.16 + set_ep * 0.14,
         0.0,
         0.0,
     );
@@ -214,45 +225,60 @@ pub fn compute_3d_poses_with_recede(springs: &KodoSprings, recede: f32) -> Compu
     let set_pane = hinge_pose_x(
         126.0,
         0.0,
-        -set_dist * 14.0 + in_rail * 6.0,
-        -set_dist * 280.0 - in_rail * 56.0 + z_recede,
-        set_dist * 0.34 + in_rail * 0.15,
+        -set_dist * 14.0 + in_rail * 6.0 + set_ep * 10.0,
+        -set_dist * 280.0 - in_rail * 56.0 - set_ep * 130.0 + z_recede,
+        set_dist * 0.34 + in_rail * 0.15 + set_ep * 0.14,
         cat_bank,
         0.0,
     );
 
     // FM / USB Audio Beyond the Horizon (Z=2, hinged on its woven silk horizon y=266)
     let fm_dist = (1.0 - fm_w).max(0.0);
+    let fm_ep = if cp_enter_from == Some(Screen::Fm) {
+        ep
+    } else {
+        0.0
+    };
     let fm = hinge_pose_x(
         266.0,
         0.0,
-        -fm_dist * 20.0,
-        -fm_dist * 260.0 + z_recede,
-        fm_dist * 0.31,
+        -fm_dist * 20.0 + fm_ep * 10.0,
+        -fm_dist * 260.0 - fm_ep * 130.0 + z_recede,
+        fm_dist * 0.31 + fm_ep * 0.14,
         0.0,
         0.0,
     );
 
     // Offline Vector Maps Beyond the Horizon (Z=2, exact 18 deg / 0.31 rad unfold around y=266)
     let maps_dist = (1.0 - maps_w).max(0.0);
+    let maps_ep = if cp_enter_from == Some(Screen::Maps) {
+        ep
+    } else {
+        0.0
+    };
     let maps = hinge_pose_x(
         266.0,
         0.0,
-        -maps_dist * 20.0,
-        -maps_dist * 260.0 + z_recede,
-        maps_dist * 0.31,
+        -maps_dist * 20.0 + maps_ep * 10.0,
+        -maps_dist * 260.0 - maps_ep * 130.0 + z_recede,
+        maps_dist * 0.31 + maps_ep * 0.14,
         0.0,
         0.0,
     );
 
     // CarPlay Standby / Pairing Beyond the Horizon (Z=2, exact 18 deg / 0.31 rad unfold around y=266)
     let standby_dist = (1.0 - standby_w).max(0.0);
+    let standby_ep = if cp_enter_from == Some(Screen::CarPlayStandby) {
+        ep
+    } else {
+        0.0
+    };
     let standby = hinge_pose_x(
         266.0,
         0.0,
-        -standby_dist * 20.0,
-        -standby_dist * 260.0 + z_recede,
-        standby_dist * 0.31,
+        -standby_dist * 20.0 + standby_ep * 10.0,
+        -standby_dist * 260.0 - standby_ep * 130.0 + z_recede,
+        standby_dist * 0.31 + standby_ep * 0.14,
         0.0,
         0.0,
     );

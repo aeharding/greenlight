@@ -245,10 +245,7 @@ fn button_router_full_issue_2_routing_table() {
         RouteAction::None
     );
     assert_eq!(router.tick(2_599, &arb), RouteAction::None);
-    assert_eq!(
-        router.tick(2_600, &arb),
-        RouteAction::EnterNative(NativeDestination::Home)
-    );
+    assert_eq!(router.tick(2_600, &arb), RouteAction::ToggleReturnToNative);
     assert_eq!(
         router.handle_button(CarKey::Home, false, 2_750, &arb),
         RouteAction::None
@@ -293,10 +290,10 @@ fn button_router_full_issue_2_routing_table() {
         RouteAction::EnterNative(NativeDestination::Navigation)
     );
 
-    // 6. Favorites ★ default (1-press instant CarPlay <-> Greenlight toggle!)
+    // 6. Favorites ★ default (1-press instant CarPlay <-> Greenlight stateful toggle!)
     assert_eq!(
         router.handle_button(CarKey::Favorites, true, 3_500, &arb),
-        RouteAction::EnterNative(NativeDestination::Home)
+        RouteAction::ToggleReturnToNative
     );
 
     // Now switch screen to Greenlight Native (outside CarPlay)

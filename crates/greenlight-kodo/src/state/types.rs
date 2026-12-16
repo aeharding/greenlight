@@ -33,10 +33,16 @@ pub const REVERSE_EXIT_CARPLAY_UNBLUR_SECS: f32 = 0.240;
 pub const REVERSE_EXIT_NATIVE_DISSOLVE_SECS: f32 = 0.220;
 /// Safety ceiling (`4.0 s`) for holding blurred Reverse while waiting for fresh CarPlay DMABUF.
 pub const REVERSE_EXIT_HOLD_TIMEOUT_SECS: f32 = 4.0;
-/// Home -> CarPlay horizon & typography exhale (`180 ms easeOutCubic` with `-2%` subtle Z-recede).
-pub const HOME_TO_CARPLAY_EXHALE_SECS: f32 = 0.180;
-/// Home -> CarPlay rack-focus un-blur (`240 ms easeOutQuart`, `1.18x -> 1.00x`) starting once DMABUF binds.
+/// Unified Greenlight -> CarPlay rack-focus entry duration (`240 ms easeOutQuart`, `1.18x -> 1.00x`).
 pub const CARPLAY_UNBLUR_SECS: f32 = 0.240;
+/// Normalized unified entry progress at which the outgoing Greenlight plane finishes dissolving (`0.0 -> 0.55`).
+pub const CARPLAY_ENTER_DISSOLVE_END: f32 = 0.55;
+/// Cold IDR grace window (`350 ms`) holding Greenlight calm & fully visible while waiting for first DMABUF.
+pub const CARPLAY_ENTER_GRACE_SECS: f32 = 0.350;
+/// Gentle ease duration (`200 ms`) past cold IDR grace down to `CARPLAY_ENTER_GRACE_MIN_ALPHA`.
+pub const CARPLAY_ENTER_GRACE_FADE_SECS: f32 = 0.200;
+/// Minimum calm visibility alpha (`0.35`) if cold CarPlay IDR takes >350 ms (never blanks!).
+pub const CARPLAY_ENTER_GRACE_MIN_ALPHA: f32 = 0.35;
 /// Maximum warm-up grace window (`1.5 s`) suppressing "Camera Signal Unavailable" while ADV7182 locks.
 pub const REVERSE_WARMUP_TIMEOUT_SECS: f32 = 1.50;
 /// Issue #58 ACC-OFF Horizon Exhale duration (`220 ms` cubic ease-in-out; fits `<= 250 ms` quiesce).
@@ -764,6 +770,23 @@ pub enum TouchEventKind {
     Cancel,
 }
 
+/// Saved native Greenlight screen & Home carousel stop restored by stateful Home-Hold / Favorites
+/// toggle when returning from CarPlay without clobbering Settings subpage/row or Home stop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CarPlayReturnTarget {
+    pub screen: Screen,
+    pub home_idx: usize,
+}
+
+impl Default for CarPlayReturnTarget {
+    fn default() -> Self {
+        Self {
+            screen: Screen::Home,
+            home_idx: 0,
+        }
+    }
+}
+
 /// All inputs entering the Kodo state machine (hardware Commander, Touch, and Car HAL events).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum KodoInput {
@@ -771,6 +794,9 @@ pub enum KodoInput {
     KeyPress(HardKey),
     /// Key release edge (dispatched by Commander/button router).
     KeyRelease(HardKey),
+    /// Stateful OS-switcher return from CarPlay (Long-Press Home / Favorites toggle):
+    /// restores the exact saved native screen, Home stop, and Settings subpage/scroll.
+    ToggleReturnFromCarPlay,
     Touch {
         kind: TouchEventKind,
         x: f32,
@@ -1160,8 +1186,11 @@ pub struct KodoFrameState {
     pub cold_reverse_boot: bool,
     /// True once a sharp live CarPlay video frame (DMABUF/SHM) is currently bound on GPU.
     pub carplay_video_ready: bool,
-    /// Home -> CarPlay horizon & typography exhale (`0.0..=1.0` over `180 ms easeOutCubic`).
-    pub home_carplay_exhale: f32,
+    /// Outgoing native screen simultaneously receding & dissolving during unified `Greenlight -> CarPlay` entry.
+    pub cp_enter_from: Option<Screen>,
+    /// Outgoing native plane opacity during unified `Greenlight -> CarPlay` entry (`1.0 -> 0.0` over `p: 0..0.55`;
+    /// holds `1.0` during `<= 350 ms` cold IDR grace, easing gently to `0.35` if slow).
+    pub cp_enter_plane_alpha: f32,
     /// CarPlay rack-focus un-blur (`0.0` = blurred 1.18x hold, `1.0` = crisp 1.00x CarPlay over `240 ms easeOutQuart`).
     pub cp_unblur: f32,
 
@@ -1331,7 +1360,8 @@ impl Default for KodoFrameState {
             reverse_signal_unavailable: false,
             cold_reverse_boot: false,
             carplay_video_ready: true,
-            home_carplay_exhale: 0.0,
+            cp_enter_from: None,
+            cp_enter_plane_alpha: 0.0,
             cp_unblur: 0.0,
             cam_z: 1.0,
             cam_vel: 0.0,

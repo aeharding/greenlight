@@ -63,6 +63,45 @@ pub struct TouchFrameOutput {
     pub raw_reports: Vec<TouchRawReport>,
 }
 
+/// Compute the maximal prefix length (`0..=MAX_TOUCH_SLOTS`) of `events` belonging to one
+/// simultaneous multi-touch contact batch sharing a non-zero hardware timestamp (`ts_ms`),
+/// identical `flags`, and distinct contact slots (`0..MAX_TOUCH_SLOTS`).
+///
+/// Non-touch events, `ts_ms == 0` events, out-of-range slots, differing flags, or duplicate
+/// slots (e.g. `Down` followed by `Up` at the same `ts_ms`) are never coalesced.
+pub fn same_ts_touch_batch_len(events: &[MzdInputEvent]) -> usize {
+    let Some(first) = events.first() else {
+        return 0;
+    };
+    if first.kind != InputKind::Touch as u8
+        || first.ts_ms == 0
+        || usize::from(first.code) >= MAX_TOUCH_SLOTS
+    {
+        return 1;
+    }
+    let mut seen_slots = 1u8 << first.code;
+    let ts = first.ts_ms;
+    let flags = first.flags;
+    let mut len = 1usize;
+    while len < events.len() && len < MAX_TOUCH_SLOTS {
+        let ev = &events[len];
+        if ev.kind != InputKind::Touch as u8
+            || ev.ts_ms != ts
+            || ev.flags != flags
+            || usize::from(ev.code) >= MAX_TOUCH_SLOTS
+        {
+            break;
+        }
+        let bit = 1u8 << ev.code;
+        if (seen_slots & bit) != 0 {
+            break;
+        }
+        seen_slots |= bit;
+        len += 1;
+    }
+    len
+}
+
 /// Format a CarPlay multi-touch UDP datagram (`MT <count> <slot> <down> <x> <y> ...`).
 pub fn format_mt_datagram(entries: &[(u8, bool, u16, u16)]) -> Option<String> {
     if entries.is_empty() {
@@ -138,8 +177,8 @@ pub struct MultiTouchRouter {
     slots: [TouchSlot; MAX_TOUCH_SLOTS],
     last_sent: [TouchSlot; MAX_TOUCH_SLOTS],
     last_sent_valid: [bool; MAX_TOUCH_SLOTS],
+    slot_last_send_us: [u64; MAX_TOUCH_SLOTS],
     last_ui_slot0: Option<(bool, u16, u16)>,
-    last_send_us: u64,
     has_sent: bool,
     wake_swallowing: bool,
     gesture_multitouch: bool,
@@ -157,8 +196,8 @@ impl MultiTouchRouter {
             slots: [TouchSlot::default(); MAX_TOUCH_SLOTS],
             last_sent: [TouchSlot::default(); MAX_TOUCH_SLOTS],
             last_sent_valid: [false; MAX_TOUCH_SLOTS],
+            slot_last_send_us: [0; MAX_TOUCH_SLOTS],
             last_ui_slot0: None,
-            last_send_us: 0,
             has_sent: false,
             wake_swallowing: false,
             gesture_multitouch: false,
@@ -236,6 +275,48 @@ impl MultiTouchRouter {
         self.apply_next_slots(next, explicit_phase, now_us, carplay_live, sleeping_now)
     }
 
+    /// Process a multi-slot batch sharing one hardware `ts_ms` from `mzdd`'s `LvdsTouchTracker`
+    /// (preserving unseen slots, since `mzdd` already emits explicit `InputPhase::Up` for lifted
+    /// fingers and single-slot sources only transmit changed slots).
+    ///
+    /// Guarantees atomic `"MT <n> ..."` multi-touch packets with zero dropped slot-1 moves during
+    /// 2-finger pinch/zoom!
+    pub fn process_touch_batch(
+        &mut self,
+        events: &[MzdInputEvent],
+        now_us: u64,
+        carplay_live: bool,
+        sleeping_now: bool,
+    ) -> TouchFrameOutput {
+        if events.is_empty() {
+            return TouchFrameOutput::default();
+        }
+        let mut next = self.slots;
+        let mut explicit_phase: [Option<InputPhase>; MAX_TOUCH_SLOTS] = [None; MAX_TOUCH_SLOTS];
+        let mut any_valid = false;
+
+        for ev in events {
+            if ev.kind == InputKind::Touch as u8
+                && let Ok(phase) = InputPhase::try_from(ev.phase)
+            {
+                let s = usize::from(ev.code);
+                if s >= MAX_TOUCH_SLOTS {
+                    continue;
+                }
+                let cx = (ev.x.max(0) as u16).min(TOUCH_MAX_X);
+                let cy = (ev.y.max(0) as u16).min(TOUCH_MAX_Y);
+                let down = matches!(phase, InputPhase::Down | InputPhase::Move);
+                next[s] = TouchSlot { down, x: cx, y: cy };
+                explicit_phase[s] = Some(phase);
+                any_valid = true;
+            }
+        }
+        if !any_valid {
+            return TouchFrameOutput::default();
+        }
+        self.apply_next_slots(next, explicit_phase, now_us, carplay_live, sleeping_now)
+    }
+
     /// Process a single-slot touch update (e.g. from VIP SPI or UDP `glctl touch`), preserving
     /// any other currently active slots for multi-touch testing & routing.
     #[allow(clippy::too_many_arguments)]
@@ -301,6 +382,8 @@ impl MultiTouchRouter {
         let mut any_lifting = false;
         let mut any_moved_since_sent = false;
         let mut any_active_moved_since_sent = false;
+        let mut any_active_move_pace_ready = false;
+        let mut active_moved_slots = [false; MAX_TOUCH_SLOTS];
 
         for s in 0..MAX_TOUCH_SLOTS {
             let prev = self.slots[s];
@@ -347,6 +430,12 @@ impl MultiTouchRouter {
                 any_moved_since_sent = true;
                 if cur.down {
                     any_active_moved_since_sent = true;
+                    active_moved_slots[s] = true;
+                    if !self.last_sent_valid[s]
+                        || now_us.saturating_sub(self.slot_last_send_us[s]) >= TOUCH_MOVE_PACE_US
+                    {
+                        any_active_move_pace_ready = true;
+                    }
                 }
             }
         }
@@ -359,15 +448,18 @@ impl MultiTouchRouter {
                 out.pre_up_hid = self.format_carplay_packet(&next, true);
             }
 
-            let pace_ready =
-                !self.has_sent || now_us.saturating_sub(self.last_send_us) >= TOUCH_MOVE_PACE_US;
-            if any_edge || (any_active_moved_since_sent && pace_ready) {
+            if any_edge
+                || (any_active_moved_since_sent && (!self.has_sent || any_active_move_pace_ready))
+            {
                 out.primary_hid = self.format_carplay_packet(&next, false);
                 self.last_sent = next;
                 for s in 0..MAX_TOUCH_SLOTS {
+                    let edge_s = self.slots[s].down != next[s].down;
                     self.last_sent_valid[s] = next[s].down;
+                    if edge_s || active_moved_slots[s] {
+                        self.slot_last_send_us[s] = now_us;
+                    }
                 }
-                self.last_send_us = now_us;
                 self.has_sent = true;
             } else if any_active_moved_since_sent {
                 out.hid_move_held = true;
@@ -391,6 +483,7 @@ impl MultiTouchRouter {
             self.gesture_multitouch = false;
             self.last_sent = [TouchSlot::default(); MAX_TOUCH_SLOTS];
             self.last_sent_valid = [false; MAX_TOUCH_SLOTS];
+            self.slot_last_send_us = [0; MAX_TOUCH_SLOTS];
             self.last_ui_slot0 = None;
             self.has_sent = false;
         }
@@ -610,6 +703,71 @@ mod tests {
         let _ = r.process_single_slot(0, true, 100, 100, 30_000, true, true);
         assert!(r.any_down());
         assert_eq!(r.release_all_for_carplay(), None);
+        assert!(!r.any_down());
+    }
+
+    #[test]
+    fn wave8_same_ts_touch_batch_and_split_wake_pinch_never_drops_slot1() {
+        use mzd_protocol::CarKey;
+
+        // 1. same_ts_touch_batch_len groups distinct slots sharing non-zero ts_ms & flags,
+        //    never merges ts_ms==0, duplicate slots, differing flags, or non-touch events.
+        let s0_100 = MzdInputEvent::touch(100, 0, InputPhase::Down, 300, 240, 1);
+        let s1_100 = MzdInputEvent::touch(100, 1, InputPhase::Down, 500, 240, 2);
+        let s0_100_up = MzdInputEvent::touch(100, 0, InputPhase::Up, 300, 240, 3);
+        let btn_100 = MzdInputEvent::button(100, CarKey::Home, true, 4);
+        let s0_zero = MzdInputEvent::touch(0, 0, InputPhase::Down, 100, 100, 5);
+        let s1_zero = MzdInputEvent::touch(0, 1, InputPhase::Down, 200, 100, 6);
+
+        assert_eq!(same_ts_touch_batch_len(&[s0_100, s1_100, btn_100]), 2);
+        assert_eq!(same_ts_touch_batch_len(&[s0_100, s0_100_up]), 1);
+        assert_eq!(same_ts_touch_batch_len(&[s0_zero, s1_zero]), 1);
+        assert_eq!(same_ts_touch_batch_len(&[btn_100, s0_100]), 1);
+
+        // 2. Coalesced same-ts batch emits ONE atomic MT 2 packet cleanly!
+        let mut r = MultiTouchRouter::new();
+        let o1 = r.process_touch_batch(&[s0_100, s1_100], 100_000, true, false);
+        assert_eq!(
+            o1.primary_hid.as_deref(),
+            Some("MT 2 0 1 300 240 1 1 500 240")
+        );
+
+        let s0_110 = MzdInputEvent::touch(110, 0, InputPhase::Move, 250, 240, 7);
+        let s1_110 = MzdInputEvent::touch(110, 1, InputPhase::Move, 550, 240, 8);
+        let o2 = r.process_touch_batch(&[s0_110, s1_110], 110_000, true, false);
+        assert_eq!(
+            o2.primary_hid.as_deref(),
+            Some("MT 2 0 1 250 240 1 1 550 240")
+        );
+
+        // 3. Split-wake arrival of slot 0 then slot 1 at IDENTICAL ts_ms (120 ms): per-slot
+        //    pacing ensures slot 1 is NEVER dropped by slot 0 updating a global timestamp!
+        let s0_120 = MzdInputEvent::touch(120, 0, InputPhase::Move, 220, 240, 9);
+        let s1_120 = MzdInputEvent::touch(120, 1, InputPhase::Move, 580, 240, 10);
+        let o3a = r.process_touch_batch(&[s0_120], 120_000, true, false);
+        assert_eq!(
+            o3a.primary_hid.as_deref(),
+            Some("MT 2 0 1 220 240 1 1 550 240")
+        );
+        let o3b = r.process_touch_batch(&[s1_120], 120_000, true, false);
+        assert_eq!(
+            o3b.primary_hid.as_deref(),
+            Some("MT 2 0 1 220 240 1 1 580 240"),
+            "slot 1 arriving at identical ts_ms after slot 0 MUST NOT be dropped by move pacer"
+        );
+        assert!(!o3b.hid_move_held);
+
+        // 4. Explicit Up on slot 1 preserves slot 0 down, then explicit Up on slot 0 lifts cleanly.
+        let s1_130_up = MzdInputEvent::touch(130, 1, InputPhase::Up, 580, 240, 11);
+        let o4 = r.process_touch_batch(&[s1_130_up], 130_000, true, false);
+        assert_eq!(
+            o4.primary_hid.as_deref(),
+            Some("MT 2 0 1 220 240 1 0 580 240")
+        );
+        assert!(r.any_down());
+        let s0_140_up = MzdInputEvent::touch(140, 0, InputPhase::Up, 220, 240, 12);
+        let o5 = r.process_touch_batch(&[s0_140_up], 140_000, true, false);
+        assert_eq!(o5.primary_hid.as_deref(), Some("MT 1 0 0 220 240"));
         assert!(!r.any_down());
     }
 }

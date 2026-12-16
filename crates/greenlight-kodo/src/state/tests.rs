@@ -466,20 +466,37 @@ fn hard_keys_nav_home_back_music_and_clock_temp_omission() {
             deep_link_maps: false
         }));
 
-    // Home from CarPlay returns to Greenlight Home; pressing Home again on Home stays calmly
-    // on Home (`ButtonRouter` owns long-press Home <-> CarPlay toggle).
+    // Home from CarPlay returns to Greenlight Home Stop 0; pressing short Home on Home Stop 0
+    // while CarPlay is live returns straight to CarPlay (Settings Stop 3 or offline glides to Stop 0).
     eng.handle_input(KodoInput::KeyPress(HardKey::Home), 2.10);
     assert_eq!(eng.frame().screen, Screen::Home);
+    assert_eq!(eng.frame().home_idx, HOME_STOP_CARPLAY);
     assert!(
         eng.drain_actions()
             .any(|a| a == KodoAction::ReturnFromCarPlay)
     );
 
     eng.handle_input(KodoInput::KeyPress(HardKey::Home), 2.15);
+    assert_eq!(eng.frame().screen, Screen::CarPlay);
+    assert!(
+        eng.drain_actions().any(|a| a
+            == KodoAction::FocusCarPlay {
+                deep_link_maps: false
+            }),
+        "short Home on Home Stop 0 with live CarPlay must enter CarPlay cleanly"
+    );
+
+    // Return to Home and jump to Settings stop (Stop 3): short Home glides to Stop 0 (no CarPlay!).
+    eng.handle_input(KodoInput::KeyPress(HardKey::Home), 2.16);
+    let _ = eng.drain_actions().count();
+    eng.handle_input(KodoInput::CommanderRotate(3), 2.17);
+    assert_eq!(eng.frame().home_idx, HOME_STOP_SETTINGS);
+    eng.handle_input(KodoInput::KeyPress(HardKey::Home), 2.18);
     assert_eq!(eng.frame().screen, Screen::Home);
+    assert_eq!(eng.frame().home_idx, HOME_STOP_CARPLAY);
     assert!(
         eng.drain_actions().next().is_none(),
-        "short Home on Home must not steal focus back to CarPlay"
+        "short Home on Settings Stop 3 must calmly glide to Stop 0 without entering CarPlay"
     );
 
     // Music jumps to active audio (FM/USB)
@@ -1368,13 +1385,8 @@ fn hard_key_music_fm_usb_toggle_and_home_z2_stop_mapping() {
     assert_eq!(eng.frame().screen, Screen::Home);
     assert_eq!(eng.frame().home_idx, 1);
 
-    // Home on Home stays calmly on Home even when carplay_live (long-press toggle is owned by
-    // ButtonRouter); Back/Push enters CarPlay explicitly.
+    // Short Home on Home Stop 1 (Audio) while carplay_live jumps straight to CarPlay!
     eng.handle_input(KodoInput::KeyPress(HardKey::Home), 2.20);
-    assert_eq!(eng.frame().screen, Screen::Home);
-    assert_eq!(eng.frame().home_idx, 1);
-
-    eng.handle_input(KodoInput::KeyPress(HardKey::Back), 2.22);
     assert_eq!(eng.frame().screen, Screen::CarPlay);
 
     // Home from CarPlay always lands on home_idx = 0 for blurred rack-focus
@@ -1388,11 +1400,15 @@ fn hard_key_music_fm_usb_toggle_and_home_z2_stop_mapping() {
     assert_eq!(eng.frame().screen, Screen::Home);
     assert_eq!(eng.frame().home_idx, HOME_STOP_MAPS);
 
-    // Home from Settings (Z=2) keeps matching Home stop (HOME_STOP_SETTINGS = 3)
+    // Home from Settings (Z=2) keeps matching Home stop (HOME_STOP_SETTINGS = 3);
+    // pressing short Home again on Stop 3 calmly glides to Stop 0 without entering CarPlay.
     eng.handle_input(KodoInput::GoScreen(Screen::Settings), 2.30);
     eng.handle_input(KodoInput::KeyPress(HardKey::Home), 2.35);
     assert_eq!(eng.frame().screen, Screen::Home);
     assert_eq!(eng.frame().home_idx, HOME_STOP_SETTINGS);
+    eng.handle_input(KodoInput::KeyPress(HardKey::Home), 2.36);
+    assert_eq!(eng.frame().screen, Screen::Home);
+    assert_eq!(eng.frame().home_idx, HOME_STOP_CARPLAY);
 
     // Back from any Home stop (stop 2) -> CarPlay when carplay_live
     eng.handle_input(KodoInput::KeyPress(HardKey::Back), 2.40);
@@ -2688,7 +2704,8 @@ fn issue_43_first_idr_carplay_attach_mid_reveal_non_hijack_and_cross_interrupts(
     assert!(!eng.frame().carplay_live);
     assert_eq!(eng.frame().cp_bg_vis, 0.0);
 
-    // 2. Mid-reveal First IDR bound -> overlaps wake->1.0 & cp_w->1.0 cleanly into Screen::CarPlay!
+    // 2. Mid-reveal First IDR bound -> overlaps wake->1.0 & unified cp_w/cp_unblur->1.0 cleanly into Screen::CarPlay!
+    eng.handle_input(KodoInput::CarPlayVideoReady(true), t);
     eng.handle_input(KodoInput::CarPlayConnected(true), t);
     assert_eq!(eng.frame().screen, Screen::CarPlay);
     assert!(eng.frame().carplay_live);
@@ -3939,17 +3956,19 @@ fn drive8_single_pass_reverse_transitions_home_carplay_choreography_and_acc_off_
     assert_eq!(eng.frame().reverse_exit_phase, ReverseExitPhase::Idle);
     assert!((eng.frame().cp_unblur - 1.0).abs() < 1e-4);
 
-    // 5. Home -> CarPlay choreography: 180 ms easeOutCubic Home exhale + serene hold until
-    //    CarPlayVideoReady(true) + 240 ms easeOutQuart rack-focus un-blur!
+    // 5. Unified Home -> CarPlay choreography: holds outgoing Home plane calm during cold IDR
+    //    grace (<= 350 ms at 1.0 alpha), then executes ONE unified 240 ms easeOutQuart mirror
+    //    timeline (`cp_unblur` 0 -> 1 while outgoing Home recedes -130 px and dissolves over 0..0.55)!
     eng.handle_input(KodoInput::GoScreen(Screen::Home), t);
     t = step_frames(&mut eng, 20, 1.0 / 60.0, t);
     eng.handle_input(KodoInput::CarPlayVideoReady(false), t);
     eng.handle_input(KodoInput::GoScreen(Screen::CarPlay), t);
-    t = step_frames(&mut eng, 6, 1.0 / 60.0, t); // 100 ms mid-exhale
+    t = step_frames(&mut eng, 6, 1.0 / 60.0, t); // 100 ms cold IDR grace (< 350 ms)
+    assert_eq!(eng.frame().cp_enter_from, Some(Screen::Home));
     assert!(
-        eng.frame().home_carplay_exhale > 0.5 && eng.frame().home_carplay_exhale < 1.0,
-        "100 ms Home->CarPlay exhale should be mid-ramp, got {}",
-        eng.frame().home_carplay_exhale
+        (eng.frame().cp_enter_plane_alpha - 1.0).abs() < 1e-4,
+        "<= 350 ms cold IDR grace must keep outgoing Home plane calm at alpha=1.0, got {}",
+        eng.frame().cp_enter_plane_alpha
     );
     assert_eq!(
         eng.frame().cp_unblur,
@@ -3957,14 +3976,35 @@ fn drive8_single_pass_reverse_transitions_home_carplay_choreography_and_acc_off_
         "Home->CarPlay must hold blurred until fresh CarPlay DMABUF binds"
     );
     eng.handle_input(KodoInput::CarPlayVideoReady(true), t);
-    t = step_frames(&mut eng, 6, 1.0 / 60.0, t);
+    t = step_frames(&mut eng, 2, 1.0 / 60.0, t); // 33 ms into unified 240 ms easeOutQuart
     assert!(
-        eng.frame().cp_unblur > 0.4 && eng.frame().cp_unblur < 1.0,
-        "mid-unblur should ease out smoothly, got {}",
+        eng.frame().cp_unblur > 0.3 && eng.frame().cp_unblur < 0.55,
+        "33 ms unified entry should be mid-dissolve, got {}",
         eng.frame().cp_unblur
+    );
+    assert!(
+        eng.frame().cp_enter_plane_alpha > 0.0 && eng.frame().cp_enter_plane_alpha < 1.0,
+        "outgoing Home plane should dissolve smoothly over p in 0..0.55, got {}",
+        eng.frame().cp_enter_plane_alpha
+    );
+    assert!(
+        eng.frame().pose_home.pos[2] < -20.0 && eng.frame().pose_home.rot[0] > 0.03,
+        "outgoing Home plane must recede -130 px and hinge +0.14 rad in lockstep with unblur"
+    );
+    t = step_frames(&mut eng, 4, 1.0 / 60.0, t); // 100 ms: p >= 0.55 -> foreground dissolved!
+    assert!(
+        eng.frame().cp_unblur > 0.55 && eng.frame().cp_unblur < 1.0,
+        "100 ms unified entry should be past dissolve end, got {}",
+        eng.frame().cp_unblur
+    );
+    assert_eq!(
+        eng.frame().cp_enter_plane_alpha,
+        0.0,
+        "outgoing plane alpha must reach 0.0 once p >= 0.55"
     );
     t = step_frames(&mut eng, 12, 1.0 / 60.0, t);
     assert!((eng.frame().cp_unblur - 1.0).abs() < 1e-4);
+    assert_eq!(eng.frame().cp_enter_from, None);
 
     // 6. Quick R -> D during warmup (never locked!) snaps cleanly back with ZERO blur exit
     eng.handle_input(KodoInput::GoScreen(Screen::Home), t);
@@ -4517,12 +4557,32 @@ fn cold_boot_reveal_anchors_first_post_frame1_steps_to_one_vsync() {
         ref_eng.frame().wake
     );
 
-    // By Frame 3 normal dt clamping (up to 0.035s) resumes cleanly
+    // Frame 3 arriving 35 ms later while reveal is still active (wake < 0.995) MUST ALSO clamp
+    // to <= 1/60 s so early boot jitter never teleports mid-reveal!
     ref_eng.step(vsync, (3.0 * vsync) as f64);
     hw_eng.step(0.035, (vsync + 0.085) as f64);
     assert!(
-        hw_eng.frame().wake > ref_eng.frame().wake,
-        "after the 2 anchored startup steps, normal dt clamping resumes"
+        (hw_eng.frame().wake - ref_eng.frame().wake).abs() < 1e-6,
+        "all reveal frames while wake < 0.995 must stay anchored to <= 16.67ms (hw={}, ref={})",
+        hw_eng.frame().wake,
+        ref_eng.frame().wake
+    );
+
+    // Once wake settles >= 0.995, the reveal clamp clears cleanly and normal dt resumes!
+    let mut t = 0.2;
+    for _ in 0..35 {
+        t += vsync as f64;
+        ref_eng.step(vsync, t);
+        hw_eng.step(vsync, t);
+    }
+    assert!(hw_eng.frame().wake >= 0.995);
+    ref_eng.handle_input(KodoInput::CommanderRotate(1), t);
+    hw_eng.handle_input(KodoInput::CommanderRotate(1), t);
+    ref_eng.step(vsync, t + vsync as f64);
+    hw_eng.step(0.035, t + 0.035);
+    assert!(
+        hw_eng.frame().home_scroll > ref_eng.frame().home_scroll,
+        "after wake settles >= 0.995, normal dt clamping resumes cleanly"
     );
 }
 
@@ -5460,4 +5520,106 @@ fn walkup4_bt_handoff_10s_hold_prevents_strobe_and_settings_inline_cancel_vs_dis
     assert_eq!(fail_eng.frame().screen, Screen::Reverse);
     assert!(!fail_eng.frame().pairing_horizon_open);
     assert!(!fail_eng.frame().pairing_active);
+}
+
+#[test]
+fn wave8_unified_carplay_entry_from_settings_cold_idr_grace_and_stateful_return() {
+    let mut eng = wake_engine();
+    let mut t = 2.0;
+    eng.disarm_boot_auto_launch();
+    eng.handle_input(KodoInput::CarPlayConnected(true), t);
+    eng.handle_input(KodoInput::CarPlayVideoReady(true), t);
+    t = step_frames(&mut eng, 20, 1.0 / 60.0, t);
+
+    // Navigate deep into Settings -> Display -> Pane -> Row 2 (leaving home_idx at 1 beforehand
+    // to prove stateful CarPlay return preserves both Settings subpage AND home_idx!).
+    eng.handle_input(KodoInput::CommanderRotate(1), t); // Home Stop 1
+    assert_eq!(eng.frame().home_idx, 1);
+    eng.handle_input(KodoInput::GoScreen(Screen::Settings), t + 0.01);
+    eng.handle_input(
+        KodoInput::FocusSettingsCategory(SettingCategoryId::Display),
+        t + 0.02,
+    );
+    eng.handle_input(KodoInput::KeyPress(HardKey::Down), t + 0.03); // Enter Pane
+    eng.handle_input(KodoInput::CommanderRotate(2), t + 0.04); // Row 2
+    t = step_frames(&mut eng, 20, 1.0 / 60.0, t + 0.05);
+    assert_eq!(eng.frame().screen, Screen::Settings);
+    let saved_cat = eng.frame().set_cat_idx;
+    let saved_zone = eng.frame().set_zone;
+    let saved_row = eng.frame().set_row_idx;
+    assert_eq!(saved_zone, SettingsZone::Pane);
+    assert_eq!(saved_row, 2);
+
+    // 1. Hot unified entry from Settings -> CarPlay: recedes Settings rail+pane (-130 px, +0.14 rad)
+    //    and dissolves alpha 1 -> 0 over p in 0..0.55 on the single 240 ms easeOutQuart timeline!
+    eng.handle_input(KodoInput::GoScreen(Screen::CarPlay), t);
+    assert_eq!(eng.frame().screen, Screen::CarPlay);
+    assert_eq!(eng.frame().cp_enter_from, Some(Screen::Settings));
+
+    t = step_frames(&mut eng, 2, 1.0 / 60.0, t); // ~33 ms -> p ~ 0.43 (mid-dissolve)
+    let f_mid = eng.frame();
+    assert!(
+        (f_mid.cp_w - f_mid.cp_unblur).abs() < 1e-4,
+        "cp_w ({}) and cp_unblur ({}) must move on one locked unified timeline",
+        f_mid.cp_w,
+        f_mid.cp_unblur
+    );
+    assert!(f_mid.cp_unblur > 0.30 && f_mid.cp_unblur < 0.55);
+    assert!(f_mid.cp_enter_plane_alpha > 0.05 && f_mid.cp_enter_plane_alpha < 0.95);
+    assert!(
+        f_mid.pose_set_rail.pos[2] < -20.0 && f_mid.pose_set_pane.pos[2] < -20.0,
+        "outgoing Settings rail & pane must recede smoothly into Z"
+    );
+    assert!(
+        f_mid.pose_set_rail.rot[0] > 0.03 && f_mid.pose_set_pane.rot[0] > 0.03,
+        "outgoing Settings rail & pane must hinge forward (+0.14 rad * p)"
+    );
+    assert_eq!(
+        f_mid.screen_w[1], 1.0,
+        "outgoing plane weight stays pinned while dissolving"
+    );
+
+    // Past p >= 0.55 (~83 ms): outgoing plane alpha hits 0.0 and screen_w[1] snaps to 0.0!
+    t = step_frames(&mut eng, 4, 1.0 / 60.0, t);
+    assert!(eng.frame().cp_unblur >= 0.55);
+    assert_eq!(eng.frame().cp_enter_plane_alpha, 0.0);
+    assert_eq!(eng.frame().screen_w[1], 0.0);
+
+    // Settled at >= 240 ms: cp_enter_from clears cleanly
+    t = step_frames(&mut eng, 12, 1.0 / 60.0, t);
+    assert!((eng.frame().cp_unblur - 1.0).abs() < 1e-4);
+    assert_eq!(eng.frame().cp_enter_from, None);
+
+    // 2. Stateful ToggleReturnFromCarPlay restores exact Settings -> Display -> Pane -> Row 2!
+    eng.handle_input(KodoInput::ToggleReturnFromCarPlay, t);
+    t = step_frames(&mut eng, 20, 1.0 / 60.0, t);
+    assert_eq!(eng.frame().screen, Screen::Settings);
+    assert_eq!(eng.frame().set_cat_idx, saved_cat);
+    assert_eq!(eng.frame().set_zone, saved_zone);
+    assert_eq!(eng.frame().set_row_idx, saved_row);
+    assert_eq!(eng.frame().home_idx, 1);
+
+    // 3. Cold IDR grace > 350 ms gently eases outgoing plane alpha toward 0.35 (never 0.0!),
+    //    then immediately sweeps p: 0 -> 1 once CarPlayVideoReady(true) arrives!
+    eng.handle_input(KodoInput::CarPlayVideoReady(false), t);
+    eng.handle_input(KodoInput::GoScreen(Screen::CarPlay), t);
+    t = step_frames(&mut eng, 18, 1.0 / 60.0, t); // 300 ms <= 350 ms -> still calm 1.0
+    assert!((eng.frame().cp_enter_plane_alpha - 1.0).abs() < 1e-4);
+    assert_eq!(eng.frame().cp_unblur, 0.0);
+
+    t = step_frames(&mut eng, 18, 1.0 / 60.0, t); // 600 ms > 550 ms -> gently held at 0.35, NOT 0!
+    assert!(
+        (eng.frame().cp_enter_plane_alpha - 0.35).abs() < 0.02,
+        "extended cold IDR wait must hold outgoing screen calmly at 0.35 alpha, got {}",
+        eng.frame().cp_enter_plane_alpha
+    );
+    assert_eq!(eng.frame().cp_unblur, 0.0);
+
+    eng.handle_input(KodoInput::CarPlayVideoReady(true), t);
+    t = step_frames(&mut eng, 2, 1.0 / 60.0, t);
+    assert!(eng.frame().cp_unblur > 0.30);
+    assert!(eng.frame().cp_enter_plane_alpha < 0.35);
+    let _ = step_frames(&mut eng, 16, 1.0 / 60.0, t);
+    assert!((eng.frame().cp_unblur - 1.0).abs() < 1e-4);
+    assert_eq!(eng.frame().cp_enter_from, None);
 }

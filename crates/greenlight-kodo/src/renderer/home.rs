@@ -14,7 +14,7 @@ use crate::renderer::gl::*;
 use crate::state::{
     AudioSource, CarPlayLinkStatus, HOME_STOP_CARPLAY, HOME_STOP_FM, HOME_STOP_MAPS,
     HOME_STOP_SETTINGS, KodoEngine, KodoFrameState, MapGuidanceUiState, PAIRING_WINDOW_SECS,
-    UsbDriveState, ease_out_cubic_01, ease_out_quart_01, format_map_distance_imperial,
+    ease_out_cubic_01, ease_out_quart_01, format_map_distance_imperial,
 };
 use crate::tokens::{
     DEVICE_DOT_HEIGHT, DEVICE_DOT_Y, FONT_ACTION, FONT_BODY_LG, FONT_CAPTION, FONT_HERO_PAIR,
@@ -394,18 +394,7 @@ impl KodoRenderer {
                             TextAlign::Center,
                             st_col,
                         );
-                        if is_cp_connecting {
-                            self.text.push_truncated(
-                                "Tap Use CarPlay on iPhone",
-                                740.0,
-                                SCREEN_CENTER_X,
-                                384.0 + sub_lift,
-                                FontWeight::Regular,
-                                FONT_MICRO,
-                                TextAlign::Center,
-                                rgba(RGB_TEXT_HINT, day_mix(0.84, 0.96, f.day_w) * home_sub_a),
-                            );
-                        } else if f.can_down_bump_devices {
+                        if f.can_down_bump_devices {
                             // Whisper-subtle animated downward chevron STRICTLY when 2+ phones are paired!
                             // (0 or 1 phone collapses cleanly — zero unnecessary chevron!)
                             let bob = (f.time_s * 2.2).sin() * 1.4;
@@ -445,18 +434,6 @@ impl KodoRenderer {
                                 },
                                 if f.usb_playing { "Playing" } else { "Paused" }
                             );
-                        } else {
-                            let _ = write!(main_str, "USB Audio");
-                            let _ = write!(
-                                sub_str,
-                                "{}",
-                                match f.usb_drive_state {
-                                    UsbDriveState::Unplugged => "No USB Drive Connected",
-                                    UsbDriveState::MountedEmpty | UsbDriveState::Ready => {
-                                        "No Audio Files Found"
-                                    }
-                                }
-                            );
                         }
                     } else {
                         let live_rds = engine.live_rds().filter(|r| {
@@ -481,77 +458,55 @@ impl KodoRenderer {
                                 let _ = write!(sub_str, "{rt_short}");
                             } else if !rds.pty.as_str().is_empty() {
                                 let _ = write!(sub_str, "{}", rds.pty.as_str());
-                            } else {
-                                let _ = write!(sub_str, "Live RDS");
                             }
                         } else {
                             let _ = write!(main_str, "{:.1} MHz", f.tuned_freq);
-                            let _ = write!(sub_str, "FM Stereo");
                         }
                     }
-                    self.text.push_truncated(
-                        main_str.as_str(),
-                        700.0,
-                        400.0,
-                        326.0 + sub_lift,
-                        FontWeight::Medium,
-                        28.0,
-                        TextAlign::Center,
-                        [1.0, 1.0, 1.0, home_sub_a],
-                    );
-                    self.text.push_truncated(
-                        sub_str.as_str(),
-                        700.0,
-                        400.0,
-                        362.0 + sub_lift,
-                        FontWeight::Regular,
-                        22.0,
-                        TextAlign::Center,
-                        [
-                            0.835,
-                            0.871,
-                            0.914,
-                            day_mix(0.82, 0.94, f.day_w) * home_sub_a,
-                        ],
-                    );
-                }
-                HOME_STOP_MAPS => {
-                    if !f.map.pack_loaded {
-                        let _ = write!(main_str, "Offline Maps");
-                        let _ = write!(
-                            sub_str,
-                            "{}",
-                            if f.lifecycle.sd_card_present {
-                                "No Map Pack"
-                            } else {
-                                "Insert SD Card"
-                            }
+                    if !main_str.as_str().is_empty() {
+                        self.text.push_truncated(
+                            main_str.as_str(),
+                            700.0,
+                            400.0,
+                            326.0 + sub_lift,
+                            FontWeight::Medium,
+                            28.0,
+                            TextAlign::Center,
+                            [1.0, 1.0, 1.0, home_sub_a],
                         );
-                    } else if f.map.guidance_state == MapGuidanceUiState::Navigating {
-                        let dist = format_map_distance_imperial(f.map.distance_to_maneuver_m);
-                        if !f.map.road_name.is_empty() {
-                            let _ = write!(
-                                main_str,
-                                "{} · {}",
-                                dist.as_str(),
-                                f.map.road_name.as_str()
-                            );
-                        } else {
-                            let _ = write!(main_str, "Next Turn · {}", dist.as_str());
-                        }
-                        let eta_min = ((f.map.eta_seconds + 30) / 60).max(1);
-                        let rem = format_map_distance_imperial(f.map.remaining_distance_m);
-                        let _ = write!(sub_str, "{eta_min} min · {}", rem.as_str());
-                    } else {
-                        let _ = write!(main_str, "Offline Maps");
-                        if !f.map.pack_region.is_empty() {
-                            let _ = write!(sub_str, "{}", f.map.pack_region.as_str());
-                        } else if f.map.gps_valid {
-                            let _ = write!(sub_str, "GPS Ready");
-                        } else {
-                            let _ = write!(sub_str, "Searching for GPS…");
-                        }
                     }
+                    if !sub_str.as_str().is_empty() {
+                        self.text.push_truncated(
+                            sub_str.as_str(),
+                            700.0,
+                            400.0,
+                            362.0 + sub_lift,
+                            FontWeight::Regular,
+                            22.0,
+                            TextAlign::Center,
+                            [
+                                0.835,
+                                0.871,
+                                0.914,
+                                day_mix(0.82, 0.94, f.day_w) * home_sub_a,
+                            ],
+                        );
+                    }
+                }
+                HOME_STOP_MAPS
+                    if f.map.pack_loaded
+                        && f.map.guidance_state == MapGuidanceUiState::Navigating =>
+                {
+                    let dist = format_map_distance_imperial(f.map.distance_to_maneuver_m);
+                    if !f.map.road_name.is_empty() {
+                        let _ =
+                            write!(main_str, "{} · {}", dist.as_str(), f.map.road_name.as_str());
+                    } else {
+                        let _ = write!(main_str, "Next Turn · {}", dist.as_str());
+                    }
+                    let eta_min = ((f.map.eta_seconds + 30) / 60).max(1);
+                    let rem = format_map_distance_imperial(f.map.remaining_distance_m);
+                    let _ = write!(sub_str, "{eta_min} min · {}", rem.as_str());
                     self.text.push_truncated(
                         main_str.as_str(),
                         700.0,
@@ -579,29 +534,7 @@ impl KodoRenderer {
                     );
                 }
                 _ => {
-                    self.text.push_text(
-                        "Display & Phones",
-                        400.0,
-                        326.0 + sub_lift,
-                        FontWeight::Medium,
-                        28.0,
-                        TextAlign::Center,
-                        [1.0, 1.0, 1.0, home_sub_a],
-                    );
-                    self.text.push_text(
-                        "Audio  ·  Display  ·  Phones  ·  System",
-                        400.0,
-                        362.0 + sub_lift,
-                        FontWeight::Regular,
-                        22.0,
-                        TextAlign::Center,
-                        [
-                            0.835,
-                            0.871,
-                            0.914,
-                            day_mix(0.82, 0.94, f.day_w) * home_sub_a,
-                        ],
-                    );
+                    // Settings stop has no live state on Home — keep the horizon completely clean!
                 }
             }
         }
@@ -706,26 +639,16 @@ impl KodoRenderer {
                     self.text.push_text(
                         "Starting CarPlay…",
                         SCREEN_CENTER_X,
-                        316.0 + rise_y * 0.35,
+                        SUB_HORIZON_Y + rise_y * 0.35,
                         FontWeight::Medium,
                         FONT_BODY_LG,
                         TextAlign::Center,
                         rgba(RGB_MINT_GLOW, carousel_a),
                     );
-                    self.text.push_truncated(
-                        "Tap Use CarPlay on iPhone",
-                        740.0,
-                        SCREEN_CENTER_X,
-                        348.0 + rise_y * 0.35,
-                        FontWeight::Regular,
-                        FONT_MICRO,
-                        TextAlign::Center,
-                        rgba(RGB_TEXT_HINT, day_mix(0.84, 0.96, f.day_w) * carousel_a),
-                    );
                     self.text.push_text(
                         "Cancel",
                         SCREEN_CENTER_X,
-                        382.0 + rise_y * 0.35,
+                        362.0 + rise_y * 0.35,
                         FontWeight::Regular,
                         FONT_MICRO,
                         TextAlign::Center,

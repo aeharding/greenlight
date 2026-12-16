@@ -1575,7 +1575,8 @@ impl KodoRenderer {
         let modal_active = modal_w > 0.005;
         let modal_blur_cp =
             modal_active && f.screen == Screen::CarPlay && has_sharp_cp && !self.blur_holds_reverse;
-        let settled_opaque_maps = f.maps_w >= 0.995
+        let settled_opaque_maps = f.screen == Screen::Maps
+            && f.maps_w >= 0.995
             && f.map.pack_loaded
             && f.wake >= 0.96
             && !vol_visible
@@ -1635,8 +1636,13 @@ impl KodoRenderer {
             0.0
         };
         let cp_blur_vib_q = (cp_blur_vib_gain * 100.0).round() as i32;
+        let entering_cp_dissolve = !in_reverse_screen
+            && f.screen == Screen::CarPlay
+            && f.reverse_exit_phase == crate::state::ReverseExitPhase::Idle
+            && f.cp_enter_from.is_some()
+            && f.cp_enter_plane_alpha > 0.005;
         let animating_cp_transition = (f.cp_w > 0.001 && f.cp_w < 0.999)
-            || f.home_carplay_exhale > 0.001
+            || entering_cp_dissolve
             || (f.screen == Screen::CarPlay && f.cp_unblur < 0.999);
         let animating_transition = animating_cp_transition || (modal_blur_cp && modal_w < 0.99);
         let pending_k2_stage = matches!(self.blur_stage, CarPlayBlurStage::Stage1PendingK2 { .. });
@@ -1836,10 +1842,16 @@ impl KodoRenderer {
             );
         }
 
-        // During ReverseExitPhase::UnblurringCarPlay, fast single-pass CarPlay un-blur, or the
-        // 1-shot CarPlay->Home Kawase capture frame, ONLY the single-pass composite and optional
-        // Volume overlay render (0 overlapping Home/Settings/TopBar overdraw -> locked 60.0 fps!).
-        if reverse_unblur_cp || direct_cp_unblur || kawase_capture_fast_blit {
+        // During ReverseExitPhase::UnblurringCarPlay, the 1-shot CarPlay->Home Kawase capture
+        // frame, or the tail of `direct_cp_unblur` once the outgoing Greenlight plane has finished
+        // dissolving (`p >= 0.55`), render ONLY the single-pass composite and optional Volume HUD
+        // (0 overlapping foreground planes -> locked 60.0 fps!). During `p in 0.0..0.55`, allow
+        // ONLY the single outgoing native plane + Top Bar to dissolve simultaneously over
+        // `UNBLUR_EXT_FRAG` (exact unified mirror of `CarPlay -> Greenlight`!).
+        if reverse_unblur_cp
+            || kawase_capture_fast_blit
+            || (direct_cp_unblur && !entering_cp_dissolve)
+        {
             if vol_visible && f.wake_text > 0.015 {
                 self.draw_volume_layer(f, false);
             }
@@ -1865,22 +1877,27 @@ impl KodoRenderer {
         } else {
             1.0
         };
-        let home_exhale_att = 1.0 - f.home_carplay_exhale.clamp(0.0, 1.0);
-        let cp_att = (1.0 - f.cp_w) * (1.0 - f.cp_unblur.clamp(0.0, 1.0)) * home_exhale_att;
+        let cp_att = if entering_cp_dissolve {
+            f.cp_enter_plane_alpha.clamp(0.0, 1.0)
+        } else {
+            (1.0 - f.cp_w) * (1.0 - f.cp_unblur.clamp(0.0, 1.0))
+        };
         // Strict non-overlapping Z-plane crossfade (0.50..0.90) guarantees AT MOST ONE 3D foreground
         // UI plane renders on any frame of any transition (eliminates dual-plane overdraw on GC2000!)
-        // AND suppresses all native planes cleanly while full-screen NV12 COMPOSITE_EXT or B3 Confirm is active.
-        let plane_gate = if self.last_stats.sampled_ext_carplay_composite {
+        // AND suppresses all native planes cleanly while settled NV12 CarPlay or B3 Confirm is active.
+        // During unified `Greenlight -> CarPlay` entry (`entering_cp_dissolve`, `p < 0.55`), the
+        // single outgoing native plane dissolves smoothly over `UNBLUR_EXT_FRAG`.
+        let plane_gate = if self.last_stats.sampled_ext_carplay_composite && !entering_cp_dissolve {
             0.0
         } else {
             mist_vis * cp_att * confirm_att
         };
         let ui_vis = f.wake_text * confirm_att * native_reveal * cp_att;
-        let top_bar_vis = f.wake_text
-            * confirm_att
-            * native_reveal
-            * home_exhale_att
-            * (1.0 - f.cp_unblur.clamp(0.0, 1.0));
+        let top_bar_vis = if entering_cp_dissolve {
+            f.wake_text * confirm_att * native_reveal * f.cp_enter_plane_alpha.clamp(0.0, 1.0)
+        } else {
+            f.wake_text * confirm_att * native_reveal * (1.0 - f.cp_unblur.clamp(0.0, 1.0))
+        };
         let day_boost = 1.0 + 0.25 * f.day_w;
 
         // ------------------------------------------------------------------

@@ -51,7 +51,7 @@ pub use mzd_protocol::{
     VehicleSettingDescriptor, VehicleSettingKey, VehicleSettingValue,
 };
 pub use pose::{
-    ComputedPoses, PERSPECTIVE_PX, PIVOT_X, PIVOT_Y, compute_3d_poses,
+    ComputedPoses, PERSPECTIVE_PX, PIVOT_X, PIVOT_Y, compute_3d_poses, compute_3d_poses_with_entry,
     compute_3d_poses_with_recede, hinge_pose_x, pose_to_mvp_800x480, proj_plane_3d,
     project_plane_point_800x480,
 };
@@ -91,8 +91,8 @@ pub struct KodoEngine {
     pub(crate) carplay_live: bool,
     pub(crate) awake: bool,
     pub(crate) cold_boot_reveal_armed: bool,
-    /// Anchors the first 2 post-reveal `step()` ticks to `<= 1/60s` so Frame-1 shader pre-compile
-    /// never injects a 35-50 ms dt jump into the First Breath startup reveal.
+    /// Anchors every step across the ~280-320 ms cold-boot First Breath reveal (`wake < 0.995`)
+    /// to `<= 1/60 s` so early kernel scheduling jitter never teleports or skips multiple reveal frames.
     pub(crate) cold_boot_reveal_step_clamps: u8,
     pub(crate) deep_sleep_requested: bool,
     pub(crate) pending_sleep_after_reverse: bool,
@@ -185,9 +185,12 @@ pub struct KodoEngine {
     pub(crate) reverse_exit_phase: ReverseExitPhase,
     pub(crate) reverse_exit_elapsed_s: f32,
     pub(crate) carplay_video_ready: bool,
-    pub(crate) home_carplay_exhale_active: bool,
-    pub(crate) home_carplay_exhale_elapsed_s: f32,
+    pub(crate) cp_enter_from: Option<Screen>,
+    pub(crate) cp_enter_wait_s: f32,
+    pub(crate) cp_enter_grace_alpha_at_ready: f32,
     pub(crate) cp_unblur_elapsed_s: f32,
+    /// Exact native screen & Home stop saved on entering CarPlay for stateful Long-Press Home return.
+    pub(crate) carplay_return_target: CarPlayReturnTarget,
     pub(crate) acc_off_exhale_elapsed_s: f32,
     pub(crate) acc_off_exhale_start_wake: f32,
     pub(crate) ripple_energy: f32,
@@ -350,9 +353,11 @@ impl KodoEngine {
             reverse_exit_phase: ReverseExitPhase::Idle,
             reverse_exit_elapsed_s: 0.0,
             carplay_video_ready: true,
-            home_carplay_exhale_active: false,
-            home_carplay_exhale_elapsed_s: 0.0,
+            cp_enter_from: None,
+            cp_enter_wait_s: 0.0,
+            cp_enter_grace_alpha_at_ready: 1.0,
             cp_unblur_elapsed_s: 0.0,
+            carplay_return_target: CarPlayReturnTarget::default(),
             acc_off_exhale_elapsed_s: 0.0,
             acc_off_exhale_start_wake: 0.0,
             ripple_energy: 0.0,
@@ -478,7 +483,7 @@ impl KodoEngine {
             return;
         }
         if self.cold_boot_reveal_armed || self.springs.wake.v < 0.05 {
-            self.cold_boot_reveal_step_clamps = 2;
+            self.cold_boot_reveal_step_clamps = 48;
         }
         self.cold_boot_reveal_armed = false;
         self.awake = true;

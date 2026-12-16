@@ -1,10 +1,10 @@
 //! Screen transitions, FMVSS 111 Reverse preemption, wake/sleep exhale, telemetry, and FM/USB hydration.
 
 use super::{
-    AudioSource, ConfirmKind, FM_PRESETS, FmMode, HOME_STOP_CARPLAY, HOME_STOP_MAPS, KodoAction,
-    KodoEngine, LiveRdsOverlay, REVERSE_ENTRY_TRANSITION_SECS, ReverseExitPhase, RowText, Screen,
-    SettingKind, SettingRowId, StackStr, UsbDriveState, UsbTrack, WAKE_REVEAL_D, WAKE_REVEAL_K,
-    WAKE_SLEEP_D, WAKE_SLEEP_K, freq_to_x, preset_center_x,
+    AudioSource, CarPlayReturnTarget, ConfirmKind, FM_PRESETS, FmMode, HOME_STOP_CARPLAY,
+    HOME_STOP_MAPS, KodoAction, KodoEngine, LiveRdsOverlay, REVERSE_ENTRY_TRANSITION_SECS,
+    ReverseExitPhase, RowText, Screen, SettingKind, SettingRowId, StackStr, UsbDriveState,
+    UsbTrack, WAKE_REVEAL_D, WAKE_REVEAL_K, WAKE_SLEEP_D, WAKE_SLEEP_K, freq_to_x, preset_center_x,
 };
 
 impl KodoEngine {
@@ -128,21 +128,62 @@ impl KodoEngine {
     }
 
     pub(crate) fn go_screen(&mut self, scr: Screen) {
-        self.go_screen_inner(scr, true);
+        self.go_screen_inner(scr, true, false);
     }
 
     pub(crate) fn go_screen_silent(&mut self, scr: Screen) {
-        self.go_screen_inner(scr, false);
+        self.go_screen_inner(scr, false, false);
     }
 
-    fn go_screen_inner(&mut self, scr: Screen, emit_focus_actions: bool) {
+    /// Stateful OS-switcher return from CarPlay (Long-Press Home / Favorites toggle):
+    /// restores the exact saved `carplay_return_target` (screen + `home_idx` + Settings subpage/row)
+    /// without clobbering `home_idx` back to Stop 0.
+    pub(crate) fn return_from_carplay_stateful(&mut self) {
         if !self.awake {
             self.set_awake(true);
         }
-        let was_carplay = self.screen == Screen::CarPlay;
-        let was_standby = self.screen == Screen::CarPlayStandby;
-        let was_maps = self.screen == Screen::Maps;
-        if scr != self.screen {
+        if self.screen == Screen::Reverse {
+            if !self.hw_reverse_engaged {
+                let target = self.prev_screen;
+                self.exit_reverse_to(target);
+            }
+            return;
+        }
+        if self.is_lifecycle_op_blocking_input() {
+            return;
+        }
+        if self.confirm.is_some() {
+            self.cancel_confirm();
+            return;
+        }
+        self.disarm_boot_auto_launch();
+        let saved = self.carplay_return_target;
+        let dest = match saved.screen {
+            Screen::CarPlay | Screen::CarPlayStandby | Screen::Reverse => Screen::Home,
+            other => other,
+        };
+        let clamped_home_idx = saved
+            .home_idx
+            .min(super::HOME_ITEMS.len().saturating_sub(1));
+        self.home_idx = clamped_home_idx;
+        if dest != Screen::Home {
+            // Preserve Home carousel position silently without animating the Home strip on subpage restore.
+            self.springs.home_scroll.snap(clamped_home_idx as f32);
+            self.springs.dot_lead.snap(clamped_home_idx as f32);
+            self.springs.dot_trail.snap(clamped_home_idx as f32);
+        }
+        self.go_screen_inner(dest, true, true);
+    }
+
+    fn go_screen_inner(&mut self, scr: Screen, emit_focus_actions: bool, preserve_home_idx: bool) {
+        if !self.awake {
+            self.set_awake(true);
+        }
+        let prev_screen = self.screen;
+        let was_carplay = prev_screen == Screen::CarPlay;
+        let was_standby = prev_screen == Screen::CarPlayStandby;
+        let was_maps = prev_screen == Screen::Maps;
+        if scr != prev_screen {
             self.collapse_expanded_phone(true);
             if scr != Screen::Home && scr != Screen::Reverse {
                 self.stop_pairing_if_active();
@@ -153,12 +194,33 @@ impl KodoEngine {
             }
         }
         if scr == Screen::CarPlay && !was_carplay {
-            self.home_carplay_exhale_active = self.screen != Screen::Reverse;
-            self.home_carplay_exhale_elapsed_s = 0.0;
+            if prev_screen != Screen::Reverse {
+                let return_screen = if prev_screen == Screen::CarPlayStandby {
+                    Screen::Home
+                } else {
+                    prev_screen
+                };
+                self.carplay_return_target = CarPlayReturnTarget {
+                    screen: return_screen,
+                    home_idx: self.home_idx,
+                };
+                self.cp_enter_from = Some(prev_screen);
+                self.cp_enter_wait_s = 0.0;
+                self.cp_enter_grace_alpha_at_ready = 1.0;
+                self.springs.cp_w.snap(0.0);
+            } else {
+                self.cp_enter_from = None;
+                self.cp_enter_wait_s = 0.0;
+                self.cp_enter_grace_alpha_at_ready = 1.0;
+            }
             self.cp_unblur_elapsed_s = 0.0;
+            if self.confirm.is_some() {
+                self.confirm = None;
+            }
         } else if scr != Screen::CarPlay {
-            self.home_carplay_exhale_active = false;
-            self.home_carplay_exhale_elapsed_s = 0.0;
+            self.cp_enter_from = None;
+            self.cp_enter_wait_s = 0.0;
+            self.cp_enter_grace_alpha_at_ready = 1.0;
         }
         if was_standby && scr != Screen::CarPlayStandby && scr != Screen::Reverse {
             self.stop_pairing_if_active();
@@ -166,16 +228,13 @@ impl KodoEngine {
         if was_maps && scr != Screen::Maps {
             self.clear_map_drag_inertia();
         }
-        // Stepping back out of CarPlay or Standby into Home lands on Stop 0 (CarPlay) for seamless rack-focus.
-        if (was_carplay || was_standby) && scr == Screen::Home {
+        // Short-press / non-stateful return from CarPlay or Standby lands on Home Stop 0;
+        // stateful Long-Press Home (`preserve_home_idx == true`) keeps the exact saved stop!
+        if !preserve_home_idx && (was_carplay || was_standby) && scr == Screen::Home {
             self.home_idx = HOME_STOP_CARPLAY;
         }
-        if scr == Screen::Maps {
+        if !preserve_home_idx && scr == Screen::Maps {
             self.home_idx = HOME_STOP_MAPS;
-        }
-        if scr == Screen::CarPlay && matches!(self.confirm, Some(ConfirmKind::UsbKeyPrompt { .. }))
-        {
-            self.confirm = None;
         }
         self.screen = scr;
 

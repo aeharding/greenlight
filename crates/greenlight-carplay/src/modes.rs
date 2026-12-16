@@ -1116,6 +1116,9 @@ pub enum RouteAction {
     },
     /// Focus native Greenlight OS screen (`take screen = Accessory`).
     EnterNative(NativeDestination),
+    /// Stateful OS-switcher return from CarPlay (Long-Press Home / Favorites toggle):
+    /// restores the exact saved native screen, Home stop, and Settings subpage/row.
+    ToggleReturnToNative,
     /// Native Back action (pop Settings zone / return to Home / return to CarPlay per Kodo grammar).
     NativeBack,
 }
@@ -1272,7 +1275,7 @@ impl ButtonRouter {
                 match self.config.favorites_mapping {
                     FavoritesMapping::ToggleCarPlayGreenlight => {
                         if in_carplay {
-                            RouteAction::EnterNative(NativeDestination::Home)
+                            RouteAction::ToggleReturnToNative
                         } else if modes.carplay_connected() {
                             RouteAction::EnterCarPlay { request_ui: None }
                         } else {
@@ -1331,7 +1334,7 @@ impl ButtonRouter {
     fn resolve_home_long_press(&self, modes: &ModeArbitrator) -> RouteAction {
         let in_carplay = modes.carplay_connected() && modes.screen_owner() == Entity::Controller;
         if in_carplay {
-            RouteAction::EnterNative(NativeDestination::Home)
+            RouteAction::ToggleReturnToNative
         } else if modes.carplay_connected() {
             RouteAction::EnterCarPlay { request_ui: None }
         } else {

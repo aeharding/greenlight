@@ -9,11 +9,12 @@
 use greenlight_carplay::DEFAULT_CPRXD_HID_SOCK;
 use greenlight_recorder::{FlightEmitter, FlightEvent};
 use mzd_protocol::CarKey;
-use std::cell::Cell;
 use std::io::ErrorKind;
 use std::os::unix::fs::FileTypeExt;
 use std::os::unix::net::UnixDatagram;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 const CARPLAY_DPAD_DEFLECTION: i8 = 127;
@@ -31,15 +32,17 @@ pub fn resolve_cprxd_hid_sock_path() -> PathBuf {
     PathBuf::from(DEFAULT_CPRXD_HID_SOCK)
 }
 
-/// Non-blocking CarPlay HID transport (Unix `SOCK_DGRAM` `/run/cprxd/hid.sock`).
+/// Non-blocking, thread-safe CarPlay HID transport (Unix `SOCK_DGRAM` `/run/cprxd/hid.sock`).
+/// Shared safely between the 60 Hz compositor thread (Commander keys) and the real-time
+/// `gl-input-rt` touch forwarder thread with strictly lock-free hot-path atomics.
 pub struct CarPlayHidSender {
     unix: Option<UnixDatagram>,
     unix_path: PathBuf,
-    last_err_log: Cell<Option<Instant>>,
-    suppressed_err_count: Cell<u64>,
-    send_err_count: Cell<u64>,
-    logged_first_key: Cell<bool>,
-    logged_first_touch: Cell<bool>,
+    last_err_log: Mutex<Option<Instant>>,
+    suppressed_err_count: AtomicU64,
+    send_err_count: AtomicU64,
+    logged_first_key: AtomicBool,
+    logged_first_touch: AtomicBool,
 }
 
 impl CarPlayHidSender {
@@ -69,11 +72,11 @@ impl CarPlayHidSender {
         Self {
             unix,
             unix_path,
-            last_err_log: Cell::new(None),
-            suppressed_err_count: Cell::new(0),
-            send_err_count: Cell::new(0),
-            logged_first_key: Cell::new(false),
-            logged_first_touch: Cell::new(false),
+            last_err_log: Mutex::new(None),
+            suppressed_err_count: AtomicU64::new(0),
+            send_err_count: AtomicU64::new(0),
+            logged_first_key: AtomicBool::new(false),
+            logged_first_touch: AtomicBool::new(false),
         }
     }
 
@@ -84,48 +87,44 @@ impl CarPlayHidSender {
 
     /// Reset once-per-session first-TX diagnostic latches when a CarPlay session starts or ends.
     pub fn reset_session_log(&self) {
-        self.logged_first_key.set(false);
-        self.logged_first_touch.set(false);
+        self.logged_first_key.store(false, Ordering::Relaxed);
+        self.logged_first_touch.store(false, Ordering::Relaxed);
     }
 
     #[allow(dead_code)]
     pub fn send_err_count(&self) -> u64 {
-        self.send_err_count.get()
+        self.send_err_count.load(Ordering::Relaxed)
     }
 
     #[allow(dead_code)]
     pub fn suppressed_err_count(&self) -> u64 {
-        self.suppressed_err_count.get()
+        self.suppressed_err_count.load(Ordering::Relaxed)
     }
 
     #[allow(dead_code)]
     pub fn logged_first_key(&self) -> bool {
-        self.logged_first_key.get()
+        self.logged_first_key.load(Ordering::Relaxed)
     }
 
     #[allow(dead_code)]
     pub fn logged_first_touch(&self) -> bool {
-        self.logged_first_touch.get()
+        self.logged_first_touch.load(Ordering::Relaxed)
     }
 
     fn log_err_rate_limited(&self, kind: &str, detail: &str) {
-        self.send_err_count
-            .set(self.send_err_count.get().saturating_add(1));
+        self.send_err_count.fetch_add(1, Ordering::Relaxed);
         let now = Instant::now();
-        if self
-            .last_err_log
-            .get()
-            .is_none_or(|prev| now.saturating_duration_since(prev) >= HID_ERR_LOG_INTERVAL)
-        {
-            let suppressed = self.suppressed_err_count.replace(0);
-            self.last_err_log.set(Some(now));
+        let mut guard = self.last_err_log.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.is_none_or(|prev| now.saturating_duration_since(prev) >= HID_ERR_LOG_INTERVAL) {
+            let suppressed = self.suppressed_err_count.swap(0, Ordering::Relaxed);
+            *guard = Some(now);
+            drop(guard);
             crate::gl_warn!(
                 "CARPLAY_HID_SEND_ERR: kind={kind} path={} err={detail} suppressed={suppressed}",
                 self.unix_path.display()
             );
         } else {
-            self.suppressed_err_count
-                .set(self.suppressed_err_count.get().saturating_add(1));
+            self.suppressed_err_count.fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -151,13 +150,13 @@ impl CarPlayHidSender {
         }
         match u.send_to(msg.as_bytes(), &self.unix_path) {
             Ok(n) if n == msg.len() => {
-                if msg.starts_with("K ") && !self.logged_first_key.replace(true) {
+                if msg.starts_with("K ") && !self.logged_first_key.swap(true, Ordering::Relaxed) {
                     crate::gl_log!(
                         "CARPLAY_HID_FIRST_KEY_TX: path={} msg='{msg}'",
                         self.unix_path.display()
                     );
                 } else if (msg.starts_with("T ") || msg.starts_with("MT "))
-                    && !self.logged_first_touch.replace(true)
+                    && !self.logged_first_touch.swap(true, Ordering::Relaxed)
                 {
                     crate::gl_log!(
                         "CARPLAY_HID_FIRST_TOUCH_TX: path={} msg='{msg}'",

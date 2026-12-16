@@ -43,6 +43,8 @@ pub struct MzdGuestClient {
     run_dir: PathBuf,
     shm: Option<StateShmReader>,
     input: Option<InputClient>,
+    /// True once `/run/mzd/input.sock` ownership has been handed off to `RealtimeInputBridge`.
+    input_delegated: bool,
     hal: Option<HalClient>,
     next_cmd_id: u32,
     last_reconnect: Option<Instant>,
@@ -60,6 +62,7 @@ impl MzdGuestClient {
             run_dir: run_dir.into(),
             shm: None,
             input: None,
+            input_delegated: false,
             hal: None,
             next_cmd_id: 1,
             last_reconnect: None,
@@ -96,6 +99,19 @@ impl MzdGuestClient {
         self.input.as_ref().map(InputClient::raw_fd)
     }
 
+    /// Hand off `/run/mzd/input.sock` ownership to `RealtimeInputBridge` so `maybe_reconnect()`
+    /// never opens a duplicate connection while `gl-input-rt` owns the stream.
+    pub fn take_input_client(&mut self) -> Option<InputClient> {
+        self.input_delegated = true;
+        self.input.take()
+    }
+
+    /// Restore `/run/mzd/input.sock` ownership if `RealtimeInputBridge::spawn()` fails.
+    pub fn restore_input_client(&mut self, client: Option<InputClient>) {
+        self.input_delegated = false;
+        self.input = client;
+    }
+
     /// Bounded startup connect wait (`mzdd` binds `/run/mzd/*` in `< 20 ms`).
     pub fn connect_with_wait(&mut self, max_wait: Duration) -> bool {
         let deadline = Instant::now() + max_wait;
@@ -118,7 +134,8 @@ impl MzdGuestClient {
             self.last_snapshot = r.read();
             self.shm = Some(r);
         }
-        if self.input.is_none()
+        if !self.input_delegated
+            && self.input.is_none()
             && let Ok(c) = InputClient::connect(&self.run_dir.join(INPUT_SOCK_FILE))
         {
             self.input = Some(c);
@@ -134,7 +151,10 @@ impl MzdGuestClient {
 
     /// Non-blocking 150 ms-paced reconnect if any Layer-1 endpoint dropped or restarted.
     pub fn maybe_reconnect(&mut self) {
-        if self.shm.is_some() && self.input.is_some() && self.hal.is_some() {
+        if self.shm.is_some()
+            && (self.input_delegated || self.input.is_some())
+            && self.hal.is_some()
+        {
             return;
         }
         if self
@@ -302,6 +322,12 @@ impl MzdGuestClient {
 
     /// Block briefly until `hal.sock` or `input.sock` becomes readable, or `timeout_ms` elapses.
     pub fn wait_readable(&self, timeout_ms: i32) {
+        self.wait_readable_with_extra(timeout_ms, None);
+    }
+
+    /// Block briefly until `hal.sock`, `input.sock`, or an optional auxiliary wakeup FD (e.g.
+    /// `RealtimeInputBridge::wake_raw_fd()`) becomes readable, or `timeout_ms` elapses.
+    pub fn wait_readable_with_extra(&self, timeout_ms: i32, extra_fd: Option<RawFd>) {
         let mut pfds = [
             libc::pollfd {
                 fd: self.hal_raw_fd().unwrap_or(-1),
@@ -313,8 +339,13 @@ impl MzdGuestClient {
                 events: libc::POLLIN,
                 revents: 0,
             },
+            libc::pollfd {
+                fd: extra_fd.unwrap_or(-1),
+                events: libc::POLLIN,
+                revents: 0,
+            },
         ];
-        if pfds[0].fd < 0 && pfds[1].fd < 0 {
+        if pfds[0].fd < 0 && pfds[1].fd < 0 && pfds[2].fd < 0 {
             thread::sleep(Duration::from_millis(timeout_ms.max(1) as u64));
             return;
         }

@@ -6,11 +6,11 @@ use super::data::{HOME_ITEMS, compute_map_scale_bar};
 use super::glyph::morph_glyph_into;
 use super::pose::ComputedPoses;
 use super::{
-    CARPLAY_UNBLUR_SECS, HOME_TO_CARPLAY_EXHALE_SECS, KodoEngine, LifecycleOpState, MAP_ZOOM_MAX,
+    CARPLAY_ENTER_DISSOLVE_END, CARPLAY_UNBLUR_SECS, KodoEngine, LifecycleOpState, MAP_ZOOM_MAX,
     MAP_ZOOM_MIN, MapFrameState, MapOrientation, REVERSE_EXIT_BLUR_SECS,
     REVERSE_EXIT_CARPLAY_UNBLUR_SECS, REVERSE_EXIT_NATIVE_DISSOLVE_SECS,
     REVERSE_WARMUP_TIMEOUT_SECS, ReverseExitPhase, SET_ROW_PITCH, SET_VISIBLE_ROWS, Screen,
-    ease_out_cubic, ease_out_quart, reverse_fade_ease_out,
+    ease_out_cubic, ease_out_quart, reverse_fade_ease_out, smoothstep,
 };
 
 impl KodoEngine {
@@ -26,13 +26,17 @@ impl KodoEngine {
             && !self.camera_signal_live
             && self.camera_warming_up
             && self.reverse_warmup_elapsed_s <= REVERSE_WARMUP_TIMEOUT_SECS;
-        self.springs.cp_bg_vis.target =
-            if base_screen == Screen::Home && self.carplay_live && (!is_rev || warming_passthrough)
-            {
-                cp_live_scroll
-            } else {
-                0.0
-            };
+        let holding_home_for_cp_idr = base_screen == Screen::CarPlay
+            && self.cp_enter_from == Some(Screen::Home)
+            && !self.carplay_video_ready;
+        self.springs.cp_bg_vis.target = if (base_screen == Screen::Home || holding_home_for_cp_idr)
+            && self.carplay_live
+            && (!is_rev || warming_passthrough)
+        {
+            cp_live_scroll
+        } else {
+            0.0
+        };
         if self.home_dragging && base_screen == Screen::Home && !is_rev {
             self.sync_home_drag_backdrops();
         }
@@ -104,17 +108,6 @@ impl KodoEngine {
             is_rev && !self.camera_signal_live && !warmup_active;
         self.frame.cold_reverse_boot = is_rev && self.cold_reverse_boot;
         self.frame.carplay_video_ready = self.carplay_video_ready;
-        self.frame.home_carplay_exhale = if self.screen == Screen::CarPlay
-            && self.home_carplay_exhale_active
-            && self.reverse_exit_phase == ReverseExitPhase::Idle
-        {
-            ease_out_cubic(
-                self.home_carplay_exhale_elapsed_s,
-                HOME_TO_CARPLAY_EXHALE_SECS,
-            )
-        } else {
-            0.0
-        };
         self.frame.cp_unblur = if self.screen == Screen::CarPlay
             && self.reverse_exit_phase == ReverseExitPhase::Idle
         {
@@ -127,6 +120,24 @@ impl KodoEngine {
             if self.carplay_video_ready { 1.0 } else { 0.0 }
         } else {
             self.springs.cp_w.v.clamp(0.0, 1.0)
+        };
+        let active_cp_enter_from = if self.screen == Screen::CarPlay
+            && self.reverse_exit_phase == ReverseExitPhase::Idle
+        {
+            self.cp_enter_from
+        } else {
+            None
+        };
+        self.frame.cp_enter_from = active_cp_enter_from;
+        self.frame.cp_enter_plane_alpha = if active_cp_enter_from.is_some() {
+            if !self.carplay_video_ready {
+                self.current_cp_enter_grace_alpha()
+            } else {
+                self.cp_enter_grace_alpha_at_ready
+                    * (1.0 - smoothstep(0.0, CARPLAY_ENTER_DISSOLVE_END, self.frame.cp_unblur))
+            }
+        } else {
+            0.0
         };
         self.frame.is_24h = self.is_24h_enabled();
         self.frame.ripple = self.ripple_energy;

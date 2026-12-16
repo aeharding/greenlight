@@ -817,7 +817,7 @@ pub mod linux_gles {
             if !self.deferred_dmabuf_evicts.is_empty()
                 && frame.cp_w <= 0.001
                 && frame.cp_unblur <= 0.001
-                && frame.home_carplay_exhale <= 0.001
+                && frame.cp_enter_from.is_none()
             {
                 self.flush_deferred_dmabuf_evicts();
             }

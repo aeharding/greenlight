@@ -1462,8 +1462,19 @@ impl GuestSubsystems {
             engine.handle_input(KodoInput::GoScreen(Screen::CarPlayStandby), now_s);
             return;
         }
+        let target_grace_until = now_ms.saturating_add(CARPLAY_FOCUS_GRACE_MS);
+        if !deep_link_maps
+            && matches!(
+                self.carplay_focus,
+                CarPlayFocus::Foreground { entering_until_ms } if entering_until_ms == target_grace_until
+            )
+            && self.modes.screen_owner() == Entity::Controller
+            && engine.frame().screen == Screen::CarPlay
+        {
+            return;
+        }
         self.carplay_focus = CarPlayFocus::Foreground {
-            entering_until_ms: now_ms.saturating_add(CARPLAY_FOCUS_GRACE_MS),
+            entering_until_ms: target_grace_until,
         };
         self.set_local_mode_screen_owner(Entity::Controller);
         let req = ModeChangeRequest {
@@ -1569,13 +1580,24 @@ impl GuestSubsystems {
                     NativeDestination::Settings => Screen::Settings,
                 };
                 if target == Screen::Home && engine.frame().confirm_active.is_none() {
-                    // Preserves Pairing/Device Horizon dismissal, wake, and Home-stop matching
-                    // without ever jumping back into CarPlay.
+                    // Preserves Pairing/Device Horizon dismissal, wake, Home-stop matching, and
+                    // short-press Home -> CarPlay jump when settled on a non-Settings Home stop!
                     engine.handle_input(KodoInput::KeyPress(HardKey::Home), now_s);
+                    let resulting = engine.frame().screen;
+                    if resulting == Screen::CarPlay {
+                        self.focus_carplay(false, now_ms, engine, now_s);
+                    } else {
+                        self.sync_local_screen_owner(resulting, now_ms, engine, now_s);
+                    }
                 } else {
                     engine.handle_input(KodoInput::GoScreen(target), now_s);
+                    self.sync_local_screen_owner(engine.frame().screen, now_ms, engine, now_s);
                 }
-                self.sync_local_screen_owner(target, now_ms, engine, now_s);
+            }
+            RouteAction::ToggleReturnToNative => {
+                engine.handle_input(KodoInput::ToggleReturnFromCarPlay, now_s);
+                let resulting = engine.frame().screen;
+                self.sync_local_screen_owner(resulting, now_ms, engine, now_s);
             }
             RouteAction::EnterCarPlay { request_ui } => {
                 self.focus_carplay(
@@ -3317,5 +3339,102 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn wave8_stateful_long_press_home_and_short_press_home_rules() {
+        use greenlight_kodo::state::{
+            HOME_STOP_CARPLAY, HOME_STOP_MAPS, HOME_STOP_SETTINGS, SettingCategoryId, SettingsZone,
+        };
+
+        let mut eng = KodoEngine::new_live();
+        eng.step(0.5, 0.5);
+        eng.step(0.5, 1.0);
+        let mut subsys = GuestSubsystems::new(ButtonRouterConfig::default(), None);
+
+        // 1. Boot auto-launch into CarPlay -> long-press Home falls back cleanly to Home Stop 0.
+        subsys.on_continuity_event(
+            ContinuityEvent::SessionState {
+                connected: true,
+                device_name: Some("Alex's iPhone".into()),
+                wireless: true,
+            },
+            1_000,
+            &mut eng,
+            1.0,
+        );
+        assert_eq!(eng.frame().screen, Screen::CarPlay);
+        assert_eq!(subsys.modes.screen_owner(), Entity::Controller);
+
+        subsys.handle_button(CarKey::Home, true, 2_000, &mut eng, 2.0);
+        subsys.tick(2_650, &mut eng, 2.65);
+        subsys.handle_button(CarKey::Home, false, 2_700, &mut eng, 2.7);
+        assert_eq!(eng.frame().screen, Screen::Home);
+        assert_eq!(eng.frame().home_idx, HOME_STOP_CARPLAY);
+        assert_eq!(subsys.modes.screen_owner(), Entity::Accessory);
+
+        // 2. Navigate deep into Settings -> Display -> Pane -> Row 2, then long-press Home into
+        //    CarPlay and long-press Home back: MUST restore exact Settings subpage/row verbatim!
+        eng.handle_input(KodoInput::GoScreen(Screen::Settings), 3.0);
+        eng.handle_input(
+            KodoInput::FocusSettingsCategory(SettingCategoryId::Display),
+            3.01,
+        );
+        eng.handle_input(KodoInput::KeyPress(HardKey::Down), 3.02);
+        eng.handle_input(KodoInput::CommanderRotate(2), 3.03);
+        let saved_cat = eng.frame().set_cat_idx;
+        assert_eq!(eng.frame().set_zone, SettingsZone::Pane);
+        assert_eq!(eng.frame().set_row_idx, 2);
+
+        subsys.handle_button(CarKey::Home, true, 4_000, &mut eng, 4.0);
+        subsys.tick(4_650, &mut eng, 4.65);
+        subsys.handle_button(CarKey::Home, false, 4_700, &mut eng, 4.7);
+        assert_eq!(eng.frame().screen, Screen::CarPlay);
+        assert_eq!(subsys.modes.screen_owner(), Entity::Controller);
+
+        // Long-press Home inside CarPlay -> returns verbatim to Settings -> Display -> Pane -> Row 2!
+        subsys.handle_button(CarKey::Home, true, 5_000, &mut eng, 5.0);
+        subsys.tick(5_650, &mut eng, 5.65);
+        subsys.handle_button(CarKey::Home, false, 5_700, &mut eng, 5.7);
+        assert_eq!(eng.frame().screen, Screen::Settings);
+        assert_eq!(eng.frame().set_cat_idx, saved_cat);
+        assert_eq!(eng.frame().set_zone, SettingsZone::Pane);
+        assert_eq!(eng.frame().set_row_idx, 2);
+        assert_eq!(subsys.modes.screen_owner(), Entity::Accessory);
+
+        // 3. Short-press Home from Settings -> Home Stop 3 (Settings).
+        subsys.handle_button(CarKey::Home, true, 6_000, &mut eng, 6.0);
+        subsys.handle_button(CarKey::Home, false, 6_100, &mut eng, 6.1);
+        assert_eq!(eng.frame().screen, Screen::Home);
+        assert_eq!(eng.frame().home_idx, HOME_STOP_SETTINGS);
+
+        // 4. Short-press Home on Home Stop 3 (Settings) while CarPlay is live -> glides calmly
+        //    to Home Stop 0 WITHOUT entering CarPlay!
+        subsys.handle_button(CarKey::Home, true, 6_500, &mut eng, 6.5);
+        subsys.handle_button(CarKey::Home, false, 6_600, &mut eng, 6.6);
+        assert_eq!(eng.frame().screen, Screen::Home);
+        assert_eq!(eng.frame().home_idx, HOME_STOP_CARPLAY);
+        assert_eq!(subsys.modes.screen_owner(), Entity::Accessory);
+
+        // 5. Short-press Home on Home Stop 0 (or Stop 2 Maps) while CarPlay is live -> jumps
+        //    straight into CarPlay AND claims Controller screen ownership (zero focus fight!).
+        eng.handle_input(KodoInput::CommanderRotate(2), 7.0);
+        assert_eq!(eng.frame().home_idx, HOME_STOP_MAPS);
+        subsys.handle_button(CarKey::Home, true, 7_100, &mut eng, 7.1);
+        subsys.handle_button(CarKey::Home, false, 7_200, &mut eng, 7.2);
+        assert_eq!(eng.frame().screen, Screen::CarPlay);
+        assert_eq!(
+            subsys.modes.screen_owner(),
+            Entity::Controller,
+            "short-press Home -> CarPlay must sync Controller screen ownership cleanly"
+        );
+
+        // Long-press Home again returns verbatim to Home Stop 2 (Maps)!
+        subsys.handle_button(CarKey::Home, true, 8_000, &mut eng, 8.0);
+        subsys.tick(8_650, &mut eng, 8.65);
+        subsys.handle_button(CarKey::Home, false, 8_700, &mut eng, 8.7);
+        assert_eq!(eng.frame().screen, Screen::Home);
+        assert_eq!(eng.frame().home_idx, HOME_STOP_MAPS);
+        assert_eq!(subsys.modes.screen_owner(), Entity::Accessory);
     }
 }

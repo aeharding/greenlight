@@ -30,6 +30,7 @@ impl KodoEngine {
             KodoInput::CommanderRotate(delta) => self.cmd_rotate(delta as i32),
             KodoInput::KeyPress(key) => self.handle_key(key),
             KodoInput::KeyRelease(_) => {}
+            KodoInput::ToggleReturnFromCarPlay => self.return_from_carplay_stateful(),
             KodoInput::Touch { kind, x, y } => self.handle_touch(kind, x, y, now_s),
             KodoInput::ReverseChanged { engaged } => self.handle_reverse_changed(engaged),
             KodoInput::IlluminationChanged { day_mode } => {
@@ -298,6 +299,10 @@ impl KodoEngine {
                     if self.screen == Screen::CarPlay
                         && self.reverse_exit_phase == ReverseExitPhase::Idle
                     {
+                        if self.cp_enter_from.is_some() {
+                            self.cp_enter_grace_alpha_at_ready =
+                                self.current_cp_enter_grace_alpha();
+                        }
                         self.cp_unblur_elapsed_s = 0.0;
                     } else if self.reverse_exit_phase == ReverseExitPhase::HoldingCarPlay {
                         self.reverse_exit_phase = ReverseExitPhase::UnblurringCarPlay;
