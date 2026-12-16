@@ -5737,17 +5737,24 @@ fn wave12_symmetric_320ms_carplay_transitions_3d_pose_all_screens_and_midflight_
     t = step_frames(&mut eng, 22, dt, t);
     assert!((eng.frame().cp_unblur - 1.0).abs() < 1e-4);
 
-    // 3. Explicit cold-IDR safety timeout (4.0 s): returns safely to outgoing screen without getting stuck!
+    // 3. Explicit cold-IDR safety timeout (4.0 s): returns safely to outgoing screen AND emits
+    //    `KodoAction::ReturnFromCarPlay` so `GuestSubsystems` restores `Entity::Accessory`!
     eng.handle_input(KodoInput::GoScreen(Screen::Settings), t);
     t = step_frames(&mut eng, 22, dt, t);
     eng.handle_input(KodoInput::CarPlayVideoReady(false), t);
     eng.handle_input(KodoInput::GoScreen(Screen::CarPlay), t);
+    let _ = eng.drain_actions().count();
     t = step_frames(&mut eng, 180, dt, t); // 3.0 s < 4.0 s -> still crisp at 1.0 alpha
     assert_eq!(eng.frame().screen, Screen::CarPlay);
     assert!((eng.frame().cp_enter_plane_alpha - 1.0).abs() < 1e-4);
     t = step_frames(&mut eng, 70, dt, t); // > 4.0 s -> aborts back to Settings cleanly
     assert_eq!(eng.frame().screen, Screen::Settings);
     assert_eq!(eng.frame().cp_enter_from, None);
+    assert!(
+        eng.drain_actions()
+            .any(|a| a == KodoAction::ReturnFromCarPlay),
+        "4.0 s cold-IDR abort MUST emit KodoAction::ReturnFromCarPlay so daemon yields Entity::Accessory"
+    );
     let _ = t;
 }
 
@@ -5787,8 +5794,8 @@ fn wave12_device_dive_vertical_touch_swipe_down_up_overscroll_and_guards() {
     assert!(!eng.frame().device_horizon_open);
     assert_eq!(eng.frame().dive_s, 0.0);
 
-    // 2. With 2+ paired phones, 1:1 swipe-down tracks finger (`dy / 160`), overscrolls with rubber band,
-    //    and commits open past 0.35 (56 px)!
+    // 2. With 2+ paired phones, 1:1 swipe-down tracks finger (`dy / 160`) EVEN ACROSS 60 Hz `step()`
+    //    ticks (P0-1 regression!), overscrolls with rubber band, and commits open past 0.35 (56 px)!
     eng.set_paired_devices(&[
         PairedDeviceUi::new("Alex's iPhone", false, false),
         PairedDeviceUi::new("Work iPhone", false, false),
@@ -5809,23 +5816,26 @@ fn wave12_device_dive_vertical_touch_swipe_down_up_overscroll_and_guards() {
         },
         t + 0.05,
     ); // +80 px -> 0.50
+    // Step 3 live 60 Hz frames MID-DRAG: `dive_s` MUST stay 1:1 pinned at 0.50 (never snap to 0.0)!
+    t = step_frames(&mut eng, 3, dt, t + 0.05);
     assert!(
-        (eng.frame().dive_s - 0.50).abs() < 0.05,
-        "80 px downward swipe must track 1:1 to dive_s ~ 0.50, got {}",
+        (eng.frame().dive_s - 0.50).abs() < 0.02,
+        "80 px downward swipe must stay 1:1 pinned at dive_s ~ 0.50 across 60 Hz step(), got {}",
         eng.frame().dive_s
     );
-    // Overscroll past 160 px -> rubber-banded above 1.0 but strictly <= 1.08!
+    // Overscroll past 160 px -> rubber-banded into (1.0, 1.08] and preserved across 60 Hz step()!
     eng.handle_input(
         KodoInput::Touch {
             kind: TouchEventKind::Move,
             x: 402.0,
             y: 380.0,
         },
-        t + 0.10,
+        t + 0.05,
     );
+    t = step_frames(&mut eng, 2, dt, t + 0.05);
     assert!(
         eng.frame().dive_s > 1.00 && eng.frame().dive_s <= 1.08,
-        "overscroll down must rubber-band into (1.0, 1.08], got {}",
+        "overscroll down must rubber-band into (1.0, 1.08] across 60 Hz step(), got {}",
         eng.frame().dive_s
     );
     eng.handle_input(
@@ -5834,13 +5844,16 @@ fn wave12_device_dive_vertical_touch_swipe_down_up_overscroll_and_guards() {
             x: 402.0,
             y: 380.0,
         },
-        t + 0.12,
+        t + 0.02,
     );
-    assert!(eng.frame().device_horizon_open);
-    t = step_frames(&mut eng, 30, dt, t + 0.15);
+    assert!(
+        eng.frame().device_horizon_open,
+        "releasing swipe-down after 60 Hz step() must commit Device Horizon open"
+    );
+    t = step_frames(&mut eng, 30, dt, t + 0.05);
     assert!((eng.frame().dive_s - 1.0).abs() < 0.02);
 
-    // 3. Swipe-up inside Device Horizon tracks 1:1 back toward 0.0, cancels if small, commits if <= 0.65!
+    // 3. Swipe-up inside Device Horizon tracks 1:1 back toward 0.0 across 60 Hz step(), cancels if small, commits if <= 0.65!
     eng.handle_input(
         KodoInput::Touch {
             kind: TouchEventKind::Down,
@@ -5857,6 +5870,7 @@ fn wave12_device_dive_vertical_touch_swipe_down_up_overscroll_and_guards() {
         },
         t + 0.25,
     ); // slow -30 px -> 0.81
+    t = step_frames(&mut eng, 2, dt, t + 0.25);
     assert!(eng.frame().dive_s > 0.75 && eng.frame().dive_s < 0.90);
     eng.handle_input(
         KodoInput::Touch {
@@ -5864,15 +5878,15 @@ fn wave12_device_dive_vertical_touch_swipe_down_up_overscroll_and_guards() {
             x: 400.0,
             y: 290.0,
         },
-        t + 0.35,
+        t + 0.10,
     );
     assert!(
         eng.frame().device_horizon_open,
         "small slow upward drag must cancel back open"
     );
-    t = step_frames(&mut eng, 25, dt, t + 0.40);
+    t = step_frames(&mut eng, 25, dt, t + 0.15);
 
-    // Full upward swipe closes Device Horizon cleanly
+    // Full upward swipe across 60 Hz step() closes Device Horizon cleanly
     eng.handle_input(
         KodoInput::Touch {
             kind: TouchEventKind::Down,
@@ -5889,9 +5903,10 @@ fn wave12_device_dive_vertical_touch_swipe_down_up_overscroll_and_guards() {
         },
         t + 0.12,
     ); // -220 px -> rubber-band < 0
+    t = step_frames(&mut eng, 2, dt, t + 0.12);
     assert!(
         eng.frame().dive_s < 0.0 && eng.frame().dive_s >= -0.08,
-        "overscroll up must rubber-band into [-0.08, 0.0), got {}",
+        "overscroll up must rubber-band into [-0.08, 0.0) across 60 Hz step(), got {}",
         eng.frame().dive_s
     );
     eng.handle_input(
@@ -5900,13 +5915,40 @@ fn wave12_device_dive_vertical_touch_swipe_down_up_overscroll_and_guards() {
             x: 400.0,
             y: 120.0,
         },
-        t + 0.14,
+        t + 0.02,
     );
-    assert!(!eng.frame().device_horizon_open);
-    t = step_frames(&mut eng, 30, dt, t + 0.16);
+    assert!(
+        !eng.frame().device_horizon_open,
+        "releasing swipe-up after 60 Hz step() must close Device Horizon"
+    );
+    t = step_frames(&mut eng, 30, dt, t + 0.05);
     assert!(eng.frame().dive_s.abs() < 0.02);
 
-    // 4. Reverse engagement during an active DeviceDive drag cleanly clears `dive_dragging`!
+    // 4. P2-1: Tapping bottom Home 4-bead indicator onto Stop 1..3 clears `pending_carplay_foreground`!
+    eng.arm_pending_carplay_foreground();
+    assert!(eng.is_pending_carplay_foreground());
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Down,
+            x: 454.0,
+            y: 430.0,
+        },
+        t,
+    );
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Up,
+            x: 454.0,
+            y: 430.0,
+        },
+        t + 0.03,
+    );
+    assert_eq!(eng.frame().home_idx, 3);
+    assert!(!eng.is_pending_carplay_foreground());
+    eng.handle_input(KodoInput::KeyPress(HardKey::Home), t + 0.05);
+    t = step_frames(&mut eng, 30, dt, t + 0.06);
+
+    // 5. Reverse engagement during an active DeviceDive drag cleanly clears `dive_dragging`!
     eng.handle_input(
         KodoInput::Touch {
             kind: TouchEventKind::Down,
@@ -6048,8 +6090,42 @@ fn wave12_just_paired_hint_is_strictly_one_shot_and_clears_on_connect_expiry_can
     );
     assert!(!eng.frame().just_paired_hint);
 
-    // 5. Also clears on Cancel / start_pairing_horizon!
+    // 5. P1-3: Tapping shifted "Cancel" at (400, 392) inside Device Horizon while `just_paired_hint`
+    //    is active MUST cancel the BT connect cleanly (zero dead zone below y=375!).
     eng.handle_input(KodoInput::CarPlayFault(None), t + 0.2);
+    eng.set_paired_devices(&[
+        PairedDeviceUi::new("Existing iPhone", false, false),
+        PairedDeviceUi::new("iPhone SE", false, true),
+    ]);
+    eng.on_new_bt_device_paired_named(Some("iPhone SE"));
+    assert!(eng.frame().just_paired_hint);
+    eng.handle_input(KodoInput::KeyPress(HardKey::Down), t + 0.25);
+    assert!(eng.frame().device_horizon_open);
+    let _ = eng.drain_actions().count();
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Down,
+            x: 400.0,
+            y: 392.0,
+        },
+        t + 0.30,
+    );
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Up,
+            x: 400.0,
+            y: 392.0,
+        },
+        t + 0.34,
+    );
+    assert!(
+        eng.drain_actions()
+            .any(|a| matches!(a, KodoAction::CancelBtConnect)),
+        "tapping Cancel at (400, 392) while just_paired_hint is active must emit CancelBtConnect"
+    );
+    assert!(!eng.frame().just_paired_hint);
+
+    // 6. Also clears on start_pairing_horizon!
     eng.on_new_bt_device_paired_named(Some("iPhone SE"));
     assert!(eng.frame().just_paired_hint);
     eng.start_pairing_horizon(Screen::Home, false);

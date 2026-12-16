@@ -222,7 +222,7 @@ pub const HIT_DEV_HORIZON_CENTER: HitRect = HitRect::from_bounds(
     DEV_HORIZON_LEFT_MAX_X,
     105.0,
     DEV_HORIZON_RIGHT_MIN_X,
-    375.0,
+    406.0,
 );
 
 // ---------------------------------------------------------------------------
@@ -607,6 +607,9 @@ mod tests {
         );
         assert!(HIT_PAIRING_HORIZON_CTA.contains(SCREEN_CENTER_X, PAIRING_CTA_STOP_Y));
         assert!(HIT_PAIRING_HORIZON_CTA.contains(SCREEN_CENTER_X, PAIRING_CTA_RETRY_Y));
+        assert!(HIT_DEV_HORIZON_CENTER.contains(SCREEN_CENTER_X, 362.0));
+        assert!(HIT_DEV_HORIZON_CENTER.contains(SCREEN_CENTER_X, 392.0));
+        assert_eq!(HIT_DEV_HORIZON_CENTER.y1, HIT_DEVICE_DOTS_BAND.y0);
         for total in 1..=6 {
             for i in 0..total {
                 let dx = device_dot_x(i, total);

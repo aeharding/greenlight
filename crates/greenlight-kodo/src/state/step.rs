@@ -187,7 +187,12 @@ impl KodoEngine {
                     self.cp_enter_wait_s =
                         (self.cp_enter_wait_s + dt).min(CARPLAY_ENTER_HOLD_TIMEOUT_SECS + 1.0);
                     if self.cp_enter_wait_s >= CARPLAY_ENTER_HOLD_TIMEOUT_SECS {
-                        self.go_screen_silent(from_screen);
+                        let dest = if from_screen == Screen::CarPlayStandby {
+                            Screen::Home
+                        } else {
+                            from_screen
+                        };
+                        self.go_screen(dest);
                     }
                 }
             }
@@ -333,13 +338,18 @@ impl KodoEngine {
         };
 
         // Spatial Device Horizon, In-Place Pairing, Settings inline expansion & Confirmation springs
-        // (strictly 0.0 during FMVSS 111 Reverse!)
-        self.springs.dive_s.target =
-            if !is_rev && base_screen == Screen::Home && self.device_horizon_open {
-                1.0
-            } else {
-                0.0
-            };
+        // (strictly 0.0 during FMVSS 111 Reverse; preserve 1:1 finger-tracked `dive_s` while dragging!)
+        if is_rev || base_screen != Screen::Home {
+            self.dive_dragging = false;
+        }
+        if !self.dive_dragging {
+            self.springs.dive_s.target =
+                if !is_rev && base_screen == Screen::Home && self.device_horizon_open {
+                    1.0
+                } else {
+                    0.0
+                };
+        }
         self.springs.dev_pos_s.target = self.dev_idx.min(self.paired_devices.len()) as f32;
         self.springs.pairing_morph_s.target =
             if !is_rev && base_screen == Screen::Home && self.pairing_horizon_open {
@@ -691,7 +701,7 @@ impl KodoEngine {
         // - Outgoing plane stays pinned at weight `1.0` while dissolving (`p < 0.55`), then snaps to
         //   `0.0` once invisible so a future CarPlay exit springs smoothly back `0.0 -> 1.0`.
         // - `cp_w` tracks `unified_cp_p` 1:1 (zero dual-spring mismatch), clearing `cp_enter_from`
-        //   once the 240 ms easeOutQuart entry finishes.
+        //   once the symmetric 320 ms easeOutCubic entry finishes.
         if unified_cp_entry {
             self.springs.cp_w.snap(unified_cp_p);
             // Snap all 5 native planes to 0.0 first so a rapid `< 200 ms` `<Subscreen> <-> Home ->

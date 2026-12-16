@@ -715,6 +715,7 @@ impl KodoEngine {
                     self.home_idx = b;
                     if b != 0 {
                         self.disarm_boot_auto_launch();
+                        self.pending_carplay_foreground = false;
                     }
                     return;
                 }

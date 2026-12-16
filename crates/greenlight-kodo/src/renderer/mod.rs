@@ -1309,7 +1309,7 @@ impl KodoRenderer {
                 || (f.phone_inline_action_s > 0.005 && f.phone_inline_action_s < 0.995)
                 || (f.slider_norm - prev_sn).abs() > 0.002);
         let home_micro_animating = f.screen == Screen::Home
-            && ((f.dive_s > 0.005 && f.dive_s < 0.995)
+            && ((f.dive_s.abs() > 0.005 && (f.dive_s - 1.0).abs() > 0.005)
                 || (f.pairing_morph_s > 0.005 && f.pairing_morph_s < 0.995));
         let fm_micro_animating = f.screen == Screen::Fm
             && ((f.fm_fine_w > 0.005 && f.fm_fine_w < 0.995)
@@ -1347,7 +1347,7 @@ impl KodoRenderer {
         let settled_home_for_warm = f.screen == Screen::Home
             && f.screen_w[0] >= 0.99
             && f.cp_w <= 0.005
-            && f.dive_s <= 0.005
+            && f.dive_s.abs() <= 0.005
             && f.pairing_morph_s <= 0.005
             && !f.device_horizon_open
             && !f.pairing_horizon_open

@@ -1129,6 +1129,39 @@ impl GuestSubsystems {
         }
     }
 
+    fn resolve_pending_carplay_foreground_on_video_live(
+        &mut self,
+        now_ms: u64,
+        engine: &mut KodoEngine,
+        now_s: f64,
+    ) -> bool {
+        self.pending_carplay_foreground_since_ms = None;
+        if engine.frame().screen == Screen::CarPlay {
+            return true;
+        }
+        if engine.is_pending_carplay_foreground() && !self.reverse_borrowed {
+            engine.clear_pending_carplay_foreground();
+            engine.handle_input(KodoInput::GoScreen(Screen::CarPlay), now_s);
+            if engine.frame().screen == Screen::CarPlay {
+                return true;
+            }
+        }
+        // If `engine.pending_carplay_foreground` was disarmed (user rotated/touched off Stop 0
+        // before `tick()`, OR a modal / `!awake` / lifecycle op blocked entering CarPlay on IDR),
+        // yield `Entity::Accessory` immediately so `modes.screen_owner()` never strands on Controller!
+        let cur_screen = engine.frame().screen;
+        if self.modes.carplay_connected() && cur_screen != Screen::CarPlay && !self.reverse_borrowed
+        {
+            let target_sync = if cur_screen == Screen::CarPlayStandby {
+                Screen::Home
+            } else {
+                cur_screen
+            };
+            self.sync_local_screen_owner(target_sync, now_ms, engine, now_s);
+        }
+        false
+    }
+
     pub fn on_video_stream_live(
         &mut self,
         video_live: bool,
@@ -1155,32 +1188,19 @@ impl GuestSubsystems {
         }
         if video_live == self.prev_video_live {
             if video_live && self.pending_carplay_foreground_since_ms.is_some() {
-                self.pending_carplay_foreground_since_ms = None;
-                return if engine.frame().screen == Screen::CarPlay {
-                    true
-                } else if engine.is_pending_carplay_foreground() && !self.reverse_borrowed {
-                    engine.clear_pending_carplay_foreground();
-                    engine.handle_input(KodoInput::GoScreen(Screen::CarPlay), now_s);
-                    engine.frame().screen == Screen::CarPlay
-                } else {
-                    false
-                };
+                return self
+                    .resolve_pending_carplay_foreground_on_video_live(now_ms, engine, now_s);
             }
             return false;
         }
         self.prev_video_live = video_live;
         let was_connected = self.modes.carplay_connected();
         let was_pending_fg = self.pending_carplay_foreground_since_ms.is_some();
-        if video_live && was_pending_fg {
-            self.pending_carplay_foreground_since_ms = None;
-            if engine.frame().screen != Screen::CarPlay
-                && engine.is_pending_carplay_foreground()
-                && !self.reverse_borrowed
-            {
-                engine.clear_pending_carplay_foreground();
-                engine.handle_input(KodoInput::GoScreen(Screen::CarPlay), now_s);
-            }
-        }
+        let promoted_pending = if video_live && was_pending_fg {
+            self.resolve_pending_carplay_foreground_on_video_live(now_ms, engine, now_s)
+        } else {
+            false
+        };
         if !self.continuity_session_active {
             if video_live {
                 self.on_carplay_connected(true, now_ms, engine, now_s);
@@ -1188,7 +1208,8 @@ impl GuestSubsystems {
                 self.video_drop_since_ms = Some(now_ms);
             }
         }
-        video_live && (!was_connected || was_pending_fg) && engine.frame().screen == Screen::CarPlay
+        video_live
+            && ((!was_connected && engine.frame().screen == Screen::CarPlay) || promoted_pending)
     }
 
     pub fn on_disconnect_carplay_session(
@@ -1770,6 +1791,20 @@ impl GuestSubsystems {
                             self.clear_local_controller_screen_borrow();
                             self.set_local_mode_screen_owner(Entity::Accessory);
                             self.reassert_accessory_screen_if_due(now_ms);
+                        } else if self.pending_carplay_foreground_since_ms.is_some()
+                            && !engine.is_pending_carplay_foreground()
+                            && engine.frame().screen != Screen::CarPlay
+                        {
+                            // User disarmed pending foreground (e.g., rotated knob / tapped native UI)
+                            // before `tick()` ran: yield `Entity::Accessory` immediately so handshake
+                            // `ModesChanged(Controller)` never hijacks back to CarPlay!
+                            let cur_screen = engine.frame().screen;
+                            let target_sync = if cur_screen == Screen::CarPlayStandby {
+                                Screen::Home
+                            } else {
+                                cur_screen
+                            };
+                            self.sync_local_screen_owner(target_sync, now_ms, engine, now_s);
                         } else if engine.frame().awake {
                             self.carplay_focus = CarPlayFocus::Foreground {
                                 entering_until_ms: 0,
@@ -4594,5 +4629,134 @@ mod tests {
         assert!(subsys4.is_carplay_backgrounded());
         assert_eq!(subsys4.modes.screen_owner(), Entity::Accessory);
         assert_eq!(eng4.frame().screen, Screen::Home);
+
+        // 5. P1-1 Trigger A: CommanderRotate(1) disarms `engine.pending_carplay_foreground`, then
+        //    first IDR arrives (`CarPlayVideoReady(true)` + `on_video_stream_live(true)`) BEFORE
+        //    `subsys.tick()` runs -> MUST yield `Entity::Accessory` and background CarPlay!
+        let mut eng5 = KodoEngine::new_live();
+        eng5.step(0.5, 0.5);
+        eng5.step(0.5, 1.0);
+        let mut subsys5 = GuestSubsystems::new(ButtonRouterConfig::default(), None);
+        subsys5.on_continuity_event(
+            ContinuityEvent::SessionState {
+                connected: true,
+                device_name: Some("iPhone SE".into()),
+                wireless: true,
+            },
+            1_000,
+            &mut eng5,
+            1.0,
+        );
+        assert!(subsys5.is_pending_carplay_foreground());
+        eng5.handle_input(KodoInput::CommanderRotate(1), 1.1);
+        assert!(!eng5.is_pending_carplay_foreground());
+        // IDR arrives BEFORE `subsys5.tick()`!
+        eng5.handle_input(KodoInput::CarPlayVideoReady(true), 1.2);
+        assert!(!subsys5.on_video_stream_live(true, 1_200, &mut eng5, 1.2));
+        assert!(!subsys5.is_pending_carplay_foreground());
+        assert_eq!(eng5.frame().screen, Screen::Home);
+        assert_eq!(eng5.frame().home_idx, 1);
+        assert!(subsys5.is_carplay_backgrounded());
+        assert_eq!(subsys5.modes.screen_owner(), Entity::Accessory);
+
+        // 6. P1-1 Trigger B: USB OS confirmation modal opens while pending_carplay_foreground is
+        //    armed -> `CarPlayVideoReady(true)` blocks entering CarPlay and `on_video_stream_live`
+        //    MUST yield `Entity::Accessory` instead of stranding `Controller` behind the modal!
+        let mut eng6 = KodoEngine::new_live();
+        eng6.step(0.5, 0.5);
+        eng6.step(0.5, 1.0);
+        eng6.set_system_lifecycle(greenlight_kodo::state::SystemLifecycleUiState::default());
+        let mut subsys6 = GuestSubsystems::new(ButtonRouterConfig::default(), None);
+        subsys6.on_continuity_event(
+            ContinuityEvent::SessionState {
+                connected: true,
+                device_name: Some("iPhone SE".into()),
+                wireless: true,
+            },
+            1_000,
+            &mut eng6,
+            1.0,
+        );
+        assert!(subsys6.is_pending_carplay_foreground());
+        let bundle =
+            greenlight_kodo::state::UsbOsBundleUi::new("Greenlight", "2.1.0", "fp-p1-1", true);
+        eng6.handle_input(KodoInput::UsbOsBundleChanged(Some(bundle)), 1.1);
+        assert!(eng6.frame().confirm_active.is_some());
+        eng6.handle_input(KodoInput::CarPlayVideoReady(true), 1.2);
+        assert!(!subsys6.on_video_stream_live(true, 1_200, &mut eng6, 1.2));
+        assert_eq!(eng6.frame().screen, Screen::Home);
+        assert!(subsys6.is_carplay_backgrounded());
+        assert_eq!(subsys6.modes.screen_owner(), Entity::Accessory);
+
+        // 7. P1-1 Trigger C: Handshake `ModesChanged(Controller)` arriving after `CommanderRotate(1)`
+        //    and BEFORE `tick()` MUST yield `Entity::Accessory` instead of hijacking back!
+        let mut eng7 = KodoEngine::new_live();
+        eng7.step(0.5, 0.5);
+        eng7.step(0.5, 1.0);
+        let mut subsys7 = GuestSubsystems::new(ButtonRouterConfig::default(), None);
+        subsys7.on_continuity_event(
+            ContinuityEvent::SessionState {
+                connected: true,
+                device_name: Some("iPhone SE".into()),
+                wireless: true,
+            },
+            1_000,
+            &mut eng7,
+            1.0,
+        );
+        eng7.handle_input(KodoInput::CommanderRotate(1), 1.1);
+        subsys7.on_continuity_event(
+            ContinuityEvent::ModesChanged {
+                snapshot: mode_snapshot(Entity::Controller, Entity::Controller, false),
+            },
+            1_150,
+            &mut eng7,
+            1.15,
+        );
+        assert_eq!(eng7.frame().screen, Screen::Home);
+        assert_eq!(eng7.frame().home_idx, 1);
+        assert!(subsys7.is_carplay_backgrounded());
+        assert_eq!(subsys7.modes.screen_owner(), Entity::Accessory);
+
+        // 8. P1-2: Explicit `focus_carplay()` 4.0 s cold-IDR timeout emits `ReturnFromCarPlay`,
+        //    preserving `Settings` AND restoring `CarPlayFocus::Backgrounded` + `Entity::Accessory`!
+        let mut eng8 = KodoEngine::new_live();
+        eng8.step(0.5, 0.5);
+        eng8.step(0.5, 1.0);
+        let mut subsys8 = GuestSubsystems::new(ButtonRouterConfig::default(), None);
+        eng8.handle_input(KodoInput::CarPlayVideoReady(true), 1.0);
+        subsys8.on_continuity_event(
+            ContinuityEvent::SessionState {
+                connected: true,
+                device_name: Some("iPhone SE".into()),
+                wireless: true,
+            },
+            1_000,
+            &mut eng8,
+            1.0,
+        );
+        subsys8.return_from_carplay(1_500, &mut eng8, 1.5);
+        eng8.handle_input(KodoInput::GoScreen(Screen::Settings), 1.6);
+        subsys8.sync_local_screen_owner(Screen::Settings, 1_600, &mut eng8, 1.6);
+        eng8.handle_input(KodoInput::CarPlayVideoReady(false), 1.7);
+        subsys8.focus_carplay(false, 2_000, &mut eng8, 2.0);
+        assert_eq!(eng8.frame().screen, Screen::CarPlay);
+        assert_eq!(subsys8.modes.screen_owner(), Entity::Controller);
+        let _ = eng8.drain_actions().count();
+        let mut t8 = 2.0;
+        for _ in 0..250 {
+            t8 += 1.0 / 60.0;
+            eng8.step(1.0 / 60.0, t8);
+        }
+        assert_eq!(eng8.frame().screen, Screen::Settings);
+        assert!(
+            eng8.drain_actions()
+                .any(|a| a == KodoAction::ReturnFromCarPlay),
+            "4.0 s FocusCarPlay cold-IDR abort must emit ReturnFromCarPlay"
+        );
+        subsys8.return_from_carplay(6_200, &mut eng8, t8);
+        assert_eq!(eng8.frame().screen, Screen::Settings);
+        assert!(subsys8.is_carplay_backgrounded());
+        assert_eq!(subsys8.modes.screen_owner(), Entity::Accessory);
     }
 }

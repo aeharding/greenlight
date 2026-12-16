@@ -1136,7 +1136,7 @@ fn apply_gnss_maps_action(
 /// - `initial_should_sleep`: snap `awake = false, wake = 0.0` immediately (`enter_cold_stealth_sleep`)
 ///   so Door-Open Stealth Pre-Wake paints pure `#000000` Frame 0 with 0 shaders / 0 draw calls.
 /// - Normal Home boot: call `arm_cold_boot_reveal()` so `DisplayBackend::open()` paints Frame 0
-///   black modeset -> 2-shader Frame 1 with the fast `WAKE_REVEAL_K` (~280 ms) First Breath spring!
+///   black modeset -> Frame 1 pre-warmed mist/horizon with the cohesive 520 ms 4-stage First Breath reveal!
 fn prepare_cold_boot_engine(
     engine: &mut KodoEngine,
     init_rev: bool,
@@ -1183,8 +1183,9 @@ impl DisplayBackend {
                 } else if paint_home_frame1 {
                     // Frame 0: clean 0-shader black `drmModeSetCrtc` LVDS modeset.
                     let _ = host.render_and_swap_with_camera(engine, false, None, None, None);
-                    // Two-shader Ultra-Fast Frame 1: compile ONLY `ribbon` + `RGBA8 tex_msdf` + `msdf`,
-                    // begin First Breath reveal, and swap real Frame 1 BEFORE backlight reveal!
+                    // Pre-warm core Home shaders + `fbo_mist`/`fbo_backdrop` + `RGBA8 tex_msdf`
+                    // (~7-11 ms warm Mesa 24.0.9 cache), begin 520 ms 4-stage First Breath reveal,
+                    // and swap real Frame 1 with atmospheric halo BEFORE backlight reveal!
                     host.warm_home_fast_path();
                     if engine.is_cold_boot_reveal_armed() {
                         engine.begin_cold_boot_reveal();
@@ -1704,8 +1705,8 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
 
     // 4. Defer non-critical background startup (`gl-oem-icons`, `MapRuntime`, `UsbAudioPlayer`,
     //    `gl-usb-scan`, `gl-storage`, `video.sock`, `camera.sock`, `cprxd`, UDP `glctl`,
-    //    `push_display_prefs`) strictly until AFTER the ~280 ms First Breath reveal settles
-    //    (`wake >= 0.995` or `>= 450 ms` / Reverse / sleep) so Frame 1 -> Frame 18 own the
+    //    `push_display_prefs`) strictly until AFTER the 520 ms 4-stage First Breath reveal settles
+    //    (`wake >= 0.995` or `>= 650 ms` / Reverse / sleep) so the full reveal owns the
     //    compositor thread with `< 0.5 ms` overhead and zero competing spawns!
     let reveal_started_at = Instant::now();
     let mut deferred_boot_started = false;

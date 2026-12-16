@@ -5263,6 +5263,66 @@ fn wave12_nv12_prewarm_gated_on_deferred_warm_allowed_and_carplay_exit_mist_unfr
         saw_mid_exit_mist,
         "CarPlay -> Settings exit MUST unfreeze MIST_FRAG once cp_w < 0.85 so mist blends smoothly"
     );
+
+    // 5. P2-2: Negative DeviceDive rubber-band overscroll (`dive_s < -0.005`) must disable
+    //    `deferred_warm_allowed` so NV12/deferred warmup never fires during elastic pull-up!
+    eng.handle_input(KodoInput::GoScreen(Screen::Home), now);
+    eng.handle_input(KodoInput::CarPlayConnected(false), now);
+    eng.handle_input(KodoInput::KeyPress(crate::state::HardKey::Home), now);
+    eng.set_paired_devices(&[
+        crate::state::PairedDeviceUi::new("Phone A", false, false),
+        crate::state::PairedDeviceUi::new("Phone B", false, false),
+    ]);
+    for _ in 0..95 {
+        now += dt as f64;
+        eng.step(dt, now);
+        renderer.render_frame(&eng, 0);
+    }
+    assert_eq!(eng.frame().home_idx, 0);
+    assert!(renderer.is_deferred_warm_allowed());
+    // Enter Device Horizon, then drag far upward to hit negative overscroll (`dive_s < -0.005`).
+    eng.handle_input(KodoInput::KeyPress(crate::state::HardKey::Down), now);
+    for _ in 0..35 {
+        now += dt as f64;
+        eng.step(dt, now);
+        renderer.render_frame(&eng, 0);
+    }
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: crate::state::TouchEventKind::Down,
+            x: 400.0,
+            y: 340.0,
+        },
+        now,
+    );
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: crate::state::TouchEventKind::Move,
+            x: 400.0,
+            y: 120.0,
+        },
+        now + 0.08,
+    );
+    now += dt as f64;
+    eng.step(dt, now);
+    assert!(
+        eng.frame().dive_s < -0.005,
+        "expected negative DeviceDive overscroll, got {}",
+        eng.frame().dive_s
+    );
+    renderer.render_frame(&eng, 0);
+    assert!(
+        !renderer.is_deferred_warm_allowed(),
+        "negative DeviceDive rubber-band overscroll must disable deferred_warm_allowed"
+    );
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: crate::state::TouchEventKind::Up,
+            x: 400.0,
+            y: 120.0,
+        },
+        now + 0.02,
+    );
 }
 
 #[test]
