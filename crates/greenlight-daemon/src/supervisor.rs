@@ -1014,6 +1014,54 @@ fn stamp_guest_warmed_marker(run_dir: &std::path::Path) -> std::io::Result<bool>
     Ok(true)
 }
 
+/// Emit `BOOT_STAGE stage=kodo_warmed` and `GREENLIGHT_KODO_WARMED` **strictly BEFORE** atomically
+/// stamping `<run_dir>/guest-warmed`!
+///
+/// Ordering invariant (`Wave 10B`): stamping `<run_dir>/guest-warmed` immediately wakes `/init` to
+/// run `mount -o remount,rw /` (`mmcblk0p4` cold first-write block ~450-690 ms). Running
+/// `waterfall.emit_custom("kodo_warmed", ...)` and `gl_log!("GREENLIGHT_KODO_WARMED: ...")` FIRST
+/// guarantees their `.text`/`.rodata` pages are already faulted and emitted BEFORE `/init` touches
+/// `mmcblk0p4`, eliminating Boot A's `693 ms` post-stamp demand-page stall!
+fn emit_guest_warmed_once_with(
+    waterfall: &BootWaterfall,
+    run_dir: &std::path::Path,
+    backend_tag: &str,
+    elapsed_ms: u128,
+    mut stamp_fn: impl FnMut(&std::path::Path) -> std::io::Result<bool>,
+) {
+    let marker_path = run_dir.join("guest-warmed");
+    let will_stamp = run_dir.is_dir();
+    waterfall.emit_custom(
+        "kodo_warmed",
+        Some(&format!("backend={backend_tag},exec_ms={elapsed_ms}")),
+    );
+    gl_log!(
+        "GREENLIGHT_KODO_WARMED: elapsed_ms={elapsed_ms} backend={backend_tag} stamping={will_stamp} marker={}",
+        marker_path.display()
+    );
+    if let Err(e) = stamp_fn(run_dir) {
+        gl_warn!(
+            "GREENLIGHT_KODO_WARMED_MARKER_ERR: elapsed_ms={elapsed_ms} marker={} err={e}",
+            marker_path.display()
+        );
+    }
+}
+
+fn emit_guest_warmed_once(
+    waterfall: &BootWaterfall,
+    run_dir: &std::path::Path,
+    backend_tag: &str,
+    elapsed_ms: u128,
+) {
+    emit_guest_warmed_once_with(
+        waterfall,
+        run_dir,
+        backend_tag,
+        elapsed_ms,
+        stamp_guest_warmed_marker,
+    );
+}
+
 /// Configure `KodoEngine` initial boot state strictly before `DisplayBackend::open()`:
 /// - `init_rev`: FMVSS 111 `< 20 ms` cold Reverse fast path (`paint_home_frame1 = false`).
 /// - `initial_should_sleep`: keep display sleeping dark (`paint_home_frame1 = false`).
@@ -3341,25 +3389,11 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                             );
                             if !guest_warmed_emitted && host.is_post_warm_ready() {
                                 guest_warmed_emitted = true;
-                                let elapsed_ms = boot_t.elapsed().as_millis();
-                                let marker_path = mzd.run_dir().join("guest-warmed");
-                                match stamp_guest_warmed_marker(mzd.run_dir()) {
-                                    Ok(stamped) => {
-                                        gl_log!(
-                                            "GREENLIGHT_KODO_WARMED: elapsed_ms={elapsed_ms} backend={backend_tag} stamped={stamped} marker={}",
-                                            marker_path.display()
-                                        );
-                                    }
-                                    Err(e) => {
-                                        gl_warn!(
-                                            "GREENLIGHT_KODO_WARMED_MARKER_ERR: elapsed_ms={elapsed_ms} marker={} err={e}",
-                                            marker_path.display()
-                                        );
-                                    }
-                                }
-                                waterfall.emit_custom(
-                                    "kodo_warmed",
-                                    Some(&format!("backend={backend_tag},exec_ms={elapsed_ms}")),
+                                emit_guest_warmed_once(
+                                    &waterfall,
+                                    mzd.run_dir(),
+                                    backend_tag,
+                                    boot_t.elapsed().as_millis(),
                                 );
                             }
                             if let Some(buf_idx) = bound_dmabuf_idx {
@@ -3418,25 +3452,11 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                     if presented {
                         if !guest_warmed_emitted {
                             guest_warmed_emitted = true;
-                            let elapsed_ms = boot_t.elapsed().as_millis();
-                            let marker_path = mzd.run_dir().join("guest-warmed");
-                            match stamp_guest_warmed_marker(mzd.run_dir()) {
-                                Ok(stamped) => {
-                                    gl_log!(
-                                        "GREENLIGHT_KODO_WARMED: elapsed_ms={elapsed_ms} backend={backend_tag} stamped={stamped} marker={}",
-                                        marker_path.display()
-                                    );
-                                }
-                                Err(e) => {
-                                    gl_warn!(
-                                        "GREENLIGHT_KODO_WARMED_MARKER_ERR: elapsed_ms={elapsed_ms} marker={} err={e}",
-                                        marker_path.display()
-                                    );
-                                }
-                            }
-                            waterfall.emit_custom(
-                                "kodo_warmed",
-                                Some(&format!("backend={backend_tag},exec_ms={elapsed_ms}")),
+                            emit_guest_warmed_once(
+                                &waterfall,
+                                mzd.run_dir(),
+                                backend_tag,
+                                boot_t.elapsed().as_millis(),
                             );
                         }
                         fps_tracker.record_frame(0, 0, 0, false, false, false);
@@ -4989,6 +5009,46 @@ mod tests {
             assert_eq!(std::fs::read_to_string(&target).unwrap(), "SAFE\n");
         }
 
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn wave10b_emit_guest_warmed_runs_waterfall_strictly_before_stamping_marker() {
+        let base = std::env::temp_dir().join(format!(
+            "greenlight-w10b-warmed-order-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        let waterfall = BootWaterfall::new(FlightEmitter::new("test"));
+        let marker = base.join("guest-warmed");
+        let mut stamp_called = false;
+        let mut saw_stage_before_stamp = false;
+
+        emit_guest_warmed_once_with(&waterfall, &base, "kodo_gles2", 3_349, |dir| {
+            stamp_called = true;
+            assert!(
+                !marker.exists(),
+                "guest-warmed marker must NOT exist before stamp_fn executes"
+            );
+            saw_stage_before_stamp = waterfall
+                .seen
+                .lock()
+                .map(|s| s.contains("kodo_warmed"))
+                .unwrap_or(false);
+            stamp_guest_warmed_marker(dir)
+        });
+
+        assert!(stamp_called, "stamp_fn must be invoked");
+        assert!(
+            saw_stage_before_stamp,
+            "BOOT_STAGE stage=kodo_warmed must emit strictly BEFORE stamping guest-warmed"
+        );
+        assert!(
+            marker.is_file(),
+            "guest-warmed marker must exist atomically after emit_guest_warmed_once_with"
+        );
         let _ = std::fs::remove_dir_all(&base);
     }
 
