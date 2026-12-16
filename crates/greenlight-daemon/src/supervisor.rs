@@ -1067,9 +1067,23 @@ fn emit_guest_warmed_once(
     );
 }
 
+/// Single crash-safe storage flush barrier shared across `ShutdownRequested`, `RebootStock`,
+/// `EnterBootMenu`, `UsbUpdate`, `UsbOsUpdate`, and clean exit: waits for any in-flight async
+/// write AND actively retries any prior transient async failure (e.g. early-boot `EROFS`).
+fn flush_guest_storage_barrier(
+    async_storage: &mut Option<AsyncGuestStorageFlusher>,
+    storage: &mut GuestStorage,
+) -> std::io::Result<bool> {
+    match async_storage.as_mut() {
+        Some(flusher) => flusher.flush_sync(storage),
+        None => storage.flush(),
+    }
+}
+
 /// Configure `KodoEngine` initial boot state strictly before `DisplayBackend::open()`:
 /// - `init_rev`: FMVSS 111 `< 20 ms` cold Reverse fast path (`paint_home_frame1 = false`).
-/// - `initial_should_sleep`: keep display sleeping dark (`paint_home_frame1 = false`).
+/// - `initial_should_sleep`: snap `awake = false, wake = 0.0` immediately (`enter_cold_stealth_sleep`)
+///   so Door-Open Stealth Pre-Wake paints pure `#000000` Frame 0 with 0 shaders / 0 draw calls.
 /// - Normal Home boot: call `arm_cold_boot_reveal()` so `DisplayBackend::open()` paints Frame 0
 ///   black modeset -> 2-shader Frame 1 with the fast `WAKE_REVEAL_K` (~280 ms) First Breath spring!
 fn prepare_cold_boot_engine(
@@ -1083,7 +1097,7 @@ fn prepare_cold_boot_engine(
         engine.enter_cold_reverse_boot(init_cam_locked, init_cam_warming);
         false
     } else if initial_should_sleep {
-        engine.handle_input(KodoInput::WakeSleep { awake: false }, 0.0);
+        engine.enter_cold_stealth_sleep();
         false
     } else {
         engine.arm_cold_boot_reveal();
@@ -2045,8 +2059,8 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                             "MZD_SHUTDOWN_REQUESTED: reason={reason:?} deadline_ms={deadline_ms} -> flushing $MZD_GUEST_DIR"
                         );
                         engine.handle_input(KodoInput::WakeSleep { awake: false }, elapsed_s);
-                        if let Some(ref mut flusher) = async_storage
-                            && let Err(e) = flusher.flush_sync(&mut storage)
+                        if let Err(e) =
+                            flush_guest_storage_barrier(&mut async_storage, &mut storage)
                         {
                             gl_warn!("MZD_GUEST_STORAGE_QUIESCE_ERR: {e}");
                         }
@@ -2409,6 +2423,10 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
             last_cp_video_ready = cp_video_ready;
             engine.handle_input(KodoInput::CarPlayVideoReady(cp_video_ready), elapsed_s);
         }
+        // Suppress raw-video auto-focus while Door-Open Stealth Pre-Wake is dark (`!is_power_awake`),
+        // while still delivering `cp_video_ready == false` disconnects. If CarPlay connects over
+        // Continuity IPC while dark, `on_carplay_connected_inner()` intentionally keeps it calmly
+        // backgrounded on Home Stop 0 so ACC-ON First Breath reveal is never preempted mid-wake.
         if (!cp_video_ready || power_sync.is_power_awake())
             && subsys.on_video_stream_live(cp_video_ready, now_ms, &mut engine, elapsed_s)
         {
@@ -3156,11 +3174,7 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                     subsys.push_continuity(ContinuityCommand::RequestKeyframe);
                 }
                 KodoAction::RequestRebootToStock => {
-                    let flush_res = match async_storage.as_mut() {
-                        Some(flusher) => flusher.flush_sync(&mut storage),
-                        None => storage.flush(),
-                    };
-                    if let Err(e) = flush_res {
+                    if let Err(e) = flush_guest_storage_barrier(&mut async_storage, &mut storage) {
                         gl_warn!("MZD_REBOOT_STOCK_STORAGE_FLUSH_ERR: {e}");
                     }
                     pending_reboot_stock_cmd_id = mzd.send_cmd_ack(HalCommand::RebootStock);
@@ -3208,11 +3222,7 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                     let _ = mzd.send_cmd(HalCommand::SetHudBrightness { percent });
                 }
                 KodoAction::RequestEnterBootMenu => {
-                    let flush_res = match async_storage.as_mut() {
-                        Some(flusher) => flusher.flush_sync(&mut storage),
-                        None => storage.flush(),
-                    };
-                    if let Err(e) = flush_res {
+                    if let Err(e) = flush_guest_storage_barrier(&mut async_storage, &mut storage) {
                         gl_warn!("MZD_ENTER_BOOT_MENU_STORAGE_FLUSH_ERR: {e}");
                     }
                     pending_boot_menu_cmd_id = mzd.send_cmd_ack(HalCommand::EnterBootMenu);
@@ -3222,11 +3232,7 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                     }
                 }
                 KodoAction::RequestUsbUpdate => {
-                    let flush_res = match async_storage.as_mut() {
-                        Some(flusher) => flusher.flush_sync(&mut storage),
-                        None => storage.flush(),
-                    };
-                    if let Err(e) = flush_res {
+                    if let Err(e) = flush_guest_storage_barrier(&mut async_storage, &mut storage) {
                         gl_warn!("MZD_USB_UPDATE_STORAGE_FLUSH_ERR: {e}");
                     }
                     pending_usb_update_cmd_id = mzd.send_cmd_ack(HalCommand::UsbUpdate {
@@ -3234,11 +3240,7 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                     });
                 }
                 KodoAction::RequestUsbOsUpdate { mode } => {
-                    let flush_res = match async_storage.as_mut() {
-                        Some(flusher) => flusher.flush_sync(&mut storage),
-                        None => storage.flush(),
-                    };
-                    if let Err(e) = flush_res {
+                    if let Err(e) = flush_guest_storage_barrier(&mut async_storage, &mut storage) {
                         gl_warn!("MZD_USB_OS_UPDATE_STORAGE_FLUSH_ERR: {e}");
                     }
                     pending_usb_update_cmd_id = mzd.send_cmd_ack(HalCommand::UsbUpdate { mode });
@@ -3435,18 +3437,18 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
             if let Some((usb_st, tracks)) = media::cached_usb_kodo_snapshot(&mut last_usb_gen) {
                 engine.set_usb_tracks(usb_st, &tracks);
             }
-            if storage.is_dirty() {
-                if let Some(ref mut flusher) = async_storage {
-                    let _ = flusher.enqueue_dirty(&mut storage);
-                } else {
-                    match storage.flush() {
-                        Ok(true) => {
-                            let _ = mzd.send_cmd(HalCommand::SyncGuestStorage);
-                        }
-                        Ok(false) => {}
-                        Err(e) => {
-                            gl_warn!("GREENLIGHT_GUEST_STORAGE_FLUSH_ERR: {e}");
-                        }
+            if let Some(ref mut flusher) = async_storage {
+                // Lock-free O(1) fast check; handles both fresh dirty writes AND automatic retry
+                // after a transient early-boot failure (e.g. EROFS before `p4 remount,rw`).
+                let _ = flusher.enqueue_dirty(&mut storage);
+            } else if storage.is_dirty() {
+                match storage.flush() {
+                    Ok(true) => {
+                        let _ = mzd.send_cmd(HalCommand::SyncGuestStorage);
+                    }
+                    Ok(false) => {}
+                    Err(e) => {
+                        gl_warn!("GREENLIGHT_GUEST_STORAGE_FLUSH_ERR: {e}");
                     }
                 }
             }
@@ -3650,14 +3652,8 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
         }
     }
 
-    if storage.is_dirty() {
-        let flush_res = match async_storage.as_mut() {
-            Some(flusher) => flusher.flush_sync(&mut storage),
-            None => storage.flush(),
-        };
-        if let Err(e) = flush_res {
-            gl_warn!("MZD_GUEST_STORAGE_EXIT_FLUSH_ERR: {e}");
-        }
+    if let Err(e) = flush_guest_storage_barrier(&mut async_storage, &mut storage) {
+        gl_warn!("MZD_GUEST_STORAGE_EXIT_FLUSH_ERR: {e}");
     }
 }
 
@@ -5487,5 +5483,44 @@ mod tests {
         let (sleep_opt, _) = sync.on_power_event(false, false, &snap);
         assert_eq!(sleep_opt, Some(false));
         assert!(!sync.is_power_awake());
+    }
+
+    #[test]
+    fn wave11_p1_3_prepare_cold_boot_engine_stealth_sleep_snaps_wake_zero_immediately() {
+        // 1. Fresh `new_live()` cold-booting directly into stealth Pre-Wake must stay at wake == 0.0
+        //    on Frame 0 AND across stepping (no accidental 0->1 reveal or 220 ms exhale).
+        let mut eng = KodoEngine::new_live();
+        let paint_frame1 = prepare_cold_boot_engine(&mut eng, false, false, false, true);
+        assert!(!paint_frame1);
+        assert!(!eng.frame().awake);
+        assert_eq!(eng.frame().wake, 0.0);
+        eng.step(1.0 / 60.0, 0.016);
+        assert_eq!(
+            eng.frame().wake,
+            0.0,
+            "stealth Pre-Wake must remain pinned at wake == 0.0 across Frame 0/1"
+        );
+        assert_eq!(
+            eng.drain_actions().count(),
+            0,
+            "cold stealth sleep must not emit spurious RequestDeepSleep / SetScreenOff"
+        );
+
+        // 2. Even if an engine had already reached `wake == 1.0`, `enter_cold_stealth_sleep()`
+        //    snaps `wake == 0.0` immediately with 0 steps (no 220 ms 1.0 -> 0.0 exhale!).
+        let mut awake_eng = KodoEngine::new_live();
+        for i in 0..90 {
+            awake_eng.step(1.0 / 60.0, (i as f64) / 60.0);
+        }
+        assert!(awake_eng.frame().wake > 0.99);
+        assert!(!prepare_cold_boot_engine(
+            &mut awake_eng,
+            false,
+            false,
+            false,
+            true
+        ));
+        assert!(!awake_eng.frame().awake);
+        assert_eq!(awake_eng.frame().wake, 0.0);
     }
 }

@@ -5016,15 +5016,24 @@ fn wave11_stealth_prewake_dark_warms_all_shaders_fbos_vbos_while_staying_dark() 
     let mut now = 0.0f64;
     let dt = 1.0 / 60.0;
 
-    // 1. Simulate Door-Open Pre-Wake (`stealth_dark == true` -> `awake=false, wake=0.0`).
-    eng.handle_input(KodoInput::WakeSleep { awake: false }, now);
-    for _ in 0..60 {
-        now += dt as f64;
-        eng.step(dt, now);
-    }
+    // 1. Cold-boot directly into Door-Open Stealth Pre-Wake (`enter_cold_stealth_sleep`):
+    //    MUST snap `awake=false, wake=0.0` IMMEDIATELY with ZERO pre-steps so Frame 0 stays
+    //    pure `#000000` with 0 shaders and 0 draw calls (no bright Frame 0 or 220 ms exhale!).
+    eng.enter_cold_stealth_sleep();
     assert!(!eng.frame().awake);
-    assert!(eng.frame().wake <= 0.001);
+    assert_eq!(eng.frame().wake, 0.0);
     assert_eq!(renderer.compiled_shader_count(), 0);
+    renderer.render_frame(&eng, 0);
+    assert_eq!(
+        renderer.last_stats().draw_calls,
+        0,
+        "Frame 0 in Door-Open Stealth Pre-Wake must stay pure #000000 with 0 draw calls"
+    );
+    assert_eq!(
+        renderer.compiled_shader_count(),
+        0,
+        "Frame 0 in Door-Open Stealth Pre-Wake must compile 0 shaders"
+    );
 
     // 2. Render pure-black stealth frames & pump `warm_next_deferred()` in the dark:
     //    MUST emit 0 display draw calls while dark AND warm ALL 11 shaders + FBOs + 6 VBO slots + pre-draws!
@@ -5081,5 +5090,68 @@ fn wave11_stealth_prewake_dark_warms_all_shaders_fbos_vbos_while_staying_dark() 
         mock_gl::BUFFER_DATA_CALLS.load(Ordering::SeqCst),
         0,
         "ACC-ON reveal after stealth Pre-Wake must emit 0 glBufferData allocations"
+    );
+}
+
+#[test]
+fn wave11_p1_2_predraw_preserves_live_blur_and_backdrop_cache_when_already_populated() {
+    use crate::state::KodoInput;
+
+    let _guard = mock_gl::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut renderer = KodoRenderer::new(
+        mock_gl::make_gl(mock_gl::MODE_GLES2_GC2000),
+        MsdfAtlas::builtin(),
+    )
+    .expect("mock KodoRenderer init");
+    let mut eng = KodoEngine::new_live();
+    let mut now = 0.0f64;
+    let dt = 1.0 / 60.0;
+
+    // 1. Connect CarPlay + populate live `fbo_blur_a`/`b` (`blur_valid = true`) and
+    //    `fbo_backdrop_cache` BEFORE `warm_next_deferred()` reaches `warm_next_predraw_step()`!
+    renderer.warm_home_fast_path();
+    renderer.set_external_carplay_texture(Some((77, true)));
+    eng.handle_input(KodoInput::CarPlayVideoReady(true), now);
+    eng.handle_input(KodoInput::CarPlayConnected(true), now);
+    eng.handle_input(KodoInput::GoScreen(Screen::Home), now);
+    for _ in 0..100 {
+        now += dt as f64;
+        eng.step(dt, now);
+        renderer.render_frame(&eng, 0);
+    }
+    // Step deferred warmup + render until FBOs are ready & cached, strictly BEFORE pre-draws finish!
+    for _ in 0..16 {
+        if renderer.blur_valid && renderer.fbo_backdrop_cache.is_some() {
+            break;
+        }
+        let _ = renderer.warm_next_deferred();
+        now += dt as f64;
+        eng.step(dt, now);
+        renderer.render_frame(&eng, 0);
+    }
+    assert!(
+        renderer.blur_valid && renderer.fbo_backdrop_cache.is_some(),
+        "expected live CarPlay bokeh + cached fbo_backdrop before pre-draw steps"
+    );
+    assert!(
+        !renderer.is_predraw_warmed(),
+        "pre-draws must not have finished yet so the guard is actually exercised"
+    );
+
+    // Run remaining `warm_next_deferred()` steps through `warm_next_predraw_step()`:
+    // live `fbo_blur_a`/`fbo_blur_b` and cached `fbo_backdrop_cache` MUST remain untouched!
+    while renderer.warm_next_deferred() {
+        assert!(renderer.blur_valid);
+        assert!(
+            renderer.fbo_backdrop_cache.is_some(),
+            "warm_next_predraw_step() must NOT clear an already-populated fbo_backdrop_cache"
+        );
+    }
+    assert!(renderer.is_all_warmed());
+    assert!(renderer.is_predraw_warmed());
+    renderer.render_frame(&eng, 0);
+    assert!(
+        !renderer.last_stats().backdrop_composited,
+        "already-cached fbo_backdrop must stay valid across warm_next_predraw_step()"
     );
 }

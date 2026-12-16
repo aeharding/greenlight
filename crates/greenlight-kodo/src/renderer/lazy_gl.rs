@@ -780,27 +780,59 @@ impl KodoRenderer {
         false
     }
 
-    /// Execute at most ONE 1x1-pixel offscreen pre-draw pass (`KAWASE_FRAG` into `fbo_blur_a`/`b`,
+    /// Scoped helper for tiny offscreen pre-draw passes: binds `fbo`, sets viewport `(0, 0, w, h)`
+    /// and blend state, runs `draw`, and unconditionally restores `GL_TEXTURE0`, `GL_BLEND` off,
+    /// default framebuffer `0`, and full `800x480` viewport.
+    fn with_offscreen_predraw_viewport(
+        &self,
+        fbo: GLuint,
+        w: GLsizei,
+        h: GLsizei,
+        blend: bool,
+        draw: impl FnOnce(&Gl),
+    ) {
+        let gl = &self.gl;
+        unsafe {
+            (gl.bind_framebuffer)(GL_FRAMEBUFFER, fbo);
+            (gl.viewport)(0, 0, w, h);
+            if blend {
+                (gl.enable)(GL_BLEND);
+                (gl.blend_func)(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+            } else {
+                (gl.disable)(GL_BLEND);
+            }
+            draw(gl);
+            (gl.active_texture)(GL_TEXTURE0);
+            if blend {
+                (gl.disable)(GL_BLEND);
+            }
+            (gl.bind_framebuffer)(GL_FRAMEBUFFER, 0);
+            (gl.viewport)(0, 0, SCREEN_W as GLsizei, SCREEN_H as GLsizei);
+        }
+    }
+
+    /// Execute at most ONE tiny offscreen pre-draw pass (`KAWASE_FRAG` into `fbo_blur_a`/`b`,
     /// `COMPOSITE_FRAG` into `fbo_backdrop`, `VOL_VEIL_FRAG` into `fbo_blur_c`, plus `MIST_FRAG`
     /// and `BLIT_2D_FRAG`/`MERCURY_FRAG` for Door-Open stealth Pre-Wake) without mutating
-    /// `blur_valid`, `vol_frost_valid`, `mist_valid`, or the default framebuffer (`0`).
+    /// `blur_valid`, `vol_frost_valid`, `mist_valid`, live populated FBOs, or default FBO `0`.
     fn warm_next_predraw_step(&mut self) -> bool {
         if self.predraw_warmed_mask == 0b0011_1111 {
             return false;
         }
         if (self.predraw_warmed_mask & 0b0001) == 0 {
             self.predraw_warmed_mask |= 0b0001;
-            if let (Some((fbo_a, _, _)), Some(kawase)) =
-                (self.fbo_blur_abc.get(), self.kawase.get())
+            // Skip if `fbo_blur_a` already holds live CarPlay blur, in-flight K1->K2, or Volume frost.
+            if !self.blur_valid
+                && !self.vol_frost_valid
+                && matches!(self.blur_stage, super::CarPlayBlurStage::Empty)
+                && let (Some((fbo_a, _, _)), Some(kawase)) =
+                    (self.fbo_blur_abc.get(), self.kawase.get())
             {
-                let gl = &self.gl;
-                unsafe {
-                    (gl.bind_framebuffer)(GL_FRAMEBUFFER, fbo_a.fbo);
-                    (gl.viewport)(0, 0, 1, 1);
-                    (gl.disable)(GL_BLEND);
+                let cp_tex = self.tex_carplay;
+                self.with_offscreen_predraw_viewport(fbo_a.fbo, 1, 1, false, |gl| unsafe {
                     (gl.use_program)(kawase.prog);
                     (gl.active_texture)(GL_TEXTURE0);
-                    (gl.bind_texture)(GL_TEXTURE_2D, self.tex_carplay);
+                    (gl.bind_texture)(GL_TEXTURE_2D, cp_tex);
                     (gl.uniform_1i)(kawase.u_tex, 0);
                     (gl.uniform_2f)(
                         kawase.u_half_pixel,
@@ -814,22 +846,18 @@ impl KodoRenderer {
                         (gl.uniform_1f)(kawase.u_vib_gain, 0.0);
                     }
                     self.draw_static_2d_strip(self.vbo_fs_quad);
-                    (gl.bind_framebuffer)(GL_FRAMEBUFFER, 0);
-                    (gl.viewport)(0, 0, SCREEN_W as GLsizei, SCREEN_H as GLsizei);
-                }
+                });
             }
             return true;
         }
         if (self.predraw_warmed_mask & 0b0010) == 0 {
             self.predraw_warmed_mask |= 0b0010;
-            if let (Some((fbo_a, fbo_b, _)), Some(kawase)) =
-                (self.fbo_blur_abc.get(), self.kawase.get())
+            // Skip if `fbo_blur_b` already holds a live CarPlay/Reverse blur snapshot.
+            if !self.blur_valid
+                && let (Some((fbo_a, fbo_b, _)), Some(kawase)) =
+                    (self.fbo_blur_abc.get(), self.kawase.get())
             {
-                let gl = &self.gl;
-                unsafe {
-                    (gl.bind_framebuffer)(GL_FRAMEBUFFER, fbo_b.fbo);
-                    (gl.viewport)(0, 0, 1, 1);
-                    (gl.disable)(GL_BLEND);
+                self.with_offscreen_predraw_viewport(fbo_b.fbo, 1, 1, false, |gl| unsafe {
                     (gl.use_program)(kawase.prog);
                     (gl.active_texture)(GL_TEXTURE0);
                     (gl.bind_texture)(GL_TEXTURE_2D, fbo_a.tex);
@@ -846,32 +874,30 @@ impl KodoRenderer {
                         (gl.uniform_1f)(kawase.u_vib_gain, 0.78);
                     }
                     self.draw_static_2d_strip(self.vbo_fs_quad);
-                    (gl.bind_framebuffer)(GL_FRAMEBUFFER, 0);
-                    (gl.viewport)(0, 0, SCREEN_W as GLsizei, SCREEN_H as GLsizei);
-                }
+                });
             }
             return true;
         }
         if (self.predraw_warmed_mask & 0b0100) == 0 {
             self.predraw_warmed_mask |= 0b0100;
-            if let (Some(fbo_bg), Some(comp)) = (self.fbo_backdrop.get(), self.composite.get()) {
+            // Skip if `fbo_backdrop` already holds a valid cached backdrop composite.
+            if self.fbo_backdrop_cache.is_none()
+                && let (Some(fbo_bg), Some(comp)) = (self.fbo_backdrop.get(), self.composite.get())
+            {
                 let mist_tex = self.fbo_mist.get().map_or(self.tex_carplay, |m| m.tex);
                 let blur_tex = self
                     .fbo_blur_abc
                     .get()
                     .map_or(self.tex_carplay, |(_, b, _)| b.tex);
                 let rev_tex = self.active_reverse_tex();
-                let gl = &self.gl;
-                unsafe {
-                    (gl.bind_framebuffer)(GL_FRAMEBUFFER, fbo_bg.fbo);
-                    (gl.viewport)(0, 0, 1, 1);
-                    (gl.disable)(GL_BLEND);
+                let cp_tex = self.tex_carplay;
+                self.with_offscreen_predraw_viewport(fbo_bg.fbo, 1, 1, false, |gl| unsafe {
                     (gl.use_program)(comp.prog);
                     (gl.active_texture)(GL_TEXTURE0);
                     (gl.bind_texture)(GL_TEXTURE_2D, mist_tex);
                     (gl.uniform_1i)(comp.u_mist_tex, 0);
                     (gl.active_texture)(GL_TEXTURE1);
-                    (gl.bind_texture)(GL_TEXTURE_2D, self.tex_carplay);
+                    (gl.bind_texture)(GL_TEXTURE_2D, cp_tex);
                     (gl.uniform_1i)(comp.u_cp_sharp, 1);
                     (gl.active_texture)(GL_TEXTURE0 + 2);
                     (gl.bind_texture)(GL_TEXTURE_2D, blur_tex);
@@ -888,10 +914,7 @@ impl KodoRenderer {
                         (gl.uniform_4f)(comp.u_transition, 0.0, 0.0, 1.0, 0.0);
                     }
                     self.draw_static_2d_strip(self.vbo_fs_quad);
-                    (gl.active_texture)(GL_TEXTURE0);
-                    (gl.bind_framebuffer)(GL_FRAMEBUFFER, 0);
-                    (gl.viewport)(0, 0, SCREEN_W as GLsizei, SCREEN_H as GLsizei);
-                }
+                });
                 self.fbo_backdrop_cache = None;
             }
             return true;
@@ -901,12 +924,11 @@ impl KodoRenderer {
             if let (Some((fbo_a, _, fbo_c)), Some(vol_veil)) =
                 (self.fbo_blur_abc.get(), self.vol_veil.get())
             {
-                let gl = &self.gl;
-                unsafe {
-                    (gl.bind_framebuffer)(GL_FRAMEBUFFER, fbo_c.fbo);
-                    (gl.viewport)(0, 0, 1, 1);
-                    (gl.enable)(GL_BLEND);
-                    (gl.blend_func)(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+                // `VOL_VEIL_VERT` maps `vbo_vol_strip` (`aPos.x in [528..800]`) to `ndcX in
+                // [+0.32..+1.0]`. A `2x1` viewport maps that span to `winX in [1.32..2.00]`,
+                // cleanly rasterizing pixel `(1, 0)` center `(1.5, 0.5)` inside `50x30` `fbo_c`
+                // (a `1x1` viewport would miss pixel `(0, 0)` center `0.5` with 0 fragments!).
+                self.with_offscreen_predraw_viewport(fbo_c.fbo, 2, 1, true, |gl| unsafe {
                     (gl.use_program)(vol_veil.prog);
                     (gl.active_texture)(GL_TEXTURE0);
                     (gl.bind_texture)(GL_TEXTURE_2D, fbo_a.tex);
@@ -915,10 +937,7 @@ impl KodoRenderer {
                     (gl.uniform_4f)(vol_veil.u_tip_glow, 700.0, 240.0, 0.05, 0.0);
                     (gl.uniform_3f)(vol_veil.u_accent_rgb, 0.85, 0.91, 0.98);
                     self.draw_static_2d_strip(self.vbo_vol_strip);
-                    (gl.disable)(GL_BLEND);
-                    (gl.bind_framebuffer)(GL_FRAMEBUFFER, 0);
-                    (gl.viewport)(0, 0, SCREEN_W as GLsizei, SCREEN_H as GLsizei);
-                }
+                });
             }
             return true;
         }
@@ -930,11 +949,7 @@ impl KodoRenderer {
             if !self.mist_valid
                 && let (Some(fbo_mist), Some(mist)) = (self.fbo_mist.get(), self.mist.get())
             {
-                let gl = &self.gl;
-                unsafe {
-                    (gl.bind_framebuffer)(GL_FRAMEBUFFER, fbo_mist.fbo);
-                    (gl.viewport)(0, 0, 1, 1);
-                    (gl.disable)(GL_BLEND);
+                self.with_offscreen_predraw_viewport(fbo_mist.fbo, 1, 1, false, |gl| unsafe {
                     (gl.use_program)(mist.prog);
                     (gl.uniform_1f)(mist.u_time, 0.0);
                     (gl.uniform_3f)(mist.u_col_a, 0.25, 0.35, 0.50);
@@ -949,9 +964,7 @@ impl KodoRenderer {
                     (gl.uniform_1f)(mist.u_day_w, 0.0);
                     (gl.uniform_4f)(mist.u_ripple, 0.5, 0.5, 0.0, 0.0);
                     self.draw_static_2d_strip(self.vbo_fs_quad);
-                    (gl.bind_framebuffer)(GL_FRAMEBUFFER, 0);
-                    (gl.viewport)(0, 0, SCREEN_W as GLsizei, SCREEN_H as GLsizei);
-                }
+                });
             }
             return true;
         }
@@ -960,31 +973,20 @@ impl KodoRenderer {
             if let Some((_, _, fbo_c)) = self.fbo_blur_abc.get() {
                 if let Some(blit) = self.blit_2d.get() {
                     let src_tex = self.fbo_mist.get().map_or(self.tex_carplay, |m| m.tex);
-                    let gl = &self.gl;
-                    unsafe {
-                        (gl.bind_framebuffer)(GL_FRAMEBUFFER, fbo_c.fbo);
-                        (gl.viewport)(0, 0, 1, 1);
-                        (gl.disable)(GL_BLEND);
+                    self.with_offscreen_predraw_viewport(fbo_c.fbo, 1, 1, false, |gl| unsafe {
                         (gl.use_program)(blit.prog);
                         (gl.active_texture)(GL_TEXTURE0);
                         (gl.bind_texture)(GL_TEXTURE_2D, src_tex);
                         (gl.uniform_1i)(blit.u_tex, 0);
                         self.draw_static_2d_strip(self.vbo_fs_quad);
-                        (gl.bind_framebuffer)(GL_FRAMEBUFFER, 0);
-                        (gl.viewport)(0, 0, SCREEN_W as GLsizei, SCREEN_H as GLsizei);
-                    }
+                    });
                 }
                 if let Some(merc) = self.mercury.get() {
                     let identity_mvp: [f32; 16] = [
                         1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0,
                         1.0,
                     ];
-                    let gl = &self.gl;
-                    unsafe {
-                        (gl.bind_framebuffer)(GL_FRAMEBUFFER, fbo_c.fbo);
-                        (gl.viewport)(0, 0, 1, 1);
-                        (gl.enable)(GL_BLEND);
-                        (gl.blend_func)(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+                    self.with_offscreen_predraw_viewport(fbo_c.fbo, 1, 1, true, |gl| unsafe {
                         (gl.use_program)(merc.prog);
                         (gl.uniform_matrix_4fv)(merc.u_mvp, 1, GL_FALSE, identity_mvp.as_ptr());
                         (gl.uniform_2f)(merc.u_dot_pos, 0.0, 0.0);
@@ -992,10 +994,7 @@ impl KodoRenderer {
                         (gl.uniform_1f)(merc.u_alpha, 0.0);
                         (gl.uniform_1f)(merc.u_day_boost, 0.0);
                         self.draw_static_2d_strip(self.vbo_fs_quad);
-                        (gl.disable)(GL_BLEND);
-                        (gl.bind_framebuffer)(GL_FRAMEBUFFER, 0);
-                        (gl.viewport)(0, 0, SCREEN_W as GLsizei, SCREEN_H as GLsizei);
-                    }
+                    });
                 }
             }
             return true;

@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 
@@ -310,9 +310,15 @@ impl GuestStorage {
         if !self.dirty {
             return None;
         }
+        Some(self.snapshot_for_flush())
+    }
+
+    /// Unconditionally sanitize and snapshot current settings (used for retrying a failed async
+    /// write after `dirty` was already cleared on the initial attempt).
+    pub fn snapshot_for_flush(&mut self) -> (PathBuf, usize, GuestSettings) {
         self.settings.sanitize();
         self.dirty = false;
-        Some((self.dir.clone(), self.quota_bytes, self.settings.clone()))
+        (self.dir.clone(), self.quota_bytes, self.settings.clone())
     }
 
     /// Atomically flush settings (`write .tmp -> fsync -> rename -> dir fsync`, `O_NOFOLLOW`).
@@ -424,6 +430,7 @@ struct AsyncFlushState {
 pub struct AsyncGuestStorageFlusher {
     shared: Arc<(Mutex<AsyncFlushState>, Condvar)>,
     succeeded_seq: Arc<AtomicU64>,
+    retry_pending: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
     last_submitted_seq: u64,
     last_notified_sync_seq: u64,
@@ -434,8 +441,10 @@ impl AsyncGuestStorageFlusher {
     pub fn spawn() -> Self {
         let shared = Arc::new((Mutex::new(AsyncFlushState::default()), Condvar::new()));
         let succeeded_seq = Arc::new(AtomicU64::new(0));
+        let retry_pending = Arc::new(AtomicBool::new(false));
         let worker_shared = Arc::clone(&shared);
         let worker_ok = Arc::clone(&succeeded_seq);
+        let worker_retry = Arc::clone(&retry_pending);
 
         let worker = match thread::Builder::new()
             .name("gl-storage".into())
@@ -468,6 +477,7 @@ impl AsyncGuestStorageFlusher {
                             if st.last_err.as_ref().is_some_and(|(s, _)| *s <= job.seq) {
                                 st.last_err = None;
                             }
+                            worker_retry.store(false, Ordering::Release);
                             worker_ok.store(job.seq, Ordering::Release);
                         }
                         Err(e) => {
@@ -476,6 +486,9 @@ impl AsyncGuestStorageFlusher {
                                 job.seq
                             );
                             st.last_err = Some((job.seq, e.to_string()));
+                            if st.pending.is_none() {
+                                worker_retry.store(true, Ordering::Release);
+                            }
                         }
                     }
                     cvar.notify_all();
@@ -491,6 +504,7 @@ impl AsyncGuestStorageFlusher {
         Self {
             shared,
             succeeded_seq,
+            retry_pending,
             worker,
             last_submitted_seq: 0,
             last_notified_sync_seq: 0,
@@ -498,8 +512,11 @@ impl AsyncGuestStorageFlusher {
         }
     }
 
-    /// Non-blocking 60 Hz / 1 Hz handoff: if `storage` is dirty, coalesce its latest snapshot
-    /// onto the background `gl-storage` worker thread without touching disk on the render thread.
+    /// Non-blocking 60 Hz / 1 Hz handoff: if `storage` is dirty OR a prior async write failed
+    /// transiently (e.g., early-boot `EROFS` before `p4 remount,rw`), coalesce the latest snapshot
+    /// onto `gl-storage` without touching disk on the render thread.
+    ///
+    /// Lock-free `O(1)` fast path when clean with no failed write pending.
     pub fn enqueue_dirty(&mut self, storage: &mut GuestStorage) -> bool {
         if self.worker.is_none() {
             match storage.flush() {
@@ -514,11 +531,14 @@ impl AsyncGuestStorageFlusher {
                 }
             }
         }
-        let Some((dir, quota_bytes, settings)) = storage.take_async_flush_snapshot() else {
+        let needs_retry = self.retry_pending.load(Ordering::Acquire);
+        if !storage.is_dirty() && !needs_retry {
             return false;
-        };
+        }
+        let (dir, quota_bytes, settings) = storage.snapshot_for_flush();
         let (lock, cvar) = &*self.shared;
         let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.retry_pending.store(false, Ordering::Release);
         self.last_submitted_seq = self.last_submitted_seq.saturating_add(1);
         st.pending = Some(PendingSettingsWrite {
             seq: self.last_submitted_seq,
@@ -560,8 +580,8 @@ impl AsyncGuestStorageFlusher {
     }
 
     /// Synchronous crash-safe barrier for `ShutdownRequested`, `EnterBootMenu`, `RebootStock`,
-    /// and `UsbUpdate`: flushes any dirty state AND waits for any already-in-flight background
-    /// write to finish before returning.
+    /// `UsbUpdate`, and clean exit: flushes any dirty state, waits for any in-flight write, AND
+    /// actively retries if the previous background write failed transiently (e.g. early `EROFS`).
     pub fn flush_sync(&mut self, storage: &mut GuestStorage) -> io::Result<bool> {
         if self.worker.is_none() {
             let wrote = storage.flush()?;
@@ -574,7 +594,8 @@ impl AsyncGuestStorageFlusher {
         let (lock, cvar) = &*self.shared;
         let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut target_seq = self.last_submitted_seq;
-        let wrote = if let Some((dir, quota_bytes, settings)) = snap {
+        let mut wrote = if let Some((dir, quota_bytes, settings)) = snap {
+            self.retry_pending.store(false, Ordering::Release);
             self.last_submitted_seq = self.last_submitted_seq.saturating_add(1);
             target_seq = self.last_submitted_seq;
             st.pending = Some(PendingSettingsWrite {
@@ -590,6 +611,26 @@ impl AsyncGuestStorageFlusher {
         };
         while st.in_flight || st.pending.is_some() || st.completed_seq < target_seq {
             st = cvar.wait(st).unwrap_or_else(|e| e.into_inner());
+        }
+        // If no fresh dirty write was queued here, wait finished above, AND the previous async
+        // write failed (e.g. transient early-boot EROFS), retry now before returning from the
+        // lifecycle/shutdown barrier so the user's setting is never lost!
+        if !wrote && st.last_err.is_some() {
+            let (dir, quota_bytes, settings) = storage.snapshot_for_flush();
+            self.retry_pending.store(false, Ordering::Release);
+            self.last_submitted_seq = self.last_submitted_seq.saturating_add(1);
+            target_seq = self.last_submitted_seq;
+            st.pending = Some(PendingSettingsWrite {
+                seq: target_seq,
+                dir,
+                quota_bytes,
+                settings,
+            });
+            wrote = true;
+            cvar.notify_one();
+            while st.in_flight || st.pending.is_some() || st.completed_seq < target_seq {
+                st = cvar.wait(st).unwrap_or_else(|e| e.into_inner());
+            }
         }
         if let Some((err_seq, ref msg)) = st.last_err
             && err_seq == target_seq
@@ -727,5 +768,64 @@ mod tests {
 
         drop(flusher);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wave11_p1_1_async_flusher_recovers_after_transient_error_on_tick_and_flush_sync() {
+        // 1. Transient failure -> automatic recovery on next 1 Hz `enqueue_dirty` tick
+        let dir1 = tmp_dir("async-retry-tick");
+        let decoy1 = dir1.join("decoy");
+        fs::write(&decoy1, "keep").unwrap();
+        let target1 = dir1.join(SETTINGS_FILE_NAME);
+        std::os::unix::fs::symlink(&decoy1, &target1).unwrap();
+
+        let mut store1 = GuestStorage::open(dir1.clone(), 4 * 1024 * 1024);
+        let mut flusher = AsyncGuestStorageFlusher::spawn();
+        store1.settings_mut().day_brightness_pct = 71;
+        assert!(flusher.enqueue_dirty(&mut store1));
+        flusher.wait_idle();
+        assert!(
+            !flusher.take_sync_ready(),
+            "failed write must not signal sync"
+        );
+
+        // Clear transient obstacle (simulates `p4` transitioning RO -> RW) without re-mutating `store1`
+        fs::remove_file(&target1).unwrap();
+        assert!(
+            flusher.enqueue_dirty(&mut store1),
+            "next 1 Hz tick must automatically retry after transient async write failure"
+        );
+        flusher.wait_idle();
+        assert!(flusher.take_sync_ready());
+        let reloaded1 = GuestStorage::open(dir1.clone(), 4 * 1024 * 1024);
+        assert_eq!(reloaded1.settings().day_brightness_pct, 71);
+
+        // 2. Transient failure -> immediate recovery inside `flush_sync()` barrier (`ShutdownRequested`)
+        let dir2 = tmp_dir("async-retry-sync");
+        let decoy2 = dir2.join("decoy");
+        fs::write(&decoy2, "keep").unwrap();
+        let target2 = dir2.join(SETTINGS_FILE_NAME);
+        std::os::unix::fs::symlink(&decoy2, &target2).unwrap();
+
+        let mut store2 = GuestStorage::open(dir2.clone(), 4 * 1024 * 1024);
+        store2.settings_mut().day_brightness_pct = 64;
+        assert!(flusher.enqueue_dirty(&mut store2));
+        flusher.wait_idle();
+        assert!(!store2.is_dirty());
+
+        // Clear obstacle and invoke `flush_sync()` with `store2.is_dirty() == false` -> must retry & persist!
+        fs::remove_file(&target2).unwrap();
+        assert!(
+            flusher.flush_sync(&mut store2).unwrap(),
+            "flush_sync must actively retry previously failed async write"
+        );
+        assert!(flusher.take_sync_ready());
+        let reloaded2 = GuestStorage::open(dir2.clone(), 4 * 1024 * 1024);
+        assert_eq!(reloaded2.settings().day_brightness_pct, 64);
+
+        drop(flusher);
+        let _ = fs::remove_dir_all(&dir1);
+        let _ = fs::remove_dir_all(&dir2);
     }
 }

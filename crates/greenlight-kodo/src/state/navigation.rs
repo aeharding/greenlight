@@ -84,6 +84,26 @@ impl KodoEngine {
         self.sync_frame_immediate();
     }
 
+    /// Cold-boot directly into Door-Open Stealth Pre-Wake (`awake = false`, `wake` snapped to
+    /// exact `0.0`) so Frame 0 stays pure `#000000` with 0 shaders / 0 draw calls (never emitting
+    /// a bright Frame 0 or a 220 ms `1.0 -> 0.0` exhale) and immediately enters `settled_stealth_dark`
+    /// warmup while LVDS is asleep.
+    pub fn enter_cold_stealth_sleep(&mut self) {
+        self.awake = false;
+        self.cold_boot_reveal_armed = false;
+        self.cold_boot_reveal_step_clamps = 0;
+        self.pending_sleep_after_reverse = false;
+        // Already cold-booted dark (LVDS is in stealth sleep mode 6); never emit a spurious
+        // `RequestDeepSleep` (`SetScreenOff { off: true }`) before ACC-ON wakes the display.
+        self.deep_sleep_requested = true;
+        self.acc_off_exhale_elapsed_s = 0.0;
+        self.acc_off_exhale_start_wake = 0.0;
+        self.springs.wake.k = WAKE_SLEEP_K;
+        self.springs.wake.d = WAKE_SLEEP_D;
+        self.springs.wake.snap(0.0);
+        self.sync_frame_immediate();
+    }
+
     pub(crate) fn set_awake(&mut self, awake: bool) {
         if !awake && self.hw_reverse_engaged {
             // FMVSS 111 safety rule: NEVER sleep or emit RequestDeepSleep while hardware Reverse is engaged!
