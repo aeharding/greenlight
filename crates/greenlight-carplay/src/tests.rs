@@ -6,48 +6,59 @@ use crate::modes::*;
 use greenlight_compositor::{HudCommand, HudManeuver};
 use mzd_protocol::CarKey;
 
-/// Builds a 45-byte IHDR+IEND stub with ZERO IDAT chunks (must be rejected by strict validator).
-fn make_ihdr_iend_stub(width: u32, height: u32) -> Vec<u8> {
-    let mut out = Vec::new();
-    // 8-byte PNG signature
-    out.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+/// Appends a single PNG chunk `(len || ctype || data || crc32)` to `out`.
+fn push_png_chunk(out: &mut Vec<u8>, ctype: &[u8; 4], data: &[u8]) {
+    let mut body = Vec::with_capacity(4 + data.len());
+    body.extend_from_slice(ctype);
+    body.extend_from_slice(data);
+    let crc = png_crc32(&body);
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    out.extend_from_slice(&body);
+    out.extend_from_slice(&crc.to_be_bytes());
+}
 
-    // IHDR chunk (13 bytes payload)
-    let mut ihdr = Vec::with_capacity(17);
-    ihdr.extend_from_slice(b"IHDR");
+/// Builds a PNG with custom `IHDR` parameters and arbitrary ordered chunks before `IEND`.
+fn make_custom_png(
+    width: u32,
+    height: u32,
+    bit_depth: u8,
+    color_type: u8,
+    interlace: u8,
+    chunks: &[(&[u8; 4], &[u8])],
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+    let mut ihdr = Vec::with_capacity(13);
     ihdr.extend_from_slice(&width.to_be_bytes());
     ihdr.extend_from_slice(&height.to_be_bytes());
-    ihdr.push(8); // bit depth
-    ihdr.push(6); // RGBA color type
+    ihdr.push(bit_depth);
+    ihdr.push(color_type);
     ihdr.push(0); // compression
     ihdr.push(0); // filter
-    ihdr.push(0); // interlace
-    let ihdr_crc = png_crc32(&ihdr);
-    out.extend_from_slice(&13u32.to_be_bytes());
-    out.extend_from_slice(&ihdr);
-    out.extend_from_slice(&ihdr_crc.to_be_bytes());
-
-    // IEND chunk (0 bytes payload)
-    let iend_crc = png_crc32(b"IEND");
-    out.extend_from_slice(&0u32.to_be_bytes());
-    out.extend_from_slice(b"IEND");
-    out.extend_from_slice(&iend_crc.to_be_bytes());
+    ihdr.push(interlace);
+    push_png_chunk(&mut out, b"IHDR", &ihdr);
+    for (ctype, data) in chunks {
+        push_png_chunk(&mut out, ctype, data);
+    }
+    push_png_chunk(&mut out, b"IEND", &[]);
     out
+}
+
+/// Builds a 45-byte IHDR+IEND stub with ZERO IDAT chunks (must be rejected by strict validator).
+fn make_ihdr_iend_stub(width: u32, height: u32) -> Vec<u8> {
+    make_custom_png(width, height, 8, 6, 0, &[])
 }
 
 /// Builds a structurally valid minimal PNG (signature + IHDR + non-empty IDAT + IEND, all CRC-32 valid).
 fn make_minimal_png(width: u32, height: u32) -> Vec<u8> {
-    let mut out = make_ihdr_iend_stub(width, height);
-    let iend = out.split_off(out.len() - 12);
-    let mut idat = Vec::new();
-    idat.extend_from_slice(b"IDAT");
-    idat.extend_from_slice(&[0x78, 0x9C, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01]);
-    let crc = png_crc32(&idat);
-    out.extend_from_slice(&8u32.to_be_bytes());
-    out.extend_from_slice(&idat);
-    out.extend_from_slice(&crc.to_be_bytes());
-    out.extend_from_slice(&iend);
-    out
+    make_custom_png(
+        width,
+        height,
+        8,
+        6,
+        0,
+        &[(b"IDAT", &[0x78, 0x9C, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01])],
+    )
 }
 
 // ============================================================================
@@ -1370,14 +1381,198 @@ fn p0_3_strict_png_validation_and_real_mazda_kodo_assets() {
         Err(OemIconError::FileTooLarge { .. })
     ));
 
-    // 5. Real brushed-silver Mazda OEM return icons in crates/greenlight-kodo/assets/ MUST PASS!
+    // 5. Real smooth-satin Mazda OEM return icons in BOTH mirrored directories MUST PASS,
+    // be bit-for-bit identical 8-bit indexed PLTE PNGs (color_type=3), and fit cleanly
+    // inside the single-RTT IPv6+HAP TCP IW10 byte budget!
     let kodo_assets =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../greenlight-kodo/assets");
+    let oem_assets =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/carplay-oem");
     let real_set = OemIconSet::load_from_dir(&kodo_assets)
-        .expect("real brushed-silver Mazda OEM PNGs must pass strict validation");
-    assert_eq!(real_set.get(120).unwrap().width_px, 120);
-    assert_eq!(real_set.get(180).unwrap().width_px, 180);
-    assert_eq!(real_set.get(256).unwrap().width_px, 256);
+        .expect("real Mazda OEM PNGs in crates/greenlight-kodo/assets must pass strict validation");
+    let mirror_set = OemIconSet::load_from_dir(&oem_assets)
+        .expect("mirrored Mazda OEM PNGs in assets/carplay-oem must pass strict validation");
+    let mut total_bytes = 0usize;
+    for sz in OEM_ICON_SIZES_PX {
+        let a = real_set.get(sz).unwrap();
+        let b = mirror_set.get(sz).unwrap();
+        assert_eq!(a.width_px, sz);
+        assert_eq!(a.height_px, sz);
+        assert_eq!(
+            a.png_bytes, b.png_bytes,
+            "assets/carplay-oem and crates/greenlight-kodo/assets must stay bit-identical for {sz}px"
+        );
+        let info = validate_png_header(&a.png_bytes).unwrap();
+        assert_eq!(info.color_type, 3, "expected 8-bit indexed PLTE for {sz}px");
+        assert_eq!(info.bit_depth, 8);
+        assert_eq!(info.interlace, 0);
+        total_bytes += a.png_bytes.len();
+    }
+    assert!(
+        total_bytes <= MAX_OEM_ICON_TOTAL_IW10_BYTES,
+        "combined OEM PNG payload ({total_bytes} B) exceeds IPv6+HAP IW10 ceiling ({MAX_OEM_ICON_TOTAL_IW10_BYTES} B)"
+    );
+}
+
+#[test]
+fn wave13_indexed_plte_png_validation_accepts_valid_and_rejects_malformed() {
+    let dummy_idat: &[u8] = &[0x78, 0x9C, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01];
+    let valid_plte_16: Vec<u8> = (0u8..16).flat_map(|i| [i * 15, i * 16, i * 16]).collect();
+    assert_eq!(valid_plte_16.len(), 48);
+
+    // 1. Valid 8-bit indexed PNG (color_type=3, PLTE before IDAT, 16 colors) passes both gates.
+    let ok_idx8 = make_custom_png(
+        120,
+        120,
+        8,
+        3,
+        0,
+        &[(b"PLTE", &valid_plte_16), (b"IDAT", dummy_idat)],
+    );
+    let info = validate_png_header(&ok_idx8).expect("valid ct=3 PNG must pass header validation");
+    assert_eq!(info.color_type, 3);
+    assert_eq!(info.bit_depth, 8);
+    assert_eq!(info.interlace, 0);
+    let asset = OemIconAsset::from_png_bytes(ok_idx8.clone(), Some(120), true, None)
+        .expect("valid 8-bit ct=3 PNG must pass OemIconAsset");
+    assert_eq!(asset.width_px, 120);
+
+    // 2. Valid 8-bit RGB (ct=2) and RGBA (ct=6) continue to pass seamlessly.
+    let ok_rgb = make_custom_png(180, 180, 8, 2, 0, &[(b"IDAT", dummy_idat)]);
+    OemIconAsset::from_png_bytes(ok_rgb, Some(180), true, None)
+        .expect("8-bit RGB ct=2 must remain accepted");
+
+    // 3. 4-bit indexed PNG passes generic PNG header check if PLTE <= 48 B, rejects PLTE=51 B,
+    //    and is rejected by OemIconAsset (requires bit_depth=8).
+    let idx4_ok = make_custom_png(
+        120,
+        120,
+        4,
+        3,
+        0,
+        &[(b"PLTE", &valid_plte_16), (b"IDAT", dummy_idat)],
+    );
+    assert_eq!(validate_png_header(&idx4_ok).unwrap().bit_depth, 4);
+    assert_eq!(
+        OemIconAsset::from_png_bytes(idx4_ok, Some(120), true, None),
+        Err(OemIconError::UnsupportedColorFormat {
+            color_type: 3,
+            bit_depth: 4,
+            interlace: 0,
+        })
+    );
+    let plte_51 = vec![0u8; 51];
+    let idx4_too_many = make_custom_png(
+        120,
+        120,
+        4,
+        3,
+        0,
+        &[(b"PLTE", &plte_51), (b"IDAT", dummy_idat)],
+    );
+    assert_eq!(
+        validate_png_header(&idx4_too_many),
+        Err(OemIconError::InvalidPlteLength(51))
+    );
+
+    // 4. Indexed PNG missing PLTE is REJECTED.
+    let missing_plte = make_custom_png(120, 120, 8, 3, 0, &[(b"IDAT", dummy_idat)]);
+    assert_eq!(
+        validate_png_header(&missing_plte),
+        Err(OemIconError::MissingPlte)
+    );
+
+    // 5. PLTE appearing after non-empty IDAT or even 0-length IDAT is REJECTED.
+    let plte_after_idat = make_custom_png(
+        120,
+        120,
+        8,
+        3,
+        0,
+        &[(b"IDAT", dummy_idat), (b"PLTE", &valid_plte_16)],
+    );
+    assert_eq!(
+        validate_png_header(&plte_after_idat),
+        Err(OemIconError::PlteAfterIdat)
+    );
+    let plte_after_empty_idat = make_custom_png(
+        120,
+        120,
+        8,
+        3,
+        0,
+        &[
+            (b"IDAT", &[]),
+            (b"PLTE", &valid_plte_16),
+            (b"IDAT", dummy_idat),
+        ],
+    );
+    assert_eq!(
+        validate_png_header(&plte_after_empty_idat),
+        Err(OemIconError::PlteAfterIdat)
+    );
+
+    // 6. Duplicate PLTE chunk is REJECTED.
+    let dup_plte = make_custom_png(
+        120,
+        120,
+        8,
+        3,
+        0,
+        &[
+            (b"PLTE", &valid_plte_16),
+            (b"PLTE", &valid_plte_16),
+            (b"IDAT", dummy_idat),
+        ],
+    );
+    assert_eq!(
+        validate_png_header(&dup_plte),
+        Err(OemIconError::DuplicatePlte)
+    );
+
+    // 7. Invalid PLTE lengths (0, not multiple of 3, > 768) are REJECTED.
+    for bad_len in [0usize, 1, 2, 4, 771] {
+        let bad_plte = vec![0u8; bad_len];
+        let png = make_custom_png(
+            120,
+            120,
+            8,
+            3,
+            0,
+            &[(b"PLTE", &bad_plte), (b"IDAT", dummy_idat)],
+        );
+        assert_eq!(
+            validate_png_header(&png),
+            Err(OemIconError::InvalidPlteLength(bad_len as u32)),
+            "expected InvalidPlteLength({bad_len})"
+        );
+    }
+
+    // 8. Corrupted PLTE CRC-32 is REJECTED with InvalidChunkCrc("PLTE").
+    let mut bad_plte_crc = ok_idx8;
+    // Offset = 8 (sig) + 25 (IHDR) + 8 (PLTE len+type) + 48 (PLTE data) = 89 -> CRC at 89..93
+    bad_plte_crc[90] ^= 0x80;
+    assert!(matches!(
+        validate_png_header(&bad_plte_crc),
+        Err(OemIconError::InvalidChunkCrc {
+            chunk: [b'P', b'L', b'T', b'E'],
+            ..
+        })
+    ));
+
+    // 9. PLTE in grayscale (color_type=0) is REJECTED per PNG spec §11.2.3.
+    let gray_plte = make_custom_png(
+        120,
+        120,
+        8,
+        0,
+        0,
+        &[(b"PLTE", &valid_plte_16), (b"IDAT", dummy_idat)],
+    );
+    assert_eq!(
+        validate_png_header(&gray_plte),
+        Err(OemIconError::UnexpectedPlte { color_type: 0 })
+    );
 }
 
 #[test]

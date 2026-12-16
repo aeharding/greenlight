@@ -10,6 +10,7 @@ FONT_PATH := $(REPO_ROOT)/crates/greenlight-compositor/assets/Inter-Regular.ttf
 ATLAS_RGB := $(REPO_ROOT)/crates/greenlight-kodo/assets/kodo-msdf-atlas.rgb
 ATLAS_RS := $(REPO_ROOT)/crates/greenlight-kodo/src/msdf/atlas_data.rs
 ASSETS_DIR := $(REPO_ROOT)/crates/greenlight-kodo/assets
+OEM_ASSETS_DIR := $(REPO_ROOT)/assets/carplay-oem
 PREVIEW_DIR := $(HOME)/.local/share/mini-preview/greenlight/kodo-rust-preview
 
 .PHONY: all bake icons clean
@@ -32,8 +33,8 @@ bake: msdf_baker
 		--out-atlas-png "$(PREVIEW_DIR)/msdf-atlas-debug.png"
 
 icons: mazda_icon
-	mkdir -p $(ASSETS_DIR) $(PREVIEW_DIR)
-	./mazda_icon --out-dir "$(ASSETS_DIR)" --preview-256 "$(PREVIEW_DIR)/carplay-mazda-oem-256.png"
+	mkdir -p $(ASSETS_DIR) $(OEM_ASSETS_DIR) $(PREVIEW_DIR)
+	./mazda_icon --out-dir "$(ASSETS_DIR)" --mirror-dir "$(OEM_ASSETS_DIR)" --preview-256 "$(PREVIEW_DIR)/carplay-mazda-oem-256.png"
 
 clean:
 	rm -f msdf_baker mazda_icon

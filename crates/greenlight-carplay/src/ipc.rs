@@ -681,6 +681,12 @@ impl NightModeSync {
 /// Required Apple CarPlay OEM return icon dimensions (px).
 pub const OEM_ICON_SIZES_PX: [u16; 3] = [120, 180, 256];
 
+/// Combined byte ceiling across all 3 OEM return icons (`120` + `180` + `256` px) so
+/// `cprxd`'s CarPlay `GET /info` response fits in a single IPv6 `fe80::` TCP IW10 burst:
+/// `14,280 B` (10 × 1,428 B MSS w/ TCP timestamps) − `5,235 B` bplist − `160 B` RTSP
+/// headers − `252 B` HAP ChaCha20-Poly1305 framing = `8,633 B`.
+pub const MAX_OEM_ICON_TOTAL_IW10_BYTES: usize = 8_633;
+
 /// Standard asset filenames inside `crates/greenlight-kodo/assets/`.
 pub const OEM_ICON_FILENAMES: [(u16, &str); 3] = [
     (120, "carplay-mazda-oem-120.png"),
@@ -722,6 +728,13 @@ pub enum OemIconError {
         chunk: [u8; 4],
         expected: u32,
         actual: u32,
+    },
+    MissingPlte,
+    DuplicatePlte,
+    PlteAfterIdat,
+    InvalidPlteLength(u32),
+    UnexpectedPlte {
+        color_type: u8,
     },
     MissingIdat,
     MissingIend,
@@ -771,6 +784,23 @@ impl fmt::Display for OemIconError {
                 "PNG chunk {:?} CRC-32 mismatch: expected {expected:#010x}, got {actual:#010x}",
                 String::from_utf8_lossy(chunk)
             ),
+            Self::MissingPlte => {
+                f.write_str("indexed PNG (color_type=3) missing required PLTE palette chunk")
+            }
+            Self::DuplicatePlte => f.write_str("PNG contains duplicate PLTE palette chunk"),
+            Self::PlteAfterIdat => f.write_str("PNG PLTE palette chunk appears after IDAT"),
+            Self::InvalidPlteLength(n) => {
+                write!(
+                    f,
+                    "invalid PNG PLTE chunk length {n} (expected 3..=768 bytes, multiple of 3)"
+                )
+            }
+            Self::UnexpectedPlte { color_type } => {
+                write!(
+                    f,
+                    "PNG PLTE palette chunk is forbidden for grayscale color_type={color_type}"
+                )
+            }
             Self::MissingIdat => f.write_str("PNG contains no non-empty IDAT pixel data chunk"),
             Self::MissingIend => f.write_str("PNG missing terminating IEND chunk"),
             Self::InvalidIendLength(n) => write!(f, "invalid IEND chunk length {n} (expected 0)"),
@@ -781,7 +811,7 @@ impl fmt::Display for OemIconError {
                 interlace,
             } => write!(
                 f,
-                "unsupported CarPlay OEM icon PNG format (color_type={color_type}, bit_depth={bit_depth}, interlace={interlace}; expected 8-bit non-interlaced RGB/RGBA)"
+                "unsupported CarPlay OEM icon PNG format (color_type={color_type}, bit_depth={bit_depth}, interlace={interlace}; expected 8-bit non-interlaced RGB/indexed/RGBA)"
             ),
             Self::NonSquare { width, height } => {
                 write!(f, "CarPlay OEM icon must be square, got {width}x{height}")
@@ -832,8 +862,10 @@ fn is_valid_png_color_depth(color_type: u8, bit_depth: u8) -> bool {
     }
 }
 
-/// Validates PNG signature, `IHDR` fields & CRC-32, every chunk's CRC-32, presence of at least
-/// one non-empty `IDAT` chunk, zero-length `IEND` terminator, and absence of trailing garbage.
+/// Validates PNG signature, `IHDR` fields & CRC-32, every chunk's CRC-32, strict `PLTE`
+/// palette rules (`3..=768` bytes, multiple of 3, bounded by `2^bit_depth` for indexed PNGs,
+/// unique, and strictly before the first `IDAT`), presence of at least one non-empty `IDAT`
+/// chunk, zero-length `IEND` terminator, and absence of trailing garbage.
 pub fn validate_png_header(bytes: &[u8]) -> Result<PngInfo, OemIconError> {
     if bytes.len() > MAX_OEM_ICON_BYTES {
         return Err(OemIconError::FileTooLarge {
@@ -889,9 +921,11 @@ pub fn validate_png_header(bytes: &[u8]) -> Result<PngInfo, OemIconError> {
         return Err(OemIconError::InvalidIhdrField("interlace must be 0 or 1"));
     }
 
-    // Walk every chunk after IHDR: verify every chunk CRC-32, require >= 1 non-empty IDAT,
-    // require zero-length IEND, and reject trailing garbage after IEND.
+    // Walk every chunk after IHDR: verify every chunk CRC-32, enforce strict PLTE rules,
+    // require >= 1 non-empty IDAT, require zero-length IEND, and reject trailing garbage.
     let mut off = 33usize; // 8 (sig) + 25 (IHDR)
+    let mut saw_plte = false;
+    let mut saw_any_idat = false;
     let mut saw_non_empty_idat = false;
     let mut saw_iend = false;
     while off + 12 <= bytes.len() {
@@ -928,8 +962,31 @@ pub fn validate_png_header(bytes: &[u8]) -> Result<PngInfo, OemIconError> {
             });
         }
 
-        if &ctype == b"IDAT" && clen > 0 {
-            saw_non_empty_idat = true;
+        if &ctype == b"PLTE" {
+            if saw_plte {
+                return Err(OemIconError::DuplicatePlte);
+            }
+            if saw_any_idat {
+                return Err(OemIconError::PlteAfterIdat);
+            }
+            if matches!(color_type, 0 | 4) {
+                return Err(OemIconError::UnexpectedPlte { color_type });
+            }
+            let max_plte_bytes = if color_type == 3 {
+                3u32 << bit_depth
+            } else {
+                768
+            };
+            if clen_u32 == 0 || clen_u32 > max_plte_bytes || !clen_u32.is_multiple_of(3) {
+                return Err(OemIconError::InvalidPlteLength(clen_u32));
+            }
+            saw_plte = true;
+        }
+        if &ctype == b"IDAT" {
+            saw_any_idat = true;
+            if clen > 0 {
+                saw_non_empty_idat = true;
+            }
         }
         if &ctype == b"IEND" {
             if clen_u32 != 0 {
@@ -946,6 +1003,9 @@ pub fn validate_png_header(bytes: &[u8]) -> Result<PngInfo, OemIconError> {
 
     if !saw_iend {
         return Err(OemIconError::MissingIend);
+    }
+    if color_type == 3 && !saw_plte {
+        return Err(OemIconError::MissingPlte);
     }
     if !saw_non_empty_idat {
         return Err(OemIconError::MissingIdat);
@@ -982,8 +1042,9 @@ pub struct OemIconAsset {
 }
 
 impl OemIconAsset {
-    /// Validates `png_bytes` as a bounded, square 120/180/256px 8-bit non-interlaced RGB/RGBA
-    /// CarPlay OEM icon PNG.
+    /// Validates `png_bytes` as a bounded, square 120/180/256px 8-bit non-interlaced
+    /// RGB (`color_type=2`), indexed-palette (`color_type=3` with valid `PLTE`), or RGBA
+    /// (`color_type=6`) CarPlay OEM icon PNG.
     pub fn from_png_bytes(
         png_bytes: Vec<u8>,
         expected_size_px: Option<u16>,
@@ -997,7 +1058,7 @@ impl OemIconAsset {
             });
         }
         let info = validate_png_header(&png_bytes)?;
-        if !matches!(info.color_type, 2 | 6) || info.bit_depth != 8 || info.interlace != 0 {
+        if !matches!(info.color_type, 2 | 3 | 6) || info.bit_depth != 8 || info.interlace != 0 {
             return Err(OemIconError::UnsupportedColorFormat {
                 color_type: info.color_type,
                 bit_depth: info.bit_depth,

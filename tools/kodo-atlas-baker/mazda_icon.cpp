@@ -1,9 +1,13 @@
-// Greenlight OS — Brushed-Silver Mazda CarPlay OEM Return Icon Renderer
+// Greenlight OS — Smooth-Satin Silver Mazda CarPlay OEM Return Icon Renderer
 //
-// Renders the sculpted brushed-silver Mazda "Flying M" emblem on deep #05070B
-// obsidian with subtle metallic specular bevel, directional brushed-titanium
-// micro-grain, and Apple CarPlay squircle-safe padding at 120x120, 180x180,
-// and 256x256 (8x8 supersampled analytical SDF).
+// Renders the sculpted satin-silver Mazda "Flying M" emblem on flat #05070B
+// obsidian with metallic specular bevel and Apple CarPlay squircle-safe padding
+// at 120x120, 180x180, and 256x256 (6x6 supersampled analytical SDF).
+//
+// Encodes deterministic 8-bit indexed PNGs (color_type = 3, PLTE = 16 colors,
+// index 0 = #05070B) using optimal per-filter libpng compression so all three
+// OEM icons stay comfortably under the 8,633 B IPv6+HAP TCP IW10 budget for
+// single-RTT CarPlay GET /info delivery.
 
 #include <png.h>
 
@@ -13,11 +17,17 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <map>
 #include <string>
 #include <thread>
 #include <vector>
 
 namespace {
+
+constexpr uint8_t kObsidianR = 5;
+constexpr uint8_t kObsidianG = 7;
+constexpr uint8_t kObsidianB = 11;
+constexpr size_t kPaletteSize = 16;
 
 struct Vec2 {
     double x = 0.0, y = 0.0;
@@ -31,17 +41,27 @@ struct Vec3 {
     Vec3 operator+(const Vec3& o) const { return {x + o.x, y + o.y, z + o.z}; }
     Vec3 operator-(const Vec3& o) const { return {x - o.x, y - o.y, z - o.z}; }
     Vec3 operator*(double s) const { return {x * s, y * s, z * s}; }
-    Vec3 operator*(const Vec3& o) const { return {x * o.x, y * o.y, z * o.z}; }
+};
+
+struct Rgb8 {
+    uint8_t r = 0, g = 0, b = 0;
+    uint32_t packed() const {
+        return (static_cast<uint32_t>(r) << 16) | (static_cast<uint32_t>(g) << 8) |
+               static_cast<uint32_t>(b);
+    }
+    bool operator==(const Rgb8& o) const { return r == o.r && g == o.g && b == o.b; }
 };
 
 inline double dot(const Vec2& a, const Vec2& b) { return a.x * b.x + a.y * b.y; }
 inline double dot(const Vec3& a, const Vec3& b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
 inline double clampd(double v, double lo, double hi) { return std::max(lo, std::min(hi, v)); }
-inline double mixd(double a, double b, double t) { return a + (b - a) * t; }
 inline Vec3 mix3(const Vec3& a, const Vec3& b, double t) { return a * (1.0 - t) + b * t; }
 inline double smoothstep(double e0, double e1, double x) {
     double t = clampd((x - e0) / (e1 - e0), 0.0, 1.0);
     return t * t * (3.0 - 2.0 * t);
+}
+inline double luma(const Rgb8& c) {
+    return 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b;
 }
 
 inline Vec3 normalize3(const Vec3& v) {
@@ -50,7 +70,7 @@ inline Vec3 normalize3(const Vec3& v) {
 }
 
 // High-density closed polyline sampled from exact symmetric cubic Beziers.
-// Dense sampling (128 segs per cubic) gives sub-0.0001 precision for analytical SDF & normals.
+// Dense sampling (96 segs per cubic) gives sub-0.0001 precision for analytical SDF & normals.
 struct PolyContour {
     std::vector<Vec2> pts;
 
@@ -142,11 +162,11 @@ struct MazdaEmblemSDF {
             bot_hole.add_cubic({0.000, -0.476}, {-0.365, -0.476}, {-0.592, -0.268}, {-0.618, -0.025});
             bot_hole.add_cubic({-0.618, -0.025}, {-0.630, 0.065}, {-0.625,  0.178}, {-0.572,  0.188});
             // Underside of left wing back down to taut central V-tip
-            bot_hole.add_cubic({-0.572, 0.188}, {-0.365,  0.220}, {-0.155,  0.030}, { 0.000, -0.285});
+            bot_hole.add_cubic({-0.572,  0.188}, {-0.365,  0.220}, {-0.155,  0.030}, { 0.000, -0.285});
         }
     }
 
-    // Signed distance to the brushed-silver emblem: positive INSIDE metal, negative OUTSIDE.
+    // Signed distance to the satin-silver emblem: positive INSIDE metal, negative OUTSIDE.
     double eval(const Vec2& p) const {
         double d_out = outer.signed_distance(p);
         double d_top = top_hole.signed_distance(p);
@@ -166,52 +186,13 @@ struct MazdaEmblemSDF {
     }
 };
 
-// Smooth deterministic hash for fine horizontal brushed-aluminum micro-grain
-inline double hash11(double p) {
-    p = std::sin(p * 127.1 + 311.7) * 43758.5453123;
-    return p - std::floor(p);
-}
-
-inline double value_noise_1d(double x) {
-    double i = std::floor(x);
-    double f = x - i;
-    double u = f * f * (3.0 - 2.0 * f);
-    return mixd(hash11(i), hash11(i + 1.0), u);
-}
-
-inline double brushed_grain(double x, double y) {
-    // Anisotropic brushed metal: fine vertical grain (~180 lines/icon), long horizontal stretch
-    double y_band = y * 170.0;
-    double streak_a = value_noise_1d(y_band + 0.18 * x * 12.0);
-    double streak_b = value_noise_1d(y_band * 2.13 + 37.4 - 0.12 * x * 8.0);
-    double micro = (streak_a * 0.65 + streak_b * 0.35) - 0.5;
-    return micro;
-}
-
 Vec3 shade_pixel(const MazdaEmblemSDF& sdf, double x, double y, double px_size) {
-    // 1. Deep #05070B obsidian base (RGB 5, 7, 11 = 0.0196, 0.0275, 0.0431)
-    const Vec3 obsidian{5.0 / 255.0, 7.0 / 255.0, 11.0 / 255.0};
-
-    // Ultra-subtle cool obsidian radial studio sheen behind the emblem
-    double r_halo = std::hypot(x * 0.85, (y - 0.06) * 1.05);
-    double halo = std::exp(-r_halo * r_halo * 2.6);
-    Vec3 bg = obsidian + Vec3{0.022, 0.028, 0.042} * halo;
-
-    // Subtle dark brushed background micro-sheen (barely perceptible luxury depth)
-    double bg_vignette = smoothstep(1.38, 0.35, std::hypot(x, y));
-    bg = mix3(obsidian * 0.85, bg, bg_vignette);
-
-    // Subtle soft ambient-occlusion drop shadow directly under the emblem
-    double d_shadow = sdf.eval({x - 0.008, y + 0.036});
-    double shadow_a = smoothstep(-0.085, 0.020, d_shadow) * 0.52;
-    bg = bg * (1.0 - shadow_a);
-
-    // Subtle ambient silver-blue edge reflection glow directly behind the metal
-    double d = sdf.eval({x, y});
-    double aura = std::exp(-std::pow(std::max(0.0, -d) / 0.095, 2.0)) * 0.035;
-    bg = bg + Vec3{0.58, 0.66, 0.80} * aura;
+    // 1. Flat #05070B obsidian base (RGB 5, 7, 11) so the outer squircle canvas compresses
+    // into pure zero-entropy runs with razor-sharp contrast against the silver emblem.
+    const Vec3 bg{kObsidianR / 255.0, kObsidianG / 255.0, kObsidianB / 255.0};
 
     // Anti-aliased coverage across the exact analytical SDF boundary
+    double d = sdf.eval({x, y});
     double aa = std::max(px_size * 0.55, 0.0015);
     double cov = smoothstep(-aa, aa, d);
     if (cov <= 0.0005) {
@@ -225,21 +206,19 @@ Vec3 shade_pixel(const MazdaEmblemSDF& sdf, double x, double y, double px_size) 
     double hy1 = sdf.height_profile({x, y + eps});
     double hy0 = sdf.height_profile({x, y - eps});
 
-    // Subtle horizontal brushed-grain normal perturbation
-    double grain = brushed_grain(x, y);
     double gx = (hx1 - hx0) / (2.0 * eps);
-    double gy = (hy1 - hy0) / (2.0 * eps) + grain * 0.075;
+    double gy = (hy1 - hy0) / (2.0 * eps);
     Vec3 N = normalize3({-gx, -gy, 1.0});
     Vec3 V{0.0, 0.0, 1.0};
 
-    // 3. Studio metallic reflection environment (automotive brushed silver/titanium)
+    // 3. Studio metallic reflection environment (automotive smooth satin silver/titanium)
     // Reflected direction R = 2(N·V)N - V
     double ndv = clampd(dot(N, V), 0.0, 1.0);
     Vec3 R = normalize3(N * (2.0 * ndv) - V);
 
     // Studio softbox horizon ramp along rotated reflection vector (upper-left to lower-right diagonal!)
     double env_coord = R.y * 0.78 - R.x * 0.52 + (y * 0.35 - x * 0.22);
-    // Multi-band metallic reflection: satin machined brushed silver/titanium (never blown-out white)
+    // Multi-band metallic reflection: satin machined silver/titanium (never blown-out white)
     Vec3 dark_steel{0.27, 0.30, 0.35};
     Vec3 mid_silver{0.64, 0.68, 0.74};
     Vec3 bright_silver{0.86, 0.89, 0.94};
@@ -272,7 +251,7 @@ Vec3 shade_pixel(const MazdaEmblemSDF& sdf, double x, double y, double px_size) 
     // Fresnel boost along grazing bevel slopes
     double fresnel = std::pow(1.0 - ndv, 3.0);
 
-    // Combine brushed-silver diffuse, metallic reflection, specular bevel, and fine micro-grain
+    // Combine smooth satin-silver diffuse, metallic reflection, and specular bevel
     Vec3 metal = env * (0.65 + 0.28 * diff1 + 0.13 * diff2);
     metal = metal + Vec3{0.96, 0.98, 1.00} * (spec1 * 0.30 + spec1_tight * 0.28);
     metal = metal + Vec3{0.76, 0.82, 0.92} * (spec2 * 0.20 + fresnel * 0.16);
@@ -282,10 +261,6 @@ Vec3 shade_pixel(const MazdaEmblemSDF& sdf, double x, double y, double px_size) 
     double bevel_lit = clampd(dot(N, normalize3({-0.55, 0.75, 0.35})), 0.0, 1.0);
     metal = metal + Vec3{0.94, 0.97, 1.00} * (bevel_band * (0.08 + 0.20 * bevel_lit));
 
-    // Apply subtle anisotropic brushed-silver grain luminance variation (±5.5%)
-    metal = metal * (1.0 + grain * 0.11);
-
-    // Subtle overall contrast tone curve (keeps silver crisp, luminous, never washed out)
     metal.x = clampd(metal.x, 0.0, 1.0);
     metal.y = clampd(metal.y, 0.0, 1.0);
     metal.z = clampd(metal.z, 0.0, 1.0);
@@ -293,40 +268,247 @@ Vec3 shade_pixel(const MazdaEmblemSDF& sdf, double x, double y, double px_size) 
     return mix3(bg, metal, cov);
 }
 
-bool write_png_rgba(const std::string& path, int size, const std::vector<uint8_t>& rgba) {
+struct QuantizedImage {
+    std::vector<Rgb8> palette;
+    std::vector<uint8_t> indices;
+    double psnr_db = 99.9;
+};
+
+QuantizedImage quantize_luma_palette(const std::vector<Rgb8>& pixels, size_t max_colors) {
+    const Rgb8 bg{kObsidianR, kObsidianG, kObsidianB};
+    std::map<uint32_t, uint64_t> counts;
+    for (const Rgb8& p : pixels) {
+        counts[p.packed()]++;
+    }
+
+    const bool has_bg = counts.erase(bg.packed()) > 0;
+    struct ColorCount {
+        Rgb8 color;
+        uint64_t count;
+        double lum;
+    };
+    std::vector<ColorCount> items;
+    items.reserve(counts.size());
+    for (const auto& kv : counts) {
+        Rgb8 c{
+            static_cast<uint8_t>((kv.first >> 16) & 0xFF),
+            static_cast<uint8_t>((kv.first >> 8) & 0xFF),
+            static_cast<uint8_t>(kv.first & 0xFF),
+        };
+        items.push_back({c, kv.second, luma(c)});
+    }
+    std::sort(items.begin(), items.end(), [](const ColorCount& a, const ColorCount& b) {
+        if (a.lum != b.lum) return a.lum < b.lum;
+        return a.color.packed() < b.color.packed();
+    });
+
+    const size_t n_fg = max_colors - (has_bg ? 1 : 0);
+    std::vector<Rgb8> pal;
+    if (has_bg) pal.push_back(bg);
+
+    if (items.size() <= n_fg) {
+        for (const auto& it : items) pal.push_back(it.color);
+    } else {
+        const double lo = items.front().lum;
+        const double hi = items.back().lum;
+        std::vector<std::array<double, 3>> seeds;
+        seeds.reserve(n_fg);
+        for (size_t j = 0; j < n_fg; ++j) {
+            const double target = lo + (hi - lo) * (static_cast<double>(j) + 0.5) / n_fg;
+            const ColorCount* best = &items.front();
+            double best_diff = std::abs(best->lum - target);
+            for (const auto& it : items) {
+                const double diff = std::abs(it.lum - target);
+                if (diff < best_diff) {
+                    best_diff = diff;
+                    best = &it;
+                }
+            }
+            seeds.push_back({
+                static_cast<double>(best->color.r),
+                static_cast<double>(best->color.g),
+                static_cast<double>(best->color.b),
+            });
+        }
+
+        // 8 iterations of sqrt(count)-weighted 3D RGB k-means so specular highlights,
+        // midtones, and anti-aliased edge ramps stay smooth and deterministic.
+        for (int iter = 0; iter < 8; ++iter) {
+            std::vector<std::array<double, 4>> sums(n_fg, {0.0, 0.0, 0.0, 0.0});
+            for (const auto& it : items) {
+                const double wt = std::sqrt(static_cast<double>(it.count));
+                size_t best_j = 0;
+                double best_d2 = 1e30;
+                for (size_t j = 0; j < n_fg; ++j) {
+                    const double dr = it.color.r - seeds[j][0];
+                    const double dg = it.color.g - seeds[j][1];
+                    const double db = it.color.b - seeds[j][2];
+                    const double d2 = dr * dr + dg * dg + db * db;
+                    if (d2 < best_d2) {
+                        best_d2 = d2;
+                        best_j = j;
+                    }
+                }
+                sums[best_j][0] += it.color.r * wt;
+                sums[best_j][1] += it.color.g * wt;
+                sums[best_j][2] += it.color.b * wt;
+                sums[best_j][3] += wt;
+            }
+            for (size_t j = 0; j < n_fg; ++j) {
+                if (sums[j][3] > 0.0) {
+                    seeds[j][0] = sums[j][0] / sums[j][3];
+                    seeds[j][1] = sums[j][1] / sums[j][3];
+                    seeds[j][2] = sums[j][2] / sums[j][3];
+                }
+            }
+        }
+
+        std::vector<Rgb8> fg_pal;
+        fg_pal.reserve(n_fg);
+        for (const auto& s : seeds) {
+            Rgb8 c{
+                static_cast<uint8_t>(std::lround(clampd(s[0], 0.0, 255.0))),
+                static_cast<uint8_t>(std::lround(clampd(s[1], 0.0, 255.0))),
+                static_cast<uint8_t>(std::lround(clampd(s[2], 0.0, 255.0))),
+            };
+            if (has_bg && c == bg) continue;
+            if (std::find(fg_pal.begin(), fg_pal.end(), c) == fg_pal.end()) {
+                fg_pal.push_back(c);
+            }
+        }
+        std::sort(fg_pal.begin(), fg_pal.end(), [](const Rgb8& a, const Rgb8& b) {
+            const double la = luma(a);
+            const double lb = luma(b);
+            if (la != lb) return la < lb;
+            return a.packed() < b.packed();
+        });
+        pal.insert(pal.end(), fg_pal.begin(), fg_pal.end());
+    }
+
+    QuantizedImage out;
+    out.palette = std::move(pal);
+    out.indices.resize(pixels.size(), 0);
+
+    double mse = 0.0;
+    for (size_t i = 0; i < pixels.size(); ++i) {
+        const Rgb8& c = pixels[i];
+        size_t best_j = 0;
+        int best_d2 = 1 << 30;
+        for (size_t j = 0; j < out.palette.size(); ++j) {
+            const int dr = static_cast<int>(c.r) - static_cast<int>(out.palette[j].r);
+            const int dg = static_cast<int>(c.g) - static_cast<int>(out.palette[j].g);
+            const int db = static_cast<int>(c.b) - static_cast<int>(out.palette[j].b);
+            const int d2 = dr * dr + dg * dg + db * db;
+            if (d2 < best_d2) {
+                best_d2 = d2;
+                best_j = j;
+            }
+        }
+        out.indices[i] = static_cast<uint8_t>(best_j);
+        mse += static_cast<double>(best_d2);
+    }
+    mse /= static_cast<double>(pixels.size() * 3);
+    out.psnr_db = (mse <= 0.0) ? 99.9 : (10.0 * std::log10((255.0 * 255.0) / mse));
+    return out;
+}
+
+void png_vec_write(png_structp png, png_bytep data, png_size_t length) {
+    auto* out = static_cast<std::vector<uint8_t>*>(png_get_io_ptr(png));
+    out->insert(out->end(), data, data + length);
+}
+
+void png_vec_flush(png_structp /*png*/) {}
+
+// Keep setjmp isolated from non-trivial C++ locals so g++ -O2 -Wall -Wextra -Werror
+// never sees a clobbered automatic object across longjmp.
+bool encode_indexed_png_with_filter(int size,
+                                    const png_color* palette,
+                                    int num_palette,
+                                    png_bytep* row_ptrs,
+                                    int filter_mask,
+                                    std::vector<uint8_t>* out) {
+    out->clear();
+    png_structp png = png_create_write_struct(PNG_LIBPNG_VER_STRING, nullptr, nullptr, nullptr);
+    if (!png) return false;
+    png_infop info = png_create_info_struct(png);
+    if (!info) {
+        png_destroy_write_struct(&png, nullptr);
+        return false;
+    }
+    if (setjmp(png_jmpbuf(png))) {
+        png_destroy_write_struct(&png, &info);
+        return false;
+    }
+    png_set_write_fn(png, out, png_vec_write, png_vec_flush);
+    png_set_compression_level(png, 9);
+    png_set_filter(png, PNG_FILTER_TYPE_BASE, filter_mask);
+    png_set_IHDR(png, info, static_cast<png_uint_32>(size), static_cast<png_uint_32>(size), 8,
+                 PNG_COLOR_TYPE_PALETTE, PNG_INTERLACE_NONE, PNG_COMPRESSION_TYPE_DEFAULT,
+                 PNG_FILTER_TYPE_DEFAULT);
+    png_set_PLTE(png, info, palette, num_palette);
+    png_write_info(png, info);
+    png_write_image(png, row_ptrs);
+    png_write_end(png, nullptr);
+    png_destroy_write_struct(&png, &info);
+    return true;
+}
+
+bool encode_best_indexed_png(int size,
+                             const QuantizedImage& qimg,
+                             std::vector<uint8_t>* best_bytes) {
+    std::vector<png_color> pal(qimg.palette.size());
+    for (size_t i = 0; i < qimg.palette.size(); ++i) {
+        pal[i].red = qimg.palette[i].r;
+        pal[i].green = qimg.palette[i].g;
+        pal[i].blue = qimg.palette[i].b;
+    }
+    std::vector<png_bytep> rows(static_cast<size_t>(size));
+    for (int y = 0; y < size; ++y) {
+        rows[static_cast<size_t>(y)] =
+            const_cast<png_bytep>(&qimg.indices[static_cast<size_t>(y) * static_cast<size_t>(size)]);
+    }
+
+    constexpr std::array<int, 6> kFilters = {
+        PNG_FILTER_NONE,
+        PNG_FILTER_SUB,
+        PNG_FILTER_UP,
+        PNG_FILTER_AVG,
+        PNG_FILTER_PAETH,
+        PNG_ALL_FILTERS,
+    };
+
+    best_bytes->clear();
+    std::vector<uint8_t> candidate;
+    for (int mask : kFilters) {
+        if (!encode_indexed_png_with_filter(size, pal.data(), static_cast<int>(pal.size()),
+                                            rows.data(), mask, &candidate)) {
+            return false;
+        }
+        if (best_bytes->empty() || candidate.size() < best_bytes->size()) {
+            *best_bytes = candidate;
+        }
+    }
+    return !best_bytes->empty();
+}
+
+bool write_file_bytes(const std::string& path, const std::vector<uint8_t>& bytes) {
     FILE* fp = std::fopen(path.c_str(), "wb");
     if (!fp) {
         std::fprintf(stderr, "Failed to open %s\n", path.c_str());
         return false;
     }
-    png_structp png = png_create_write_struct(PNG_LIBPNG_VER_STRING, nullptr, nullptr, nullptr);
-    if (!png) { std::fclose(fp); return false; }
-    png_infop info = png_create_info_struct(png);
-    if (!info) { png_destroy_write_struct(&png, nullptr); std::fclose(fp); return false; }
-    if (setjmp(png_jmpbuf(png))) {
-        png_destroy_write_struct(&png, &info);
-        std::fclose(fp);
-        return false;
-    }
-    png_init_io(png, fp);
-    png_set_IHDR(png, info, size, size, 8, PNG_COLOR_TYPE_RGBA,
-                 PNG_INTERLACE_NONE, PNG_COMPRESSION_TYPE_DEFAULT, PNG_FILTER_TYPE_DEFAULT);
-    png_write_info(png, info);
-
-    std::vector<png_bytep> rows(size);
-    for (int y = 0; y < size; ++y) {
-        rows[y] = const_cast<png_bytep>(&rgba[static_cast<size_t>(y) * size * 4]);
-    }
-    png_write_image(png, rows.data());
-    png_write_end(png, nullptr);
-    png_destroy_write_struct(&png, &info);
+    const bool ok = (std::fwrite(bytes.data(), 1, bytes.size(), fp) == bytes.size());
     std::fclose(fp);
-    return true;
+    return ok;
 }
 
-void render_icon(const MazdaEmblemSDF& sdf, int size, const std::string& out_path) {
-    std::vector<uint8_t> rgba(static_cast<size_t>(size) * size * 4, 255);
-    const int SS = 6; // 6x6 = 36 stratified supersamples per pixel!
+bool render_icon(const MazdaEmblemSDF& sdf,
+                 int size,
+                 const std::string& out_path,
+                 const std::string& mirror_path,
+                 size_t* out_byte_len) {
+    std::vector<Rgb8> pixels(static_cast<size_t>(size) * static_cast<size_t>(size));
+    const int SS = 6; // 6x6 = 36 stratified supersamples per pixel
     const double inv_ss2 = 1.0 / (SS * SS);
     const double px_size = 2.0 / size;
 
@@ -347,11 +529,13 @@ void render_icon(const MazdaEmblemSDF& sdf, int size, const std::string& out_pat
                     }
                 }
                 acc = acc * inv_ss2;
-                size_t idx = (static_cast<size_t>(py) * size + px) * 4;
-                rgba[idx + 0] = static_cast<uint8_t>(std::lround(clampd(acc.x, 0.0, 1.0) * 255.0));
-                rgba[idx + 1] = static_cast<uint8_t>(std::lround(clampd(acc.y, 0.0, 1.0) * 255.0));
-                rgba[idx + 2] = static_cast<uint8_t>(std::lround(clampd(acc.z, 0.0, 1.0) * 255.0));
-                rgba[idx + 3] = 255; // Opaque full-bleed obsidian for CarPlay squircle mask!
+                const size_t idx =
+                    static_cast<size_t>(py) * static_cast<size_t>(size) + static_cast<size_t>(px);
+                pixels[idx] = {
+                    static_cast<uint8_t>(std::lround(clampd(acc.x, 0.0, 1.0) * 255.0)),
+                    static_cast<uint8_t>(std::lround(clampd(acc.y, 0.0, 1.0) * 255.0)),
+                    static_cast<uint8_t>(std::lround(clampd(acc.z, 0.0, 1.0) * 255.0)),
+                };
             }
         }
     };
@@ -359,34 +543,57 @@ void render_icon(const MazdaEmblemSDF& sdf, int size, const std::string& out_pat
     for (unsigned int t = 0; t < nthreads; ++t) pool.emplace_back(worker, t);
     for (auto& th : pool) th.join();
 
-    if (write_png_rgba(out_path, size, rgba)) {
-        std::printf("[MAZDA-ICON] Wrote %dx%d PNG: %s\n", size, size, out_path.c_str());
+    QuantizedImage qimg = quantize_luma_palette(pixels, kPaletteSize);
+    std::vector<uint8_t> png_bytes;
+    if (!encode_best_indexed_png(size, qimg, &png_bytes)) {
+        std::fprintf(stderr, "Failed to encode %dx%d indexed PNG\n", size, size);
+        return false;
     }
+    if (!write_file_bytes(out_path, png_bytes)) return false;
+    if (!mirror_path.empty() && !write_file_bytes(mirror_path, png_bytes)) return false;
+
+    *out_byte_len = png_bytes.size();
+    std::printf("[MAZDA-ICON] Wrote %dx%d indexed PNG (PLTE=%zu, %.1f dB PSNR, %zu B): %s\n", size,
+                size, qimg.palette.size(), qimg.psnr_db, png_bytes.size(), out_path.c_str());
+    return true;
 }
 
 } // namespace
 
 int main(int argc, char** argv) {
     std::string out_dir;
+    std::string mirror_dir;
     std::string preview_256;
 
     for (int i = 1; i + 1 < argc; i += 2) {
         std::string a = argv[i];
         std::string v = argv[i + 1];
         if (a == "--out-dir") out_dir = v;
+        else if (a == "--mirror-dir") mirror_dir = v;
         else if (a == "--preview-256") preview_256 = v;
     }
     if (out_dir.empty()) {
-        std::fprintf(stderr, "Usage: %s --out-dir <dir> [--preview-256 <png>]\n", argv[0]);
+        std::fprintf(
+            stderr,
+            "Usage: %s --out-dir <dir> [--mirror-dir <dir>] [--preview-256 <png>]\n",
+            argv[0]);
         return 1;
     }
 
     MazdaEmblemSDF sdf;
-    render_icon(sdf, 120, out_dir + "/carplay-mazda-oem-120.png");
-    render_icon(sdf, 180, out_dir + "/carplay-mazda-oem-180.png");
-    render_icon(sdf, 256, out_dir + "/carplay-mazda-oem-256.png");
-    if (!preview_256.empty()) {
-        render_icon(sdf, 256, preview_256);
+    size_t total_bytes = 0;
+    for (int sz : {120, 180, 256}) {
+        const std::string fname = "/carplay-mazda-oem-" + std::to_string(sz) + ".png";
+        const std::string out_path = out_dir + fname;
+        const std::string mirror_path = mirror_dir.empty() ? std::string() : (mirror_dir + fname);
+        size_t len = 0;
+        if (!render_icon(sdf, sz, out_path, mirror_path, &len)) return 1;
+        total_bytes += len;
     }
+    if (!preview_256.empty()) {
+        size_t len = 0;
+        if (!render_icon(sdf, 256, preview_256, std::string(), &len)) return 1;
+    }
+    std::printf("[MAZDA-ICON] Total 120+180+256 OEM PNG payload: %zu B\n", total_bytes);
     return 0;
 }

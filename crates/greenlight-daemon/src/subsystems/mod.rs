@@ -3901,6 +3901,12 @@ mod tests {
         assert_eq!(set.get(120).unwrap().width_px, 120);
         assert_eq!(set.get(180).unwrap().width_px, 180);
         assert_eq!(set.get(256).unwrap().width_px, 256);
+        let embedded_total: usize = EMBEDDED_OEM_ICONS.iter().map(|(_, b)| b.len()).sum();
+        assert!(
+            embedded_total <= greenlight_carplay::MAX_OEM_ICON_TOTAL_IW10_BYTES,
+            "embedded OEM PNG total ({embedded_total} B) must stay <= {} B IPv6+HAP IW10 ceiling",
+            greenlight_carplay::MAX_OEM_ICON_TOTAL_IW10_BYTES
+        );
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
