@@ -191,7 +191,13 @@ impl MapRuntime {
 
         let _ = thread::Builder::new()
             .name("gl-maps-loader".to_string())
-            .spawn(move || run_loader_worker(cfg, worker_epoch, cmd_rx, ev_tx));
+            .spawn(move || {
+                #[cfg(target_os = "linux")]
+                unsafe {
+                    let _ = libc::setpriority(libc::PRIO_PROCESS, 0, 5);
+                }
+                run_loader_worker(cfg, worker_epoch, cmd_rx, ev_tx);
+            });
 
         Self {
             cmd_tx: Some(cmd_tx),

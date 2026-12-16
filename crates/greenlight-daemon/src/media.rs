@@ -380,6 +380,10 @@ impl UsbAudioPlayer {
         let worker = thread::Builder::new()
             .name("gl-usb-media".to_string())
             .spawn(move || {
+                #[cfg(target_os = "linux")]
+                unsafe {
+                    let _ = libc::setpriority(libc::PRIO_PROCESS, 0, 0);
+                }
                 run_media_worker(ctrl, pump_interval, mb_bg, sh_bg);
             })
             .ok();

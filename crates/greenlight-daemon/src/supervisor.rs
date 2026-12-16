@@ -15,7 +15,7 @@ use crate::carplay_hid::{
     CarPlayHidSender, CarPlayHidState, CarPlayKeyResult, emit_carplay_hid_report,
 };
 use crate::display::{CpuDrmDisplay, CpuPresentArgs};
-use crate::guest_storage::{GuestSettings, GuestStorage};
+use crate::guest_storage::{AsyncGuestStorageFlusher, GuestSettings, GuestStorage};
 use crate::input::{self, UiEvent};
 use crate::kodo_host::linux_gles::KodoGlesHost;
 use crate::kodo_host::{PacedDmabufClient, apply_daemon_view_to_kodo, apply_radio_mode_to_kodo};
@@ -44,6 +44,7 @@ use greenlight_daemon::multitouch::{
 };
 use greenlight_daemon::profiler::{BootProfiler, BootStage};
 use greenlight_daemon::realtime_input::RealtimeInputBridge;
+use greenlight_kodo::state::KodoFrameState;
 use greenlight_kodo::state::{
     AudioSource, AudioStream as KodoAudioStream, CARPLAY_ROW_COMMANDER_HOME, CAT_CARPLAY,
     CAT_DISPLAY, DISPLAY_ROW_AUDIO_BREATH, DISPLAY_ROW_AUTO_SCREEN_OFF, DISPLAY_ROW_ILLUMINATION,
@@ -801,6 +802,10 @@ impl DisplayPowerSync {
         !self.last_power_awake || self.last_screen_off
     }
 
+    fn is_power_awake(&self) -> bool {
+        self.last_power_awake
+    }
+
     fn on_screen_off_observed(&mut self, screen_off: bool, snap: &StateSnapshot) -> bool {
         let woke = self.last_screen_off && !screen_off;
         self.last_screen_off = screen_off;
@@ -1455,10 +1460,50 @@ fn rgb565_to_bgra8888_nearest(src_w: u32, src_h: u32, rgb565_bytes: &[u8], dst: 
     }
 }
 
+fn env_flag_enabled(name: &str) -> bool {
+    std::env::var_os(name).is_some_and(|v| !v.is_empty() && v != "0")
+}
+
+/// Best-effort priority elevation for the 60 Hz compositor thread on Linux (`nice = -5`:
+/// strictly above `nice 0 / +10` background tasks like `bluetoothd`/`hostapd`/`drive-diag.sh`,
+/// cleanly below real-time audio/VPU/LVDS workers `mzd-vpu -15`, `cprx-alsa-mix -15`,
+/// `cprx-screen -10`, `mzd-lvds -21`).
+fn elevate_compositor_thread_nice() {
+    #[cfg(target_os = "linux")]
+    unsafe {
+        if libc::setpriority(libc::PRIO_PROCESS, 0, -5) == 0 {
+            gl_log!("GREENLIGHT_THREAD_NICE: nice=-5");
+        }
+    }
+}
+
+/// True when `ef` is actively animating ANY screen transition (`CarPlay <-> Native`,
+/// `Home <-> Settings / FM / Maps / Standby`, Reverse exit) or Home/Settings scroll.
+fn frame_in_transition(ef: &KodoFrameState, prev_set_scroll: (f32, f32, f32)) -> bool {
+    let cp_or_rev = (ef.cp_w > 0.001 && ef.cp_w < 0.999)
+        || (ef.cp_unblur > 0.001 && ef.cp_unblur < 0.999)
+        || ef.cp_enter_from.is_some()
+        || ef.reverse_exit_phase != ReverseExitPhase::Idle;
+    let native_screen = ef.cam_vel.abs() > 0.01
+        || ef.screen_w.iter().any(|&w| w > 0.005 && w < 0.995)
+        || (ef.maps_w > 0.005 && ef.maps_w < 0.995)
+        || (ef.standby_w > 0.005 && ef.standby_w < 0.995);
+    let home_scroll = ef.screen == Screen::Home
+        && ((ef.home_scroll - ef.home_scroll.round()).abs() > 0.005
+            || ef.home_scroll_vel.abs() > 0.05);
+    let settings_scroll = ef.screen == Screen::Settings
+        && ((ef.set_scroll_y - prev_set_scroll.0).abs() > 0.05
+            || (ef.cat_x - prev_set_scroll.1).abs() > 0.05
+            || (ef.row_screen_y - prev_set_scroll.2).abs() > 0.05);
+    cp_or_rev || native_screen || home_scroll || settings_scroll
+}
+
 /// Entrypoint for `greenlightd --cmu`: pure Layer-2 60 FPS Guest loop over `/run/mzd/*`
 /// (runs identically on Mazda Connect Gen-1 hardware and inside `mzd-vm` on macOS/Linux).
 pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
     install_term_signals();
+    elevate_compositor_thread_nice();
+    let profile_stutters = env_flag_enabled("GREENLIGHT_PROFILE_STUTTERS");
     let boot_t = Instant::now();
     let ui_rec = FlightEmitter::new("daemon");
     let waterfall = BootWaterfall::new(FlightEmitter::new("daemon"));
@@ -1578,22 +1623,29 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
         .read_state()
         .backlight_pct
         .max(storage.settings().day_brightness_pct);
-    waterfall.emit_custom(
-        "backlight_revealed",
-        Some(&format!("brightness_pct={reveal_bl}")),
-    );
+    let stealth_prewake_boot = power_sync.initial_should_sleep() && !init_rev;
+    let mut acc_on_reveal_emitted = !stealth_prewake_boot;
+    if stealth_prewake_boot {
+        waterfall.emit_custom("stealth_prewake_ready", Some(&frame_detail));
+    } else {
+        waterfall.emit_custom(
+            "backlight_revealed",
+            Some(&format!("brightness_pct={reveal_bl}")),
+        );
+    }
     if engine.is_cold_boot_reveal_armed() && !power_sync.initial_should_sleep() {
         engine.begin_cold_boot_reveal();
     }
 
     // 4. Defer non-critical background startup (`gl-oem-icons`, `MapRuntime`, `UsbAudioPlayer`,
-    //    `gl-usb-scan`, `video.sock`, `camera.sock`, `cprxd`, UDP `glctl`, `push_display_prefs`)
-    //    strictly until AFTER the ~280 ms First Breath reveal settles (`wake >= 0.995` or
-    //    `>= 450 ms` / Reverse / sleep) so Frame 1 -> Frame 18 own the compositor thread with
-    //    `< 0.5 ms` overhead and zero competing spawns!
+    //    `gl-usb-scan`, `gl-storage`, `video.sock`, `camera.sock`, `cprxd`, UDP `glctl`,
+    //    `push_display_prefs`) strictly until AFTER the ~280 ms First Breath reveal settles
+    //    (`wake >= 0.995` or `>= 450 ms` / Reverse / sleep) so Frame 1 -> Frame 18 own the
+    //    compositor thread with `< 0.5 ms` overhead and zero competing spawns!
     let reveal_started_at = Instant::now();
     let mut deferred_boot_started = false;
     let mut guest_warmed_emitted = false;
+    let mut async_storage: Option<AsyncGuestStorageFlusher> = None;
     let mut oem_icons_rx: Option<mpsc::Receiver<Option<greenlight_carplay::OemIconSet>>> = None;
     let mut video_ipc: Option<PacedDmabufClient> = None;
     let mut proj_reader: Option<projection_shm::linux::ProjectionShmReader> = None;
@@ -1620,6 +1672,9 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
     let mut input_batch: Vec<MzdInputEvent> = Vec::with_capacity(64);
     let mut hal_batch: Vec<HalFrame> = Vec::with_capacity(32);
     let mut cont_batch: Vec<ContinuityEvent> = Vec::with_capacity(16);
+    let mut udp_batch: Vec<UiEvent> = Vec::with_capacity(16);
+    let mut kodo_actions: Vec<KodoAction> = Vec::with_capacity(16);
+    let mut prev_set_scroll_sample = (0.0f32, 0.0f32, 0.0f32);
     let mut bt_devices: Vec<BluetoothDevice> = Vec::new();
     let mut bt_pairing = BtPairingSync::default();
     let mut pending_ssp_addr: Option<String> = None;
@@ -1688,6 +1743,10 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                 match thread::Builder::new()
                     .name("gl-oem-icons".into())
                     .spawn(move || {
+                        #[cfg(target_os = "linux")]
+                        unsafe {
+                            let _ = libc::setpriority(libc::PRIO_PROCESS, 0, 5);
+                        }
                         let _ = oem_tx.send(try_load_oem_icons_in(&oem_run_dir));
                     }) {
                     Ok(_) => Some(oem_rx),
@@ -1697,6 +1756,7 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                         None
                     }
                 };
+            async_storage = Some(AsyncGuestStorageFlusher::spawn());
 
             video_ipc = Some(PacedDmabufClient::new(resolve_video_sock_path()));
             if camera_ipc.is_none() && backend_is_gles {
@@ -1749,6 +1809,9 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
             // fail-closed against internal CMU flash `/dev/mmcblk*` / `/dev/mtd*`).
             #[cfg(target_os = "linux")]
             if let Err(e) = thread::Builder::new().name("gl-usb-scan".into()).spawn(|| {
+                unsafe {
+                    let _ = libc::setpriority(libc::PRIO_PROCESS, 0, 5);
+                }
                 loop {
                     let _ = media::refresh_usb_music_cache();
                     thread::sleep(Duration::from_secs(2));
@@ -1873,6 +1936,9 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
         for frame in hal_batch.drain(..) {
             match frame {
                 HalFrame::Hello(hello) => {
+                    if let Some(ref mut flusher) = async_storage {
+                        flusher.wait_idle();
+                    }
                     if storage.adopt_hello_storage(
                         &hello.guest_storage.path,
                         hello.guest_storage.quota_bytes,
@@ -1979,6 +2045,11 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                             "MZD_SHUTDOWN_REQUESTED: reason={reason:?} deadline_ms={deadline_ms} -> flushing $MZD_GUEST_DIR"
                         );
                         engine.handle_input(KodoInput::WakeSleep { awake: false }, elapsed_s);
+                        if let Some(ref mut flusher) = async_storage
+                            && let Err(e) = flusher.flush_sync(&mut storage)
+                        {
+                            gl_warn!("MZD_GUEST_STORAGE_QUIESCE_ERR: {e}");
+                        }
                         mzd.handle_shutdown_quiesce(&mut storage);
                         if exit_on_shutdown {
                             STOP_REQUESTED.store(true, Ordering::SeqCst);
@@ -2011,6 +2082,16 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                             power_sync.on_power_event(acc_on, stealth_dark, &snap);
                         if let Some(awake) = wake_opt {
                             engine.handle_input(KodoInput::WakeSleep { awake }, elapsed_s);
+                            if awake && !acc_on_reveal_emitted {
+                                acc_on_reveal_emitted = true;
+                                let wake_bl = snap
+                                    .backlight_pct
+                                    .max(storage.settings().day_brightness_pct);
+                                waterfall.emit_custom(
+                                    "acc_on_reveal",
+                                    Some(&format!("brightness_pct={wake_bl}")),
+                                );
+                            }
                         }
                         if clear_screen_off {
                             let _ = mzd.send_cmd(HalCommand::SetScreenOff { off: false });
@@ -2328,7 +2409,9 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
             last_cp_video_ready = cp_video_ready;
             engine.handle_input(KodoInput::CarPlayVideoReady(cp_video_ready), elapsed_s);
         }
-        if subsys.on_video_stream_live(cp_video_ready, now_ms, &mut engine, elapsed_s) {
+        if (!cp_video_ready || power_sync.is_power_awake())
+            && subsys.on_video_stream_live(cp_video_ready, now_ms, &mut engine, elapsed_s)
+        {
             gl_log!("GREENLIGHT_UI_AUTO_FOCUS_CARPLAY! (dmabuf={dmabuf_live})");
         }
         let carplay_live = subsys.modes.carplay_connected();
@@ -2478,13 +2561,13 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
         input_batch.clear();
 
         // 5h. Drain local UDP bench/HIL `glctl` events (`127.0.0.1:49875`).
-        let mut udp_batch = Vec::new();
+        udp_batch.clear();
         if let Ok(mut q) = udp_events.lock() {
             while let Some(ev) = q.pop_front() {
                 udp_batch.push(ev);
             }
         }
-        for uev in udp_batch {
+        for uev in udp_batch.drain(..) {
             match uev {
                 UiEvent::Knob(d) => {
                     if in_live_carplay {
@@ -2812,8 +2895,9 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
 
         // 5j. Step 60 Hz Kodo spring physics & dispatch semantic KodoActions to `mzdd`.
         engine.step(dt, elapsed_s);
-        let actions: Vec<KodoAction> = engine.drain_actions().collect();
-        for act in actions {
+        kodo_actions.clear();
+        kodo_actions.extend(engine.drain_actions());
+        for act in kodo_actions.drain(..) {
             match act {
                 KodoAction::FocusCarPlay { deep_link_maps } => {
                     subsys.focus_carplay(deep_link_maps, now_ms, &mut engine, elapsed_s);
@@ -3072,7 +3156,11 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                     subsys.push_continuity(ContinuityCommand::RequestKeyframe);
                 }
                 KodoAction::RequestRebootToStock => {
-                    if let Err(e) = storage.flush() {
+                    let flush_res = match async_storage.as_mut() {
+                        Some(flusher) => flusher.flush_sync(&mut storage),
+                        None => storage.flush(),
+                    };
+                    if let Err(e) = flush_res {
                         gl_warn!("MZD_REBOOT_STOCK_STORAGE_FLUSH_ERR: {e}");
                     }
                     pending_reboot_stock_cmd_id = mzd.send_cmd_ack(HalCommand::RebootStock);
@@ -3120,7 +3208,11 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                     let _ = mzd.send_cmd(HalCommand::SetHudBrightness { percent });
                 }
                 KodoAction::RequestEnterBootMenu => {
-                    if let Err(e) = storage.flush() {
+                    let flush_res = match async_storage.as_mut() {
+                        Some(flusher) => flusher.flush_sync(&mut storage),
+                        None => storage.flush(),
+                    };
+                    if let Err(e) = flush_res {
                         gl_warn!("MZD_ENTER_BOOT_MENU_STORAGE_FLUSH_ERR: {e}");
                     }
                     pending_boot_menu_cmd_id = mzd.send_cmd_ack(HalCommand::EnterBootMenu);
@@ -3130,7 +3222,11 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                     }
                 }
                 KodoAction::RequestUsbUpdate => {
-                    if let Err(e) = storage.flush() {
+                    let flush_res = match async_storage.as_mut() {
+                        Some(flusher) => flusher.flush_sync(&mut storage),
+                        None => storage.flush(),
+                    };
+                    if let Err(e) = flush_res {
                         gl_warn!("MZD_USB_UPDATE_STORAGE_FLUSH_ERR: {e}");
                     }
                     pending_usb_update_cmd_id = mzd.send_cmd_ack(HalCommand::UsbUpdate {
@@ -3138,7 +3234,11 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                     });
                 }
                 KodoAction::RequestUsbOsUpdate { mode } => {
-                    if let Err(e) = storage.flush() {
+                    let flush_res = match async_storage.as_mut() {
+                        Some(flusher) => flusher.flush_sync(&mut storage),
+                        None => storage.flush(),
+                    };
+                    if let Err(e) = flush_res {
                         gl_warn!("MZD_USB_OS_UPDATE_STORAGE_FLUSH_ERR: {e}");
                     }
                     pending_usb_update_cmd_id = mzd.send_cmd_ack(HalCommand::UsbUpdate { mode });
@@ -3335,8 +3435,20 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
             if let Some((usb_st, tracks)) = media::cached_usb_kodo_snapshot(&mut last_usb_gen) {
                 engine.set_usb_tracks(usb_st, &tracks);
             }
-            if storage.is_dirty() && storage.flush().is_ok() {
-                let _ = mzd.send_cmd(HalCommand::SyncGuestStorage);
+            if storage.is_dirty() {
+                if let Some(ref mut flusher) = async_storage {
+                    let _ = flusher.enqueue_dirty(&mut storage);
+                } else {
+                    match storage.flush() {
+                        Ok(true) => {
+                            let _ = mzd.send_cmd(HalCommand::SyncGuestStorage);
+                        }
+                        Ok(false) => {}
+                        Err(e) => {
+                            gl_warn!("GREENLIGHT_GUEST_STORAGE_FLUSH_ERR: {e}");
+                        }
+                    }
+                }
             }
             if let Ok(mut st) = hw_status.try_lock() {
                 st.vpu_coda_ok = video_ipc
@@ -3346,6 +3458,13 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                     st.vip_acks = st.vip_acks.saturating_add(1);
                 }
             }
+        }
+
+        if async_storage
+            .as_mut()
+            .is_some_and(AsyncGuestStorageFlusher::take_sync_ready)
+        {
+            let _ = mzd.send_cmd(HalCommand::SyncGuestStorage);
         }
 
         let map_frame = if let Some(ref mut rt) = map_rt {
@@ -3365,10 +3484,8 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                 Some(DisplayBackend::KodoGles(host)) => {
                     let flip_t0 = Instant::now();
                     let ef = engine.frame();
-                    let in_transition = (ef.cp_w > 0.001 && ef.cp_w < 0.999)
-                        || (ef.cp_unblur > 0.001 && ef.cp_unblur < 0.999)
-                        || ef.cp_enter_from.is_some()
-                        || ef.reverse_exit_phase != ReverseExitPhase::Idle;
+                    let in_transition = frame_in_transition(ef, prev_set_scroll_sample);
+                    prev_set_scroll_sample = (ef.set_scroll_y, ef.cat_x, ef.row_screen_y);
                     match host.render_and_swap_with_camera(
                         &engine,
                         rev_hw,
@@ -3379,6 +3496,21 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                         Ok(metrics) => {
                             let telem = metrics.telem;
                             let frame_us = flip_t0.elapsed().as_micros() as u64;
+                            if profile_stutters && frame_us > 20_000 {
+                                gl_log!(
+                                    "STUTTER_FRAME: view={:?} frame_us={frame_us} render_us={} swap_us={} draws={} rib_v={} txt_v={} mist={} comp={} kawase={} vbo_grow={}",
+                                    screen_now,
+                                    metrics.render_us,
+                                    metrics.swap_us,
+                                    metrics.stats.draw_calls,
+                                    metrics.stats.ribbon_verts,
+                                    metrics.stats.text_verts,
+                                    u8::from(metrics.stats.mist_ran),
+                                    u8::from(metrics.stats.backdrop_composited),
+                                    metrics.stats.kawase_passes,
+                                    metrics.stats.vbo_grow_count,
+                                );
+                            }
                             fps_tracker.record_frame(
                                 metrics.render_us,
                                 telem.gpu_wait_us,
@@ -3515,6 +3647,16 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                 }
                 None => {}
             }
+        }
+    }
+
+    if storage.is_dirty() {
+        let flush_res = match async_storage.as_mut() {
+            Some(flusher) => flusher.flush_sync(&mut storage),
+            None => storage.flush(),
+        };
+        if let Err(e) = flush_res {
+            gl_warn!("MZD_GUEST_STORAGE_EXIT_FLUSH_ERR: {e}");
         }
     }
 }
@@ -5286,5 +5428,64 @@ mod tests {
             .as_deref(),
             Some("02:00:00:00:00:17")
         );
+    }
+
+    #[test]
+    fn wave11_frame_in_transition_covers_native_transitions_and_scroll() {
+        let mut f = KodoFrameState {
+            screen: Screen::Home,
+            awake: true,
+            wake: 1.0,
+            screen_w: [1.0, 0.0, 0.0],
+            ..KodoFrameState::default()
+        };
+        let idle_scroll = (f.set_scroll_y, f.cat_x, f.row_screen_y);
+        assert!(
+            !frame_in_transition(&f, idle_scroll),
+            "settled Home must not report in_transition"
+        );
+
+        // Native Home -> Settings blend
+        f.screen_w = [0.6, 0.0, 0.4];
+        assert!(frame_in_transition(&f, idle_scroll));
+        f.screen_w = [1.0, 0.0, 0.0];
+
+        // Home carousel scroll velocity
+        f.cam_vel = 120.0;
+        assert!(frame_in_transition(&f, idle_scroll));
+        f.cam_vel = 0.0;
+
+        // Settings vertical scroll delta
+        f.screen = Screen::Settings;
+        f.set_scroll_y = idle_scroll.0 + 14.0;
+        assert!(frame_in_transition(&f, idle_scroll));
+        assert!(!frame_in_transition(
+            &f,
+            (f.set_scroll_y, f.cat_x, f.row_screen_y)
+        ));
+    }
+
+    #[test]
+    fn wave11_display_power_sync_stealth_prewake_to_acc_on_awake() {
+        let mut snap = mzd_protocol::StateSnapshot {
+            seq: 1,
+            flags: MzdFlags::STEALTH_DARK,
+            ..Default::default()
+        };
+        let mut sync = DisplayPowerSync::from_initial_snapshot(&snap);
+        assert!(sync.initial_should_sleep());
+        assert!(!sync.is_power_awake());
+
+        // Door-open Pre-Wake receives ACC ON + stealth_dark=false -> wakes cleanly!
+        snap.flags = MzdFlags::ACC_ON;
+        let (wake_opt, _) = sync.on_power_event(true, false, &snap);
+        assert_eq!(wake_opt, Some(true));
+        assert!(sync.is_power_awake());
+
+        // ACC OFF -> returns cleanly to not-awake
+        snap.flags = 0;
+        let (sleep_opt, _) = sync.on_power_event(false, false, &snap);
+        assert_eq!(sleep_opt, Some(false));
+        assert!(!sync.is_power_awake());
     }
 }

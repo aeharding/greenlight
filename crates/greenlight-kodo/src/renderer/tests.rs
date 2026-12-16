@@ -1389,8 +1389,10 @@ fn drive4_vbo_ring_grows_lazily_on_dense_maps_burst_without_overflow() {
     //    30 normal Home/Settings frames emit 0 glBufferData AND use DISTINCT VBOs per flush!
     for _ in 0..VBO_RING_LEN {
         ring.begin_frame();
-        let (vbo0, first0, take0) = ring.reserve_slice(&gl, 3_200, size_of::<RibbonVertex>());
-        let (vbo1, first1, take1) = ring.reserve_slice(&gl, 400, size_of::<RibbonVertex>());
+        let (vbo0, first0, take0, grew0) =
+            ring.reserve_slice(&gl, 3_200, size_of::<RibbonVertex>());
+        let (vbo1, first1, take1, grew1) = ring.reserve_slice(&gl, 400, size_of::<RibbonVertex>());
+        assert!(grew0 && grew1, "first frame per slot lazily allocates BO");
         assert_ne!(
             vbo0, vbo1,
             "per-flush VBO ring must never alias within one frame"
@@ -1401,8 +1403,10 @@ fn drive4_vbo_ring_grows_lazily_on_dense_maps_burst_without_overflow() {
     mock_gl::reset_counters();
     for _ in 0..30 {
         ring.begin_frame();
-        let (vbo0, first0, take0) = ring.reserve_slice(&gl, 3_200, size_of::<RibbonVertex>());
-        let (vbo1, first1, take1) = ring.reserve_slice(&gl, 400, size_of::<RibbonVertex>());
+        let (vbo0, first0, take0, grew0) =
+            ring.reserve_slice(&gl, 3_200, size_of::<RibbonVertex>());
+        let (vbo1, first1, take1, grew1) = ring.reserve_slice(&gl, 400, size_of::<RibbonVertex>());
+        assert!(!grew0 && !grew1);
         assert_ne!(vbo0, vbo1);
         assert_eq!(first0, 0);
         assert_eq!(take0, 3_200);
@@ -1416,8 +1420,11 @@ fn drive4_vbo_ring_grows_lazily_on_dense_maps_burst_without_overflow() {
     //    grows each of the 3 slots ONCE to 16,384, then stabilizes at 0 glBufferData forever!
     for _ in 0..VBO_RING_LEN {
         ring.begin_frame();
-        let (vbo0, first0, take0) = ring.reserve_slice(&gl, 1_000, size_of::<RibbonVertex>());
-        let (vbo1, first1, take1) = ring.reserve_slice(&gl, 12_000, size_of::<RibbonVertex>());
+        let (vbo0, first0, take0, grew0) =
+            ring.reserve_slice(&gl, 1_000, size_of::<RibbonVertex>());
+        let (vbo1, first1, take1, grew1) =
+            ring.reserve_slice(&gl, 12_000, size_of::<RibbonVertex>());
+        assert!(!grew0 && grew1);
         assert_ne!(vbo0, vbo1);
         assert_eq!((first0, take0), (0, 1_000));
         assert_eq!((first1, take1), (0, 12_000));
@@ -1431,8 +1438,11 @@ fn drive4_vbo_ring_grows_lazily_on_dense_maps_burst_without_overflow() {
     mock_gl::reset_counters();
     for _ in 0..30 {
         ring.begin_frame();
-        let (vbo0, first0, take0) = ring.reserve_slice(&gl, 1_000, size_of::<RibbonVertex>());
-        let (vbo1, first1, take1) = ring.reserve_slice(&gl, 12_000, size_of::<RibbonVertex>());
+        let (vbo0, first0, take0, grew0) =
+            ring.reserve_slice(&gl, 1_000, size_of::<RibbonVertex>());
+        let (vbo1, first1, take1, grew1) =
+            ring.reserve_slice(&gl, 12_000, size_of::<RibbonVertex>());
+        assert!(!grew0 && !grew1);
         assert_ne!(vbo0, vbo1);
         assert_eq!((first0, take0), (0, 1_000));
         assert_eq!((first1, take1), (0, 12_000));
@@ -1446,7 +1456,7 @@ fn drive4_vbo_ring_grows_lazily_on_dense_maps_burst_without_overflow() {
     // 3. Overflow safety: > MAX_FLUSHES_PER_FRAME flushes in one frame must never panic or corrupt.
     ring.begin_frame();
     for _ in 0..(MAX_FLUSHES_PER_FRAME + 2) {
-        let (vbo, first, take) = ring.reserve_slice(&gl, 64, size_of::<RibbonVertex>());
+        let (vbo, first, take, _) = ring.reserve_slice(&gl, 64, size_of::<RibbonVertex>());
         assert_ne!(vbo, 0);
         assert_eq!((first, take), (0, 64));
     }
@@ -4589,5 +4599,487 @@ fn wave10_settings_cp_dark_reveal_and_blit2d_cached_fbo_backdrop() {
     assert!(
         st_disc.used_blit_2d && !st_disc.backdrop_composited,
         "post-disconnect Home must return cleanly to pure-mist BLIT_2D_FRAG ({st_disc:?})"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Wave 11: Full-App Micro-Stutter Crusher & Door-Open Stealth Pre-Wake
+// ---------------------------------------------------------------------------
+
+#[test]
+fn wave11_settings_all_tabs_usb_and_volume_zero_vbo_grow_after_warmup() {
+    use std::sync::atomic::Ordering;
+
+    use crate::state::{
+        AudioSource, AudioStream, HardKey, KodoInput, KodoVehicleState, PairedDeviceUi, Screen,
+        StackStr, UsbDriveState, UsbTrack,
+    };
+
+    let _guard = mock_gl::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut renderer = KodoRenderer::new(
+        mock_gl::make_gl(mock_gl::MODE_GLES2_GC2000),
+        MsdfAtlas::builtin(),
+    )
+    .expect("mock KodoRenderer init");
+    let mut eng = KodoEngine::new_live();
+    let mut now = 0.0f64;
+    let dt = 1.0 / 60.0;
+
+    // 1. Settle Home (`wake >= 0.999`) and finish full deferred warmup (shaders + FBOs + 6 VBO slots + 1x1 pre-draws).
+    renderer.warm_home_fast_path();
+    for _ in 0..90 {
+        now += dt as f64;
+        eng.step(dt, now);
+        renderer.render_frame(&eng, 0);
+        let _ = renderer.warm_next_deferred();
+    }
+    while renderer.warm_next_deferred() {}
+    assert!(renderer.is_all_warmed());
+    assert!(renderer.is_predraw_warmed());
+
+    // Populate heavy real-world state: 2 paired phones, full Audio EQ + BCM Vehicle tab, 4 long USB tracks.
+    let veh = KodoVehicleState {
+        bose_amp_present: true,
+        eq_verified: [true; 7],
+        eq_values: [2, -1, 0, 1, 1, 1, 1],
+        hud_verified: true,
+        hud_brightness_percent: 65,
+        bcm_verified: [true; 10],
+        ..KodoVehicleState::default()
+    };
+    eng.handle_input(KodoInput::VehicleCapabilitiesUpdated(veh), now);
+    eng.set_paired_devices(&[
+        PairedDeviceUi {
+            name: StackStr::from_str_trunc("Alexander\u{2019}s iPhone 17 Pro"),
+            connected: true,
+            connecting: false,
+        },
+        PairedDeviceUi {
+            name: StackStr::from_str_trunc("Work Bench iPhone SE (3rd Gen)"),
+            connected: false,
+            connecting: false,
+        },
+    ]);
+    eng.set_usb_tracks(
+        UsbDriveState::Ready,
+        &[
+            UsbTrack::new(
+                "01 - Midnight Express (Extended Remaster)",
+                "The Midnight & FM-84",
+                "Endless Summer",
+                "FLAC 24-bit / 96 kHz",
+                312.0,
+                42.0,
+                0.7,
+                118.0,
+            ),
+            UsbTrack::new(
+                "02 - Sunset Boulevard Drive (FLAC 24-bit)",
+                "Timecop1983 feat. Josh Dally",
+                "Night Drive",
+                "FLAC 16-bit / 44.1 kHz",
+                268.0,
+                0.0,
+                0.6,
+                104.0,
+            ),
+            UsbTrack::new(
+                "03 - Neon Highway Overdrive",
+                "Kalax & Sunglasses Kid",
+                "III",
+                "MP3 320 kbps",
+                245.0,
+                0.0,
+                0.8,
+                122.0,
+            ),
+            UsbTrack::new(
+                "04 - Pacific Coast Horizon",
+                "NINA & LAU",
+                "Synthian",
+                "WAV 16-bit",
+                289.0,
+                0.0,
+                0.65,
+                110.0,
+            ),
+        ],
+    );
+    eng.set_system_telemetry(
+        "4.0 GiB eMMC (Persist OK)",
+        "Greenlight 2.0.0-w11",
+        "VIP 115200bps OK",
+        "Wireless Ready",
+    );
+    eng.set_status_notice_for("Shift to Park to Update", 3.0);
+
+    // 2. Reset GL buffer allocation counter: every native screen/tab/overlay below MUST emit
+    //    STRICTLY ZERO `glBufferData` reallocations (`vbo_grow_count == 0`)!
+    mock_gl::reset_counters();
+
+    // 2a. Home -> Settings across ALL 5 tabs (Audio, Vehicle, Display + scroll + slider, Phones + inline expand, System)
+    eng.handle_input(KodoInput::GoScreen(Screen::Settings), now);
+    let mut step_and_assert_zero_grow =
+        |eng: &mut KodoEngine, now_s: &mut f64, label: &str, frames: usize| {
+            for i in 0..frames {
+                *now_s += dt as f64;
+                eng.step(dt, *now_s);
+                renderer.render_frame(eng, 0);
+                let st = renderer.last_stats();
+                assert_eq!(
+                    st.vbo_grow_count, 0,
+                    "{label} frame {i} unexpectedly grew a streaming VBO ({st:?})"
+                );
+            }
+        };
+    step_and_assert_zero_grow(&mut eng, &mut now, "Home->Settings(Audio)", 35);
+
+    // Traverse every Settings rail tab + scroll inside Display, expand inline actions in Phones, inspect System!
+    let cat_count = eng.settings_cats().len();
+    assert!(cat_count >= 5, "expected all 5 Settings categories");
+    for cat_i in 0..cat_count {
+        if cat_i > 0 {
+            eng.handle_input(KodoInput::CommanderRotate(1), now);
+            step_and_assert_zero_grow(
+                &mut eng,
+                &mut now,
+                &format!("Settings rail tab {cat_i}"),
+                12,
+            );
+        }
+        // Enter pane, scroll down 5 rows, then expand row (slider or inline phone actions), then back out.
+        eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), now);
+        step_and_assert_zero_grow(
+            &mut eng,
+            &mut now,
+            &format!("Settings pane enter tab {cat_i}"),
+            10,
+        );
+        for r in 0..5 {
+            eng.handle_input(KodoInput::CommanderRotate(1), now);
+            step_and_assert_zero_grow(
+                &mut eng,
+                &mut now,
+                &format!("Settings tab {cat_i} row {r}"),
+                6,
+            );
+        }
+        eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), now);
+        step_and_assert_zero_grow(
+            &mut eng,
+            &mut now,
+            &format!("Settings tab {cat_i} activate"),
+            10,
+        );
+        eng.handle_input(KodoInput::KeyPress(HardKey::Back), now);
+        step_and_assert_zero_grow(
+            &mut eng,
+            &mut now,
+            &format!("Settings tab {cat_i} back1"),
+            8,
+        );
+        eng.handle_input(KodoInput::KeyPress(HardKey::Back), now);
+        step_and_assert_zero_grow(
+            &mut eng,
+            &mut now,
+            &format!("Settings tab {cat_i} back2"),
+            8,
+        );
+    }
+
+    // 2b. Stack Volume HUD + bottom status notice + Night Scrim simultaneously over Settings!
+    eng.set_status_notice_for("Shift to Park to Update", 3.0);
+    eng.handle_input(KodoInput::SetNightScrim(0.35), now);
+    eng.handle_input(
+        KodoInput::VolumeUiSync {
+            display_stream: AudioStream::Music,
+            latched_stream: AudioStream::Music,
+            level: 28,
+            music_muted: false,
+            show_overlay: true,
+            is_user_mute: false,
+        },
+        now,
+    );
+    step_and_assert_zero_grow(&mut eng, &mut now, "Settings+Notice+VolumeHUD+Scrim", 20);
+
+    // 2c. USB Audio screen with 4 long tracks + scrolling
+    eng.handle_input(KodoInput::GoScreen(Screen::Fm), now);
+    eng.set_audio_source_silent(AudioSource::Usb);
+    step_and_assert_zero_grow(&mut eng, &mut now, "USB Audio", 25);
+    for _ in 0..3 {
+        eng.handle_input(KodoInput::CommanderRotate(1), now);
+        step_and_assert_zero_grow(&mut eng, &mut now, "USB Audio scroll", 8);
+    }
+
+    assert_eq!(
+        mock_gl::BUFFER_DATA_CALLS.load(Ordering::SeqCst),
+        0,
+        "Wave 11 pre-sized 6-slot VBO ring must emit STRICTLY 0 glBufferData across all Settings tabs, Volume HUD + Notice + Scrim, and USB Audio"
+    );
+}
+
+#[test]
+fn wave11_mist_frozen_during_native_transitions_and_settings_micro_animations() {
+    use crate::state::{HardKey, KodoInput, PairedDeviceUi, Screen, SettingCategoryId, StackStr};
+
+    let _guard = mock_gl::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut renderer = KodoRenderer::new(
+        mock_gl::make_gl(mock_gl::MODE_GLES2_GC2000),
+        MsdfAtlas::builtin(),
+    )
+    .expect("mock KodoRenderer init");
+    let mut eng = KodoEngine::new_live();
+    let mut now = 0.0f64;
+    let dt = 1.0 / 60.0;
+
+    eng.set_paired_devices(&[
+        PairedDeviceUi {
+            name: StackStr::from_str_trunc("iPhone 17"),
+            connected: false,
+            connecting: false,
+        },
+        PairedDeviceUi {
+            name: StackStr::from_str_trunc("iPhone SE"),
+            connected: false,
+            connecting: false,
+        },
+    ]);
+
+    // Warm everything (`wake >= 0.999`) and let `mist_valid` populate cleanly on settled Home.
+    renderer.warm_home_fast_path();
+    for _ in 0..90 {
+        now += dt as f64;
+        eng.step(dt, now);
+        renderer.render_frame(&eng, 0);
+        let _ = renderer.warm_next_deferred();
+    }
+    while renderer.warm_next_deferred() {}
+    assert!(renderer.is_all_warmed());
+    let mut saw_initial_mist = false;
+    for _ in 0..10 {
+        now += dt as f64;
+        eng.step(dt, now);
+        renderer.render_frame(&eng, 0);
+        if renderer.last_stats().mist_ran {
+            saw_initial_mist = true;
+        }
+    }
+    assert!(
+        saw_initial_mist,
+        "expected initial Home mist pass before testing freeze"
+    );
+
+    // 1. Home -> Settings transition: `MIST_FRAG` MUST stay frozen on every active transition frame
+    //    AND wait 2 calm frames (`mist_frame_skip = 2`) after settling before resuming!
+    eng.handle_input(KodoInput::GoScreen(Screen::Settings), now);
+    let mut saw_transition_frame = false;
+    let mut calm_after_settle = 0usize;
+    let mut first_calm_mist_ran = false;
+    let mut second_calm_mist_ran = false;
+    let mut resumed_mist = false;
+    for _ in 0..70 {
+        now += dt as f64;
+        eng.step(dt, now);
+        let f = eng.frame();
+        let in_native_trans = (f.screen_w[0] > 0.005 && f.screen_w[0] < 0.995)
+            || (f.screen_w[2] > 0.005 && f.screen_w[2] < 0.995)
+            || f.cam_vel.abs() > 0.01;
+        renderer.render_frame(&eng, 0);
+        let st = renderer.last_stats();
+        if in_native_trans {
+            saw_transition_frame = true;
+            assert!(
+                !st.mist_ran,
+                "MIST_FRAG must stay frozen during Home -> Settings transition"
+            );
+        } else if saw_transition_frame {
+            calm_after_settle += 1;
+            if calm_after_settle == 1 {
+                first_calm_mist_ran = st.mist_ran;
+            } else if calm_after_settle == 2 {
+                second_calm_mist_ran = st.mist_ran;
+            } else if st.mist_ran {
+                resumed_mist = true;
+            }
+        }
+    }
+    assert!(
+        saw_transition_frame,
+        "expected active Home -> Settings transition frames"
+    );
+    assert!(
+        !first_calm_mist_ran && !second_calm_mist_ran,
+        "MIST_FRAG must wait 2 calm frames after settle (`mist_frame_skip = 2`)"
+    );
+    assert!(
+        resumed_mist,
+        "MIST_FRAG must resume cleanly once Settings is settled"
+    );
+
+    // 2. Settings micro-animations: Rail <-> Pane (`rail_act`) and Phones inline expand (`phone_expand_s`)
+    eng.handle_input(
+        KodoInput::FocusSettingsCategory(SettingCategoryId::CarPlay),
+        now,
+    );
+    for _ in 0..40 {
+        now += dt as f64;
+        eng.step(dt, now);
+        renderer.render_frame(&eng, 0);
+    }
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), now);
+    let mut saw_rail_anim = false;
+    for _ in 0..25 {
+        now += dt as f64;
+        eng.step(dt, now);
+        let f = eng.frame();
+        let rail_anim = f.rail_act > 0.005 && f.rail_act < 0.995;
+        renderer.render_frame(&eng, 0);
+        if rail_anim {
+            saw_rail_anim = true;
+            assert!(
+                !renderer.last_stats().mist_ran,
+                "MIST_FRAG must stay frozen during Settings rail -> pane animation"
+            );
+        }
+    }
+    assert!(saw_rail_anim, "expected active Settings rail_act frames");
+
+    // 3. Home -> FM and Home -> Maps native screen transitions
+    for dest in [Screen::Home, Screen::Fm, Screen::Home, Screen::Maps] {
+        eng.handle_input(KodoInput::GoScreen(dest), now);
+        for _ in 0..35 {
+            now += dt as f64;
+            eng.step(dt, now);
+            let f = eng.frame();
+            let in_trans = f.screen_w.iter().any(|&w| w > 0.005 && w < 0.995)
+                || (f.maps_w > 0.005 && f.maps_w < 0.995)
+                || f.cam_vel.abs() > 0.01;
+            renderer.render_frame(&eng, 0);
+            if in_trans {
+                assert!(
+                    !renderer.last_stats().mist_ran,
+                    "MIST_FRAG must stay frozen during transition to {dest:?}"
+                );
+            }
+        }
+    }
+
+    // 4. Home Device Horizon dive (`dive_s`) on Home Stop 0
+    eng.handle_input(KodoInput::GoScreen(Screen::Home), now);
+    eng.handle_input(KodoInput::KeyPress(HardKey::Home), now);
+    for _ in 0..45 {
+        now += dt as f64;
+        eng.step(dt, now);
+        renderer.render_frame(&eng, 0);
+    }
+    assert_eq!(
+        eng.frame().home_idx,
+        0,
+        "expected Home Stop 0 before Down-Bump"
+    );
+    eng.handle_input(KodoInput::KeyPress(HardKey::Down), now);
+    let mut saw_dive = false;
+    for _ in 0..25 {
+        now += dt as f64;
+        eng.step(dt, now);
+        let f = eng.frame();
+        let diving = f.dive_s > 0.005 && f.dive_s < 0.995;
+        renderer.render_frame(&eng, 0);
+        if diving {
+            saw_dive = true;
+            assert!(
+                !renderer.last_stats().mist_ran,
+                "MIST_FRAG must stay frozen while Home Device Horizon dives"
+            );
+        }
+    }
+    assert!(
+        saw_dive,
+        "expected active Home Device Horizon dive_s frames"
+    );
+}
+
+#[test]
+fn wave11_stealth_prewake_dark_warms_all_shaders_fbos_vbos_while_staying_dark() {
+    use std::sync::atomic::Ordering;
+
+    use crate::state::KodoInput;
+
+    let _guard = mock_gl::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut renderer = KodoRenderer::new(
+        mock_gl::make_gl(mock_gl::MODE_GLES2_GC2000),
+        MsdfAtlas::builtin(),
+    )
+    .expect("mock KodoRenderer init");
+    let mut eng = KodoEngine::new_live();
+    let mut now = 0.0f64;
+    let dt = 1.0 / 60.0;
+
+    // 1. Simulate Door-Open Pre-Wake (`stealth_dark == true` -> `awake=false, wake=0.0`).
+    eng.handle_input(KodoInput::WakeSleep { awake: false }, now);
+    for _ in 0..60 {
+        now += dt as f64;
+        eng.step(dt, now);
+    }
+    assert!(!eng.frame().awake);
+    assert!(eng.frame().wake <= 0.001);
+    assert_eq!(renderer.compiled_shader_count(), 0);
+
+    // 2. Render pure-black stealth frames & pump `warm_next_deferred()` in the dark:
+    //    MUST emit 0 display draw calls while dark AND warm ALL 11 shaders + FBOs + 6 VBO slots + pre-draws!
+    let mut warm_steps = 0usize;
+    for _ in 0..48 {
+        now += dt as f64;
+        eng.step(dt, now);
+        renderer.render_frame(&eng, 0);
+        assert_eq!(
+            renderer.last_stats().draw_calls,
+            0,
+            "stealth Pre-Wake display pass must stay pure #000000 with 0 draw calls"
+        );
+        if renderer.warm_next_deferred() {
+            warm_steps += 1;
+        }
+    }
+    assert!(
+        warm_steps >= 20,
+        "expected incremental stealth Pre-Wake warmup steps, got {warm_steps}"
+    );
+    assert!(
+        renderer.is_all_warmed(),
+        "stealth Pre-Wake must reach is_all_warmed() while staying visually dark"
+    );
+    assert!(
+        renderer.is_predraw_warmed(),
+        "stealth Pre-Wake must complete all 1x1 offscreen pre-draws while dark"
+    );
+    assert_eq!(
+        renderer.compiled_shader_count(),
+        11,
+        "all 11 GC2000 shaders (including ribbon + msdf!) must be warmed before ACC-ON"
+    );
+
+    // 3. Pre-warm external-OES NV12 variants against a registered CODA960 slot BEFORE any CarPlay frame binds!
+    assert!(!renderer.are_external_nv12_variants_warmed());
+    assert!(renderer.warm_next_external_nv12_variant_with_tex(77));
+    assert!(renderer.warm_next_external_nv12_variant_with_tex(77));
+    assert!(renderer.are_external_nv12_variants_warmed());
+    assert!(!renderer.warm_next_external_nv12_variant_with_tex(77));
+
+    // 4. ACC turns ON -> First Breath reveal (`wake: 0 -> 1`) runs with 0 shader compiles & 0 VBO allocs!
+    mock_gl::reset_counters();
+    eng.handle_input(KodoInput::WakeSleep { awake: true }, now);
+    for _ in 0..35 {
+        now += dt as f64;
+        eng.step(dt, now);
+        renderer.render_frame(&eng, 0);
+        assert_eq!(renderer.last_stats().vbo_grow_count, 0);
+    }
+    assert!(eng.frame().wake > 0.99);
+    assert_eq!(
+        mock_gl::BUFFER_DATA_CALLS.load(Ordering::SeqCst),
+        0,
+        "ACC-ON reveal after stealth Pre-Wake must emit 0 glBufferData allocations"
     );
 }

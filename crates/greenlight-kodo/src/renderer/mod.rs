@@ -67,8 +67,8 @@ const VBO_RING_LEN: usize = 3;
 const MAX_FLUSHES_PER_FRAME: usize = 8;
 const INIT_PRIMARY_RIBBON_VBO_VERTS: usize = 8_192;
 const INIT_SECONDARY_RIBBON_VBO_VERTS: usize = 1_024;
-const INIT_PRIMARY_TEXT_VBO_VERTS: usize = 1_024;
-const INIT_SECONDARY_TEXT_VBO_VERTS: usize = 512;
+const INIT_PRIMARY_TEXT_VBO_VERTS: usize = 2_048;
+const INIT_SECONDARY_TEXT_VBO_VERTS: usize = 1_024;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TextureStorage {
@@ -133,16 +133,17 @@ impl StreamingVboRing {
     /// Reserve a dedicated per-flush VBO at offset `0` in the current frame's ring slot.
     /// Steady-state frames emit ZERO `glBufferData` calls and ZERO intra-frame VBO aliases;
     /// each flush slot allocates lazily on first use and grows power-of-two only on denser bursts.
+    /// Returns `(vbo, first_vert, count, grew)` where `grew` is `true` iff `glBufferData` ran.
     fn reserve_slice(
         &mut self,
         gl: &Gl,
         count: usize,
         elem_bytes: usize,
-    ) -> (GLuint, usize, usize) {
+    ) -> (GLuint, usize, usize, bool) {
         let remaining = self.max_verts.saturating_sub(self.frame_verts);
         let want = count.min(remaining);
         if want == 0 {
-            return (0, 0, 0);
+            return (0, 0, 0, false);
         }
         let slot = self.slot;
         let overflow = self.flush_idx >= MAX_FLUSHES_PER_FRAME;
@@ -153,6 +154,7 @@ impl StreamingVboRing {
         } else {
             self.secondary_init_verts
         };
+        let mut grew = false;
         if overflow || want > self.caps[slot][fidx] {
             let new_cap = want
                 .next_power_of_two()
@@ -169,21 +171,26 @@ impl StreamingVboRing {
                 );
             }
             self.caps[slot][fidx] = new_cap;
+            grew = true;
         }
         let take = want.min(self.caps[slot][fidx]);
         self.flush_idx = self.flush_idx.saturating_add(1);
         self.frame_verts += take;
-        (vbo, 0, take)
+        (vbo, 0, take, grew)
     }
 
     /// Pre-allocate all triple-buffered VBOs for flush index `fidx` ONCE during idle post-boot
-    /// warmup so the first multi-flush transition (`Home -> Settings`) incurs ZERO mid-animation
-    /// `glBufferData` CMA/GEM allocations on Vivante GC2000 `etnaviv`.
+    /// warmup so multi-flush transitions (`Home -> Settings`, `System`/`Phones`/`Display`,
+    /// `USB Audio`, `Volume HUD`) incur ZERO mid-animation `glBufferData` CMA/GEM allocations on
+    /// Vivante GC2000 `etnaviv`. Touches each BO with a 1-vertex `glBufferSubData` so Mesa faults
+    /// backing pages strictly before `kodo_warmed`!
     fn prewarm_flush_slot(&mut self, gl: &Gl, fidx: usize, min_verts: usize, elem_bytes: usize) {
         if fidx >= MAX_FLUSHES_PER_FRAME {
             return;
         }
         let target_cap = min_verts.min(self.max_verts);
+        let zero_vert = [0u8; 64];
+        let touch_bytes = elem_bytes.min(zero_vert.len());
         for slot in 0..VBO_RING_LEN {
             if self.caps[slot][fidx] < target_cap {
                 let vbo = self.vbos[slot][fidx];
@@ -195,6 +202,14 @@ impl StreamingVboRing {
                         core::ptr::null(),
                         GL_STREAM_DRAW,
                     );
+                    if touch_bytes > 0 {
+                        (gl.buffer_sub_data)(
+                            GL_ARRAY_BUFFER,
+                            0,
+                            touch_bytes as GLsizeiptr,
+                            zero_vert.as_ptr() as *const c_void,
+                        );
+                    }
                 }
                 self.caps[slot][fidx] = target_cap;
             }
@@ -458,6 +473,8 @@ pub struct FrameDrawStats {
     /// `true` when scissor-clipped `VOL_VEIL_FRAG` frosted right wing executed this frame
     /// (MUST be `false` on native dark Kodo Home/Settings/FM to keep GC2000 locked at 60.0 fps!).
     pub vol_veil_ran: bool,
+    /// Number of dynamic streaming VBO `glBufferData` growths triggered this frame (target: 0!).
+    pub vbo_grow_count: u8,
     /// Total screen-clipped blended ribbon triangle area emitted this frame (tracked for GC2000
     /// fillrate hard-gate tests; zero cost in release builds!).
     #[cfg(test)]
@@ -476,6 +493,7 @@ pub struct KodoRenderer {
     profile_init: bool,
     all_warmed: bool,
     vbo_ring_warmed_slots: u8,
+    predraw_warmed_mask: u8,
     ext_nv12_warmed_mask: u8,
 
     vs_fullscreen: LazySlot<GLuint>,
@@ -537,9 +555,10 @@ pub struct KodoRenderer {
     mist_fade: f32,
     mist_frame_skip: u8,
     last_mist_day_w: f32,
-    /// Previous-frame `(home_scroll, set_scroll_y, cat_x, row_screen_y, dev_pos_s)` sample for
-    /// active-scroll detection (zero allocations, gates `run_mist_pass` and `warm_next_deferred`).
-    prev_scroll_sample: Option<(f32, f32, f32, f32, f32)>,
+    /// Previous-frame `(home_scroll, set_scroll_y, cat_x, row_screen_y, dev_pos_s, slider_norm)`
+    /// sample for active-scroll & micro-animation detection (zero allocations, gates `run_mist_pass`
+    /// and `warm_next_deferred`).
+    prev_scroll_sample: Option<(f32, f32, f32, f32, f32, f32)>,
     /// 1-shot Kawase guards guaranteeing <=1 Kawase run per transition (zero per-frame stalls!).
     reverse_entry_blur_captured: bool,
     reverse_exit_blur_captured: bool,
@@ -633,6 +652,7 @@ impl KodoRenderer {
             profile_init: profile,
             all_warmed: false,
             vbo_ring_warmed_slots: 0,
+            predraw_warmed_mask: 0,
             ext_nv12_warmed_mask: 0,
             vs_fullscreen: LazySlot::Uninit,
             mist: LazySlot::Uninit,
@@ -1251,19 +1271,22 @@ impl KodoRenderer {
         self.skip_bg_cp_bind = false;
         self.begin_frame_vbos();
 
-        let (prev_hs, prev_ss, prev_cx, prev_ry, prev_dp) = self.prev_scroll_sample.unwrap_or((
-            f.home_scroll,
-            f.set_scroll_y,
-            f.cat_x,
-            f.row_screen_y,
-            f.dev_pos_s,
-        ));
+        let (prev_hs, prev_ss, prev_cx, prev_ry, prev_dp, prev_sn) =
+            self.prev_scroll_sample.unwrap_or((
+                f.home_scroll,
+                f.set_scroll_y,
+                f.cat_x,
+                f.row_screen_y,
+                f.dev_pos_s,
+                f.slider_norm,
+            ));
         self.prev_scroll_sample = Some((
             f.home_scroll,
             f.set_scroll_y,
             f.cat_x,
             f.row_screen_y,
             f.dev_pos_s,
+            f.slider_norm,
         ));
         let home_scroll_active = f.screen == Screen::Home
             && ((f.home_scroll - f.home_scroll.round()).abs() > 0.005
@@ -1274,18 +1297,40 @@ impl KodoRenderer {
             && ((f.set_scroll_y - prev_ss).abs() > 0.05
                 || (f.cat_x - prev_cx).abs() > 0.05
                 || (f.row_screen_y - prev_ry).abs() > 0.05);
+        let native_screen_transition = f.cam_vel.abs() > 0.01
+            || f.screen_w.iter().any(|&w| w > 0.005 && w < 0.995)
+            || (f.maps_w > 0.005 && f.maps_w < 0.995)
+            || (f.standby_w > 0.005 && f.standby_w < 0.995);
+        let settings_micro_animating = f.screen == Screen::Settings
+            && ((f.rail_act > 0.005 && f.rail_act < 0.995)
+                || (f.adjust_w > 0.005 && f.adjust_w < 0.995)
+                || (f.takeover_w > 0.005 && f.takeover_w < 0.995)
+                || (f.phone_expand_s > 0.005 && f.phone_expand_s < 0.995)
+                || (f.phone_inline_action_s > 0.005 && f.phone_inline_action_s < 0.995)
+                || (f.slider_norm - prev_sn).abs() > 0.002);
+        let home_micro_animating = f.screen == Screen::Home
+            && ((f.dive_s > 0.005 && f.dive_s < 0.995)
+                || (f.pairing_morph_s > 0.005 && f.pairing_morph_s < 0.995));
+        let fm_micro_animating = f.screen == Screen::Fm
+            && ((f.fm_fine_w > 0.005 && f.fm_fine_w < 0.995)
+                || (f.usb_w > 0.005 && f.usb_w < 0.995));
         let active_scroll = home_scroll_active || settings_scroll_active;
+        let native_motion_active = native_screen_transition
+            || settings_micro_animating
+            || home_micro_animating
+            || fm_micro_animating;
         let modal_animating =
             f.confirm_active.is_some() || f.confirm_visual.is_some() || f.confirm_w > 0.005;
-        let any_motion_for_warm = active_scroll || modal_animating || f.cam_vel.abs() > 0.01;
+        let any_motion_for_warm = active_scroll || native_motion_active || modal_animating;
 
         // Gate `warm_next_deferred()` cleanly off startup/wake reveal AND interactive scrolling:
-        // - Any frame with `wake < 0.999` arms a brief 2-frame (~33 ms) post-reveal settle hold so
-        //   all warm Mesa 24.0.9 shaders/FBOs/VBOs finish warming in ~230 ms BEFORE `/init` kicks
-        //   off `mmcblk0p4 remount,rw` and `mzd-vpu` prewarm (eliminates 740 ms / 368 ms freezes!).
-        // - Any active Home/Settings scroll, camera motion, or modal animation arms a 12-frame
+        // - Door-Open Pre-Wake stealth dark (`!awake && wake <= 0.001 && cp_w <= 0.001`, never
+        //   Cold-Boot Frame 0 where `awake == true`!): warms all shaders/FBOs/VBOs/pre-draws
+        //   silently while LVDS is asleep so ACC-ON reveal runs at locked 60.0 fps!
+        // - Any active wake reveal/exhale (`0.001 < wake < 0.999` or Cold-Boot Frame 0 `awake && wake < 0.999`)
+        //   arms a brief 2-frame (~33 ms) post-reveal settle hold so First Breath runs with 0 shader stalls.
+        // - Any active Home/Settings scroll, native transition, or modal animation arms a 12-frame
         //   post-scroll settle hold so rapid multi-detent knob spins never hit cold shader compiles.
-        // - `warm_next_deferred()` runs ONLY on genuinely calm settled idle frames!
         const WAKE_SETTLE_HOLD_FRAMES: u8 = 2;
         const SCROLL_SETTLE_HOLD_FRAMES: u8 = 12;
         let vol_visible_now =
@@ -1293,6 +1338,12 @@ impl KodoRenderer {
         let in_rev_now = f.screen == Screen::Reverse
             || f.rev_w > 0.001
             || f.reverse_exit_phase != crate::state::ReverseExitPhase::Idle;
+        let settled_stealth_dark = !f.awake
+            && f.wake <= 0.001
+            && f.cp_w <= 0.001
+            && !in_rev_now
+            && !vol_visible_now
+            && !modal_animating;
         let settled_home_for_warm = f.screen == Screen::Home
             && f.screen_w[0] >= 0.99
             && f.cp_w <= 0.005
@@ -1310,7 +1361,11 @@ impl KodoRenderer {
         if any_motion_for_warm {
             self.scroll_settle_hold_frames = SCROLL_SETTLE_HOLD_FRAMES;
         }
-        if f.wake < 0.999 {
+        if settled_stealth_dark {
+            self.wake_settle_hold_frames = 0;
+            self.scroll_settle_hold_frames = 0;
+            self.deferred_warm_allowed = true;
+        } else if f.wake < 0.999 {
             self.wake_settle_hold_frames = WAKE_SETTLE_HOLD_FRAMES;
             self.deferred_warm_allowed = false;
         } else if calm_settled_frame {
@@ -1754,6 +1809,7 @@ impl KodoRenderer {
             let mist_fading_in = self.mist_fade < 0.999;
             let mist_force_now = !self.mist_valid || f.wake < 0.999 || day_w_changed;
             let freeze_mist = active_scroll
+                || native_motion_active
                 || animating_cp_transition
                 || modal_animating
                 || pending_k2_stage
@@ -1762,9 +1818,11 @@ impl KodoRenderer {
                 self.run_mist_pass(f);
                 self.mist_frame_skip = 2;
             } else if freeze_mist {
-                // Freeze offscreen 160x96 mist FBO resolve during scrolling, CarPlay <-> Home
-                // transitions, and settled CarPlay-bokeh Home Stop 0!
-                self.mist_frame_skip = 0;
+                // Freeze offscreen 160x96 mist FBO resolve during scrolling, native screen/Settings
+                // transitions, CarPlay <-> Home transitions, and settled CarPlay-bokeh Home Stop 0!
+                // Hold `mist_frame_skip = 2` so unfreezing waits 2 calm frames instead of firing
+                // MIST_FRAG on the exact settle frame alongside `fbo_backdrop` recomposite!
+                self.mist_frame_skip = 2;
             } else if mist_fading_in {
                 self.run_mist_pass(f);
                 self.mist_frame_skip = 1;
@@ -2127,9 +2185,12 @@ impl KodoRenderer {
         let Some(ribbon_prog) = self.ensure_ribbon() else {
             return;
         };
-        let (vbo, first_vert, count) =
+        let (vbo, first_vert, count, grew) =
             self.vbo_ribbon_ring
                 .reserve_slice(&self.gl, req_count, size_of::<RibbonVertex>());
+        if grew {
+            self.last_stats.vbo_grow_count = self.last_stats.vbo_grow_count.saturating_add(1);
+        }
         if count == 0 {
             return;
         }
@@ -2207,9 +2268,12 @@ impl KodoRenderer {
         let Some(tex_msdf) = self.ensure_tex_msdf() else {
             return;
         };
-        let (vbo, first_vert, count) =
+        let (vbo, first_vert, count, grew) =
             self.vbo_text_ring
                 .reserve_slice(&self.gl, req_count, size_of::<TextVertex>());
+        if grew {
+            self.last_stats.vbo_grow_count = self.last_stats.vbo_grow_count.saturating_add(1);
+        }
         if count == 0 {
             return;
         }

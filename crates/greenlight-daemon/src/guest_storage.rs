@@ -14,6 +14,9 @@ use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
 
 pub const DEFAULT_GUEST_DIR: &str = "/var/lib/mzd/guest/greenlight";
 pub const DEFAULT_TIMEZONE: &str = "America/Chicago";
@@ -302,6 +305,16 @@ impl GuestStorage {
         self.dirty
     }
 
+    /// Prepare a sanitized snapshot for off-thread persistence and clear `dirty`.
+    pub fn take_async_flush_snapshot(&mut self) -> Option<(PathBuf, usize, GuestSettings)> {
+        if !self.dirty {
+            return None;
+        }
+        self.settings.sanitize();
+        self.dirty = false;
+        Some((self.dir.clone(), self.quota_bytes, self.settings.clone()))
+    }
+
     /// Atomically flush settings (`write .tmp -> fsync -> rename -> dir fsync`, `O_NOFOLLOW`).
     pub fn flush(&mut self) -> io::Result<bool> {
         if !self.dirty {
@@ -314,68 +327,291 @@ impl GuestStorage {
 
     pub fn flush_unconditional(&mut self) -> io::Result<()> {
         self.settings.sanitize();
-        let json = serde_json::to_vec_pretty(&self.settings)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        let cap = self.quota_bytes.min(MAX_SETTINGS_BYTES);
-        if json.len() > cap {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("guest settings exceed quota ({} > {cap} B)", json.len()),
-            ));
-        }
-
-        fs::create_dir_all(&self.dir)?;
-        if fs::symlink_metadata(&self.dir)?.file_type().is_symlink() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "guest storage directory must not be a symlink",
-            ));
-        }
-
-        let target = self.dir.join(SETTINGS_FILE_NAME);
-        if let Ok(meta) = fs::symlink_metadata(&target)
-            && meta.file_type().is_symlink()
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "guest settings target must not be a symlink",
-            ));
-        }
-
-        let tmp = self
-            .dir
-            .join(format!(".{SETTINGS_FILE_NAME}.tmp.{}", std::process::id()));
-        let _ = fs::remove_file(&tmp);
-
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-            #[cfg(target_os = "linux")]
-            opts.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
-        }
-
-        let res = (|| -> io::Result<()> {
-            let mut f = opts.open(&tmp)?;
-            f.write_all(&json)?;
-            f.sync_all()?;
-            Ok(())
-        })();
-        if let Err(e) = res {
-            let _ = fs::remove_file(&tmp);
-            return Err(e);
-        }
-        if let Err(e) = fs::rename(&tmp, &target) {
-            let _ = fs::remove_file(&tmp);
-            return Err(e);
-        }
-        if let Ok(dir_f) = File::open(&self.dir) {
-            let _ = dir_f.sync_all();
-        }
+        write_settings_atomic(&self.dir, self.quota_bytes, &self.settings)?;
         self.dirty = false;
         Ok(())
+    }
+}
+
+fn write_settings_atomic(
+    dir: &Path,
+    quota_bytes: usize,
+    settings: &GuestSettings,
+) -> io::Result<()> {
+    let json = serde_json::to_vec_pretty(settings)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let cap = quota_bytes.min(MAX_SETTINGS_BYTES);
+    if json.len() > cap {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("guest settings exceed quota ({} > {cap} B)", json.len()),
+        ));
+    }
+
+    fs::create_dir_all(dir)?;
+    if fs::symlink_metadata(dir)?.file_type().is_symlink() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "guest storage directory must not be a symlink",
+        ));
+    }
+
+    let target = dir.join(SETTINGS_FILE_NAME);
+    if let Ok(meta) = fs::symlink_metadata(&target)
+        && meta.file_type().is_symlink()
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "guest settings target must not be a symlink",
+        ));
+    }
+
+    let tmp = dir.join(format!(".{SETTINGS_FILE_NAME}.tmp.{}", std::process::id()));
+    let _ = fs::remove_file(&tmp);
+
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+        #[cfg(target_os = "linux")]
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    }
+
+    let res = (|| -> io::Result<()> {
+        let mut f = opts.open(&tmp)?;
+        f.write_all(&json)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = res {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = fs::rename(&tmp, &target) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Ok(dir_f) = File::open(dir) {
+        let _ = dir_f.sync_all();
+    }
+    Ok(())
+}
+
+struct PendingSettingsWrite {
+    seq: u64,
+    dir: PathBuf,
+    quota_bytes: usize,
+    settings: GuestSettings,
+}
+
+#[derive(Default)]
+struct AsyncFlushState {
+    pending: Option<PendingSettingsWrite>,
+    in_flight: bool,
+    completed_seq: u64,
+    last_err: Option<(u64, String)>,
+    shutdown: bool,
+}
+
+/// Coalescing off-thread `$MZD_GUEST_DIR/settings.json` flusher (`gl-storage`).
+///
+/// Eliminates synchronous `f.sync_all()` + `dir_f.sync_all()` eMMC stalls (25-150+ ms on
+/// Toshiba `MMC04G`) from the 60 Hz compositor render thread while serializing all periodic and
+/// lifecycle-barrier writes through one worker so two threads never touch `.settings.json.tmp`
+/// concurrently. Cleanly drains and joins on [`Drop`].
+pub struct AsyncGuestStorageFlusher {
+    shared: Arc<(Mutex<AsyncFlushState>, Condvar)>,
+    succeeded_seq: Arc<AtomicU64>,
+    worker: Option<JoinHandle<()>>,
+    last_submitted_seq: u64,
+    last_notified_sync_seq: u64,
+    fallback_sync_pending: bool,
+}
+
+impl AsyncGuestStorageFlusher {
+    pub fn spawn() -> Self {
+        let shared = Arc::new((Mutex::new(AsyncFlushState::default()), Condvar::new()));
+        let succeeded_seq = Arc::new(AtomicU64::new(0));
+        let worker_shared = Arc::clone(&shared);
+        let worker_ok = Arc::clone(&succeeded_seq);
+
+        let worker = match thread::Builder::new()
+            .name("gl-storage".into())
+            .spawn(move || {
+                #[cfg(target_os = "linux")]
+                unsafe {
+                    // Best-effort lower priority so background eMMC fsync never preempts rendering.
+                    let _ = libc::setpriority(libc::PRIO_PROCESS, 0, 5);
+                }
+                let (lock, cvar) = &*worker_shared;
+                loop {
+                    let job = {
+                        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        while st.pending.is_none() && !st.shutdown {
+                            st = cvar.wait(st).unwrap_or_else(|e| e.into_inner());
+                        }
+                        if let Some(job) = st.pending.take() {
+                            st.in_flight = true;
+                            job
+                        } else {
+                            break;
+                        }
+                    };
+                    let res = write_settings_atomic(&job.dir, job.quota_bytes, &job.settings);
+                    let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    st.in_flight = false;
+                    st.completed_seq = job.seq;
+                    match res {
+                        Ok(()) => {
+                            if st.last_err.as_ref().is_some_and(|(s, _)| *s <= job.seq) {
+                                st.last_err = None;
+                            }
+                            worker_ok.store(job.seq, Ordering::Release);
+                        }
+                        Err(e) => {
+                            gl_warn!(
+                                "GREENLIGHT_GUEST_STORAGE_ASYNC_FLUSH_ERR(seq={}): {e}",
+                                job.seq
+                            );
+                            st.last_err = Some((job.seq, e.to_string()));
+                        }
+                    }
+                    cvar.notify_all();
+                }
+            }) {
+            Ok(handle) => Some(handle),
+            Err(e) => {
+                gl_warn!("GREENLIGHT_GUEST_STORAGE_THREAD_ERR: {e} (falling back to sync flush)");
+                None
+            }
+        };
+
+        Self {
+            shared,
+            succeeded_seq,
+            worker,
+            last_submitted_seq: 0,
+            last_notified_sync_seq: 0,
+            fallback_sync_pending: false,
+        }
+    }
+
+    /// Non-blocking 60 Hz / 1 Hz handoff: if `storage` is dirty, coalesce its latest snapshot
+    /// onto the background `gl-storage` worker thread without touching disk on the render thread.
+    pub fn enqueue_dirty(&mut self, storage: &mut GuestStorage) -> bool {
+        if self.worker.is_none() {
+            match storage.flush() {
+                Ok(true) => {
+                    self.fallback_sync_pending = true;
+                    return true;
+                }
+                Ok(false) => return false,
+                Err(e) => {
+                    gl_warn!("GREENLIGHT_GUEST_STORAGE_FLUSH_ERR: {e}");
+                    return false;
+                }
+            }
+        }
+        let Some((dir, quota_bytes, settings)) = storage.take_async_flush_snapshot() else {
+            return false;
+        };
+        let (lock, cvar) = &*self.shared;
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.last_submitted_seq = self.last_submitted_seq.saturating_add(1);
+        st.pending = Some(PendingSettingsWrite {
+            seq: self.last_submitted_seq,
+            dir,
+            quota_bytes,
+            settings,
+        });
+        cvar.notify_one();
+        true
+    }
+
+    /// Lock-free (`AtomicU64`) check returning `true` once after one or more background writes
+    /// have durably completed on disk, signalling the supervisor to emit `HalCommand::SyncGuestStorage`.
+    pub fn take_sync_ready(&mut self) -> bool {
+        if self.fallback_sync_pending {
+            self.fallback_sync_pending = false;
+            return true;
+        }
+        let ok_seq = self.succeeded_seq.load(Ordering::Acquire);
+        if ok_seq > self.last_notified_sync_seq {
+            self.last_notified_sync_seq = ok_seq;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Wait until any in-flight or queued background write finishes (zero disk-write race before
+    /// `adopt_hello_storage()` or lifecycle barriers).
+    pub fn wait_idle(&mut self) {
+        if self.worker.is_none() {
+            return;
+        }
+        let (lock, cvar) = &*self.shared;
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while st.in_flight || st.pending.is_some() {
+            st = cvar.wait(st).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    /// Synchronous crash-safe barrier for `ShutdownRequested`, `EnterBootMenu`, `RebootStock`,
+    /// and `UsbUpdate`: flushes any dirty state AND waits for any already-in-flight background
+    /// write to finish before returning.
+    pub fn flush_sync(&mut self, storage: &mut GuestStorage) -> io::Result<bool> {
+        if self.worker.is_none() {
+            let wrote = storage.flush()?;
+            if wrote {
+                self.fallback_sync_pending = true;
+            }
+            return Ok(wrote);
+        }
+        let snap = storage.take_async_flush_snapshot();
+        let (lock, cvar) = &*self.shared;
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut target_seq = self.last_submitted_seq;
+        let wrote = if let Some((dir, quota_bytes, settings)) = snap {
+            self.last_submitted_seq = self.last_submitted_seq.saturating_add(1);
+            target_seq = self.last_submitted_seq;
+            st.pending = Some(PendingSettingsWrite {
+                seq: target_seq,
+                dir,
+                quota_bytes,
+                settings,
+            });
+            cvar.notify_one();
+            true
+        } else {
+            false
+        };
+        while st.in_flight || st.pending.is_some() || st.completed_seq < target_seq {
+            st = cvar.wait(st).unwrap_or_else(|e| e.into_inner());
+        }
+        if let Some((err_seq, ref msg)) = st.last_err
+            && err_seq == target_seq
+            && target_seq > 0
+        {
+            return Err(io::Error::other(msg.clone()));
+        }
+        Ok(wrote)
+    }
+}
+
+impl Drop for AsyncGuestStorageFlusher {
+    fn drop(&mut self) {
+        {
+            let (lock, cvar) = &*self.shared;
+            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+            st.shutdown = true;
+            cvar.notify_all();
+        }
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
     }
 }
 
@@ -434,6 +670,62 @@ mod tests {
             let _ = fs::remove_dir_all(&link_dir);
         }
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wave11_async_flusher_coalesces_bursts_signals_sync_and_surfaces_sync_errors() {
+        let dir = tmp_dir("async");
+        let mut store = GuestStorage::open(dir.clone(), 4 * 1024 * 1024);
+        let mut flusher = AsyncGuestStorageFlusher::spawn();
+
+        assert!(!flusher.enqueue_dirty(&mut store));
+        assert!(!flusher.take_sync_ready());
+
+        // Rapid burst of dirty mutations coalesces cleanly onto the latest snapshot.
+        for pct in [45u8, 60, 75, 88] {
+            store.settings_mut().day_brightness_pct = pct;
+            assert!(flusher.enqueue_dirty(&mut store));
+            assert!(!store.is_dirty());
+        }
+        flusher.wait_idle();
+        assert!(
+            flusher.take_sync_ready(),
+            "completed async write must signal SyncGuestStorage once"
+        );
+        assert!(
+            !flusher.take_sync_ready(),
+            "take_sync_ready must clear edge-triggered flag"
+        );
+
+        let reloaded = GuestStorage::open(dir.clone(), 4 * 1024 * 1024);
+        assert_eq!(reloaded.settings().day_brightness_pct, 88);
+
+        // Synchronous lifecycle barrier persists final dirty edit and signals cleanly.
+        store.settings_mut().day_brightness_pct = 93;
+        assert!(flusher.flush_sync(&mut store).unwrap());
+        assert!(flusher.take_sync_ready());
+        let reloaded2 = GuestStorage::open(dir.clone(), 4 * 1024 * 1024);
+        assert_eq!(reloaded2.settings().day_brightness_pct, 93);
+
+        // Fail loudly on symlink attack even through AsyncGuestStorageFlusher::flush_sync!
+        #[cfg(unix)]
+        {
+            let link_dir = tmp_dir("async-sym");
+            let decoy = link_dir.join("decoy");
+            fs::write(&decoy, "intact").unwrap();
+            std::os::unix::fs::symlink(&decoy, link_dir.join(SETTINGS_FILE_NAME)).unwrap();
+            let mut bad = GuestStorage::open(link_dir.clone(), 4 * 1024 * 1024);
+            bad.settings_mut().day_brightness_pct = 33;
+            assert!(
+                flusher.flush_sync(&mut bad).is_err(),
+                "flush_sync must propagate symlink write refusal loudly"
+            );
+            assert_eq!(fs::read_to_string(&decoy).unwrap(), "intact");
+            let _ = fs::remove_dir_all(&link_dir);
+        }
+
+        drop(flusher);
         let _ = fs::remove_dir_all(&dir);
     }
 }

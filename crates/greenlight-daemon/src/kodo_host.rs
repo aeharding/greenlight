@@ -216,12 +216,14 @@ pub fn kodo_frame_to_active_view(engine: &KodoEngine, rev_hw: bool) -> ActiveVie
 pub mod linux_gles {
     use super::*;
     use greenlight_kodo::msdf::MsdfAtlas;
-    use greenlight_kodo::renderer::KodoRenderer;
     use greenlight_kodo::renderer::gl::{GLuint, Gl};
+    use greenlight_kodo::renderer::{FrameDrawStats, KodoRenderer};
     use mzd_display::{DisplayBackendKind, GlDisplay, SwapTelemetry};
-    use mzd_dmabuf_egl::{DmabufGeometry, DmabufSlotRing, EglDmabufImporter};
+    use mzd_dmabuf_egl::{
+        DmabufFrameDesc, DmabufGeometry, DmabufSlotRing, EglDmabufImporter, TextureTarget,
+    };
     use mzd_protocol::{DmabufPresent, DmabufRegV2};
-    use std::os::fd::OwnedFd;
+    use std::os::fd::{AsRawFd, OwnedFd};
     #[cfg(target_os = "linux")]
     use std::path::Path;
     #[cfg(target_os = "linux")]
@@ -235,7 +237,9 @@ pub mod linux_gles {
     pub struct KodoSwapMetrics {
         pub telem: SwapTelemetry,
         pub render_us: u64,
+        pub swap_us: u64,
         pub kawase_ran: bool,
+        pub stats: FrameDrawStats,
     }
 
     /// Self-contained Kodo Obsidian v1.3 GLES2/GL compositor host backed by `mzd-display::GlDisplay`.
@@ -266,6 +270,11 @@ pub mod linux_gles {
         /// on next `register_dmabufs()`, on `clear_dmabufs()`, and in `Drop::drop()` strictly BEFORE
         /// `dmabuf_importer` / `display` teardown.
         deferred_dmabuf_evicts: Vec<(u64, Vec<OwnedFd>)>,
+        /// Registered prewarmed NV12 slot-0 descriptor (`(generation, frame)`) used to 1x1-pixel
+        /// pre-warm `UNBLUR_EXT_FRAG` / `REVERSE_EXT_FRAG` / `KAWASE_EXT_FRAG` + cache slot-0's
+        /// `EGLImageKHR` on settled Home / stealth Pre-Wake strictly BEFORE the first CarPlay IDR
+        /// arrives. Always cleared on pool replace/clear/bind/drop so stale FDs are never touched.
+        prewarm_nv12_slot0: Option<(u64, DmabufFrameDesc)>,
         camera_dmabuf_consec_bind_errs: u8,
         profile_init: bool,
         profile_frames_logged: u8,
@@ -414,6 +423,7 @@ pub mod linux_gles {
                 dmabuf_ring: DmabufSlotRing::new(),
                 camera_dmabuf_ring: DmabufSlotRing::new(),
                 deferred_dmabuf_evicts: Vec::new(),
+                prewarm_nv12_slot0: None,
                 camera_dmabuf_consec_bind_errs: 0,
                 profile_init: profile,
                 profile_frames_logged: 0,
@@ -482,13 +492,26 @@ pub mod linux_gles {
             fds: Vec<OwnedFd>,
             ipc: Option<&PacedDmabufClient>,
         ) {
+            self.prewarm_nv12_slot0 = None;
             // Reclaim any prior deferred generation before importing a fresh CMA DMABUF pool.
             self.flush_deferred_dmabuf_evicts();
             // Detach external OES binding without wiping any retained Home blur so re-attaching
             // CarPlay after Home/Reverse never flashes black before the first fresh IDR binds!
             self.renderer.set_external_carplay_texture(None);
             let geom = DmabufGeometry::from(info);
+            let slot0_fd = fds.first().map(AsRawFd::as_raw_fd);
             let tr = self.dmabuf_ring.register(geom, fds);
+            if geom.texture_target() == TextureTarget::ExternalOes
+                && let Some(dmabuf_fd) = slot0_fd
+            {
+                self.prewarm_nv12_slot0 = Some((
+                    tr.new_generation,
+                    DmabufFrameDesc {
+                        dmabuf_fd,
+                        geometry: geom,
+                    },
+                ));
+            }
             // CRITICAL ORDER: destroy old EGLImages BEFORE dropping `tr.old_fds`!
             if let Some(ref mut imp) = self.dmabuf_importer {
                 imp.evict_generation(tr.old_generation);
@@ -510,6 +533,7 @@ pub mod linux_gles {
         }
 
         pub fn clear_dmabufs(&mut self, ipc: Option<&PacedDmabufClient>) -> bool {
+            self.prewarm_nv12_slot0 = None;
             let was_live = self.dmabuf_ring.is_live();
             self.renderer.reset_carplay_to_black();
             self.flush_deferred_dmabuf_evicts();
@@ -533,6 +557,7 @@ pub mod linux_gles {
             if !self.dmabuf_ring.is_live() {
                 return false;
             }
+            self.prewarm_nv12_slot0 = None;
             self.renderer.snapshot_carplay_blur_before_detach(day_w);
             self.renderer.set_external_carplay_texture(None);
             if defer_egl_destroy && self.dmabuf_importer.is_some() {
@@ -559,6 +584,7 @@ pub mod linux_gles {
         }
 
         fn detach_dmabuf_ring(&mut self, ipc: Option<&PacedDmabufClient>) {
+            self.prewarm_nv12_slot0 = None;
             let tr = self.dmabuf_ring.clear();
             // CRITICAL ORDER: destroy EGLImages BEFORE dropping `tr.old_fds`!
             if let Some(ref mut imp) = self.dmabuf_importer {
@@ -597,6 +623,7 @@ pub mod linux_gles {
             let pending = self.dmabuf_ring.peek_pending()?;
             match importer.bind_frame(pending.generation, &pending.frame, self.tex_carplay_ext) {
                 Ok(target) => {
+                    self.prewarm_nv12_slot0 = None;
                     self.dmabuf_ring.commit_bound(pending.slot_index);
                     self.renderer.set_external_carplay_texture(Some((
                         self.tex_carplay_ext,
@@ -792,9 +819,10 @@ pub mod linux_gles {
             let render_us = t_swap.duration_since(t_ren).as_micros() as u64;
             let st = self.renderer.last_stats();
             let telem = self.display.swap_buffers().map_err(|e| e.to_string())?;
+            let swap_us = t_swap.elapsed().as_micros() as u64;
             if self.profile_init && self.profile_frames_logged < 3 {
                 let ren_ms = render_us as f64 / 1000.0;
-                let swap_ms = t_swap.elapsed().as_secs_f64() * 1000.0;
+                let swap_ms = swap_us as f64 / 1000.0;
                 gl_log!(
                     "KODO_PROFILE_FRAME[{}]: render={ren_ms:.2}ms swap={swap_ms:.2}ms draws={} rib_v={} txt_v={} kawase={} rev={rev_hw}",
                     self.profile_frames_logged,
@@ -832,30 +860,74 @@ pub mod linux_gles {
             {
                 self.flush_deferred_dmabuf_evicts();
             }
-            // Incrementally warm 1 deferred shader/FBO/VBO-slot per settled idle Home frame OR
-            // settled direct-blit CarPlay frame, then warm Mesa `etnaviv` NV12 shader variants.
+            // Incrementally warm 1 deferred shader/FBO/VBO-slot/1x1-predraw per settled idle Home
+            // frame, Door-Open Pre-Wake stealth-dark frame (`!awake && wake <= 0.001`), or settled
+            // direct-blit CarPlay frame, then warm Mesa `etnaviv` NV12 shader variants as soon as
+            // CODA960 registers its prewarmed NV12 pool (or once live CarPlay binds).
             let settled_home_idle = frame.wake >= 0.999 && frame.cp_w <= 0.001;
+            let settled_stealth_dark = !frame.awake && frame.wake <= 0.001 && frame.cp_w <= 0.001;
             let settled_direct_cp = frame.screen == Screen::CarPlay
                 && frame.cp_unblur >= 0.999
                 && self.dmabuf_ring.has_bound_frame()
                 && self.frames_swapped >= 4;
             if !rev_hw && self.frames_swapped >= 2 {
-                if !self.renderer.is_all_warmed() && (settled_home_idle || settled_direct_cp) {
+                if !self.renderer.is_all_warmed()
+                    && (settled_home_idle || settled_direct_cp || settled_stealth_dark)
+                {
                     self.renderer.warm_next_deferred();
-                } else if settled_direct_cp && !self.renderer.are_external_nv12_variants_warmed() {
-                    self.renderer.warm_next_external_nv12_variant();
+                } else if !self.renderer.are_external_nv12_variants_warmed() {
+                    if settled_direct_cp {
+                        self.renderer.warm_next_external_nv12_variant();
+                    } else if (settled_home_idle || settled_stealth_dark)
+                        && !self.dmabuf_ring.has_bound_frame()
+                        && let Some((pool_gen, frame_desc)) = self.prewarm_nv12_slot0
+                        && self.dmabuf_ring.is_live()
+                        && self.dmabuf_ring.generation() == pool_gen
+                    {
+                        self.warm_next_registered_nv12_slot0(pool_gen, &frame_desc);
+                    }
                 }
             }
             Ok(KodoSwapMetrics {
                 telem,
                 render_us,
+                swap_us,
                 kawase_ran: st.kawase_ran,
+                stats: st,
             })
+        }
+
+        /// Bind prewarmed CODA960 NV12 slot 0 to `tex_carplay_ext` (caching its `EGLImageKHR`)
+        /// and execute ONE 1x1-pixel external-OES ISA pre-warm step without marking a CarPlay
+        /// frame visible (`external_carplay_tex` stays `None` and `has_bound_frame()` stays `false`).
+        fn warm_next_registered_nv12_slot0(&mut self, pool_gen: u64, frame_desc: &DmabufFrameDesc) {
+            let Some(ref mut importer) = self.dmabuf_importer else {
+                self.prewarm_nv12_slot0 = None;
+                return;
+            };
+            match importer.bind_frame(pool_gen, frame_desc, self.tex_carplay_ext) {
+                Ok(target) if target.is_external_oes() => {
+                    let _ = self
+                        .renderer
+                        .warm_next_external_nv12_variant_with_tex(self.tex_carplay_ext);
+                    if self.renderer.are_external_nv12_variants_warmed() {
+                        self.prewarm_nv12_slot0 = None;
+                    }
+                }
+                Ok(_) => {
+                    self.prewarm_nv12_slot0 = None;
+                }
+                Err(e) => {
+                    gl_warn!("GREENLIGHT_KODO_NV12_PREWARM_ERR: {e}");
+                    self.prewarm_nv12_slot0 = None;
+                }
+            }
         }
     }
 
     impl Drop for KodoGlesHost {
         fn drop(&mut self) {
+            self.prewarm_nv12_slot0 = None;
             self.renderer.set_external_carplay_texture(None);
             self.renderer.set_external_reverse_texture(None);
             // Destroy deferred EGLImages strictly BEFORE dropping their OwnedFds and BEFORE eglTerminate!

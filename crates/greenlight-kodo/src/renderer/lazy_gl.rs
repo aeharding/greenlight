@@ -671,6 +671,22 @@ impl KodoRenderer {
         }
         let has_oes = self.gl.is_gles && self.gl.has_external_oes;
 
+        // 0. Cover fast-boot Home shaders FIRST when booting in Door-Open Pre-Wake stealth dark
+        //    or Reverse-at-t=0 (already Ready on normal Home boots -> 3 single-branch no-ops!)
+        //    so even a brief < 200 ms stealth Pre-Wake has Frame-1 Home shaders warmed first!
+        if self.ribbon_prog.is_uninit() {
+            let _ = self.ensure_ribbon();
+            return true;
+        }
+        if self.tex_msdf.is_uninit() {
+            let _ = self.ensure_tex_msdf();
+            return true;
+        }
+        if self.msdf_prog.is_uninit() {
+            let _ = self.ensure_msdf();
+            return true;
+        }
+
         // 1. Deferred Home atmospheric resources (smoothly fade in post-reveal, fastest-first!)
         if self.fbo_mist.is_uninit() {
             let _ = self.ensure_fbo_mist();
@@ -723,24 +739,11 @@ impl KodoRenderer {
             return true;
         }
 
-        // 3. Cover fast-boot Home shaders skipped when cold-booting directly into Reverse-at-t=0
-        if self.ribbon_prog.is_uninit() {
-            let _ = self.ensure_ribbon();
-            return true;
-        }
-        if self.tex_msdf.is_uninit() {
-            let _ = self.ensure_tex_msdf();
-            return true;
-        }
-        if self.msdf_prog.is_uninit() {
-            let _ = self.ensure_msdf();
-            return true;
-        }
-
-        // 4. Pre-allocate triple-buffered VBO ring flush slots 0..4 (1 slot per idle frame) so
-        // entering multi-flush screens like `Home -> Settings` incurs ZERO mid-transition
+        // 4. Pre-allocate triple-buffered VBO ring flush slots 0..6 (1 slot per idle frame) so
+        // entering multi-flush screens (`Home -> Settings`, `System`/`Phones`/`Display`, `USB Audio`,
+        // and `Volume HUD`/`Night Scrim` stacked over Settings!) incurs ZERO mid-transition
         // `glBufferData` CMA/GEM allocations on Vivante GC2000 `etnaviv`!
-        const PREWARM_FLUSH_SLOTS: u8 = 4;
+        const PREWARM_FLUSH_SLOTS: u8 = 6;
         if self.vbo_ring_warmed_slots < PREWARM_FLUSH_SLOTS {
             let fidx = self.vbo_ring_warmed_slots as usize;
             let rib_cap = match fidx {
@@ -749,7 +752,7 @@ impl KodoRenderer {
                 _ => INIT_SECONDARY_RIBBON_VBO_VERTS,
             };
             let txt_cap = match fidx {
-                0 | 2 => INIT_PRIMARY_TEXT_VBO_VERTS,
+                0..=2 => INIT_PRIMARY_TEXT_VBO_VERTS,
                 _ => INIT_SECONDARY_TEXT_VBO_VERTS,
             };
             self.vbo_ribbon_ring.prewarm_flush_slot(
@@ -764,34 +767,326 @@ impl KodoRenderer {
             return true;
         }
 
+        // 5. 1x1-pixel pre-draw warmup for deferred offscreen shaders & FBOs (1 per idle frame):
+        //    `glLinkProgram()` compiles generic NIR only and `glTexImage2D(..., NULL)` defers
+        //    Vivante GC2000 Tile-Status (TS) CMA/GEM allocation until the very first draw call!
+        //    Pre-drawing 1x1 into `fbo_blur_a`, `fbo_blur_b`, `fbo_backdrop`, and `fbo_blur_c`
+        //    eliminates the ~100 ms first-ever `CarPlay -> Home` / Volume HUD ISA+TS hitch!
+        if self.warm_next_predraw_step() {
+            return true;
+        }
+
         self.all_warmed = true;
         false
     }
 
-    /// Pre-warm Mesa `etnaviv` Vivante GC2000 hardware ISA variants for `KAWASE_EXT_FRAG` and
-    /// `UNBLUR_EXT_FRAG` with an already-bound live NV12 `GL_TEXTURE_EXTERNAL_OES` texture.
+    /// Execute at most ONE 1x1-pixel offscreen pre-draw pass (`KAWASE_FRAG` into `fbo_blur_a`/`b`,
+    /// `COMPOSITE_FRAG` into `fbo_backdrop`, `VOL_VEIL_FRAG` into `fbo_blur_c`, plus `MIST_FRAG`
+    /// and `BLIT_2D_FRAG`/`MERCURY_FRAG` for Door-Open stealth Pre-Wake) without mutating
+    /// `blur_valid`, `vol_frost_valid`, `mist_valid`, or the default framebuffer (`0`).
+    fn warm_next_predraw_step(&mut self) -> bool {
+        if self.predraw_warmed_mask == 0b0011_1111 {
+            return false;
+        }
+        if (self.predraw_warmed_mask & 0b0001) == 0 {
+            self.predraw_warmed_mask |= 0b0001;
+            if let (Some((fbo_a, _, _)), Some(kawase)) =
+                (self.fbo_blur_abc.get(), self.kawase.get())
+            {
+                let gl = &self.gl;
+                unsafe {
+                    (gl.bind_framebuffer)(GL_FRAMEBUFFER, fbo_a.fbo);
+                    (gl.viewport)(0, 0, 1, 1);
+                    (gl.disable)(GL_BLEND);
+                    (gl.use_program)(kawase.prog);
+                    (gl.active_texture)(GL_TEXTURE0);
+                    (gl.bind_texture)(GL_TEXTURE_2D, self.tex_carplay);
+                    (gl.uniform_1i)(kawase.u_tex, 0);
+                    (gl.uniform_2f)(
+                        kawase.u_half_pixel,
+                        1.0 / SCREEN_W as f32,
+                        1.0 / SCREEN_H as f32,
+                    );
+                    (gl.uniform_1f)(kawase.u_offset, 1.75);
+                    (gl.uniform_1f)(kawase.u_sat, 1.22);
+                    (gl.uniform_1f)(kawase.u_flip_y, 1.0);
+                    if kawase.u_vib_gain >= 0 {
+                        (gl.uniform_1f)(kawase.u_vib_gain, 0.0);
+                    }
+                    self.draw_static_2d_strip(self.vbo_fs_quad);
+                    (gl.bind_framebuffer)(GL_FRAMEBUFFER, 0);
+                    (gl.viewport)(0, 0, SCREEN_W as GLsizei, SCREEN_H as GLsizei);
+                }
+            }
+            return true;
+        }
+        if (self.predraw_warmed_mask & 0b0010) == 0 {
+            self.predraw_warmed_mask |= 0b0010;
+            if let (Some((fbo_a, fbo_b, _)), Some(kawase)) =
+                (self.fbo_blur_abc.get(), self.kawase.get())
+            {
+                let gl = &self.gl;
+                unsafe {
+                    (gl.bind_framebuffer)(GL_FRAMEBUFFER, fbo_b.fbo);
+                    (gl.viewport)(0, 0, 1, 1);
+                    (gl.disable)(GL_BLEND);
+                    (gl.use_program)(kawase.prog);
+                    (gl.active_texture)(GL_TEXTURE0);
+                    (gl.bind_texture)(GL_TEXTURE_2D, fbo_a.tex);
+                    (gl.uniform_1i)(kawase.u_tex, 0);
+                    (gl.uniform_2f)(
+                        kawase.u_half_pixel,
+                        0.5 / BLUR_A_W as f32,
+                        0.5 / BLUR_A_H as f32,
+                    );
+                    (gl.uniform_1f)(kawase.u_offset, 2.25);
+                    (gl.uniform_1f)(kawase.u_sat, 1.0);
+                    (gl.uniform_1f)(kawase.u_flip_y, 0.0);
+                    if kawase.u_vib_gain >= 0 {
+                        (gl.uniform_1f)(kawase.u_vib_gain, 0.78);
+                    }
+                    self.draw_static_2d_strip(self.vbo_fs_quad);
+                    (gl.bind_framebuffer)(GL_FRAMEBUFFER, 0);
+                    (gl.viewport)(0, 0, SCREEN_W as GLsizei, SCREEN_H as GLsizei);
+                }
+            }
+            return true;
+        }
+        if (self.predraw_warmed_mask & 0b0100) == 0 {
+            self.predraw_warmed_mask |= 0b0100;
+            if let (Some(fbo_bg), Some(comp)) = (self.fbo_backdrop.get(), self.composite.get()) {
+                let mist_tex = self.fbo_mist.get().map_or(self.tex_carplay, |m| m.tex);
+                let blur_tex = self
+                    .fbo_blur_abc
+                    .get()
+                    .map_or(self.tex_carplay, |(_, b, _)| b.tex);
+                let rev_tex = self.active_reverse_tex();
+                let gl = &self.gl;
+                unsafe {
+                    (gl.bind_framebuffer)(GL_FRAMEBUFFER, fbo_bg.fbo);
+                    (gl.viewport)(0, 0, 1, 1);
+                    (gl.disable)(GL_BLEND);
+                    (gl.use_program)(comp.prog);
+                    (gl.active_texture)(GL_TEXTURE0);
+                    (gl.bind_texture)(GL_TEXTURE_2D, mist_tex);
+                    (gl.uniform_1i)(comp.u_mist_tex, 0);
+                    (gl.active_texture)(GL_TEXTURE1);
+                    (gl.bind_texture)(GL_TEXTURE_2D, self.tex_carplay);
+                    (gl.uniform_1i)(comp.u_cp_sharp, 1);
+                    (gl.active_texture)(GL_TEXTURE0 + 2);
+                    (gl.bind_texture)(GL_TEXTURE_2D, blur_tex);
+                    (gl.uniform_1i)(comp.u_cp_blur, 2);
+                    (gl.active_texture)(GL_TEXTURE0 + 3);
+                    (gl.bind_texture)(GL_TEXTURE_2D, rev_tex);
+                    (gl.uniform_1i)(comp.u_rev_tex, 3);
+                    (gl.uniform_1f)(comp.u_cp_w, 0.0);
+                    (gl.uniform_1f)(comp.u_cp_bg_vis, 1.0);
+                    (gl.uniform_1f)(comp.u_wake, 1.0);
+                    (gl.uniform_1f)(comp.u_day_w, 0.0);
+                    (gl.uniform_1f)(comp.u_rev_w, 0.0);
+                    if comp.u_transition >= 0 {
+                        (gl.uniform_4f)(comp.u_transition, 0.0, 0.0, 1.0, 0.0);
+                    }
+                    self.draw_static_2d_strip(self.vbo_fs_quad);
+                    (gl.active_texture)(GL_TEXTURE0);
+                    (gl.bind_framebuffer)(GL_FRAMEBUFFER, 0);
+                    (gl.viewport)(0, 0, SCREEN_W as GLsizei, SCREEN_H as GLsizei);
+                }
+                self.fbo_backdrop_cache = None;
+            }
+            return true;
+        }
+        if (self.predraw_warmed_mask & 0b1000) == 0 {
+            self.predraw_warmed_mask |= 0b1000;
+            if let (Some((fbo_a, _, fbo_c)), Some(vol_veil)) =
+                (self.fbo_blur_abc.get(), self.vol_veil.get())
+            {
+                let gl = &self.gl;
+                unsafe {
+                    (gl.bind_framebuffer)(GL_FRAMEBUFFER, fbo_c.fbo);
+                    (gl.viewport)(0, 0, 1, 1);
+                    (gl.enable)(GL_BLEND);
+                    (gl.blend_func)(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+                    (gl.use_program)(vol_veil.prog);
+                    (gl.active_texture)(GL_TEXTURE0);
+                    (gl.bind_texture)(GL_TEXTURE_2D, fbo_a.tex);
+                    (gl.uniform_1i)(vol_veil.u_blur_tex, 0);
+                    (gl.uniform_4f)(vol_veil.u_vol_params, 1.0, 1.0, 0.0, 1.0);
+                    (gl.uniform_4f)(vol_veil.u_tip_glow, 700.0, 240.0, 0.05, 0.0);
+                    (gl.uniform_3f)(vol_veil.u_accent_rgb, 0.85, 0.91, 0.98);
+                    self.draw_static_2d_strip(self.vbo_vol_strip);
+                    (gl.disable)(GL_BLEND);
+                    (gl.bind_framebuffer)(GL_FRAMEBUFFER, 0);
+                    (gl.viewport)(0, 0, SCREEN_W as GLsizei, SCREEN_H as GLsizei);
+                }
+            }
+            return true;
+        }
+        if (self.predraw_warmed_mask & 0b01_0000) == 0 {
+            self.predraw_warmed_mask |= 0b01_0000;
+            // On normal Home boots `mist_valid` is already true after full-res `run_mist_pass()`;
+            // during Door-Open Pre-Wake stealth dark, `mist_valid == false` so pre-draw 1x1 into
+            // `fbo_mist` to fault Vivante GC2000 TS + `MIST_FRAG` ISA without setting `mist_valid`.
+            if !self.mist_valid
+                && let (Some(fbo_mist), Some(mist)) = (self.fbo_mist.get(), self.mist.get())
+            {
+                let gl = &self.gl;
+                unsafe {
+                    (gl.bind_framebuffer)(GL_FRAMEBUFFER, fbo_mist.fbo);
+                    (gl.viewport)(0, 0, 1, 1);
+                    (gl.disable)(GL_BLEND);
+                    (gl.use_program)(mist.prog);
+                    (gl.uniform_1f)(mist.u_time, 0.0);
+                    (gl.uniform_3f)(mist.u_col_a, 0.25, 0.35, 0.50);
+                    (gl.uniform_3f)(mist.u_col_b, 0.10, 0.16, 0.28);
+                    (gl.uniform_1f)(mist.u_set_w, 0.0);
+                    (gl.uniform_1f)(mist.u_wake, 1.0);
+                    (gl.uniform_1f)(mist.u_cam_z, 0.0);
+                    (gl.uniform_1f)(mist.u_cam_vel, 0.0);
+                    (gl.uniform_4f)(mist.u_cam_pose, 0.0, 0.0, 0.0, 0.0);
+                    (gl.uniform_2f)(mist.u_focus_pos, 0.5, 0.5);
+                    (gl.uniform_1f)(mist.u_home_shift, 0.0);
+                    (gl.uniform_1f)(mist.u_day_w, 0.0);
+                    (gl.uniform_4f)(mist.u_ripple, 0.5, 0.5, 0.0, 0.0);
+                    self.draw_static_2d_strip(self.vbo_fs_quad);
+                    (gl.bind_framebuffer)(GL_FRAMEBUFFER, 0);
+                    (gl.viewport)(0, 0, SCREEN_W as GLsizei, SCREEN_H as GLsizei);
+                }
+            }
+            return true;
+        }
+        if (self.predraw_warmed_mask & 0b10_0000) == 0 {
+            self.predraw_warmed_mask |= 0b10_0000;
+            if let Some((_, _, fbo_c)) = self.fbo_blur_abc.get() {
+                if let Some(blit) = self.blit_2d.get() {
+                    let src_tex = self.fbo_mist.get().map_or(self.tex_carplay, |m| m.tex);
+                    let gl = &self.gl;
+                    unsafe {
+                        (gl.bind_framebuffer)(GL_FRAMEBUFFER, fbo_c.fbo);
+                        (gl.viewport)(0, 0, 1, 1);
+                        (gl.disable)(GL_BLEND);
+                        (gl.use_program)(blit.prog);
+                        (gl.active_texture)(GL_TEXTURE0);
+                        (gl.bind_texture)(GL_TEXTURE_2D, src_tex);
+                        (gl.uniform_1i)(blit.u_tex, 0);
+                        self.draw_static_2d_strip(self.vbo_fs_quad);
+                        (gl.bind_framebuffer)(GL_FRAMEBUFFER, 0);
+                        (gl.viewport)(0, 0, SCREEN_W as GLsizei, SCREEN_H as GLsizei);
+                    }
+                }
+                if let Some(merc) = self.mercury.get() {
+                    let identity_mvp: [f32; 16] = [
+                        1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0,
+                        1.0,
+                    ];
+                    let gl = &self.gl;
+                    unsafe {
+                        (gl.bind_framebuffer)(GL_FRAMEBUFFER, fbo_c.fbo);
+                        (gl.viewport)(0, 0, 1, 1);
+                        (gl.enable)(GL_BLEND);
+                        (gl.blend_func)(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+                        (gl.use_program)(merc.prog);
+                        (gl.uniform_matrix_4fv)(merc.u_mvp, 1, GL_FALSE, identity_mvp.as_ptr());
+                        (gl.uniform_2f)(merc.u_dot_pos, 0.0, 0.0);
+                        (gl.uniform_3f)(merc.u_col_a, 0.85, 0.91, 0.98);
+                        (gl.uniform_1f)(merc.u_alpha, 0.0);
+                        (gl.uniform_1f)(merc.u_day_boost, 0.0);
+                        self.draw_static_2d_strip(self.vbo_fs_quad);
+                        (gl.disable)(GL_BLEND);
+                        (gl.bind_framebuffer)(GL_FRAMEBUFFER, 0);
+                        (gl.viewport)(0, 0, SCREEN_W as GLsizei, SCREEN_H as GLsizei);
+                    }
+                }
+            }
+            return true;
+        }
+        false
+    }
+
+    /// Pre-warm Mesa `etnaviv` Vivante GC2000 hardware ISA variants for `UNBLUR_EXT_FRAG`,
+    /// `REVERSE_EXT_FRAG`, and `KAWASE_EXT_FRAG` with an already-bound live NV12
+    /// `GL_TEXTURE_EXTERNAL_OES` texture.
     ///
     /// `glLinkProgram()` compiles generic NIR only; Mesa `etnaviv` JIT-compiles the actual
     /// GC2000 2-plane NV12 lowering shader variant on the FIRST draw call that samples an NV12
-    /// `EGLImage`. Running a single 1x1-pixel draw into scratch `fbo_blur_c` during a light
-    /// settled CarPlay frame (~5 ms GPU) eliminates the 1-frame JIT hitch on Cycle 1
-    /// `Reverse -> CarPlay`, `Home -> CarPlay`, and `CarPlay -> Home`!
+    /// `EGLImage`. Running a single 1x1-pixel draw into scratch `fbo_blur_c` during a quiet idle
+    /// frame (~5 ms GPU) eliminates the 1-frame JIT hitch on Cycle 1 `Home -> CarPlay`,
+    /// `Reverse -> CarPlay`, and `CarPlay -> Home`!
     ///
     /// Never modifies `fbo_blur_a`, `fbo_blur_b`, or the default framebuffer (`0`).
-    /// Returns `true` if a variant was warmed this call, `false` once both variants are ready.
+    /// Returns `true` if a variant was warmed this call, `false` once all variants are ready.
     pub fn warm_next_external_nv12_variant(&mut self) -> bool {
-        if self.ext_nv12_warmed_mask == 0b11 {
-            return false;
-        }
         let Some((cp_tex, true)) = self.external_carplay_tex else {
             return false;
         };
+        self.warm_next_external_nv12_variant_with_tex(cp_tex)
+    }
+
+    /// Pre-warm one external-OES NV12 shader variant step using an explicit `GL_TEXTURE_EXTERNAL_OES`
+    /// texture bound by the host (e.g., an already-registered prewarmed CODA960 DMABUF slot while
+    /// settled idle on Home or in stealth Pre-Wake BEFORE the first CarPlay IDR arrives!).
+    pub fn warm_next_external_nv12_variant_with_tex(&mut self, cp_tex: GLuint) -> bool {
+        if self.ext_nv12_warmed_mask == 0b11 || cp_tex == 0 {
+            return false;
+        }
+        if !(self.gl.is_gles && self.gl.has_external_oes) {
+            return false;
+        }
         let Some((_, _, fbo_c)) = self.ensure_blur_fbos() else {
             return false;
         };
 
+        // Step 1 (`0b01`): Warm `UNBLUR_EXT_FRAG` + `REVERSE_EXT_FRAG` FIRST so the very first
+        // `Home -> CarPlay` attach and settled direct CarPlay blit hit 0 cold NV12 ISA compiles!
         if (self.ext_nv12_warmed_mask & 0b01) == 0 {
             self.ext_nv12_warmed_mask |= 0b01;
+            if let Some(unblur_ext) = self.ensure_unblur_ext() {
+                let gl = &self.gl;
+                unsafe {
+                    (gl.bind_framebuffer)(GL_FRAMEBUFFER, fbo_c.fbo);
+                    (gl.viewport)(0, 0, 1, 1);
+                    (gl.disable)(GL_BLEND);
+                    (gl.use_program)(unblur_ext.prog);
+                    (gl.active_texture)(GL_TEXTURE0);
+                    (gl.bind_texture)(GL_TEXTURE_EXTERNAL_OES, cp_tex);
+                    (gl.uniform_1i)(unblur_ext.u_cp_sharp, 0);
+                    (gl.active_texture)(GL_TEXTURE0 + 1);
+                    (gl.bind_texture)(GL_TEXTURE_2D, self.tex_carplay);
+                    (gl.uniform_1i)(unblur_ext.u_cp_blur, 1);
+                    (gl.uniform_4f)(unblur_ext.u_params, 0.5, 1.18, 0.48, 0.0);
+                    self.draw_static_2d_strip(self.vbo_fs_quad);
+                    (gl.active_texture)(GL_TEXTURE0);
+                    (gl.bind_texture)(GL_TEXTURE_EXTERNAL_OES, 0);
+                    (gl.bind_framebuffer)(GL_FRAMEBUFFER, 0);
+                    (gl.viewport)(0, 0, SCREEN_W as GLsizei, SCREEN_H as GLsizei);
+                }
+            }
+            if let Some(rev_ext) = self.ensure_reverse_ext() {
+                let gl = &self.gl;
+                unsafe {
+                    (gl.bind_framebuffer)(GL_FRAMEBUFFER, fbo_c.fbo);
+                    (gl.viewport)(0, 0, 1, 1);
+                    (gl.disable)(GL_BLEND);
+                    (gl.use_program)(rev_ext.prog);
+                    (gl.active_texture)(GL_TEXTURE0);
+                    (gl.bind_texture)(GL_TEXTURE_EXTERNAL_OES, cp_tex);
+                    (gl.uniform_1i)(rev_ext.u_rev_tex, 0);
+                    if rev_ext.u_rev_alpha >= 0 {
+                        (gl.uniform_1f)(rev_ext.u_rev_alpha, 1.0);
+                    }
+                    self.draw_static_2d_strip(self.vbo_fs_quad);
+                    (gl.bind_texture)(GL_TEXTURE_EXTERNAL_OES, 0);
+                    (gl.bind_framebuffer)(GL_FRAMEBUFFER, 0);
+                    (gl.viewport)(0, 0, SCREEN_W as GLsizei, SCREEN_H as GLsizei);
+                }
+            }
+            return true;
+        }
+
+        // Step 2 (`0b10`): Warm `KAWASE_EXT_FRAG` so the very first `CarPlay -> Home` K1 capture
+        // hits 0 cold NV12 ISA compiles!
+        if (self.ext_nv12_warmed_mask & 0b10) == 0 {
+            self.ext_nv12_warmed_mask |= 0b10;
             if let Some(kawase_ext) = self.ensure_kawase_ext() {
                 let gl = &self.gl;
                 unsafe {
@@ -819,37 +1114,18 @@ impl KodoRenderer {
             return true;
         }
 
-        if (self.ext_nv12_warmed_mask & 0b10) == 0 {
-            self.ext_nv12_warmed_mask |= 0b10;
-            if let Some(unblur_ext) = self.ensure_unblur_ext() {
-                let gl = &self.gl;
-                unsafe {
-                    (gl.bind_framebuffer)(GL_FRAMEBUFFER, fbo_c.fbo);
-                    (gl.viewport)(0, 0, 1, 1);
-                    (gl.disable)(GL_BLEND);
-                    (gl.use_program)(unblur_ext.prog);
-                    (gl.active_texture)(GL_TEXTURE0);
-                    (gl.bind_texture)(GL_TEXTURE_EXTERNAL_OES, cp_tex);
-                    (gl.uniform_1i)(unblur_ext.u_cp_sharp, 0);
-                    (gl.active_texture)(GL_TEXTURE0 + 1);
-                    (gl.bind_texture)(GL_TEXTURE_2D, self.tex_carplay);
-                    (gl.uniform_1i)(unblur_ext.u_cp_blur, 1);
-                    (gl.uniform_4f)(unblur_ext.u_params, 0.5, 1.18, 0.48, 0.0);
-                    self.draw_static_2d_strip(self.vbo_fs_quad);
-                    (gl.active_texture)(GL_TEXTURE0);
-                    (gl.bind_texture)(GL_TEXTURE_EXTERNAL_OES, 0);
-                    (gl.bind_framebuffer)(GL_FRAMEBUFFER, 0);
-                    (gl.viewport)(0, 0, SCREEN_W as GLsizei, SCREEN_H as GLsizei);
-                }
-            }
-            return true;
-        }
-
         false
     }
 
-    /// Returns `true` once both external-OES NV12 shader variants (`kawase_ext` + `unblur_ext`)
-    /// have been pre-warmed against a real NV12 DMABUF surface.
+    /// Returns `true` once all 1x1-pixel offscreen pre-draw passes (`KAWASE_FRAG`, `COMPOSITE_FRAG`,
+    /// `VOL_VEIL_FRAG`, `MIST_FRAG`, `BLIT_2D_FRAG`, `MERCURY_FRAG` across `fbo_blur_a`/`b`/`c`,
+    /// `fbo_backdrop`, and `fbo_mist`) have completed.
+    pub fn is_predraw_warmed(&self) -> bool {
+        self.predraw_warmed_mask == 0b0011_1111
+    }
+
+    /// Returns `true` once all external-OES NV12 shader variants (`unblur_ext` + `reverse_ext` +
+    /// `kawase_ext`) have been pre-warmed against a real NV12 DMABUF surface.
     pub fn are_external_nv12_variants_warmed(&self) -> bool {
         self.ext_nv12_warmed_mask == 0b11
     }
