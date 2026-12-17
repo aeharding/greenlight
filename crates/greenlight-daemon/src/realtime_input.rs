@@ -1,38 +1,41 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Real-time `< 1 ms`-jitter CarPlay touch & Commander rotary forwarder (`gl-input-rt`).
+//! Real-time `< 1 ms`-jitter CarPlay touch, Commander rotary & pure-HID button forwarder (`gl-input-rt`).
 //!
-//! Decouples `/run/mzd/input.sock -> /run/cprxd/hid.sock` live CarPlay touch AND Commander rotary
-//! forwarding from the 60 Hz `drmModePageFlip` compositor loop so:
+//! Decouples `/run/mzd/input.sock -> /run/cprxd/hid.sock` live CarPlay touch, Commander rotary,
+//! and pure CarPlay Commander buttons (`CommanderPush`, `Back`, `CommanderLeft/Right/Up/Down`)
+//! from the 60 Hz `drmModePageFlip` compositor loop so:
 //! - 100 Hz LVDS touch samples arrive at `cprxd` with true real-time spacing (`~10 ms`, never
 //!   60 Hz frame bursts that trip `cprxd`'s `< 2 ms` overwrite guard and flatten fling velocity),
 //!   while batching same-`ts_ms` contacts into atomic `"MT"` datagrams for 2-finger pinch/zoom.
-//! - Commander rotary clicks (`InputKind::Rotary`, `RotaryId::Commander`) forward straight to
-//!   `/run/cprxd/hid.sock` as discrete `"K ... ±1"` datagrams in `< 1 ms` (never waiting up to
-//!   16.67 ms for VSync!), preserving held buttons via lock-free atomic bitmask mirroring.
+//! - Commander rotary clicks (`InputKind::Rotary`, `RotaryId::Commander`) and the 6 pure CarPlay
+//!   HID buttons (`CarPlayHidState::is_carplay_key`) forward straight to `/run/cprxd/hid.sock` in
+//!   `< 1 ms` (never waiting up to 16.67 ms for VSync!), sharing one authoritative lock-serialized
+//!   `CarPlayHidState` (preserving held chords, `35 ms` bounce debounce, and clean release).
 //!
 //! Safety & race-freedom invariants:
-//! - `InputKind::Button` ALWAYS flows to `ui_queue` for the 60 Hz compositor/mode router.
-//! - `InputKind::Touch` and `RotaryId::Commander` are forwarded directly to `/run/cprxd/hid.sock`
-//!   strictly while `in_live_carplay == true` (verified inside the `touch` barrier lock, which
-//!   also serializes `set_live_carplay(false)` lift/button release so no in-flight touch or rotary
-//!   packet can ever overtake `"T 0"` / `"MT 0"` / `"K 0 0 0 0 0 0"` on CarPlay exit, Reverse,
-//!   Sleep, or modal overlay).
-//! - Non-CarPlay events wake `MzdGuestClient::wait_readable_with_extra()` in `< 1 ms` via a
-//!   non-blocking `O_CLOEXEC` self-pipe; shutdown wakes `gl-input-rt` immediately via a dedicated
-//!   stop pipe and joins cleanly in `Drop`.
+//! - Non-HID/mode-arbitrated buttons (`Home`, `Nav`, `Music`, `Favorites`, SWC, etc.) ALWAYS flow
+//!   to `ui_queue` for `ButtonRouter` long-press / mode arbitration on the compositor thread.
+//! - `InputKind::Touch`, `RotaryId::Commander`, and `CarPlayHidState::is_carplay_key` buttons are
+//!   forwarded directly to `/run/cprxd/hid.sock` strictly while `in_live_carplay == true` (verified
+//!   inside the single `rt` barrier lock, which also serializes `set_live_carplay(false)` touch
+//!   lift + `"K 0 0 0 0 0 0"` button release so no in-flight packet can ever overtake teardown on
+//!   CarPlay exit, Reverse, Sleep, or modal overlay).
+//! - Non-CarPlay events wake the compositor loop in `< 1 ms` via a non-blocking `O_CLOEXEC`
+//!   self-pipe; shutdown wakes `gl-input-rt` immediately via a dedicated stop pipe and joins
+//!   cleanly in `Drop`.
 
-use crate::carplay_hid::{CarPlayHidReport, CarPlayHidSender};
+use crate::carplay_hid::{CarPlayHidReport, CarPlayHidSender, CarPlayHidState, CarPlayKeyResult};
 use crate::log_ts::mono_now_ms;
 use crate::multitouch::{MultiTouchRouter, TouchTimestampClock, same_ts_touch_batch_len};
 use mzd_protocol::{
-    INPUT_FLAG_STEALTH_DARK, INPUT_FLAG_WAKE_CONSUMED, INPUT_SOCK_FILE, InputClient, InputKind,
-    InputPhase, MzdInputEvent, RotaryId,
+    CarKey, INPUT_FLAG_STEALTH_DARK, INPUT_FLAG_WAKE_CONSUMED, INPUT_SOCK_FILE, InputClient,
+    InputKind, InputPhase, MzdInputEvent, RotaryId,
 };
 use std::collections::VecDeque;
 use std::io;
 use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -106,30 +109,34 @@ fn drain_pipe(fd: RawFd) {
     }
 }
 
-struct CarPlayTouchState {
+struct CarPlayRtState {
     router: MultiTouchRouter,
     clock: TouchTimestampClock,
+    hid: CarPlayHidState,
 }
 
-impl CarPlayTouchState {
-    fn new() -> Self {
+impl CarPlayRtState {
+    fn new(initial_live_carplay: bool) -> Self {
+        let mut hid = CarPlayHidState::default();
+        let _ = hid.set_live(initial_live_carplay);
         Self {
             router: MultiTouchRouter::new(),
             clock: TouchTimestampClock::new(),
+            hid,
         }
     }
 }
 
 struct SharedState {
     in_live_carplay: AtomicBool,
-    held_buttons_mask: AtomicU8,
     stop: AtomicBool,
     hid_sender: Arc<CarPlayHidSender>,
-    touch: Mutex<CarPlayTouchState>,
+    rt: Mutex<CarPlayRtState>,
     ui_queue: Mutex<VecDeque<MzdInputEvent>>,
     ui_dropped: AtomicU64,
     rt_forwarded_batches: AtomicU64,
     rt_forwarded_rotary: AtomicU64,
+    rt_forwarded_buttons: AtomicU64,
 }
 
 impl SharedState {
@@ -159,8 +166,14 @@ impl SharedState {
         signal_pipe(wake_wr);
     }
 
-    fn release_active_carplay_touches(&self) {
-        let mut st = self.touch.lock().unwrap_or_else(|e| e.into_inner());
+    fn send_hid_report(&self, rep: CarPlayHidReport) {
+        let mut wire_buf = [0u8; 32];
+        let wire = rep.format_wire_buf(&mut wire_buf);
+        self.hid_sender.send(wire);
+    }
+
+    fn release_active_carplay_inputs(&self, clear_hid_live: bool) -> Option<CarPlayHidReport> {
+        let mut st = self.rt.lock().unwrap_or_else(|e| e.into_inner());
         if st.router.any_down() {
             if let Some(lift_pkt) = st.router.release_all_for_carplay() {
                 self.hid_sender.send(&lift_pkt);
@@ -168,10 +181,25 @@ impl SharedState {
         } else {
             st.router.reset();
         }
+        let rel = if clear_hid_live {
+            st.hid.set_live(false)
+        } else if st.hid.any_held() {
+            let r = st.hid.set_live(false);
+            let _ = st
+                .hid
+                .set_live(self.in_live_carplay.load(Ordering::Acquire));
+            r
+        } else {
+            None
+        };
+        if let Some(rep) = rel {
+            self.send_hid_report(rep);
+        }
+        rel
     }
 
     fn handle_touch_batch_or_queue(&self, batch: &[MzdInputEvent], wake_wr: RawFd) {
-        let mut st = self.touch.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = self.rt.lock().unwrap_or_else(|e| e.into_inner());
         if self.in_live_carplay.load(Ordering::Acquire) {
             let ev_us = st.clock.resolve_us(batch[0].ts_ms, mono_now_ms());
             let mt = st.router.process_touch_batch(batch, ev_us, true, false);
@@ -193,24 +221,36 @@ impl SharedState {
         if delta == 0 {
             return;
         }
-        // Acquire `touch` barrier lock to serialize strictly against `set_live_carplay(false)`
-        // so no in-flight rotary click can ever overtake `"K 0 0 0 0 0 0"` on CarPlay exit.
-        let _barrier = self.touch.lock().unwrap_or_else(|e| e.into_inner());
+        // Acquire `rt` barrier lock to serialize strictly against `set_live_carplay(false)` and
+        // preserve authoritative held-button chords with zero atomic-mirror races.
+        let st = self.rt.lock().unwrap_or_else(|e| e.into_inner());
         if self.in_live_carplay.load(Ordering::Acquire) {
-            let mask = self.held_buttons_mask.load(Ordering::Acquire);
-            let step = delta.signum() as i8;
-            let count = delta.abs().min(8) as usize;
-            let rep = CarPlayHidReport::from_held_mask(mask, step);
-            let mut wire_buf = [0u8; 32];
-            let wire = rep.format_wire_buf(&mut wire_buf);
-            for _ in 0..count {
-                self.hid_sender.send(wire);
+            if let Some((rep, count)) = st.hid.handle_rotary(delta) {
+                let mut wire_buf = [0u8; 32];
+                let wire = rep.format_wire_buf(&mut wire_buf);
+                for _ in 0..count {
+                    self.hid_sender.send(wire);
+                }
+                self.rt_forwarded_rotary
+                    .fetch_add(count as u64, Ordering::Relaxed);
             }
-            self.rt_forwarded_rotary
-                .fetch_add(count as u64, Ordering::Relaxed);
             return;
         }
-        drop(_barrier);
+        drop(st);
+        self.push_ui_events(&[ev], wake_wr);
+    }
+
+    fn handle_carplay_button_or_queue(&self, ev: MzdInputEvent, key: CarKey, wake_wr: RawFd) {
+        let mut st = self.rt.lock().unwrap_or_else(|e| e.into_inner());
+        if self.in_live_carplay.load(Ordering::Acquire) {
+            let pressed = ev.phase == InputPhase::Down as u8;
+            if let CarPlayKeyResult::Send(rep) = st.hid.handle_key(key, pressed, Instant::now()) {
+                self.send_hid_report(rep);
+                self.rt_forwarded_buttons.fetch_add(1, Ordering::Relaxed);
+            }
+            return;
+        }
+        drop(st);
         self.push_ui_events(&[ev], wake_wr);
     }
 }
@@ -246,14 +286,14 @@ impl RealtimeInputBridge {
 
         let shared = Arc::new(SharedState {
             in_live_carplay: AtomicBool::new(initial_live_carplay),
-            held_buttons_mask: AtomicU8::new(0),
             stop: AtomicBool::new(false),
             hid_sender,
-            touch: Mutex::new(CarPlayTouchState::new()),
+            rt: Mutex::new(CarPlayRtState::new(initial_live_carplay)),
             ui_queue: Mutex::new(VecDeque::with_capacity(64)),
             ui_dropped: AtomicU64::new(0),
             rt_forwarded_batches: AtomicU64::new(0),
             rt_forwarded_rotary: AtomicU64::new(0),
+            rt_forwarded_buttons: AtomicU64::new(0),
         });
 
         let worker_shared = Arc::clone(&shared);
@@ -293,33 +333,92 @@ impl RealtimeInputBridge {
         self.wake_rd.as_raw_fd()
     }
 
-    /// Synchronize live CarPlay focus state atomically.
+    /// Synchronize live CarPlay focus state atomically across touch, rotary, and pure-HID keys.
     ///
-    /// On `true -> false` (or whenever `!live`), sets `in_live_carplay = false` with `Release`
-    /// ordering BEFORE acquiring `touch` and emitting any clean lift datagram (`"T 0 ..."` /
-    /// `"MT <n> ... 0 ..."`), ensuring zero in-flight `gl-input-rt` touches can follow the lift.
-    pub fn set_live_carplay(&self, live: bool) {
-        let prev = self.shared.in_live_carplay.swap(live, Ordering::AcqRel);
-        if !live {
-            self.shared.held_buttons_mask.store(0, Ordering::Release);
-        }
-        if !live && prev {
-            self.shared.release_active_carplay_touches();
-        } else if !live {
-            // Defensive cleanup if a contact was somehow left down while `!live`.
-            let st = self.shared.touch.lock().unwrap_or_else(|e| e.into_inner());
-            let any_down = st.router.any_down();
-            drop(st);
-            if any_down {
-                self.shared.release_active_carplay_touches();
+    /// - On `live == true`: marks `st.hid.set_live(true)` strictly BEFORE publishing
+    ///   `in_live_carplay = true` with `Release` ordering so `gl-input-rt` can never observe
+    ///   `in_live_carplay == true && !hid.live`.
+    /// - On `live == false`: publishes `in_live_carplay = false` with `Release` ordering FIRST,
+    ///   then acquires the `rt` barrier lock and emits any clean touch lift (`"T 0 ..."` /
+    ///   `"MT <n> ... 0 ..."`) and `"K 0 0 0 0 0 0"` button release so zero in-flight `gl-input-rt`
+    ///   packets can overtake teardown. Returns `Some(ALL_RELEASED)` iff a button release was sent.
+    pub fn set_live_carplay(&self, live: bool) -> Option<CarPlayHidReport> {
+        if live {
+            let mut st = self.shared.rt.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = st.hid.set_live(true);
+            self.shared.in_live_carplay.store(true, Ordering::Release);
+            None
+        } else {
+            let prev = self.shared.in_live_carplay.swap(false, Ordering::AcqRel);
+            if prev {
+                self.shared.release_active_carplay_inputs(true)
+            } else {
+                // Defensive cleanup if a contact or button was somehow left down while `!live`.
+                let st = self.shared.rt.lock().unwrap_or_else(|e| e.into_inner());
+                let needs_cleanup = st.router.any_down() || st.hid.any_held();
+                drop(st);
+                if needs_cleanup {
+                    self.shared.release_active_carplay_inputs(true)
+                } else {
+                    let mut st = self.shared.rt.lock().unwrap_or_else(|e| e.into_inner());
+                    let _ = st.hid.set_live(false);
+                    None
+                }
             }
         }
     }
 
-    /// Mirror current held Commander button bitmask (`CarPlayHidState::held_mask()`) atomically
-    /// so `< 1 ms` real-time rotary packets preserve held button chords.
-    pub fn sync_held_buttons(&self, mask: u8) {
-        self.shared.held_buttons_mask.store(mask, Ordering::Release);
+    /// Forward a pure CarPlay Commander key (`CommanderPush`/`Back`/D-pad) through the shared
+    /// `CarPlayHidState` (used for local UDP `glctl` and any pre-focus queued `ui_queue` key).
+    pub fn forward_carplay_key(
+        &self,
+        key: CarKey,
+        pressed: bool,
+        now: Instant,
+    ) -> Option<CarPlayHidReport> {
+        let mut st = self.shared.rt.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.shared.in_live_carplay.load(Ordering::Acquire) {
+            return None;
+        }
+        if let CarPlayKeyResult::Send(rep) = st.hid.handle_key(key, pressed, now) {
+            self.shared.send_hid_report(rep);
+            Some(rep)
+        } else {
+            None
+        }
+    }
+
+    /// Forward a CarPlay Commander rotary detent through the shared `CarPlayHidState` (used for
+    /// local UDP `glctl knob` and any pre-focus queued `ui_queue` rotary event).
+    pub fn forward_carplay_rotary(&self, delta: i32) -> Option<(CarPlayHidReport, usize)> {
+        let st = self.shared.rt.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.shared.in_live_carplay.load(Ordering::Acquire) {
+            return None;
+        }
+        let (rep, count) = st.hid.handle_rotary(delta)?;
+        let mut wire_buf = [0u8; 32];
+        let wire = rep.format_wire_buf(&mut wire_buf);
+        for _ in 0..count {
+            self.shared.hid_sender.send(wire);
+        }
+        Some((rep, count))
+    }
+
+    /// Update the CarPlay AC Home bit (emitted by `ButtonRouter` short-press Home pulse) inside
+    /// the shared `CarPlayHidState` so concurrent rotary/D-pad packets preserve held chords.
+    pub fn set_carplay_home(&self, pressed: bool) -> Option<CarPlayHidReport> {
+        let mut st = self.shared.rt.lock().unwrap_or_else(|e| e.into_inner());
+        let rep = st.hid.set_home(pressed)?;
+        self.shared.send_hid_report(rep);
+        Some(rep)
+    }
+
+    /// Update the CarPlay AC Back bit (emitted by `ButtonRouter`) inside the shared `CarPlayHidState`.
+    pub fn set_carplay_back(&self, pressed: bool) -> Option<CarPlayHidReport> {
+        let mut st = self.shared.rt.lock().unwrap_or_else(|e| e.into_inner());
+        let rep = st.hid.set_back(pressed)?;
+        self.shared.send_hid_report(rep);
+        Some(rep)
     }
 
     /// Drain all queued non-CarPlay UI events (Buttons, Rotary, native Touch) into `out`.
@@ -345,7 +444,7 @@ impl RealtimeInputBridge {
         if batch.is_empty() {
             return;
         }
-        let mut st = self.shared.touch.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = self.shared.rt.lock().unwrap_or_else(|e| e.into_inner());
         if !self.shared.in_live_carplay.load(Ordering::Acquire) {
             return;
         }
@@ -369,7 +468,7 @@ impl RealtimeInputBridge {
         y: u16,
         fallback_now_ms: u64,
     ) {
-        let mut st = self.shared.touch.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = self.shared.rt.lock().unwrap_or_else(|e| e.into_inner());
         if !self.shared.in_live_carplay.load(Ordering::Acquire) {
             return;
         }
@@ -394,6 +493,11 @@ impl RealtimeInputBridge {
     pub fn rt_forwarded_rotary(&self) -> u64 {
         self.shared.rt_forwarded_rotary.load(Ordering::Relaxed)
     }
+
+    #[allow(dead_code)]
+    pub fn rt_forwarded_buttons(&self) -> u64 {
+        self.shared.rt_forwarded_buttons.load(Ordering::Relaxed)
+    }
 }
 
 impl Drop for RealtimeInputBridge {
@@ -404,9 +508,9 @@ impl Drop for RealtimeInputBridge {
         if let Some(handle) = self.worker.take() {
             let _ = handle.join();
         }
-        // Release any active CarPlay touch contacts strictly after the worker thread exits so a
-        // clean SIGTERM / shutdown mid-touch never leaves a stuck contact in `cprxd`.
-        self.shared.release_active_carplay_touches();
+        // Release any active CarPlay touch contacts and held buttons strictly after the worker
+        // thread exits so a clean SIGTERM / shutdown mid-input never leaves stuck HID in `cprxd`.
+        let _ = self.shared.release_active_carplay_inputs(true);
     }
 }
 
@@ -500,7 +604,7 @@ fn run_rt_input_loop(
         if disconnected {
             client = None;
             if shared.in_live_carplay.load(Ordering::Acquire) {
-                shared.release_active_carplay_touches();
+                let _ = shared.release_active_carplay_inputs(false);
             }
             continue;
         }
@@ -548,6 +652,11 @@ fn dispatch_rt_batch(raw_batch: &[MzdInputEvent], shared: &SharedState, wake_wr_
             && slice[0].code == RotaryId::Commander as u8
         {
             shared.handle_commander_rotary_or_queue(slice[0], wake_wr_fd);
+        } else if slice[0].kind == InputKind::Button as u8
+            && let Ok(key) = CarKey::try_from(slice[0].code)
+            && CarPlayHidState::is_carplay_key(key)
+        {
+            shared.handle_carplay_button_or_queue(slice[0], key, wake_wr_fd);
         } else {
             shared.push_ui_events(slice, wake_wr_fd);
         }
@@ -817,8 +926,6 @@ mod tests {
 
     #[test]
     fn wave14_rt_bridge_forwards_carplay_commander_rotary_off_vsync_with_held_buttons() {
-        use crate::carplay_hid::HID_MASK_SEL;
-
         let dir = unique_tmp_dir("rotary");
         let input_sock_path = dir.join(INPUT_SOCK_FILE);
         let hid_sock_path = dir.join("hid.sock");
@@ -850,22 +957,35 @@ mod tests {
         );
         assert_eq!(bridge.rt_forwarded_rotary(), 3);
 
-        // Held buttons mirrored atomically are preserved across real-time rotary clicks!
-        bridge.sync_held_buttons(HID_MASK_SEL);
-        server.broadcast(&MzdInputEvent::rotary(1_020, RotaryId::Commander, 1, 3));
+        // Held Commander button in shared CarPlayHidState is preserved across real-time rotary clicks!
+        server.broadcast(&MzdInputEvent::button(
+            1_015,
+            CarKey::CommanderPush,
+            true,
+            3,
+        ));
+        server.broadcast(&MzdInputEvent::rotary(1_020, RotaryId::Commander, 1, 4));
         assert_eq!(
-            recv_hid_packets(&hid_rx, 1, Duration::from_millis(250)),
-            vec!["K 1 0 0 0 0 1"]
+            recv_hid_packets(&hid_rx, 2, Duration::from_millis(250)),
+            vec!["K 1 0 0 0 0 0", "K 1 0 0 0 0 1"]
         );
 
-        // Zero CarPlay rotary events leak into ui_queue!
+        // Zero CarPlay rotary or pure-HID button events leak into ui_queue!
         let mut ui_out = Vec::new();
         bridge.drain_for_ui(&mut ui_out);
         assert!(ui_out.is_empty());
 
-        // 2. While `!in_live_carplay`, Commander rotary routes to `ui_queue` and wakes `wake_raw_fd`!
-        bridge.set_live_carplay(false);
-        server.broadcast(&MzdInputEvent::rotary(2_000, RotaryId::Commander, 1, 4));
+        // 2. While `!in_live_carplay`, set_live_carplay(false) releases held CommanderPush cleanly
+        //    and subsequent Commander rotary routes to `ui_queue` and wakes `wake_raw_fd`!
+        assert_eq!(
+            bridge.set_live_carplay(false),
+            Some(CarPlayHidReport::ALL_RELEASED)
+        );
+        assert_eq!(
+            recv_hid_packets(&hid_rx, 1, Duration::from_millis(250)),
+            vec!["K 0 0 0 0 0 0"]
+        );
+        server.broadcast(&MzdInputEvent::rotary(2_000, RotaryId::Commander, 1, 5));
         let deadline = Instant::now() + Duration::from_millis(250);
         while ui_out.is_empty() && Instant::now() < deadline {
             bridge.drain_for_ui(&mut ui_out);
@@ -878,6 +998,173 @@ mod tests {
         assert_eq!(ui_out[0].code, RotaryId::Commander as u8);
         assert_eq!(ui_out[0].x, 1);
         assert!(recv_hid_packets(&hid_rx, 1, Duration::from_millis(20)).is_empty());
+
+        drop(bridge);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wave16b_rt_bridge_forwards_6_carplay_buttons_off_vsync_keeps_mode_keys_on_ui_and_releases_on_exit()
+     {
+        let dir = unique_tmp_dir("buttons");
+        let input_sock_path = dir.join(INPUT_SOCK_FILE);
+        let hid_sock_path = dir.join("hid.sock");
+
+        let mut server = InputServer::bind(&input_sock_path).expect("bind InputServer");
+        let hid_rx = UnixDatagram::bind(&hid_sock_path).expect("bind mock hid.sock");
+        hid_rx.set_nonblocking(true).unwrap();
+
+        let hid_sender = Arc::new(CarPlayHidSender::open_at(hid_sock_path.clone()));
+        let client = InputClient::connect(&input_sock_path).expect("connect InputClient");
+        let bridge = RealtimeInputBridge::spawn(dir.clone(), Some(client), hid_sender, true)
+            .unwrap_or_else(|(e, _)| panic!("spawn RealtimeInputBridge failed: {e}"));
+        wait_for_client(&mut server, Duration::from_secs(1));
+
+        // 1. All 6 pure CarPlay HID keys forward directly off VSync without draining ui_queue.
+        let t0 = Instant::now();
+        let seq_cases = [
+            (CarKey::CommanderPush, "K 1 0 0 0 0 0"),
+            (CarKey::Back, "K 0 1 0 0 0 0"),
+            (CarKey::CommanderLeft, "K 0 0 0 -127 0 0"),
+            (CarKey::CommanderRight, "K 0 0 0 127 0 0"),
+            (CarKey::CommanderUp, "K 0 0 0 0 -127 0"),
+            (CarKey::CommanderDown, "K 0 0 0 0 127 0"),
+        ];
+        let mut seq = 1u32;
+        for (key, expected_down) in seq_cases {
+            server.broadcast(&MzdInputEvent::button(1_000 + seq, key, true, seq));
+            seq += 1;
+            server.broadcast(&MzdInputEvent::button(1_000 + seq, key, false, seq));
+            seq += 1;
+            let pkts = recv_hid_packets(&hid_rx, 2, Duration::from_millis(250));
+            assert_eq!(
+                pkts,
+                vec![expected_down, "K 0 0 0 0 0 0"],
+                "key {key:?} must forward Down + Up directly off VSync"
+            );
+        }
+        assert!(
+            t0.elapsed() < Duration::from_millis(200),
+            "6-button off-VSync roundtrip took {:?}",
+            t0.elapsed()
+        );
+        assert_eq!(bridge.rt_forwarded_buttons(), 12);
+
+        // 2. Rapid duplicate press of the SAME key within 35 ms is debounced (zero double-tap).
+        server.broadcast(&MzdInputEvent::button(
+            2_000,
+            CarKey::CommanderPush,
+            true,
+            seq,
+        ));
+        seq += 1;
+        server.broadcast(&MzdInputEvent::button(
+            2_002,
+            CarKey::CommanderPush,
+            false,
+            seq,
+        ));
+        seq += 1;
+        server.broadcast(&MzdInputEvent::button(
+            2_005,
+            CarKey::CommanderPush,
+            true,
+            seq,
+        ));
+        seq += 1;
+        assert_eq!(
+            recv_hid_packets(&hid_rx, 2, Duration::from_millis(250)),
+            vec!["K 1 0 0 0 0 0", "K 0 0 0 0 0 0"]
+        );
+        assert!(
+            recv_hid_packets(&hid_rx, 1, Duration::from_millis(25)).is_empty(),
+            "duplicate press inside 35 ms debounce window must be dropped"
+        );
+
+        // 3. Mode-arbitrated keys (Home/Nav/Music/Favorites) ALWAYS stay on ui_queue for ButtonRouter!
+        let mut ui_out = Vec::new();
+        bridge.drain_for_ui(&mut ui_out);
+        assert!(
+            ui_out.is_empty(),
+            "pure CarPlay HID keys must not leak to ui_queue"
+        );
+
+        for key in [CarKey::Home, CarKey::Nav, CarKey::Music, CarKey::Favorites] {
+            server.broadcast(&MzdInputEvent::button(3_000 + seq, key, true, seq));
+            seq += 1;
+        }
+        let deadline = Instant::now() + Duration::from_millis(250);
+        let mut collected = Vec::new();
+        while collected.len() < 4 && Instant::now() < deadline {
+            bridge.drain_for_ui(&mut ui_out);
+            collected.append(&mut ui_out);
+            if collected.len() < 4 {
+                thread::sleep(Duration::from_millis(2));
+            }
+        }
+        let codes: Vec<u8> = collected.iter().map(|e| e.code).collect();
+        assert_eq!(
+            codes,
+            vec![
+                CarKey::Home as u8,
+                CarKey::Nav as u8,
+                CarKey::Music as u8,
+                CarKey::Favorites as u8,
+            ]
+        );
+        assert!(recv_hid_packets(&hid_rx, 1, Duration::from_millis(20)).is_empty());
+
+        // 4. Reverse / CarPlay exit mid-hold releases held button cleanly (`K 0 0 0 0 0 0`), and
+        //    subsequent key release while `!in_live_carplay` routes to ui_queue with zero stuck HID.
+        thread::sleep(Duration::from_millis(40)); // past 35 ms debounce for Back
+        server.broadcast(&MzdInputEvent::button(4_000, CarKey::Back, true, seq));
+        seq += 1;
+        assert_eq!(
+            recv_hid_packets(&hid_rx, 1, Duration::from_millis(250)),
+            vec!["K 0 1 0 0 0 0"]
+        );
+        // Simulate ButtonRouter AC Home pulse concurrent with held Back -> preserves both bits!
+        assert!(bridge.set_carplay_home(true).is_some());
+        assert_eq!(
+            recv_hid_packets(&hid_rx, 1, Duration::from_millis(250)),
+            vec!["K 0 1 1 0 0 0"]
+        );
+        assert_eq!(
+            bridge.set_live_carplay(false),
+            Some(CarPlayHidReport::ALL_RELEASED)
+        );
+        assert_eq!(
+            recv_hid_packets(&hid_rx, 1, Duration::from_millis(250)),
+            vec!["K 0 0 0 0 0 0"]
+        );
+
+        // Key-up after exit routes to ui_queue, zero stray HID.
+        server.broadcast(&MzdInputEvent::button(4_050, CarKey::Back, false, seq));
+        seq += 1;
+        let deadline = Instant::now() + Duration::from_millis(250);
+        collected.clear();
+        while collected.is_empty() && Instant::now() < deadline {
+            bridge.drain_for_ui(&mut ui_out);
+            collected.append(&mut ui_out);
+            if collected.is_empty() {
+                thread::sleep(Duration::from_millis(2));
+            }
+        }
+        assert_eq!(collected.len(), 1);
+        assert_eq!(collected[0].code, CarKey::Back as u8);
+        assert_eq!(collected[0].phase, InputPhase::Up as u8);
+        assert!(recv_hid_packets(&hid_rx, 1, Duration::from_millis(20)).is_empty());
+
+        // 5. Re-entering CarPlay while a native key was pressed before entry -> key-up inside
+        //    CarPlay produces NoChange (zero spurious release packet!).
+        assert_eq!(bridge.set_live_carplay(true), None);
+        server.broadcast(&MzdInputEvent::button(
+            5_000,
+            CarKey::CommanderPush,
+            false,
+            seq,
+        ));
+        assert!(recv_hid_packets(&hid_rx, 1, Duration::from_millis(30)).is_empty());
 
         drop(bridge);
         let _ = std::fs::remove_dir_all(&dir);

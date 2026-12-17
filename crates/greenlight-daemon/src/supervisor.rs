@@ -12,12 +12,14 @@
 //! - `/run/cprxd/{control,hid}.sock`: `cprxd`-bound CarPlay sidecar client (`IPC_V1.md`).
 
 use crate::carplay_hid::{
-    CarPlayHidSender, CarPlayHidState, CarPlayKeyResult, emit_carplay_hid_report,
+    CarPlayHidReport, CarPlayHidSender, CarPlayHidState, CarPlayKeyResult, emit_carplay_hid_report,
 };
 use crate::display::{CpuDrmDisplay, CpuPresentArgs};
 use crate::guest_storage::{AsyncGuestStorageFlusher, GuestSettings, GuestStorage};
 use crate::input::{self, UiEvent};
-use crate::kodo_host::linux_gles::KodoGlesHost;
+use crate::kodo_host::linux_gles::{
+    KodoFlipSubmit, KodoGlesHost, KodoSwapMetrics, PendingKodoFlip,
+};
 use crate::kodo_host::{PacedDmabufClient, apply_daemon_view_to_kodo, apply_radio_mode_to_kodo};
 use crate::log_ts::{CarPlayVideoFpsTracker, UiFpsLogTracker, mono_now_ms, mono_now_us};
 use crate::maps::MapRuntime;
@@ -64,6 +66,7 @@ use mzd_protocol::{
     VehicleSettingKey as MzdVehicleSettingKey, VehicleSettingValue,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::os::unix::io::RawFd;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, TryRecvError};
@@ -236,6 +239,25 @@ const fn guest_ready_caps_for_display(has_display: bool) -> u32 {
     }
 }
 
+const DEMAND_CARPLAY_POLL_TIMEOUT_MS: i32 = 16;
+const DEMAND_FLIP_WATCHDOG_TIMEOUT: Duration = Duration::from_millis(100);
+/// Upper bound on single-flip `gpu_wait_us` after an intentional VFR idle park before flagging
+/// a genuine stall/missed VSync (> 2 VBlanks at 60 Hz).
+const DEMAND_IDLE_GPU_WAIT_MISS_US: u64 = 35_000;
+/// Single 60 Hz VSync period budget for CPU render submission on a demand-driven flip.
+const DEMAND_RENDER_MISS_US: u64 = 16_667;
+
+fn emit_knob_hid_event(ui_rec: &FlightEmitter, report: CarPlayHidReport) {
+    ui_rec.emit(FlightEvent::KnobHid {
+        sel: report.sel,
+        back: report.back,
+        home: report.home,
+        dx: report.dx,
+        dy: report.dy,
+        wheel: report.wheel,
+    });
+}
+
 fn sync_carplay_hid_live(
     live: bool,
     carplay_hid: &mut CarPlayHidState,
@@ -245,7 +267,12 @@ fn sync_carplay_hid_live(
     ui_rec: &FlightEmitter,
 ) {
     if let Some(bridge) = input_bridge {
-        bridge.set_live_carplay(live);
+        if let Some(rel) = bridge.set_live_carplay(live) {
+            emit_knob_hid_event(ui_rec, rel);
+        }
+        // Keep fallback state quiescent while `RealtimeInputBridge` is authoritative.
+        let _ = carplay_hid.set_live(false);
+        return;
     }
     if !live
         && multitouch.any_down()
@@ -255,9 +282,6 @@ fn sync_carplay_hid_live(
     }
     if let Some(rel) = carplay_hid.set_live(live) {
         emit_carplay_hid_report(hid_sender, ui_rec, rel);
-    }
-    if let Some(bridge) = input_bridge {
-        bridge.sync_held_buttons(carplay_hid.held_mask());
     }
 }
 
@@ -370,7 +394,13 @@ fn dispatch_mzd_input_event<F>(
             Ok(RotaryId::Commander) => {
                 let d = inp.x.clamp(-127, 127) as i8;
                 if *in_live_carplay {
-                    if let Some((rep, cnt)) = carplay_hid.handle_rotary(i32::from(d)) {
+                    if let Some(bridge) = input_bridge {
+                        if let Some((rep, cnt)) = bridge.forward_carplay_rotary(i32::from(d)) {
+                            for _ in 0..cnt {
+                                emit_knob_hid_event(ui_rec, rep);
+                            }
+                        }
+                    } else if let Some((rep, cnt)) = carplay_hid.handle_rotary(i32::from(d)) {
                         for _ in 0..cnt {
                             emit_carplay_hid_report(hid_sender, ui_rec, rep);
                         }
@@ -385,10 +415,13 @@ fn dispatch_mzd_input_event<F>(
             if let Ok(key) = MzdCarKey::try_from(inp.code) {
                 let pressed = inp.phase == InputPhase::Down as u8;
                 if *in_live_carplay && CarPlayHidState::is_carplay_key(key) {
-                    if let CarPlayKeyResult::Send(rep) = carplay_hid.handle_key(key, pressed, now) {
-                        if let Some(bridge) = input_bridge {
-                            bridge.sync_held_buttons(carplay_hid.held_mask());
+                    if let Some(bridge) = input_bridge {
+                        if let Some(rep) = bridge.forward_carplay_key(key, pressed, now) {
+                            emit_knob_hid_event(ui_rec, rep);
                         }
+                    } else if let CarPlayKeyResult::Send(rep) =
+                        carplay_hid.handle_key(key, pressed, now)
+                    {
                         emit_carplay_hid_report(hid_sender, ui_rec, rep);
                     }
                 } else {
@@ -700,18 +733,20 @@ fn drain_subsys_directives(
     while let Some(dir) = subsys.outbox_directives.pop_front() {
         match dir {
             DaemonDirective::CarPlayHidHome { pressed } => {
-                if let Some(rep) = carplay_hid.set_home(pressed) {
-                    if let Some(bridge) = input_bridge {
-                        bridge.sync_held_buttons(carplay_hid.held_mask());
+                if let Some(bridge) = input_bridge {
+                    if let Some(rep) = bridge.set_carplay_home(pressed) {
+                        emit_knob_hid_event(ui_rec, rep);
                     }
+                } else if let Some(rep) = carplay_hid.set_home(pressed) {
                     emit_carplay_hid_report(hid_sender, ui_rec, rep);
                 }
             }
             DaemonDirective::CarPlayHidBack { pressed } => {
-                if let Some(rep) = carplay_hid.set_back(pressed) {
-                    if let Some(bridge) = input_bridge {
-                        bridge.sync_held_buttons(carplay_hid.held_mask());
+                if let Some(bridge) = input_bridge {
+                    if let Some(rep) = bridge.set_carplay_back(pressed) {
+                        emit_knob_hid_event(ui_rec, rep);
                     }
+                } else if let Some(rep) = carplay_hid.set_back(pressed) {
                     emit_carplay_hid_report(hid_sender, ui_rec, rep);
                 }
             }
@@ -1584,6 +1619,407 @@ fn frame_in_transition(ef: &KodoFrameState, prev_set_scroll: (f32, f32, f32)) ->
     cp_or_rev || native_screen || home_scroll || settings_scroll
 }
 
+/// Pure eligibility check for Tier-1 demand-driven non-blocking CarPlay presentation.
+///
+/// Returns `true` strictly when settled on crisp fullscreen DMABUF CarPlay (`direct_crisp_cp`)
+/// with zero active transitions, zero overlays (Volume HUD / Confirm / LifecycleOp), zero Reverse
+/// hardware or exit animation, and a fully warmed DRM/KMS host. Whenever `true`, `greenlightd`
+/// parks with no pending CRTC page flip between incoming `video.sock` `PRESENT` frames so every
+/// fresh CarPlay frame submits immediately and lands on `V_{N+1}` instead of `V_{N+2}`!
+#[allow(clippy::too_many_arguments)]
+fn is_demand_carplay_eligible(
+    host_ready: bool,
+    rev_hw: bool,
+    in_live_carplay: bool,
+    video_ipc_connected: bool,
+    guest_warmed_emitted: bool,
+    in_transition: bool,
+    ef: &KodoFrameState,
+) -> bool {
+    if !host_ready
+        || rev_hw
+        || !in_live_carplay
+        || !video_ipc_connected
+        || !guest_warmed_emitted
+        || in_transition
+    {
+        return false;
+    }
+    let vol_visible = ef.vol_phase != VolHudPhase::Hidden || ef.vol_alpha > 0.015;
+    let modal_active = ef.confirm_active.is_some()
+        || ef.confirm_visual.is_some()
+        || ef.confirm_w > 0.005
+        || !matches!(ef.lifecycle_op_visible, LifecycleOpState::Idle);
+    ef.screen == Screen::CarPlay
+        && ef.awake
+        && ef.wake >= 0.999
+        && ef.cp_w >= 0.999
+        && ef.cp_unblur >= 0.999
+        && ef.cp_enter_from.is_none()
+        && ef.reverse_exit_phase == ReverseExitPhase::Idle
+        && ef.rev_w <= 0.001
+        && !vol_visible
+        && !modal_active
+}
+
+/// Evaluate whether a completed demand-driven CarPlay flip represents a genuine VSync miss / GPU
+/// stall (as opposed to an intentional VFR idle gap between incoming CarPlay frames).
+const fn is_demand_flip_missed_vsync(
+    render_us: u64,
+    gpu_wait_us: u64,
+    telem_missed_vsync: bool,
+    was_idle_parked: bool,
+) -> bool {
+    if was_idle_parked {
+        render_us > DEMAND_RENDER_MISS_US || gpu_wait_us > DEMAND_IDLE_GPU_WAIT_MISS_US
+    } else {
+        telem_missed_vsync
+    }
+}
+
+/// Zero-allocation unified `poll()` across DRM VSync, `video.sock`, `camera.sock`, `hal.sock`,
+/// `input.sock` / `gl-input-rt` wake pipe, and `cprxd` `control.sock`.
+///
+/// Ignores invalid (`< 0`) FDs, retries cleanly on `EINTR`, and sleeps `timeout_ms` only when no
+/// valid FDs are active.
+fn wait_for_demand_events(fds: &[RawFd], timeout_ms: i32) {
+    let mut pfds = [libc::pollfd {
+        fd: -1,
+        events: libc::POLLIN,
+        revents: 0,
+    }; 8];
+    let mut count = 0usize;
+    for &fd in fds {
+        if fd >= 0 && count < pfds.len() {
+            pfds[count].fd = fd;
+            count += 1;
+        }
+    }
+    if count == 0 {
+        if timeout_ms > 0 {
+            thread::sleep(Duration::from_millis(timeout_ms as u64));
+        }
+        return;
+    }
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(0) as u64);
+    loop {
+        let rem_ms = deadline
+            .saturating_duration_since(Instant::now())
+            .as_millis()
+            .min(timeout_ms.max(0) as u128) as i32;
+        let rc = unsafe { libc::poll(pfds.as_mut_ptr(), count as libc::nfds_t, rem_ms) };
+        if rc >= 0 {
+            return;
+        }
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() != Some(libc::EINTR) {
+            return;
+        }
+        if Instant::now() >= deadline {
+            return;
+        }
+    }
+}
+
+/// Metadata retained while a demand-driven non-blocking DRM page flip is awaiting kernel VSync.
+#[derive(Debug, Clone, Copy)]
+struct InFlightDemandFlip {
+    pending: PendingKodoFlip,
+    bound_dmabuf_idx: Option<u32>,
+    present_rx_us: Option<u64>,
+    submit_done_us: u64,
+    was_idle_parked: bool,
+    in_transition: bool,
+    screen_at_submit: Screen,
+    in_live_carplay_at_submit: bool,
+    rev_hw_at_submit: bool,
+    timeout_logged: bool,
+}
+
+struct CompletedGlesFrameMeta {
+    flip_t0: Instant,
+    frame_us: u64,
+    screen_now: Screen,
+    in_live_carplay: bool,
+    rev_hw: bool,
+    in_transition: bool,
+    bound_dmabuf_idx: Option<u32>,
+    proj_frame_updated: bool,
+    demand_driven: bool,
+    was_idle_parked: bool,
+    present_rx_us: Option<u64>,
+    submit_done_us: Option<u64>,
+}
+
+/// Shared per-frame telemetry, boot-waterfall, and DMABUF presentation state owned by
+/// `run_cmu_supervisor` across synchronous 60 Hz swaps and non-blocking demand-driven CarPlay flips.
+struct FrameTelemetryState<'a> {
+    profile_stutters: bool,
+    fps_tracker: UiFpsLogTracker,
+    cp_vid_tracker: CarPlayVideoFpsTracker,
+    dmabuf_frames_presented: u64,
+    last_overlay_flip: Instant,
+    guest_warmed_emitted: bool,
+    waterfall: &'a BootWaterfall,
+    backend_tag: &'a str,
+    boot_t: Instant,
+    ui_rec: &'a FlightEmitter,
+}
+
+impl<'a> FrameTelemetryState<'a> {
+    fn record_completed_gles(
+        &mut self,
+        host: &KodoGlesHost,
+        metrics: KodoSwapMetrics,
+        meta: CompletedGlesFrameMeta,
+        run_dir: &std::path::Path,
+    ) {
+        let telem = metrics.telem;
+        let actual_missed_vsync = if !host.is_drm_kms() {
+            false
+        } else if meta.demand_driven {
+            is_demand_flip_missed_vsync(
+                metrics.render_us,
+                telem.gpu_wait_us,
+                telem.missed_vsync,
+                meta.was_idle_parked,
+            )
+        } else {
+            telem.missed_vsync
+        };
+        if self.profile_stutters
+            && meta.frame_us > 20_000
+            && (!meta.demand_driven || actual_missed_vsync)
+        {
+            gl_log!(
+                "STUTTER_FRAME: view={:?} frame_us={} render_us={} swap_us={} draws={} rib_v={} txt_v={} mist={} comp={} kawase={} vbo_grow={} demand={}",
+                meta.screen_now,
+                meta.frame_us,
+                metrics.render_us,
+                metrics.swap_us,
+                metrics.stats.draw_calls,
+                metrics.stats.ribbon_verts,
+                metrics.stats.text_verts,
+                u8::from(metrics.stats.mist_ran),
+                u8::from(metrics.stats.backdrop_composited),
+                metrics.stats.kawase_passes,
+                metrics.stats.vbo_grow_count,
+                u8::from(meta.demand_driven),
+            );
+        }
+        self.fps_tracker.record_frame_with_mode(
+            metrics.render_us,
+            telem.gpu_wait_us,
+            meta.frame_us,
+            metrics.kawase_ran,
+            actual_missed_vsync,
+            meta.in_transition,
+            meta.demand_driven,
+        );
+        if !self.guest_warmed_emitted && host.is_post_warm_ready() {
+            self.guest_warmed_emitted = true;
+            emit_guest_warmed_once(
+                self.waterfall,
+                run_dir,
+                self.backend_tag,
+                self.boot_t.elapsed().as_millis(),
+            );
+        }
+        if let Some(buf_idx) = meta.bound_dmabuf_idx {
+            self.dmabuf_frames_presented += 1;
+            if meta.in_live_carplay {
+                let now_us = mono_now_us();
+                if meta.demand_driven {
+                    let rx_to_flip_us = meta
+                        .present_rx_us
+                        .zip(meta.submit_done_us)
+                        .map(|(rx, sub)| sub.saturating_sub(rx));
+                    let rx_to_vsync_us = meta.present_rx_us.map(|rx| now_us.saturating_sub(rx));
+                    self.cp_vid_tracker.record_demand_present(
+                        now_us,
+                        rx_to_flip_us,
+                        rx_to_vsync_us,
+                    );
+                } else {
+                    self.cp_vid_tracker.record_present(now_us);
+                }
+            }
+            if !meta.rev_hw {
+                self.waterfall
+                    .emit_stage(BootStage::FirstIdrOnGlass, Some("dmabuf"));
+            }
+            let gap_us = meta
+                .flip_t0
+                .duration_since(self.last_overlay_flip)
+                .as_micros() as u32;
+            self.last_overlay_flip = Instant::now();
+            self.ui_rec.emit(FlightEvent::DrmFlip {
+                seq: self.dmabuf_frames_presented as u32,
+                plane: 0,
+                fb: buf_idx,
+                flip_us: telem.gpu_wait_us as u32,
+                gap_us,
+                view: screen_label(meta.screen_now).into(),
+                live: meta.in_live_carplay,
+                dmabuf: true,
+            });
+        } else if meta.proj_frame_updated && !meta.rev_hw && meta.in_live_carplay {
+            self.cp_vid_tracker.record_present(mono_now_us());
+            self.waterfall
+                .emit_stage(BootStage::FirstIdrOnGlass, Some("shm"));
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn poll_in_flight(
+        &mut self,
+        in_flight: &mut Option<InFlightDemandFlip>,
+        backend: &mut Option<DisplayBackend>,
+        engine: &KodoEngine,
+        rev_hw: bool,
+        video_ipc: Option<&PacedDmabufClient>,
+        camera_ipc: Option<&PacedDmabufClient>,
+        run_dir: &std::path::Path,
+    ) -> bool {
+        let Some(mut inflight) = in_flight.take() else {
+            return false;
+        };
+        let Some(DisplayBackend::KodoGles(ref mut host)) = *backend else {
+            return false;
+        };
+        match host.poll_pending_flip(inflight.pending, engine, rev_hw, video_ipc, camera_ipc) {
+            Ok(Some(metrics)) => {
+                self.record_completed_gles(
+                    host,
+                    metrics,
+                    inflight.into_completed_meta(metrics),
+                    run_dir,
+                );
+                true
+            }
+            Ok(None) => {
+                if !host.is_flip_pending() {
+                    return false;
+                }
+                if inflight.pending.submit_t0.elapsed() >= DEMAND_FLIP_WATCHDOG_TIMEOUT {
+                    match host.wait_pending_flip(
+                        inflight.pending,
+                        Duration::from_millis(5),
+                        engine,
+                        rev_hw,
+                        video_ipc,
+                        camera_ipc,
+                    ) {
+                        Ok(Some(metrics)) => {
+                            self.record_completed_gles(
+                                host,
+                                metrics,
+                                inflight.into_completed_meta(metrics),
+                                run_dir,
+                            );
+                            return true;
+                        }
+                        Ok(None) => {
+                            if !inflight.timeout_logged {
+                                inflight.timeout_logged = true;
+                                gl_warn!(
+                                    "GREENLIGHT_KODO_DEMAND_FLIP_TIMEOUT: elapsed_ms={}",
+                                    inflight.pending.submit_t0.elapsed().as_millis()
+                                );
+                            }
+                        }
+                        Err(e) => {
+                            gl_warn!("GREENLIGHT_KODO_SWAP_ERR: {e}");
+                            if !host.is_flip_pending() {
+                                return false;
+                            }
+                        }
+                    }
+                }
+                *in_flight = Some(inflight);
+                false
+            }
+            Err(e) => {
+                gl_warn!("GREENLIGHT_KODO_SWAP_ERR: {e}");
+                if host.is_flip_pending() {
+                    *in_flight = Some(inflight);
+                }
+                false
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn settle_in_flight_blocking(
+        &mut self,
+        in_flight: &mut Option<InFlightDemandFlip>,
+        backend: &mut Option<DisplayBackend>,
+        engine: &KodoEngine,
+        rev_hw: bool,
+        video_ipc: Option<&PacedDmabufClient>,
+        camera_ipc: Option<&PacedDmabufClient>,
+        run_dir: &std::path::Path,
+    ) {
+        let Some(inflight) = in_flight.take() else {
+            return;
+        };
+        let Some(DisplayBackend::KodoGles(ref mut host)) = *backend else {
+            return;
+        };
+        match host.wait_pending_flip(
+            inflight.pending,
+            DEMAND_FLIP_WATCHDOG_TIMEOUT,
+            engine,
+            rev_hw,
+            video_ipc,
+            camera_ipc,
+        ) {
+            Ok(Some(metrics)) => {
+                self.record_completed_gles(
+                    host,
+                    metrics,
+                    inflight.into_completed_meta(metrics),
+                    run_dir,
+                );
+            }
+            Ok(None) => {
+                if host.is_flip_pending() {
+                    gl_warn!(
+                        "GREENLIGHT_KODO_DEMAND_FLIP_SETTLE_TIMEOUT: elapsed_ms={}",
+                        inflight.pending.submit_t0.elapsed().as_millis()
+                    );
+                    *in_flight = Some(inflight);
+                }
+            }
+            Err(e) => {
+                gl_warn!("GREENLIGHT_KODO_SWAP_ERR: {e}");
+                if host.is_flip_pending() {
+                    *in_flight = Some(inflight);
+                }
+            }
+        }
+    }
+}
+
+impl InFlightDemandFlip {
+    fn into_completed_meta(self, metrics: KodoSwapMetrics) -> CompletedGlesFrameMeta {
+        CompletedGlesFrameMeta {
+            flip_t0: self.pending.submit_t0,
+            frame_us: metrics.render_us.saturating_add(metrics.swap_us),
+            screen_now: self.screen_at_submit,
+            in_live_carplay: self.in_live_carplay_at_submit,
+            rev_hw: self.rev_hw_at_submit,
+            in_transition: self.in_transition,
+            bound_dmabuf_idx: self.bound_dmabuf_idx,
+            proj_frame_updated: false,
+            demand_driven: true,
+            was_idle_parked: self.was_idle_parked,
+            present_rx_us: self.present_rx_us,
+            submit_done_us: Some(self.submit_done_us),
+        }
+    }
+}
+
 /// Entrypoint for `greenlightd --cmu`: pure Layer-2 60 FPS Guest loop over `/run/mzd/*`
 /// (runs identically on Mazda Connect Gen-1 hardware and inside `mzd-vm` on macOS/Linux).
 pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
@@ -1730,7 +2166,6 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
     //    compositor thread with `< 0.5 ms` overhead and zero competing spawns!
     let reveal_started_at = Instant::now();
     let mut deferred_boot_started = false;
-    let mut guest_warmed_emitted = false;
     let mut async_storage: Option<AsyncGuestStorageFlusher> = None;
     let mut oem_icons_rx: Option<mpsc::Receiver<Option<greenlight_carplay::OemIconSet>>> = None;
     let mut video_ipc: Option<PacedDmabufClient> = None;
@@ -1750,10 +2185,19 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
 
     // 5. Zero-allocation steady-state 60 Hz Guest render & event loop.
     //    `proj_buf` and `cam_buf` stay 0-byte until a legacy BGRA SHM fallback actually copies.
-    let mut fps_tracker = UiFpsLogTracker::new(mono_now_ms());
-    let mut cp_vid_tracker = CarPlayVideoFpsTracker::new(mono_now_us());
+    let mut telemetry = FrameTelemetryState {
+        profile_stutters,
+        fps_tracker: UiFpsLogTracker::new(mono_now_ms()),
+        cp_vid_tracker: CarPlayVideoFpsTracker::new(mono_now_us()),
+        dmabuf_frames_presented: 0,
+        last_overlay_flip: Instant::now(),
+        guest_warmed_emitted: false,
+        waterfall: &waterfall,
+        backend_tag,
+        boot_t,
+        ui_rec: &ui_rec,
+    };
     let mut last_frame = Instant::now();
-    let mut last_overlay_flip = Instant::now();
     let mut proj_buf: Vec<u32> = Vec::new();
     let mut cam_buf: Vec<u32> = Vec::new();
     let mut input_batch: Vec<MzdInputEvent> = Vec::with_capacity(64);
@@ -1780,7 +2224,6 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
     let mut pending_reboot_stock_cmd_id: Option<u32> = None;
     let mut last_hud_hold = false;
     let mut native_touch_down = false;
-    let mut dmabuf_frames_presented: u64 = 0;
     let mut last_proj_seq: u32 = 0;
     let mut shm_has_frame = false;
     let mut last_cam_seq: u32 = 0;
@@ -1799,6 +2242,11 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
     let mut last_usb_gen: u64 = 0;
     let mut last_usb_rms_bits: Option<u32> = None;
     let mut last_1hz_sec: u64 = 0;
+    let mut in_flight_flip: Option<InFlightDemandFlip> = None;
+    let mut demand_settled_rendered = false;
+    let mut demand_parked_since_last_flip = false;
+    let mut last_rendered_night_scrim_alpha: f32 = engine.frame().night_scrim_alpha;
+    let mut pending_present_rx_us: Option<u64> = None;
 
     while !STOP_REQUESTED.load(Ordering::SeqCst) {
         let now = Instant::now();
@@ -1809,6 +2257,23 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
         last_frame = now;
         let now_ms = mono_now_ms();
         let elapsed_s = boot_t.elapsed().as_secs_f64();
+
+        // 5a-pre. Complete any in-flight non-blocking demand-driven CarPlay VSync flip immediately
+        //         before draining/binding fresh DMABUFs so superseded CMA slots return to `mzd-vpu`
+        //         within `< 0.1 ms` of VSync and fresh frames can bind right away!
+        if in_flight_flip.is_some()
+            && telemetry.poll_in_flight(
+                &mut in_flight_flip,
+                &mut backend,
+                &engine,
+                rev_hw,
+                video_ipc.as_ref(),
+                camera_ipc.as_ref(),
+                mzd.run_dir(),
+            )
+        {
+            demand_parked_since_last_flip = false;
+        }
 
         // 5a-0. One-shot post-reveal subsystem startup: runs strictly AFTER First Breath reveal
         //       settles (`wake >= 0.995` or `>= 450 ms` / Reverse / sleep) so Frame 1 -> Frame 18
@@ -2115,6 +2580,17 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                         gl_warn!(
                             "MZD_YIELD_DRM_MASTER: reason={reason:?} deadline_ms={deadline_ms} -> dropping DRM master"
                         );
+                        telemetry.settle_in_flight_blocking(
+                            &mut in_flight_flip,
+                            &mut backend,
+                            &engine,
+                            rev_hw,
+                            video_ipc.as_ref(),
+                            camera_ipc.as_ref(),
+                            mzd.run_dir(),
+                        );
+                        demand_settled_rendered = false;
+                        demand_parked_since_last_flip = false;
                         if let Some(ref mut b) = backend
                             && let Err(e) = b.drop_master()
                         {
@@ -2374,6 +2850,18 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
             }
             if cont_poll.unix_disconnected {
                 if last_carplay_live {
+                    telemetry.settle_in_flight_blocking(
+                        &mut in_flight_flip,
+                        &mut backend,
+                        &engine,
+                        rev_hw,
+                        video_ipc.as_ref(),
+                        camera_ipc.as_ref(),
+                        mzd.run_dir(),
+                    );
+                    demand_settled_rendered = false;
+                    demand_parked_since_last_flip = false;
+                    pending_present_rx_us = None;
                     teardown_local_carplay_video(
                         &mut backend,
                         video_ipc.as_ref(),
@@ -2394,18 +2882,32 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
 
         // 5e. Drain zero-copy CODA960 `video.sock` & IPU2 IC `camera.sock` DMABUF rings (`mzd-dmabuf-egl`).
         let mut bound_dmabuf_idx: Option<u32> = None;
+        let mut bound_present_rx_us: Option<u64> = None;
         let mut dmabuf_dropped_this_tick: u32 = 0;
         if let Some(ref mut vipc) = video_ipc {
             while let Some(vev) = vipc.try_recv() {
                 match vev {
                     DmabufIpcEvent::Registered { info, fds } => {
-                        cp_vid_tracker.reset_stream_gap();
+                        telemetry.cp_vid_tracker.reset_stream_gap();
+                        pending_present_rx_us = None;
+                        telemetry.settle_in_flight_blocking(
+                            &mut in_flight_flip,
+                            &mut backend,
+                            &engine,
+                            rev_hw,
+                            Some(&*vipc),
+                            camera_ipc.as_ref(),
+                            mzd.run_dir(),
+                        );
+                        demand_settled_rendered = false;
+                        demand_parked_since_last_flip = false;
                         if let Some(DisplayBackend::KodoGles(ref mut host)) = backend {
                             host.register_dmabufs(info, fds, Some(vipc));
                         }
                         // Non-GLES backends drop `Vec<OwnedFd>` automatically (zero FD leaks).
                     }
                     DmabufIpcEvent::Present(present) => {
+                        pending_present_rx_us = Some(mono_now_us());
                         if let Some(y) = present.right_edge_luma() {
                             last_carplay_edge_luma = Some(y);
                         }
@@ -2421,7 +2923,19 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                         }
                     }
                     DmabufIpcEvent::Stopped => {
-                        cp_vid_tracker.reset_stream_gap();
+                        telemetry.cp_vid_tracker.reset_stream_gap();
+                        pending_present_rx_us = None;
+                        telemetry.settle_in_flight_blocking(
+                            &mut in_flight_flip,
+                            &mut backend,
+                            &engine,
+                            rev_hw,
+                            Some(&*vipc),
+                            camera_ipc.as_ref(),
+                            mzd.run_dir(),
+                        );
+                        demand_settled_rendered = false;
+                        demand_parked_since_last_flip = false;
                         if let Some(DisplayBackend::KodoGles(ref mut host)) = backend {
                             let day_w = if last_night { 0.0 } else { 1.0 };
                             let ef = engine.frame();
@@ -2467,8 +2981,16 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
             }
         }
 
-        if let Some(DisplayBackend::KodoGles(ref mut host)) = backend {
+        // Only bind a fresh CarPlay DMABUF slot when no non-blocking DRM flip is currently in
+        // flight (`on_post_vsync_swap()` must retire the previous slot strictly AFTER VSync!).
+        if in_flight_flip.is_none()
+            && let Some(DisplayBackend::KodoGles(ref mut host)) = backend
+            && !host.is_flip_pending()
+        {
             bound_dmabuf_idx = host.bind_pending_dmabuf(video_ipc.as_ref());
+            if bound_dmabuf_idx.is_some() {
+                bound_present_rx_us = pending_present_rx_us.take();
+            }
         }
         let dmabuf_live = backend
             .as_ref()
@@ -2551,7 +3073,11 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
             cam_reader =
                 projection_shm::linux::ProjectionShmReader::open_readonly(&camera_shm_path).ok();
         }
-        if cam_visible_pre && let Some(DisplayBackend::KodoGles(ref mut host)) = backend {
+        if cam_visible_pre
+            && in_flight_flip.is_none()
+            && let Some(DisplayBackend::KodoGles(ref mut host)) = backend
+            && !host.is_flip_pending()
+        {
             let _ = host.bind_pending_camera_dmabuf(camera_ipc.as_ref());
             if host.camera_dmabuf_permanently_failed() && camera_ipc.is_some() {
                 let _ = host.clear_camera_dmabufs(camera_ipc.as_ref());
@@ -2674,7 +3200,13 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
             match uev {
                 UiEvent::Knob(d) => {
                     if in_live_carplay {
-                        if let Some((rep, cnt)) = carplay_hid.handle_rotary(i32::from(d)) {
+                        if let Some(ref bridge) = input_bridge {
+                            if let Some((rep, cnt)) = bridge.forward_carplay_rotary(i32::from(d)) {
+                                for _ in 0..cnt {
+                                    emit_knob_hid_event(&ui_rec, rep);
+                                }
+                            }
+                        } else if let Some((rep, cnt)) = carplay_hid.handle_rotary(i32::from(d)) {
                             for _ in 0..cnt {
                                 emit_carplay_hid_report(&hid_sender, &ui_rec, rep);
                             }
@@ -2690,12 +3222,13 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                 }
                 UiEvent::Key { key, pressed } => {
                     if in_live_carplay && CarPlayHidState::is_carplay_key(key) {
-                        if let CarPlayKeyResult::Send(rep) =
+                        if let Some(ref bridge) = input_bridge {
+                            if let Some(rep) = bridge.forward_carplay_key(key, pressed, now) {
+                                emit_knob_hid_event(&ui_rec, rep);
+                            }
+                        } else if let CarPlayKeyResult::Send(rep) =
                             carplay_hid.handle_key(key, pressed, now)
                         {
-                            if let Some(ref bridge) = input_bridge {
-                                bridge.sync_held_buttons(carplay_hid.held_mask());
-                            }
                             emit_carplay_hid_report(&hid_sender, &ui_rec, rep);
                         }
                     } else {
@@ -3568,107 +4101,222 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
         };
 
         let ui_wake_fd = input_bridge.as_ref().map(RealtimeInputBridge::wake_raw_fd);
+        let video_ipc_fd = video_ipc.as_ref().and_then(PacedDmabufClient::raw_fd);
+        let camera_ipc_fd = camera_ipc.as_ref().and_then(PacedDmabufClient::raw_fd);
+        let continuity_fd = continuity_bridge
+            .as_ref()
+            .and_then(ContinuityIpcBridge::raw_fd);
+
+        // Account for dropped pending DMABUF arrivals unconditionally (including ticks where a
+        // non-blocking CarPlay flip is in flight or parked idle).
+        if !in_live_carplay || !(dmabuf_live || shm_carplay_live) {
+            telemetry.cp_vid_tracker.reset_stream_gap();
+        } else {
+            for _ in 0..dmabuf_dropped_this_tick {
+                telemetry.cp_vid_tracker.record_arrival(true);
+            }
+        }
+
         if drm_yield != DrmYieldTracker::Owned {
             // DRM master cooperatively yielded to `mzdd` / `mzd-vm`; poll gently until failover clears.
+            demand_settled_rendered = false;
+            demand_parked_since_last_flip = false;
             mzd.wait_readable_with_extra(16, ui_wake_fd);
         } else {
+            let mut enter_demand_poll: Option<Option<RawFd>> = None;
+            let mut needs_settle_before_sync_swap = false;
+            if let Some(DisplayBackend::KodoGles(ref host)) = backend {
+                let ef = engine.frame();
+                let in_transition = frame_in_transition(ef, prev_set_scroll_sample);
+                let demand_eligible = is_demand_carplay_eligible(
+                    host.is_demand_carplay_host_ready(),
+                    rev_hw,
+                    in_live_carplay,
+                    video_ipc_fd.is_some(),
+                    telemetry.guest_warmed_emitted,
+                    in_transition,
+                    ef,
+                );
+                if !demand_eligible && in_flight_flip.is_some() {
+                    needs_settle_before_sync_swap = true;
+                }
+            }
+            if needs_settle_before_sync_swap {
+                telemetry.settle_in_flight_blocking(
+                    &mut in_flight_flip,
+                    &mut backend,
+                    &engine,
+                    rev_hw,
+                    video_ipc.as_ref(),
+                    camera_ipc.as_ref(),
+                    mzd.run_dir(),
+                );
+                demand_settled_rendered = false;
+                demand_parked_since_last_flip = false;
+                // Bind any Reverse camera or CarPlay DMABUF that waited while the flip settled.
+                if in_flight_flip.is_none()
+                    && let Some(DisplayBackend::KodoGles(ref mut host)) = backend
+                    && !host.is_flip_pending()
+                {
+                    if (rev_hw || engine.frame().screen == Screen::Reverse) && camera_ipc.is_some()
+                    {
+                        let _ = host.bind_pending_camera_dmabuf(camera_ipc.as_ref());
+                    }
+                    if bound_dmabuf_idx.is_none()
+                        && let Some(idx) = host.bind_pending_dmabuf(video_ipc.as_ref())
+                    {
+                        bound_dmabuf_idx = Some(idx);
+                        bound_present_rx_us = pending_present_rx_us.take();
+                    }
+                }
+            }
+
             match &mut backend {
                 Some(DisplayBackend::KodoGles(host)) => {
-                    let flip_t0 = Instant::now();
                     let ef = engine.frame();
                     let in_transition = frame_in_transition(ef, prev_set_scroll_sample);
                     prev_set_scroll_sample = (ef.set_scroll_y, ef.cat_x, ef.row_screen_y);
-                    match host.render_and_swap_with_camera(
-                        &engine,
+                    let demand_eligible = is_demand_carplay_eligible(
+                        host.is_demand_carplay_host_ready(),
                         rev_hw,
-                        video_ipc.as_ref(),
-                        camera_ipc.as_ref(),
-                        map_frame,
-                    ) {
-                        Ok(metrics) => {
-                            let telem = metrics.telem;
-                            let frame_us = flip_t0.elapsed().as_micros() as u64;
-                            if profile_stutters && frame_us > 20_000 {
-                                gl_log!(
-                                    "STUTTER_FRAME: view={:?} frame_us={frame_us} render_us={} swap_us={} draws={} rib_v={} txt_v={} mist={} comp={} kawase={} vbo_grow={}",
-                                    screen_now,
-                                    metrics.render_us,
-                                    metrics.swap_us,
-                                    metrics.stats.draw_calls,
-                                    metrics.stats.ribbon_verts,
-                                    metrics.stats.text_verts,
-                                    u8::from(metrics.stats.mist_ran),
-                                    u8::from(metrics.stats.backdrop_composited),
-                                    metrics.stats.kawase_passes,
-                                    metrics.stats.vbo_grow_count,
-                                );
+                        in_live_carplay,
+                        video_ipc_fd.is_some(),
+                        telemetry.guest_warmed_emitted,
+                        in_transition,
+                        ef,
+                    );
+                    let scrim_dirty =
+                        (ef.night_scrim_alpha - last_rendered_night_scrim_alpha).abs() > 0.001;
+
+                    if demand_eligible {
+                        if in_flight_flip.is_some() || host.is_flip_pending() {
+                            // Asynchronous CarPlay flip in flight: wait on `drm_fd` + IPC/input
+                            // without blocking or submitting a duplicate flip.
+                            enter_demand_poll = Some(host.drm_fd());
+                        } else {
+                            let needs_present = !demand_settled_rendered
+                                || bound_dmabuf_idx.is_some()
+                                || scrim_dirty;
+                            if needs_present {
+                                let flip_t0 = Instant::now();
+                                let was_idle_parked = demand_parked_since_last_flip;
+                                let rendered_scrim = ef.night_scrim_alpha;
+                                match host.render_and_begin_flip_with_camera(
+                                    &engine,
+                                    rev_hw,
+                                    video_ipc.as_ref(),
+                                    camera_ipc.as_ref(),
+                                    map_frame,
+                                ) {
+                                    Ok(KodoFlipSubmit::Completed(metrics)) => {
+                                        last_rendered_night_scrim_alpha = rendered_scrim;
+                                        demand_settled_rendered = true;
+                                        demand_parked_since_last_flip = false;
+                                        let done_us = mono_now_us();
+                                        let frame_us = flip_t0.elapsed().as_micros() as u64;
+                                        telemetry.record_completed_gles(
+                                            host,
+                                            metrics,
+                                            CompletedGlesFrameMeta {
+                                                flip_t0,
+                                                frame_us,
+                                                screen_now,
+                                                in_live_carplay,
+                                                rev_hw,
+                                                in_transition,
+                                                bound_dmabuf_idx,
+                                                proj_frame_updated,
+                                                demand_driven: true,
+                                                was_idle_parked,
+                                                present_rx_us: bound_present_rx_us,
+                                                submit_done_us: Some(done_us),
+                                            },
+                                            mzd.run_dir(),
+                                        );
+                                    }
+                                    Ok(KodoFlipSubmit::Pending(pending)) => {
+                                        last_rendered_night_scrim_alpha = rendered_scrim;
+                                        demand_settled_rendered = true;
+                                        demand_parked_since_last_flip = false;
+                                        in_flight_flip = Some(InFlightDemandFlip {
+                                            pending,
+                                            bound_dmabuf_idx,
+                                            present_rx_us: bound_present_rx_us,
+                                            submit_done_us: mono_now_us(),
+                                            was_idle_parked,
+                                            in_transition,
+                                            screen_at_submit: screen_now,
+                                            in_live_carplay_at_submit: in_live_carplay,
+                                            rev_hw_at_submit: rev_hw,
+                                            timeout_logged: false,
+                                        });
+                                        enter_demand_poll = Some(host.drm_fd());
+                                    }
+                                    Err(e) => {
+                                        gl_warn!("GREENLIGHT_KODO_SWAP_ERR: {e}");
+                                        thread::sleep(Duration::from_millis(2));
+                                    }
+                                }
+                            } else if !host.has_pending_dmabuf() {
+                                // Settled crisp CarPlay frame already on glass with CRTC flip slot
+                                // OPEN: park in unified `poll()` so the next `video.sock` `PRESENT`
+                                // wakes in `< 0.1 ms` and lands on `V_{N+1}` instead of `V_{N+2}`!
+                                demand_parked_since_last_flip = true;
+                                telemetry.fps_tracker.note_demand_idle();
+                                enter_demand_poll = Some(None);
                             }
-                            fps_tracker.record_frame(
-                                metrics.render_us,
-                                telem.gpu_wait_us,
-                                frame_us,
-                                metrics.kawase_ran,
-                                host.is_drm_kms() && telem.missed_vsync,
-                                in_transition,
-                            );
-                            if !guest_warmed_emitted && host.is_post_warm_ready() {
-                                guest_warmed_emitted = true;
-                                emit_guest_warmed_once(
-                                    &waterfall,
+                        }
+                    } else {
+                        demand_settled_rendered = false;
+                        demand_parked_since_last_flip = false;
+                        let flip_t0 = Instant::now();
+                        let rendered_scrim = ef.night_scrim_alpha;
+                        match host.render_and_swap_with_camera(
+                            &engine,
+                            rev_hw,
+                            video_ipc.as_ref(),
+                            camera_ipc.as_ref(),
+                            map_frame,
+                        ) {
+                            Ok(metrics) => {
+                                last_rendered_night_scrim_alpha = rendered_scrim;
+                                let frame_us = flip_t0.elapsed().as_micros() as u64;
+                                telemetry.record_completed_gles(
+                                    host,
+                                    metrics,
+                                    CompletedGlesFrameMeta {
+                                        flip_t0,
+                                        frame_us,
+                                        screen_now,
+                                        in_live_carplay,
+                                        rev_hw,
+                                        in_transition,
+                                        bound_dmabuf_idx,
+                                        proj_frame_updated,
+                                        demand_driven: false,
+                                        was_idle_parked: false,
+                                        present_rx_us: None,
+                                        submit_done_us: None,
+                                    },
                                     mzd.run_dir(),
-                                    backend_tag,
-                                    boot_t.elapsed().as_millis(),
                                 );
-                            }
-                            if !in_live_carplay || !(dmabuf_live || shm_carplay_live) {
-                                cp_vid_tracker.reset_stream_gap();
-                            } else {
-                                for _ in 0..dmabuf_dropped_this_tick {
-                                    cp_vid_tracker.record_arrival(true);
-                                }
-                            }
-                            if let Some(buf_idx) = bound_dmabuf_idx {
-                                dmabuf_frames_presented += 1;
-                                if in_live_carplay {
-                                    cp_vid_tracker.record_present(mono_now_us());
-                                }
-                                if !rev_hw {
-                                    waterfall
-                                        .emit_stage(BootStage::FirstIdrOnGlass, Some("dmabuf"));
-                                }
-                                let gap_us =
-                                    flip_t0.duration_since(last_overlay_flip).as_micros() as u32;
-                                last_overlay_flip = Instant::now();
-                                ui_rec.emit(FlightEvent::DrmFlip {
-                                    seq: dmabuf_frames_presented as u32,
-                                    plane: 0,
-                                    fb: buf_idx,
-                                    flip_us: telem.gpu_wait_us as u32,
-                                    gap_us,
-                                    view: screen_label(screen_now).into(),
-                                    live: in_live_carplay,
-                                    dmabuf: true,
-                                });
-                            } else if proj_frame_updated && !rev_hw && in_live_carplay {
-                                cp_vid_tracker.record_present(mono_now_us());
-                                waterfall.emit_stage(BootStage::FirstIdrOnGlass, Some("shm"));
-                            }
-                            // Under `mzd-vm` (`SimShm`), `swap_buffers()` does not block on LVDS VSync:
-                            // pace cleanly to ~60 Hz via `mzd.wait_readable()` so input wakes in < 1 ms.
-                            if !host.is_drm_kms() {
-                                let target = Duration::from_micros(15_500);
-                                let elapsed = now.elapsed();
-                                if elapsed < target {
-                                    let rem_ms = (target - elapsed).as_millis().min(15) as i32;
-                                    if rem_ms > 0 {
-                                        mzd.wait_readable_with_extra(rem_ms, ui_wake_fd);
+                                // Under `mzd-vm` (`SimShm`), `swap_buffers()` does not block on LVDS VSync:
+                                // pace cleanly to ~60 Hz via `mzd.wait_readable()` so input wakes in < 1 ms.
+                                if !host.is_drm_kms() {
+                                    let target = Duration::from_micros(15_500);
+                                    let elapsed = now.elapsed();
+                                    if elapsed < target {
+                                        let rem_ms = (target - elapsed).as_millis().min(15) as i32;
+                                        if rem_ms > 0 {
+                                            mzd.wait_readable_with_extra(rem_ms, ui_wake_fd);
+                                        }
                                     }
                                 }
                             }
-                        }
-                        Err(e) => {
-                            gl_warn!("GREENLIGHT_KODO_SWAP_ERR: {e}");
-                            thread::sleep(Duration::from_millis(2));
+                            Err(e) => {
+                                gl_warn!("GREENLIGHT_KODO_SWAP_ERR: {e}");
+                                thread::sleep(Duration::from_millis(2));
+                            }
                         }
                     }
                 }
@@ -3685,8 +4333,8 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                         frame_start: now,
                     });
                     if presented {
-                        if !guest_warmed_emitted {
-                            guest_warmed_emitted = true;
+                        if !telemetry.guest_warmed_emitted {
+                            telemetry.guest_warmed_emitted = true;
                             emit_guest_warmed_once(
                                 &waterfall,
                                 mzd.run_dir(),
@@ -3694,11 +4342,13 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                                 boot_t.elapsed().as_millis(),
                             );
                         }
-                        fps_tracker.record_frame(0, 0, 0, false, false, false);
+                        telemetry
+                            .fps_tracker
+                            .record_frame(0, 0, 0, false, false, false);
                         if !in_live_carplay || !shm_carplay_live {
-                            cp_vid_tracker.reset_stream_gap();
+                            telemetry.cp_vid_tracker.reset_stream_gap();
                         } else if proj_frame_updated && !rev_hw {
-                            cp_vid_tracker.record_present(mono_now_us());
+                            telemetry.cp_vid_tracker.record_present(mono_now_us());
                             waterfall.emit_stage(BootStage::FirstIdrOnGlass, Some("cpu_shm"));
                         }
                     }
@@ -3707,10 +4357,24 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                     mzd.wait_readable_with_extra(16, ui_wake_fd);
                 }
             }
+
+            if let Some(poll_drm_fd) = enter_demand_poll {
+                let fds = [
+                    poll_drm_fd.unwrap_or(-1),
+                    video_ipc_fd.unwrap_or(-1),
+                    camera_ipc_fd.unwrap_or(-1),
+                    mzd.hal_raw_fd().unwrap_or(-1),
+                    mzd.input_raw_fd().unwrap_or(-1),
+                    ui_wake_fd.unwrap_or(-1),
+                    continuity_fd.unwrap_or(-1),
+                ];
+                wait_for_demand_events(&fds, DEMAND_CARPLAY_POLL_TIMEOUT_MS);
+            }
         }
 
-        if let Some(rep) = fps_tracker.evaluate(mono_now_ms()) {
-            let cp_vid_suffix = cp_vid_tracker
+        if let Some(rep) = telemetry.fps_tracker.evaluate(mono_now_ms()) {
+            let cp_vid_suffix = telemetry
+                .cp_vid_tracker
                 .take_report(
                     mono_now_us(),
                     in_live_carplay && (dmabuf_live || shm_carplay_live),
@@ -3726,7 +4390,7 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                             screen_now,
                             carplay_live,
                             dmabuf_live,
-                            dmabuf_frames_presented,
+                            telemetry.dmabuf_frames_presented,
                             rep.avg_render_us,
                             rep.avg_gpu_us,
                             rep.kawase_runs,
@@ -3743,7 +4407,7 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                             screen_now,
                             carplay_live,
                             dmabuf_live,
-                            dmabuf_frames_presented,
+                            telemetry.dmabuf_frames_presented,
                             rep.avg_render_us,
                             rep.avg_gpu_us,
                             rep.kawase_runs,
@@ -3766,6 +4430,15 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
         }
     }
 
+    telemetry.settle_in_flight_blocking(
+        &mut in_flight_flip,
+        &mut backend,
+        &engine,
+        rev_hw,
+        video_ipc.as_ref(),
+        camera_ipc.as_ref(),
+        mzd.run_dir(),
+    );
     if let Err(e) = flush_guest_storage_barrier(&mut async_storage, &mut storage) {
         gl_warn!("MZD_GUEST_STORAGE_EXIT_FLUSH_ERR: {e}");
     }
@@ -5746,6 +6419,280 @@ mod tests {
             "100 Hz same-frame Settings fling must launch smooth inertial coast (release={y_at_release:.1}, after={:.1})",
             engine.frame().set_scroll_y
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wave16b_demand_carplay_eligibility_exits_on_every_overlay_transition_reverse_and_unbound() {
+        let mut eng = KodoEngine::new_live();
+        eng.step(0.8, 1.0); // awake = true, wake = 1.0
+        eng.handle_input(KodoInput::CarPlayVideoReady(true), 1.0);
+        eng.handle_input(KodoInput::GoScreen(Screen::CarPlay), 1.0);
+        for i in 1..=60 {
+            eng.step(1.0 / 60.0, 1.0 + (i as f64) / 60.0);
+        }
+        let base = eng.frame().clone();
+        assert_eq!(base.screen, Screen::CarPlay);
+        assert!(base.cp_unblur >= 0.999);
+        assert!(base.cp_w >= 0.999);
+
+        // Baseline settled crisp CarPlay -> eligible!
+        assert!(is_demand_carplay_eligible(
+            true, false, true, true, true, false, &base
+        ));
+
+        // 1. Host not ready (e.g. !is_drm_kms, !has_bound_frame, warmups/evicts pending)
+        assert!(!is_demand_carplay_eligible(
+            false, false, true, true, true, false, &base
+        ));
+        // 2. Hardware Reverse active
+        assert!(!is_demand_carplay_eligible(
+            true, true, true, true, true, false, &base
+        ));
+        // 3. Not live CarPlay
+        assert!(!is_demand_carplay_eligible(
+            true, false, false, true, true, false, &base
+        ));
+        // 4. video.sock disconnected
+        assert!(!is_demand_carplay_eligible(
+            true, false, true, false, true, false, &base
+        ));
+        // 5. Cold-boot warmup marker not yet emitted
+        assert!(!is_demand_carplay_eligible(
+            true, false, true, true, false, false, &base
+        ));
+        // 6. Active transition
+        assert!(!is_demand_carplay_eligible(
+            true, false, true, true, true, true, &base
+        ));
+
+        // 7. Non-CarPlay screens
+        for scr in [
+            Screen::Home,
+            Screen::Settings,
+            Screen::Fm,
+            Screen::Maps,
+            Screen::Reverse,
+        ] {
+            let mut f = base.clone();
+            f.screen = scr;
+            assert!(
+                !is_demand_carplay_eligible(true, false, true, true, true, false, &f),
+                "screen {scr:?} must not use demand CarPlay mode"
+            );
+        }
+
+        // 8. Unblur / enter-from / wake / sleep
+        let mut f = base.clone();
+        f.cp_unblur = 0.75;
+        assert!(!is_demand_carplay_eligible(
+            true, false, true, true, true, false, &f
+        ));
+
+        let mut f = base.clone();
+        f.cp_w = 0.80;
+        assert!(!is_demand_carplay_eligible(
+            true, false, true, true, true, false, &f
+        ));
+
+        let mut f = base.clone();
+        f.cp_enter_from = Some(Screen::Settings);
+        assert!(!is_demand_carplay_eligible(
+            true, false, true, true, true, false, &f
+        ));
+
+        let mut f = base.clone();
+        f.awake = false;
+        assert!(!is_demand_carplay_eligible(
+            true, false, true, true, true, false, &f
+        ));
+
+        let mut f = base.clone();
+        f.wake = 0.5;
+        assert!(!is_demand_carplay_eligible(
+            true, false, true, true, true, false, &f
+        ));
+
+        // 9. Reverse exit animation or residual rev_w
+        let mut f = base.clone();
+        f.reverse_exit_phase = ReverseExitPhase::UnblurringCarPlay;
+        assert!(!is_demand_carplay_eligible(
+            true, false, true, true, true, false, &f
+        ));
+
+        let mut f = base.clone();
+        f.rev_w = 0.05;
+        assert!(!is_demand_carplay_eligible(
+            true, false, true, true, true, false, &f
+        ));
+
+        // 10. Volume HUD visible (phase or alpha)
+        let mut f = base.clone();
+        f.vol_phase = VolHudPhase::Shown;
+        assert!(!is_demand_carplay_eligible(
+            true, false, true, true, true, false, &f
+        ));
+
+        let mut f = base.clone();
+        f.vol_alpha = 0.1;
+        assert!(!is_demand_carplay_eligible(
+            true, false, true, true, true, false, &f
+        ));
+
+        // 11. Modal / Confirm overlay / Lifecycle operation
+        let mut f = base.clone();
+        f.confirm_w = 0.2;
+        assert!(!is_demand_carplay_eligible(
+            true, false, true, true, true, false, &f
+        ));
+
+        let mut f = base.clone();
+        f.lifecycle_op_visible = LifecycleOpState::InProgress {
+            op: greenlight_kodo::state::LifecycleOpKind::RebootToStock,
+            progress_pct: None,
+        };
+        assert!(!is_demand_carplay_eligible(
+            true, false, true, true, true, false, &f
+        ));
+    }
+
+    #[test]
+    fn wave16b_demand_flip_missed_vsync_distinguishes_vfr_idle_from_real_stalls() {
+        // Continuous 60 fps (no idle park): preserves strict kernel VSync miss detection.
+        assert!(!is_demand_flip_missed_vsync(1_300, 8_000, false, false));
+        assert!(is_demand_flip_missed_vsync(1_300, 19_000, true, false));
+
+        // Legitimate VFR idle park (frame_delta > 17.5 ms -> telem_missed_vsync = true):
+        // normal flip & phase-slip <= 2 VBlanks MUST NOT false-flag missed_vsync!
+        assert!(!is_demand_flip_missed_vsync(1_300, 9_500, true, true));
+        assert!(!is_demand_flip_missed_vsync(1_500, 21_000, true, true));
+
+        // Genuine CPU render overrun (> 16.67 ms) or GPU/VSync hang (> 35 ms) STILL flags!
+        assert!(is_demand_flip_missed_vsync(18_000, 20_000, true, true));
+        assert!(is_demand_flip_missed_vsync(1_400, 40_000, true, true));
+    }
+
+    #[test]
+    fn wave16b_wait_for_demand_events_wakes_in_sub_ms_on_pipe_activity() {
+        let mut pipe_fds = [-1 as libc::c_int; 2];
+        assert_eq!(unsafe { libc::pipe(pipe_fds.as_mut_ptr()) }, 0);
+        let rd = pipe_fds[0];
+        let wr = pipe_fds[1];
+
+        let writer = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(12));
+            let b = [1u8; 1];
+            unsafe {
+                let _ = libc::write(wr, b.as_ptr() as *const libc::c_void, 1);
+            }
+            wr
+        });
+
+        let t0 = Instant::now();
+        wait_for_demand_events(&[-1, rd, -1], 250);
+        let elapsed = t0.elapsed();
+        let wr_back = writer.join().unwrap();
+        unsafe {
+            libc::close(rd);
+            libc::close(wr_back);
+        }
+        assert!(
+            elapsed < Duration::from_millis(120),
+            "wait_for_demand_events must wake promptly on FD POLLIN (took {elapsed:?})"
+        );
+    }
+
+    #[test]
+    fn wave16b_sync_carplay_hid_live_bridge_handoff_zero_double_release_on_reverse() {
+        use mzd_protocol::{INPUT_SOCK_FILE, InputClient, InputServer};
+        use std::os::unix::net::UnixDatagram;
+
+        let dir =
+            std::env::temp_dir().join(format!("gl-w16b-bridge-handoff-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let input_sock = dir.join(INPUT_SOCK_FILE);
+        let hid_sock = dir.join("hid.sock");
+
+        let mut server = InputServer::bind(&input_sock).unwrap();
+        let hid_rx = UnixDatagram::bind(&hid_sock).unwrap();
+        hid_rx.set_nonblocking(true).unwrap();
+
+        let hid_sender = Arc::new(CarPlayHidSender::open_at(hid_sock.clone()));
+        let client = InputClient::connect(&input_sock).unwrap();
+        let bridge =
+            RealtimeInputBridge::spawn(dir.clone(), Some(client), Arc::clone(&hid_sender), false)
+                .unwrap_or_else(|(e, _)| panic!("spawn failed: {e}"));
+        let wait_dl = Instant::now() + Duration::from_secs(1);
+        while server.client_count() == 0 && Instant::now() < wait_dl {
+            server.accept_ready();
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(server.client_count(), 1);
+
+        let mut carplay_hid = CarPlayHidState::default();
+        let mut multitouch = MultiTouchRouter::new();
+        let ui_rec = FlightEmitter::new("w16b-test");
+
+        // Enter live CarPlay via sync_carplay_hid_live -> arms shared CarPlayHidState inside bridge.
+        sync_carplay_hid_live(
+            true,
+            &mut carplay_hid,
+            &mut multitouch,
+            Some(&bridge),
+            &hid_sender,
+            &ui_rec,
+        );
+
+        // Press CommanderPush over input.sock (handled off-VSync by gl-input-rt) + AC Home pulse
+        // via main-thread directive -> both share one CarPlayHidState!
+        server.broadcast(&MzdInputEvent::button(
+            1_000,
+            MzdCarKey::CommanderPush,
+            true,
+            1,
+        ));
+        let mut pkts = Vec::new();
+        let mut buf = [0u8; 64];
+        let dl = Instant::now() + Duration::from_millis(250);
+        while pkts.is_empty() && Instant::now() < dl {
+            match hid_rx.recv(&mut buf) {
+                Ok(n) => pkts.push(String::from_utf8_lossy(&buf[..n]).into_owned()),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(1));
+                }
+                Err(_) => break,
+            }
+        }
+        assert_eq!(pkts, vec!["K 1 0 0 0 0 0"]);
+
+        // Reverse engages -> sync_carplay_hid_live(false) must emit EXACTLY ONE `K 0 0 0 0 0 0`!
+        sync_carplay_hid_live(
+            false,
+            &mut carplay_hid,
+            &mut multitouch,
+            Some(&bridge),
+            &hid_sender,
+            &ui_rec,
+        );
+        pkts.clear();
+        let dl = Instant::now() + Duration::from_millis(40);
+        while Instant::now() < dl {
+            match hid_rx.recv(&mut buf) {
+                Ok(n) => pkts.push(String::from_utf8_lossy(&buf[..n]).into_owned()),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(1));
+                }
+                Err(_) => break,
+            }
+        }
+        assert_eq!(
+            pkts,
+            vec!["K 0 0 0 0 0 0"],
+            "Reverse exit must emit exactly one K 0 0 0 0 0 0 with zero double-delivery"
+        );
+
+        drop(bridge);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

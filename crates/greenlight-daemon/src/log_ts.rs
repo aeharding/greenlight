@@ -97,6 +97,7 @@ pub struct UiFpsLogTracker {
     window_trans_max_us: u64,
     window_kawase_runs: u32,
     window_missed_vsync: u32,
+    window_demand_mode: bool,
     summary_start_ms: u64,
     summary_frames: u32,
     summary_render_us: u64,
@@ -105,6 +106,7 @@ pub struct UiFpsLogTracker {
     summary_trans_max_us: u64,
     summary_kawase_runs: u32,
     summary_missed_vsync: u32,
+    summary_demand_mode: bool,
     first_report_emitted: bool,
 }
 
@@ -119,6 +121,7 @@ impl UiFpsLogTracker {
             window_trans_max_us: 0,
             window_kawase_runs: 0,
             window_missed_vsync: 0,
+            window_demand_mode: false,
             summary_start_ms: now_ms,
             summary_frames: 0,
             summary_render_us: 0,
@@ -127,6 +130,7 @@ impl UiFpsLogTracker {
             summary_trans_max_us: 0,
             summary_kawase_runs: 0,
             summary_missed_vsync: 0,
+            summary_demand_mode: false,
             first_report_emitted: false,
         }
     }
@@ -139,6 +143,28 @@ impl UiFpsLogTracker {
         kawase_ran: bool,
         missed_vsync: bool,
         in_transition: bool,
+    ) {
+        self.record_frame_with_mode(
+            render_us,
+            gpu_wait_us,
+            frame_us,
+            kawase_ran,
+            missed_vsync,
+            in_transition,
+            false,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_frame_with_mode(
+        &mut self,
+        render_us: u64,
+        gpu_wait_us: u64,
+        frame_us: u64,
+        kawase_ran: bool,
+        missed_vsync: bool,
+        in_transition: bool,
+        demand_driven: bool,
     ) {
         self.window_frames = self.window_frames.saturating_add(1);
         self.window_render_us = self.window_render_us.saturating_add(render_us);
@@ -153,6 +179,15 @@ impl UiFpsLogTracker {
         if missed_vsync {
             self.window_missed_vsync = self.window_missed_vsync.saturating_add(1);
         }
+        if demand_driven {
+            self.window_demand_mode = true;
+        }
+    }
+
+    /// Mark that the current window spent time intentionally parked idle in demand-driven VFR
+    /// CarPlay mode so legitimate `< 58 fps` VFR cadence does not false-trigger `anomaly=1`.
+    pub fn note_demand_idle(&mut self) {
+        self.window_demand_mode = true;
     }
 
     /// Check if either an immediate anomaly report (`fps < 58.0 || missed_vsync > 0`) or a
@@ -169,7 +204,8 @@ impl UiFpsLogTracker {
 
         let win_secs = (win_elapsed_ms as f32 / 1_000.0).max(0.001);
         let win_fps = self.window_frames as f32 / win_secs;
-        let is_anomaly = win_fps < UI_FPS_HEALTHY_MIN || self.window_missed_vsync > 0;
+        let is_anomaly = self.window_missed_vsync > 0
+            || (!self.window_demand_mode && win_fps < UI_FPS_HEALTHY_MIN);
 
         if is_anomaly || !self.first_report_emitted {
             let avg_render_us = if self.window_frames > 0 {
@@ -209,6 +245,7 @@ impl UiFpsLogTracker {
         self.summary_missed_vsync = self
             .summary_missed_vsync
             .saturating_add(self.window_missed_vsync);
+        self.summary_demand_mode |= self.window_demand_mode;
         self.window_start_ms = now_ms;
         self.window_frames = 0;
         self.window_render_us = 0;
@@ -217,6 +254,7 @@ impl UiFpsLogTracker {
         self.window_trans_max_us = 0;
         self.window_kawase_runs = 0;
         self.window_missed_vsync = 0;
+        self.window_demand_mode = false;
 
         let sum_elapsed_ms = now_ms.saturating_sub(self.summary_start_ms);
         if sum_elapsed_ms >= HEALTHY_SUMMARY_INTERVAL_MS {
@@ -240,7 +278,8 @@ impl UiFpsLogTracker {
                 transition_max_us: self.summary_trans_max_us,
                 kawase_runs: self.summary_kawase_runs,
                 missed_vsync: self.summary_missed_vsync,
-                anomaly: sum_fps < UI_FPS_HEALTHY_MIN || self.summary_missed_vsync > 0,
+                anomaly: self.summary_missed_vsync > 0
+                    || (!self.summary_demand_mode && sum_fps < UI_FPS_HEALTHY_MIN),
             };
             self.reset_all(now_ms);
             return Some(report);
@@ -258,6 +297,7 @@ impl UiFpsLogTracker {
         self.window_trans_max_us = 0;
         self.window_kawase_runs = 0;
         self.window_missed_vsync = 0;
+        self.window_demand_mode = false;
         self.summary_start_ms = now_ms;
         self.summary_frames = 0;
         self.summary_render_us = 0;
@@ -266,6 +306,7 @@ impl UiFpsLogTracker {
         self.summary_trans_max_us = 0;
         self.summary_kawase_runs = 0;
         self.summary_missed_vsync = 0;
+        self.summary_demand_mode = false;
     }
 }
 
@@ -280,21 +321,40 @@ pub struct CarPlayVideoFpsReport {
     pub gap_p95_ms: f32,
     pub gap_p99_ms: f32,
     pub gap_max_ms: f32,
+    pub demand_flips: u32,
+    pub present_to_flip_avg_us: u32,
+    pub present_to_vsync_avg_ms: f32,
 }
 
 impl CarPlayVideoFpsReport {
     /// Format the exact `UI_FPS` log suffix for live CarPlay video telemetry.
     pub fn format_log_suffix(self) -> String {
-        format!(
-            " cp_vid_fps={:.1} cp_vid_frames={} cp_dropped={} cp_gap_p50={:.1} cp_gap_p95={:.1} cp_gap_p99={:.1} cp_gap_max={:.1}",
-            self.vid_fps,
-            self.vid_frames,
-            self.dropped,
-            self.gap_p50_ms,
-            self.gap_p95_ms,
-            self.gap_p99_ms,
-            self.gap_max_ms
-        )
+        if self.demand_flips > 0 {
+            format!(
+                " cp_vid_fps={:.1} cp_vid_frames={} cp_dropped={} cp_gap_p50={:.1} cp_gap_p95={:.1} cp_gap_p99={:.1} cp_gap_max={:.1} cp_demand_flips={} cp_present_to_flip_us={} cp_present_to_vsync_ms={:.1}",
+                self.vid_fps,
+                self.vid_frames,
+                self.dropped,
+                self.gap_p50_ms,
+                self.gap_p95_ms,
+                self.gap_p99_ms,
+                self.gap_max_ms,
+                self.demand_flips,
+                self.present_to_flip_avg_us,
+                self.present_to_vsync_avg_ms,
+            )
+        } else {
+            format!(
+                " cp_vid_fps={:.1} cp_vid_frames={} cp_dropped={} cp_gap_p50={:.1} cp_gap_p95={:.1} cp_gap_p99={:.1} cp_gap_max={:.1}",
+                self.vid_fps,
+                self.vid_frames,
+                self.dropped,
+                self.gap_p50_ms,
+                self.gap_p95_ms,
+                self.gap_p99_ms,
+                self.gap_max_ms
+            )
+        }
     }
 }
 
@@ -312,6 +372,11 @@ pub struct CarPlayVideoFpsTracker {
     gap_write_idx: usize,
     gap_count: usize,
     max_gap_us: u32,
+    demand_flips: u32,
+    present_to_flip_sum_us: u64,
+    present_to_flip_samples: u32,
+    present_to_vsync_sum_us: u64,
+    present_to_vsync_samples: u32,
 }
 
 impl CarPlayVideoFpsTracker {
@@ -325,6 +390,11 @@ impl CarPlayVideoFpsTracker {
             gap_write_idx: 0,
             gap_count: 0,
             max_gap_us: 0,
+            demand_flips: 0,
+            present_to_flip_sum_us: 0,
+            present_to_flip_samples: 0,
+            present_to_vsync_sum_us: 0,
+            present_to_vsync_samples: 0,
         }
     }
 
@@ -355,6 +425,26 @@ impl CarPlayVideoFpsTracker {
         self.last_present_us = Some(now_us);
     }
 
+    /// Record one demand-driven non-blocking CarPlay video flip with optional `video.sock` RX ->
+    /// `begin_flip()` submission latency and RX -> VSync completion latency.
+    pub fn record_demand_present(
+        &mut self,
+        vsync_now_us: u64,
+        present_to_flip_us: Option<u64>,
+        present_to_vsync_us: Option<u64>,
+    ) {
+        self.record_present(vsync_now_us);
+        self.demand_flips = self.demand_flips.saturating_add(1);
+        if let Some(us) = present_to_flip_us {
+            self.present_to_flip_sum_us = self.present_to_flip_sum_us.saturating_add(us);
+            self.present_to_flip_samples = self.present_to_flip_samples.saturating_add(1);
+        }
+        if let Some(us) = present_to_vsync_us {
+            self.present_to_vsync_sum_us = self.present_to_vsync_sum_us.saturating_add(us);
+            self.present_to_vsync_samples = self.present_to_vsync_samples.saturating_add(1);
+        }
+    }
+
     /// Snapshot and reset the current window alongside [`UiFpsLogTracker::evaluate`].
     /// Returns `None` when CarPlay video was inactive with zero frames/drops in the window.
     pub fn take_report(&mut self, now_us: u64, active: bool) -> Option<CarPlayVideoFpsReport> {
@@ -364,6 +454,19 @@ impl CarPlayVideoFpsTracker {
         let dropped = self.dropped_frames;
         let n = self.gap_count;
         let max_gap_us = self.max_gap_us;
+        let demand_flips = self.demand_flips;
+        let present_to_flip_avg_us = if self.present_to_flip_samples > 0 {
+            (self.present_to_flip_sum_us / u64::from(self.present_to_flip_samples))
+                .min(u64::from(u32::MAX)) as u32
+        } else {
+            0
+        };
+        let present_to_vsync_avg_ms = if self.present_to_vsync_samples > 0 {
+            (self.present_to_vsync_sum_us / u64::from(self.present_to_vsync_samples)) as f32
+                / 1_000.0
+        } else {
+            0.0
+        };
 
         let report = if active || frames > 0 || dropped > 0 {
             let (p50_us, p95_us, p99_us) = if n > 0 {
@@ -386,6 +489,9 @@ impl CarPlayVideoFpsTracker {
                 gap_p95_ms: p95_us as f32 / 1_000.0,
                 gap_p99_ms: p99_us as f32 / 1_000.0,
                 gap_max_ms: max_gap_us as f32 / 1_000.0,
+                demand_flips,
+                present_to_flip_avg_us,
+                present_to_vsync_avg_ms,
             })
         } else {
             None
@@ -397,6 +503,11 @@ impl CarPlayVideoFpsTracker {
         self.gap_write_idx = 0;
         self.gap_count = 0;
         self.max_gap_us = 0;
+        self.demand_flips = 0;
+        self.present_to_flip_sum_us = 0;
+        self.present_to_flip_samples = 0;
+        self.present_to_vsync_sum_us = 0;
+        self.present_to_vsync_samples = 0;
         if !active {
             self.last_present_us = None;
         }
@@ -539,5 +650,77 @@ mod tests {
             "30 s Settings detour must not leak into cp_gap_max (got {} ms)",
             rep2.gap_max_ms
         );
+    }
+
+    #[test]
+    fn wave16b_demand_driven_vfr_window_suppresses_low_fps_false_anomaly_while_preserving_missed_vsync()
+     {
+        let mut t = UiFpsLogTracker::new(0);
+        // Prime initial report so subsequent healthy windows roll into 30 s summaries.
+        for _ in 0..300 {
+            t.record_frame(500, 1_500, 2_000, false, false, false);
+        }
+        let first = t.evaluate(5_000).expect("initial report");
+        assert!(!first.anomaly);
+
+        // 6 consecutive 5 s VFR CarPlay windows (15 flips / 5 s = 3.0 fps each) with demand mode
+        // active MUST NOT false-trigger `anomaly=1` and must emit a healthy 30 s summary!
+        for step in 1..=6u64 {
+            for _ in 0..15 {
+                t.record_frame_with_mode(1_200, 8_500, 9_700, false, false, false, true);
+            }
+            t.note_demand_idle();
+            let res = t.evaluate(5_000 + step * 5_000);
+            if step < 6 {
+                assert!(
+                    res.is_none(),
+                    "VFR demand-driven CarPlay window {step} must not false-trigger anomaly"
+                );
+            } else {
+                let sum = res.expect("30 s healthy demand-driven summary");
+                assert!(!sum.anomaly);
+                assert_eq!(sum.missed_vsync, 0);
+                assert!(sum.fps < 10.0);
+            }
+        }
+
+        // Genuine `missed_vsync > 0` during demand-driven mode STILL fires immediate anomaly!
+        t.record_frame_with_mode(18_000, 40_000, 58_000, false, true, false, true);
+        let stall = t
+            .evaluate(36_000)
+            .expect("real missed_vsync in demand mode must trigger immediate anomaly");
+        assert!(stall.anomaly);
+        assert_eq!(stall.missed_vsync, 1);
+
+        // Returning to non-demand 60 Hz UI enforces strict < 58.0 fps anomaly gate!
+        for _ in 0..200 {
+            t.record_frame(800, 2_000, 2_800, false, false, false);
+        }
+        let non_demand_drop = t
+            .evaluate(41_000)
+            .expect("non-demand < 58 fps must still trigger anomaly");
+        assert!(non_demand_drop.anomaly);
+    }
+
+    #[test]
+    fn wave16b_carplay_video_tracker_records_demand_flips_and_rx_to_flip_vsync_latency() {
+        let mut tr = CarPlayVideoFpsTracker::new(1_000_000);
+        tr.record_demand_present(1_016_667, Some(1_400), Some(9_000));
+        tr.record_demand_present(1_033_334, Some(1_600), Some(11_000));
+        let rep = tr.take_report(2_000_000, true).expect("demand report");
+        assert_eq!(rep.vid_frames, 2);
+        assert_eq!(rep.demand_flips, 2);
+        assert_eq!(rep.present_to_flip_avg_us, 1_500);
+        assert!((rep.present_to_vsync_avg_ms - 10.0).abs() < 0.05);
+        let suffix = rep.format_log_suffix();
+        assert!(suffix.contains("cp_demand_flips=2"));
+        assert!(suffix.contains("cp_present_to_flip_us=1500"));
+        assert!(suffix.contains("cp_present_to_vsync_ms=10.0"));
+
+        // Subsequent non-demand window resets demand counters cleanly.
+        tr.record_present(3_000_000);
+        let rep2 = tr.take_report(4_000_000, true).unwrap();
+        assert_eq!(rep2.demand_flips, 0);
+        assert!(!rep2.format_log_suffix().contains("cp_demand_flips="));
     }
 }

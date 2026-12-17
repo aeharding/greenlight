@@ -13,7 +13,7 @@ use greenlight_carplay::{
 use std::collections::VecDeque;
 use std::io::{self, ErrorKind, Read, Write};
 use std::os::unix::fs::FileTypeExt;
-use std::os::unix::io::FromRawFd;
+use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -221,6 +221,11 @@ impl ContinuityIpcBridge {
         self.unix_client.is_some()
     }
 
+    /// Underlying non-blocking socket FD for unified `poll()` waking on CarPlay Continuity events.
+    pub fn raw_fd(&self) -> Option<RawFd> {
+        self.unix_client.as_ref().map(|c| c.stream.as_raw_fd())
+    }
+
     /// Attempt a single non-blocking symlink-safe `connect()` to `cprxd`'s control socket.
     pub fn try_connect(&mut self) -> bool {
         if self.unix_client.is_some() {
@@ -344,6 +349,7 @@ mod tests {
 
         let mut bridge = ContinuityIpcBridge::connect_at(&sock_path);
         assert!(bridge.is_connected());
+        assert!(bridge.raw_fd().is_some_and(|fd| fd >= 0));
 
         let (peer_stream, _) = listener.accept().unwrap();
         peer_stream

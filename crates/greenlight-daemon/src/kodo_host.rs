@@ -12,6 +12,7 @@ use greenlight_kodo::state::{
     SettingsZone,
 };
 use mzd_dmabuf_egl::{DmabufIpcClient, DmabufIpcEvent};
+use std::os::unix::io::RawFd;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -39,6 +40,11 @@ impl PacedDmabufClient {
         self.client
             .as_ref()
             .is_some_and(DmabufIpcClient::is_connected)
+    }
+
+    /// Underlying non-blocking DMABUF socket FD for unified `poll()` waking on `PRESENT` frames.
+    pub fn raw_fd(&self) -> Option<RawFd> {
+        self.client.as_ref().and_then(DmabufIpcClient::raw_fd)
     }
 
     pub fn maybe_reconnect(&mut self) {
@@ -218,12 +224,12 @@ pub mod linux_gles {
     use greenlight_kodo::msdf::MsdfAtlas;
     use greenlight_kodo::renderer::gl::{GLuint, Gl};
     use greenlight_kodo::renderer::{FrameDrawStats, KodoRenderer};
-    use mzd_display::{DisplayBackendKind, GlDisplay, SwapTelemetry};
+    use mzd_display::{DisplayBackendKind, FlipSubmission, GlDisplay, SwapTelemetry};
     use mzd_dmabuf_egl::{
         DmabufFrameDesc, DmabufGeometry, DmabufSlotRing, EglDmabufImporter, TextureTarget,
     };
     use mzd_protocol::{DmabufPresent, DmabufRegV2};
-    use std::os::fd::{AsRawFd, OwnedFd};
+    use std::os::fd::{AsRawFd, OwnedFd, RawFd};
     #[cfg(target_os = "linux")]
     use std::path::Path;
     #[cfg(target_os = "linux")]
@@ -281,7 +287,8 @@ pub mod linux_gles {
         }
     }
 
-    /// Per-frame render + swap telemetry returned by [`KodoGlesHost::render_and_swap_with_camera`].
+    /// Per-frame render + swap telemetry returned by [`KodoGlesHost::render_and_swap_with_camera`]
+    /// and non-blocking demand-driven CarPlay flip completion helpers.
     #[derive(Debug, Clone, Copy)]
     pub struct KodoSwapMetrics {
         pub telem: SwapTelemetry,
@@ -289,6 +296,23 @@ pub mod linux_gles {
         pub swap_us: u64,
         pub kawase_ran: bool,
         pub stats: FrameDrawStats,
+    }
+
+    /// Metadata carried while an asynchronous DRM `begin_flip()` is awaiting VSync completion on
+    /// `drm_fd()`.
+    #[derive(Debug, Clone, Copy)]
+    pub struct PendingKodoFlip {
+        pub render_us: u64,
+        pub submit_t0: Instant,
+        pub kawase_ran: bool,
+        pub stats: FrameDrawStats,
+    }
+
+    /// Result of [`KodoGlesHost::render_and_begin_flip_with_camera`].
+    #[derive(Debug, Clone, Copy)]
+    pub enum KodoFlipSubmit {
+        Completed(KodoSwapMetrics),
+        Pending(PendingKodoFlip),
     }
 
     /// Self-contained Kodo Obsidian v1.3 GLES2/GL compositor host backed by `mzd-display::GlDisplay`.
@@ -494,6 +518,33 @@ pub mod linux_gles {
             self.display.backend() == DisplayBackendKind::DrmKms
         }
 
+        /// Raw DRM master FD for unified `poll()` alongside `video.sock`, `hal.sock`, and input.
+        pub fn drm_fd(&self) -> Option<RawFd> {
+            self.display.drm_fd()
+        }
+
+        /// True while an asynchronous kernel `drmModePageFlip` submitted via
+        /// [`Self::render_and_begin_flip_with_camera`] has not yet completed VSync.
+        pub fn is_flip_pending(&self) -> bool {
+            self.display.is_flip_pending()
+        }
+
+        /// True when `video.sock` has delivered a newer CarPlay DMABUF frame waiting to be bound.
+        pub fn has_pending_dmabuf(&self) -> bool {
+            self.dmabuf_ring.peek_pending().is_some()
+        }
+
+        /// True when the host GL/DRM/DMABUF layer is fully warmed, live, and clean for
+        /// demand-driven non-blocking CarPlay presentation (no pending warmups or deferred evicts).
+        pub fn is_demand_carplay_host_ready(&self) -> bool {
+            self.is_drm_kms()
+                && self.is_post_warm_ready()
+                && self.renderer.are_external_nv12_variants_warmed()
+                && self.deferred_dmabuf_evicts.is_empty()
+                && self.frames_swapped >= 4
+                && self.dmabuf_stream_live()
+        }
+
         /// Relinquish DRM master cleanly on `EvtYieldDrmMaster` while preserving EGL/GL context & shaders.
         pub fn drop_master(&mut self) -> Result<(), String> {
             self.display.drop_master().map_err(|e| e.to_string())
@@ -543,6 +594,9 @@ pub mod linux_gles {
             fds: Vec<OwnedFd>,
             ipc: Option<&PacedDmabufClient>,
         ) {
+            if self.display.is_flip_pending() {
+                let _ = self.display.wait_flip(Duration::from_millis(100));
+            }
             self.prewarm_nv12_slot0 = None;
             self.nv12_pacer.reset();
             // Reclaim any prior deferred generation before importing a fresh CMA DMABUF pool.
@@ -585,6 +639,9 @@ pub mod linux_gles {
         }
 
         pub fn clear_dmabufs(&mut self, ipc: Option<&PacedDmabufClient>) -> bool {
+            if self.display.is_flip_pending() {
+                let _ = self.display.wait_flip(Duration::from_millis(100));
+            }
             self.prewarm_nv12_slot0 = None;
             self.nv12_pacer.reset();
             let was_live = self.dmabuf_ring.is_live();
@@ -609,6 +666,9 @@ pub mod linux_gles {
         ) -> bool {
             if !self.dmabuf_ring.is_live() {
                 return false;
+            }
+            if self.display.is_flip_pending() {
+                let _ = self.display.wait_flip(Duration::from_millis(100));
             }
             self.prewarm_nv12_slot0 = None;
             self.nv12_pacer.reset();
@@ -880,6 +940,135 @@ pub mod linux_gles {
             let st = self.renderer.last_stats();
             let telem = self.display.swap_buffers().map_err(|e| e.to_string())?;
             let swap_us = t_swap.elapsed().as_micros() as u64;
+            self.finish_swapped_frame(engine, rev_hw, ipc, cam_ipc, render_us, swap_us, st);
+            Ok(KodoSwapMetrics {
+                telem,
+                render_us,
+                swap_us,
+                kawase_ran: st.kawase_ran,
+                stats: st,
+            })
+        }
+
+        /// Render one Kodo frame and submit a non-blocking `drmModePageFlip` (`begin_flip()`)
+        /// without sleeping on VSync. Callers must poll [`Self::drm_fd`] and complete the flip via
+        /// [`Self::poll_pending_flip`] or [`Self::wait_pending_flip`] so superseded DMABUFs are
+        /// released strictly AFTER kernel VSync latch.
+        pub fn render_and_begin_flip_with_camera(
+            &mut self,
+            engine: &KodoEngine,
+            rev_hw: bool,
+            ipc: Option<&PacedDmabufClient>,
+            cam_ipc: Option<&PacedDmabufClient>,
+            map_frame: Option<&greenlight_maps::ViewportFrame>,
+        ) -> Result<KodoFlipSubmit, String> {
+            let t_ren = Instant::now();
+            self.renderer.render_frame_with_map(
+                engine,
+                self.display.default_framebuffer(),
+                map_frame,
+            );
+            let t_swap = Instant::now();
+            let render_us = t_swap.duration_since(t_ren).as_micros() as u64;
+            let st = self.renderer.last_stats();
+            match self.display.begin_flip().map_err(|e| e.to_string())? {
+                FlipSubmission::Completed(telem) => {
+                    let swap_us = t_swap.elapsed().as_micros() as u64;
+                    self.finish_swapped_frame(engine, rev_hw, ipc, cam_ipc, render_us, swap_us, st);
+                    Ok(KodoFlipSubmit::Completed(KodoSwapMetrics {
+                        telem,
+                        render_us,
+                        swap_us,
+                        kawase_ran: st.kawase_ran,
+                        stats: st,
+                    }))
+                }
+                FlipSubmission::Pending => Ok(KodoFlipSubmit::Pending(PendingKodoFlip {
+                    render_us,
+                    submit_t0: t_swap,
+                    kawase_ran: st.kawase_ran,
+                    stats: st,
+                })),
+            }
+        }
+
+        /// Non-blocking completion check for an in-flight [`PendingKodoFlip`].
+        /// Releases superseded CarPlay & Camera DMABUFs strictly once kernel VSync completes.
+        pub fn poll_pending_flip(
+            &mut self,
+            pending: PendingKodoFlip,
+            engine: &KodoEngine,
+            rev_hw: bool,
+            ipc: Option<&PacedDmabufClient>,
+            cam_ipc: Option<&PacedDmabufClient>,
+        ) -> Result<Option<KodoSwapMetrics>, String> {
+            let Some(telem) = self.display.poll_flip().map_err(|e| e.to_string())? else {
+                return Ok(None);
+            };
+            let swap_us = pending.submit_t0.elapsed().as_micros() as u64;
+            self.finish_swapped_frame(
+                engine,
+                rev_hw,
+                ipc,
+                cam_ipc,
+                pending.render_us,
+                swap_us,
+                pending.stats,
+            );
+            Ok(Some(KodoSwapMetrics {
+                telem,
+                render_us: pending.render_us,
+                swap_us,
+                kawase_ran: pending.kawase_ran,
+                stats: pending.stats,
+            }))
+        }
+
+        /// Bounded blocking completion wait for an in-flight [`PendingKodoFlip`] (used before DRM
+        /// master yield, DMABUF pool teardown/re-registration, mode switch out of demand-driven
+        /// CarPlay, or clean exit).
+        pub fn wait_pending_flip(
+            &mut self,
+            pending: PendingKodoFlip,
+            timeout: Duration,
+            engine: &KodoEngine,
+            rev_hw: bool,
+            ipc: Option<&PacedDmabufClient>,
+            cam_ipc: Option<&PacedDmabufClient>,
+        ) -> Result<Option<KodoSwapMetrics>, String> {
+            let Some(telem) = self.display.wait_flip(timeout).map_err(|e| e.to_string())? else {
+                return Ok(None);
+            };
+            let swap_us = pending.submit_t0.elapsed().as_micros() as u64;
+            self.finish_swapped_frame(
+                engine,
+                rev_hw,
+                ipc,
+                cam_ipc,
+                pending.render_us,
+                swap_us,
+                pending.stats,
+            );
+            Ok(Some(KodoSwapMetrics {
+                telem,
+                render_us: pending.render_us,
+                swap_us,
+                kawase_ran: pending.kawase_ran,
+                stats: pending.stats,
+            }))
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn finish_swapped_frame(
+            &mut self,
+            engine: &KodoEngine,
+            rev_hw: bool,
+            ipc: Option<&PacedDmabufClient>,
+            cam_ipc: Option<&PacedDmabufClient>,
+            render_us: u64,
+            swap_us: u64,
+            st: FrameDrawStats,
+        ) {
             if self.profile_init && self.profile_frames_logged < 3 {
                 let ren_ms = render_us as f64 / 1000.0;
                 let swap_ms = swap_us as f64 / 1000.0;
@@ -958,13 +1147,6 @@ pub mod linux_gles {
                     }
                 }
             }
-            Ok(KodoSwapMetrics {
-                telem,
-                render_us,
-                swap_us,
-                kawase_ran: st.kawase_ran,
-                stats: st,
-            })
         }
 
         /// Stagger prewarmed CODA960 NV12 slot-0 `EGLImageKHR` import and individual 1x1-pixel
@@ -1025,6 +1207,9 @@ pub mod linux_gles {
 
     impl Drop for KodoGlesHost {
         fn drop(&mut self) {
+            if self.display.is_flip_pending() {
+                let _ = self.display.wait_flip(Duration::from_millis(100));
+            }
             self.prewarm_nv12_slot0 = None;
             self.nv12_pacer.reset();
             self.renderer.set_external_carplay_texture(None);
@@ -1256,5 +1441,130 @@ mod tests {
             pacer.next_action(Some(9), true),
             Nv12PrewarmAction::WarmNextVariant
         );
+    }
+
+    #[test]
+    fn wave16b_paced_dmabuf_client_exposes_raw_fd_and_clears_on_eof() {
+        let dir = std::env::temp_dir().join(format!("gl-w16b-dmabuf-fd-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock_path = dir.join("video.sock");
+
+        let mut client = PacedDmabufClient::new(sock_path.clone());
+        assert!(!client.is_connected());
+        assert!(client.raw_fd().is_none());
+
+        #[cfg(target_os = "linux")]
+        let (lfd, cfd) = {
+            use std::mem::{size_of, zeroed};
+            let s = unsafe {
+                libc::socket(
+                    libc::AF_UNIX,
+                    libc::SOCK_SEQPACKET | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+                    0,
+                )
+            };
+            assert!(s >= 0);
+            let mut addr: libc::sockaddr_un = unsafe { zeroed() };
+            addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+            let bytes = sock_path.as_os_str().as_encoded_bytes();
+            for (i, &b) in bytes.iter().enumerate() {
+                addr.sun_path[i] = b as libc::c_char;
+            }
+            assert_eq!(
+                unsafe {
+                    libc::bind(
+                        s,
+                        &addr as *const libc::sockaddr_un as *const libc::sockaddr,
+                        size_of::<libc::sockaddr_un>() as libc::socklen_t,
+                    )
+                },
+                0
+            );
+            assert_eq!(unsafe { libc::listen(s, 2) }, 0);
+            client = PacedDmabufClient::new(sock_path.clone());
+            let accepted = unsafe { libc::accept(s, std::ptr::null_mut(), std::ptr::null_mut()) };
+            (s, accepted)
+        };
+        #[cfg(not(target_os = "linux"))]
+        let (_listener, _peer) = {
+            let l = std::os::unix::net::UnixListener::bind(&sock_path).unwrap();
+            client = PacedDmabufClient::new(sock_path.clone());
+            let p = l.accept().unwrap().0;
+            (l, p)
+        };
+
+        assert!(client.is_connected());
+        assert!(client.raw_fd().is_some_and(|fd| fd >= 0));
+
+        #[cfg(target_os = "linux")]
+        unsafe {
+            if cfd >= 0 {
+                libc::close(cfd);
+            }
+            libc::close(lfd);
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            drop(_peer);
+            drop(_listener);
+        }
+
+        let ev = client.try_recv();
+        assert!(matches!(ev, Some(DmabufIpcEvent::Stopped)));
+        assert!(!client.is_connected());
+        assert!(client.raw_fd().is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wave16b_nonblocking_flip_dmabuf_ring_defers_bind_while_flip_pending_and_releases_post_vsync()
+    {
+        use mzd_dmabuf_egl::{DmabufGeometry, DmabufSlotRing};
+        use mzd_protocol::DmabufPresent;
+        use mzd_protocol::dmabuf::DMABUF_CMD_PRESENT;
+        use std::fs::File;
+        use std::os::fd::OwnedFd;
+
+        let mut ring = DmabufSlotRing::new();
+        let fds: Vec<OwnedFd> = (0..4)
+            .map(|_| File::open("/dev/null").unwrap().into())
+            .collect();
+        let geom = DmabufGeometry::nv12(800, 480, 800, 800 * 480, 800);
+        let _ = ring.register(geom, fds);
+
+        // 1. Frame 0 arrives, binds, and completes initial flip on VSync.
+        let mk = |idx: u32, seq: u32| DmabufPresent {
+            cmd: DMABUF_CMD_PRESENT,
+            buf_idx: idx,
+            seq,
+            fps_x10: 600,
+            meta_word: 0,
+        };
+        assert_eq!(ring.enqueue_present(mk(0, 1)), None);
+        ring.commit_bound(0);
+        let (_, n0) = ring.on_post_vsync_swap();
+        assert_eq!(n0, 0);
+
+        // 2. Frame 1 arrives -> binds -> non-blocking begin_flip() submitted (flip_pending = true).
+        //    While flip_pending is true, Frame 2 & Frame 3 arrive on video.sock:
+        //    - Frame 2 is queued in `pending`, then superseded & immediately released when Frame 3 arrives.
+        //    - Slot 0 & Slot 1 stay pinned until `poll_flip()` confirms VSync!
+        assert_eq!(ring.enqueue_present(mk(1, 2)), None);
+        ring.commit_bound(1);
+        assert_eq!(ring.enqueue_present(mk(2, 3)), None);
+        assert_eq!(ring.enqueue_present(mk(3, 4)), Some(2));
+        assert_eq!(ring.peek_pending().map(|p| p.slot_index), Some(3));
+
+        // 3. `poll_flip()` completes Frame 1's VSync -> releases superseded Slot 0 cleanly!
+        let (retired1, n1) = ring.on_post_vsync_swap();
+        assert_eq!(&retired1[..n1], &[0]);
+
+        // 4. Now `!is_flip_pending()` -> Frame 3 binds immediately and retires Slot 1 on next VSync!
+        assert_eq!(ring.peek_pending().map(|p| p.slot_index), Some(3));
+        ring.commit_bound(3);
+        let (retired2, n2) = ring.on_post_vsync_swap();
+        assert_eq!(&retired2[..n2], &[1]);
     }
 }
