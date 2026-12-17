@@ -1487,6 +1487,28 @@ fn apply_canonical_setting_change(
     }
 }
 
+/// Immediately transmit `ContinuityCommand::DisconnectSession { clear_bt_last: false, bt_mac: None }`
+/// to `cprxd` during `HalEvent::ShutdownRequested` (ACC OFF / quiesce) so CarPlay sends RTSP
+/// `TEARDOWN` and suppresses BT paging before `CmdPowerdownReady` tears down `hostapd` & `wlan0`,
+/// while preserving `bt-last.txt` for the next ACC ON.
+///
+/// Returns `true` if the Continuity Unix connection dropped on write error.
+fn send_shutdown_carplay_disconnect(
+    continuity_bridge: Option<&mut ContinuityIpcBridge>,
+    now_ms: u64,
+) -> bool {
+    let Some(cb) = continuity_bridge else {
+        return false;
+    };
+    cb.send_command(
+        now_ms,
+        ContinuityCommand::DisconnectSession {
+            clear_bt_last: false,
+            bt_mac: None,
+        },
+    )
+}
+
 /// Immediately tear down local CarPlay DMABUF/SHM video surfaces when the user disconnects,
 /// forgets, or starts pairing a new phone so no frozen frame lingers before `cprxd` emits `STOP`.
 ///
@@ -2792,9 +2814,12 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                         deadline_ms,
                     } => {
                         gl_log!(
-                            "MZD_SHUTDOWN_REQUESTED: reason={reason:?} deadline_ms={deadline_ms} -> flushing $MZD_GUEST_DIR"
+                            "MZD_SHUTDOWN_REQUESTED: reason={reason:?} deadline_ms={deadline_ms} -> disconnecting CarPlay & flushing $MZD_GUEST_DIR"
                         );
                         engine.handle_input(KodoInput::WakeSleep { awake: false }, elapsed_s);
+                        if send_shutdown_carplay_disconnect(continuity_bridge.as_mut(), now_ms) {
+                            subsys.on_continuity_disconnected(now_ms, &mut engine, elapsed_s);
+                        }
                         if let Err(e) =
                             flush_guest_storage_barrier(&mut async_storage, &mut storage)
                         {
@@ -6963,6 +6988,48 @@ mod tests {
             vec!["K 0 0 0 0 0 0"],
             "Reverse exit must emit exactly one K 0 0 0 0 0 0 with zero double-delivery"
         );
+
+        drop(bridge);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wave17a_shutdown_requested_sends_disconnect_session_preserving_bt_last() {
+        use greenlight_carplay::{ContinuityMessage, ContinuityUnixConn};
+        use std::os::unix::net::UnixListener;
+
+        let dir = std::env::temp_dir().join(format!(
+            "gl-w17a-shutdown-disconnect-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock_path = dir.join("control.sock");
+
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+
+        let mut bridge = ContinuityIpcBridge::connect_at(&sock_path);
+        assert!(bridge.is_connected());
+        let (peer_stream, _) = listener.accept().unwrap();
+        peer_stream
+            .set_read_timeout(Some(Duration::from_millis(250)))
+            .unwrap();
+        let mut server = ContinuityUnixConn::new(peer_stream);
+
+        assert!(!send_shutdown_carplay_disconnect(Some(&mut bridge), 42_000));
+        let env = server.recv().unwrap().expect("expected DisconnectSession");
+        assert_eq!(env.ts_ms, 42_000);
+        assert_eq!(
+            env.body,
+            ContinuityMessage::Command(ContinuityCommand::DisconnectSession {
+                clear_bt_last: false,
+                bt_mac: None,
+            })
+        );
+
+        // Absent bridge is cleanly ignored without error.
+        assert!(!send_shutdown_carplay_disconnect(None, 42_100));
 
         drop(bridge);
         let _ = std::fs::remove_dir_all(&dir);

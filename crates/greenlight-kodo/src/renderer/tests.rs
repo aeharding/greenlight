@@ -773,7 +773,17 @@ mod mock_gl {
             _ => c"".as_ptr().cast::<u8>(),
         }
     }
-    unsafe extern "C" fn mock_get_uniform_location(_: GLuint, _: *const GLchar) -> GLint {
+    pub static URIPPLE_1F_CALLS: AtomicUsize = AtomicUsize::new(0);
+    pub static URIPPLE_4F_CALLS: AtomicUsize = AtomicUsize::new(0);
+    const LOC_URIPPLE: GLint = 11;
+
+    unsafe extern "C" fn mock_get_uniform_location(_: GLuint, name: *const GLchar) -> GLint {
+        if !name.is_null() {
+            let s = unsafe { std::ffi::CStr::from_ptr(name) }.to_bytes();
+            if s == b"uRipple" {
+                return LOC_URIPPLE;
+            }
+        }
         0
     }
     unsafe extern "C" fn mock_link_program(_: GLuint) {}
@@ -851,11 +861,24 @@ mod mock_gl {
             LAST_UPLOAD_TEX_ID.store(BOUND_TEX_2D[unit].load(Ordering::SeqCst), Ordering::SeqCst);
         }
     }
-    unsafe extern "C" fn mock_uniform_1f(_: GLint, _: GLfloat) {}
+    unsafe extern "C" fn mock_uniform_1f(loc: GLint, _: GLfloat) {
+        if loc == LOC_URIPPLE {
+            URIPPLE_1F_CALLS.fetch_add(1, Ordering::SeqCst);
+        }
+    }
     unsafe extern "C" fn mock_uniform_1i(_: GLint, _: GLint) {}
     unsafe extern "C" fn mock_uniform_2f(_: GLint, _: GLfloat, _: GLfloat) {}
     unsafe extern "C" fn mock_uniform_3f(_: GLint, _: GLfloat, _: GLfloat, _: GLfloat) {}
-    unsafe extern "C" fn mock_uniform_4f(_: GLint, _: GLfloat, _: GLfloat, _: GLfloat, _: GLfloat) {
+    unsafe extern "C" fn mock_uniform_4f(
+        loc: GLint,
+        _: GLfloat,
+        _: GLfloat,
+        _: GLfloat,
+        _: GLfloat,
+    ) {
+        if loc == LOC_URIPPLE {
+            URIPPLE_4F_CALLS.fetch_add(1, Ordering::SeqCst);
+        }
     }
     unsafe extern "C" fn mock_uniform_matrix_4fv(
         _: GLint,
@@ -5538,4 +5561,40 @@ fn wave14_device_horizon_long_name_zero_overlap_and_settings_offscreen_focus_cul
         "cross-screen CarPlay -> Settings exit must refresh fbo_mist immediately on first non-K1/K2 frame"
     );
     assert_eq!(renderer.last_mist_screen, Some(Screen::Settings));
+}
+
+#[test]
+fn wave17a_mist_predraw_uses_gl_uniform_1f_for_scalar_uripple() {
+    use std::sync::atomic::Ordering;
+
+    let _guard = mock_gl::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    mock_gl::URIPPLE_1F_CALLS.store(0, Ordering::SeqCst);
+    mock_gl::URIPPLE_4F_CALLS.store(0, Ordering::SeqCst);
+
+    let mut renderer = KodoRenderer::new(
+        mock_gl::make_gl(mock_gl::MODE_GLES2_GC2000),
+        MsdfAtlas::builtin(),
+    )
+    .expect("KodoRenderer::new");
+    let mut eng = KodoEngine::new_live();
+    // Stealth-dark Door-Open Pre-Wake: `mist_valid` stays false so `warm_next_predraw_step()`
+    // executes the 1x1 `MIST_FRAG` pre-draw branch directly.
+    eng.handle_input(crate::state::KodoInput::WakeSleep { awake: false }, 0.0);
+    for i in 1..=20 {
+        eng.step(1.0 / 60.0, (i as f64) / 60.0);
+    }
+    renderer.render_frame(&eng, 0);
+    assert!(!renderer.mist_valid);
+
+    while renderer.warm_next_deferred() {}
+    assert!(renderer.is_predraw_warmed());
+    assert_eq!(
+        mock_gl::URIPPLE_4F_CALLS.load(Ordering::SeqCst),
+        0,
+        "scalar uniform float uRipple must NEVER be uploaded via glUniform4f (GL_INVALID_OPERATION)"
+    );
+    assert!(
+        mock_gl::URIPPLE_1F_CALLS.load(Ordering::SeqCst) >= 1,
+        "MIST_FRAG pre-draw must upload uRipple via glUniform1f"
+    );
 }

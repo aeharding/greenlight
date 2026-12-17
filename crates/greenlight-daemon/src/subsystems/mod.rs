@@ -16,11 +16,13 @@ use greenlight_carplay::{
     CommanderHomeMapping, ContinuityCommand, ContinuityEvent, Entity, FavoritesMapping, GnssFix,
     GnssFixQuality as CarPlayGnssFixQuality, MAX_NAV_GAIN_DB, MIN_NAV_GAIN_DB, ModeArbitrator,
     ModeChangeRequest, ModeEffect, ModeTransferType, NativeDestination, NightModeOverride,
-    NightModeSync, NmeaSentenceMask, OemIconSet, ResourceConstraint, RouteAction, encode_gpgga,
-    encode_gphdt, encode_gprmc, encode_gpvtg, encode_nmea_bundle, verify_nmea_sentence,
+    NightModeSync, NmeaSentenceMask, OemIconSet, ResourceConstraint, ResourceKind, RouteAction,
+    encode_gpgga, encode_gphdt, encode_gprmc, encode_gpvtg, encode_nmea_bundle,
+    verify_nmea_sentence,
 };
 use greenlight_kodo::state::{
-    HOME_STOP_CARPLAY, HardKey, KodoEngine, KodoInput, LifecycleOpState, Screen, StackStr,
+    AudioSource, HOME_STOP_CARPLAY, HardKey, KodoEngine, KodoInput, LifecycleOpState, Screen,
+    StackStr,
 };
 use mzd_protocol::{
     AudioStream as MzdAudioStream, BluetoothDevice, CarKey, GnssFixObservation,
@@ -1703,9 +1705,27 @@ impl GuestSubsystems {
                         || unsuppressed_speech_borrow
                         || pure_transient_borrow);
 
+                let prev_main_audio = self.modes.main_audio_owner();
                 let _ = self.modes.set_turn_by_turn(snapshot.turn_by_turn);
                 let _ = self.modes.set_phone_call(snapshot.phone_call);
                 let _ = self.modes.set_speech(snapshot.speech);
+                if !self.bt_pairing_active && snapshot.carplay_connected {
+                    self.modes.sync_main_audio_snapshot(
+                        snapshot.main_audio_permanent_owner,
+                        snapshot.main_audio_owner,
+                        snapshot.main_audio_borrowed,
+                    );
+                    let new_main_audio = self.modes.main_audio_owner();
+                    if new_main_audio != prev_main_audio {
+                        gl_log!(
+                            "CARPLAY_MAIN_AUDIO: {:?} -> {:?} (perm={:?} borrowed={})",
+                            prev_main_audio,
+                            new_main_audio,
+                            self.modes.main_audio_permanent_owner(),
+                            self.modes.is_borrowed(ResourceKind::MainAudio),
+                        );
+                    }
+                }
 
                 if self.reverse_borrowed {
                     if let CarPlayFocus::Backgrounded {
@@ -2101,6 +2121,14 @@ impl GuestSubsystems {
                 self.push_directive(DaemonDirective::ForwardKeyReleaseToKodo(hk));
             }
             let act = self.buttons.handle_button(key, false, now_ms, &self.modes);
+            if is_logged_hard_button(key) && !matches!(act, RouteAction::None) {
+                gl_log!(
+                    "BUTTON_ROUTE: key={key:?} pressed=false action={act:?} screen={:?} cp_conn={} main_audio={:?}",
+                    engine.frame().screen,
+                    self.modes.carplay_connected(),
+                    self.modes.main_audio_owner(),
+                );
+            }
             self.apply_route_action(act, now_ms, engine, now_s);
             return;
         }
@@ -2113,6 +2141,14 @@ impl GuestSubsystems {
             // While a Kodo confirmation modal or lifecycle overlay is visible (even over CarPlay),
             // route Commander / navigation buttons directly to Kodo so Cancel/Try/Install & Back/Home
             // operate the modal cleanly without leaking into CarPlay or disrupting SWC audio/calls.
+            if is_logged_hard_button(key) {
+                gl_log!(
+                    "BUTTON_ROUTE: key={key:?} pressed=true action=ModalForward({hk:?}) screen={:?} cp_conn={} main_audio={:?}",
+                    engine.frame().screen,
+                    self.modes.carplay_connected(),
+                    self.modes.main_audio_owner(),
+                );
+            }
             self.push_directive(DaemonDirective::ForwardToKodo(hk));
             return;
         }
@@ -2156,6 +2192,40 @@ impl GuestSubsystems {
 
         let act = self.buttons.handle_button(key, true, now_ms, &self.modes);
         if matches!(act, RouteAction::None) {
+            if matches!(key, CarKey::SwcTrackNext | CarKey::SwcTrackPrev)
+                && self.modes.main_audio_owner() == Entity::Accessory
+            {
+                let up = key == CarKey::SwcTrackNext;
+                let src = engine.frame().audio_source;
+                match src {
+                    AudioSource::Fm => {
+                        gl_log!(
+                            "BUTTON_ROUTE: key={key:?} pressed=true action=NativeFmSeek(up={up}) screen={:?} cp_conn={} main_audio=Accessory",
+                            engine.frame().screen,
+                            self.modes.carplay_connected(),
+                        );
+                        self.push_hal(HalCommand::SeekRadio { up });
+                    }
+                    AudioSource::Usb => {
+                        let delta = if up { 1 } else { -1 };
+                        let stepped = engine.step_usb_track(delta);
+                        gl_log!(
+                            "BUTTON_ROUTE: key={key:?} pressed=true action=NativeUsbTrack(idx={stepped:?}) screen={:?} cp_conn={} main_audio=Accessory",
+                            engine.frame().screen,
+                            self.modes.carplay_connected(),
+                        );
+                    }
+                }
+                return;
+            }
+            if is_logged_hard_button(key) {
+                gl_log!(
+                    "BUTTON_ROUTE: key={key:?} pressed=true action=None screen={:?} cp_conn={} main_audio={:?}",
+                    engine.frame().screen,
+                    self.modes.carplay_connected(),
+                    self.modes.main_audio_owner(),
+                );
+            }
             // `ButtonRouter` is the SINGLE owner of `CarKey::Home` press/hold/release across
             // both CarPlay and native Greenlight screens (short press -> native Home or CarPlay
             // AC Home pulse; 600 ms long press -> CarPlay <-> Greenlight Home toggle). Never leak
@@ -2166,6 +2236,14 @@ impl GuestSubsystems {
                 self.push_directive(DaemonDirective::ForwardToKodo(hk));
             }
         } else {
+            if is_logged_hard_button(key) {
+                gl_log!(
+                    "BUTTON_ROUTE: key={key:?} pressed=true action={act:?} screen={:?} cp_conn={} main_audio={:?}",
+                    engine.frame().screen,
+                    self.modes.carplay_connected(),
+                    self.modes.main_audio_owner(),
+                );
+            }
             self.apply_route_action(act, now_ms, engine, now_s);
         }
     }
@@ -2422,6 +2500,12 @@ impl GuestSubsystems {
 
         let timed = self.buttons.tick(now_ms, &self.modes);
         if !matches!(timed, RouteAction::None) {
+            gl_log!(
+                "BUTTON_ROUTE: key=Home pressed=hold action={timed:?} screen={:?} cp_conn={} main_audio={:?}",
+                engine.frame().screen,
+                self.modes.carplay_connected(),
+                self.modes.main_audio_owner(),
+            );
             self.apply_route_action(timed, now_ms, engine, now_s);
         }
 
@@ -2447,6 +2531,23 @@ impl GuestSubsystems {
             });
         }
     }
+}
+
+/// Human-rate steering-wheel & console mode keys logged to `mzd-guest.log` for real-car routing
+/// transparency (excludes high-rate Commander D-pad scrolling/push navigation).
+pub const fn is_logged_hard_button(key: CarKey) -> bool {
+    matches!(
+        key,
+        CarKey::SwcVoice
+            | CarKey::SwcTrackNext
+            | CarKey::SwcTrackPrev
+            | CarKey::SwcCallAnswer
+            | CarKey::SwcCallHangup
+            | CarKey::Music
+            | CarKey::Nav
+            | CarKey::Home
+            | CarKey::Favorites
+    )
 }
 
 pub const fn car_key_to_hard_key(key: CarKey) -> Option<HardKey> {
@@ -4764,5 +4865,225 @@ mod tests {
         assert_eq!(eng8.frame().screen, Screen::Settings);
         assert!(subsys8.is_carplay_backgrounded());
         assert_eq!(subsys8.modes.screen_owner(), Entity::Accessory);
+    }
+
+    #[test]
+    fn wave17a_modes_changed_syncs_main_audio_unlocking_carplay_swc_tracks_and_music_button() {
+        let mut eng = KodoEngine::new_live();
+        eng.step(0.5, 0.5);
+        eng.step(0.5, 1.0);
+        let mut subsys = GuestSubsystems::new(ButtonRouterConfig::default(), None);
+
+        // 1. Connect CarPlay + foreground it.
+        eng.handle_input(KodoInput::CarPlayVideoReady(true), 1.0);
+        subsys.on_continuity_event(
+            ContinuityEvent::SessionState {
+                connected: true,
+                device_name: Some("Driver iPhone".into()),
+                wireless: true,
+            },
+            1_000,
+            &mut eng,
+            1.0,
+        );
+        assert_eq!(eng.frame().screen, Screen::CarPlay);
+        assert_eq!(subsys.modes.main_audio_owner(), Entity::Accessory);
+        subsys.outbox_continuity.clear();
+        subsys.outbox_hal.clear();
+
+        // 2. ModesChanged grants mainAudio to Controller -> unlocks SwcTrackNext/Prev + Music NowPlaying!
+        subsys.on_continuity_event(
+            ContinuityEvent::ModesChanged {
+                snapshot: ModeStateSnapshot {
+                    carplay_connected: true,
+                    screen_owner: Entity::Controller,
+                    screen_permanent_owner: Entity::Controller,
+                    screen_borrowed: false,
+                    main_audio_owner: Entity::Controller,
+                    main_audio_permanent_owner: Entity::Controller,
+                    main_audio_borrowed: false,
+                    turn_by_turn: None,
+                    phone_call: None,
+                    speech: None,
+                    reverse_active: false,
+                },
+            },
+            1_100,
+            &mut eng,
+            1.1,
+        );
+        assert_eq!(subsys.modes.main_audio_owner(), Entity::Controller);
+        assert_eq!(
+            subsys.modes.main_audio_permanent_owner(),
+            Entity::Controller
+        );
+        subsys.outbox_continuity.clear();
+        subsys.outbox_hal.clear();
+
+        subsys.handle_button(CarKey::SwcTrackNext, true, 1_200, &mut eng, 1.2);
+        subsys.handle_button(CarKey::SwcTrackPrev, true, 1_300, &mut eng, 1.3);
+        subsys.handle_button(CarKey::Music, true, 1_400, &mut eng, 1.4);
+        assert_eq!(
+            subsys.outbox_continuity.iter().cloned().collect::<Vec<_>>(),
+            vec![
+                ContinuityCommand::SendHid {
+                    action: CarPlayHidAction::NextTrackPulse,
+                },
+                ContinuityCommand::SendHid {
+                    action: CarPlayHidAction::PrevTrackPulse,
+                },
+                ContinuityCommand::RequestUi {
+                    url: "nowplaying:".to_string(),
+                },
+            ]
+        );
+        assert!(
+            subsys.outbox_hal.is_empty(),
+            "CarPlay-owned mainAudio must not emit native SeekRadio"
+        );
+
+        // 3. During Reverse while CarPlay owns mainAudio, SwcTrackNext must NOT leak native FM SeekRadio!
+        subsys.on_reverse_changed(true, 1_500, &mut eng, 1.5);
+        subsys.outbox_continuity.clear();
+        subsys.outbox_hal.clear();
+        subsys.handle_button(CarKey::SwcTrackNext, true, 1_600, &mut eng, 1.6);
+        assert!(
+            subsys.outbox_hal.is_empty(),
+            "Reverse lockout while CarPlay owns mainAudio must not seek native FM"
+        );
+        subsys.on_reverse_changed(false, 1_700, &mut eng, 1.7);
+
+        // 4. ModesChanged returns mainAudio to Accessory -> SwcTrackNext seeks native FM cleanly!
+        subsys.on_continuity_event(
+            ContinuityEvent::ModesChanged {
+                snapshot: mode_snapshot(Entity::Controller, Entity::Controller, false),
+            },
+            1_800,
+            &mut eng,
+            1.8,
+        );
+        assert_eq!(subsys.modes.main_audio_owner(), Entity::Accessory);
+        subsys.outbox_continuity.clear();
+        subsys.outbox_hal.clear();
+        subsys.handle_button(CarKey::SwcTrackNext, true, 1_900, &mut eng, 1.9);
+        assert_eq!(
+            subsys.outbox_hal.iter().cloned().collect::<Vec<_>>(),
+            vec![HalCommand::SeekRadio { up: true }]
+        );
+        assert!(subsys.outbox_continuity.is_empty());
+    }
+
+    #[test]
+    fn wave17a_native_fm_and_usb_swc_track_next_prev_routing() {
+        use greenlight_kodo::state::{UsbDriveState, UsbTrack};
+
+        let mut eng = KodoEngine::new_live();
+        eng.step(0.5, 0.5);
+        let mut subsys = GuestSubsystems::new(ButtonRouterConfig::default(), None);
+
+        // Verify logged-button allowlist covers steering-wheel & console mode keys without D-pad spam.
+        for key in [
+            CarKey::SwcVoice,
+            CarKey::SwcTrackNext,
+            CarKey::SwcTrackPrev,
+            CarKey::SwcCallAnswer,
+            CarKey::SwcCallHangup,
+            CarKey::Music,
+            CarKey::Nav,
+            CarKey::Home,
+            CarKey::Favorites,
+        ] {
+            assert!(is_logged_hard_button(key), "{key:?} should be logged");
+        }
+        for key in [
+            CarKey::CommanderPush,
+            CarKey::CommanderUp,
+            CarKey::CommanderDown,
+            CarKey::CommanderLeft,
+            CarKey::CommanderRight,
+        ] {
+            assert!(!is_logged_hard_button(key), "{key:?} should not spam logs");
+        }
+
+        // 1. Native FM (CarPlay disconnected): SwcTrackNext/Prev emit SeekRadio up/down.
+        eng.set_audio_source_silent(AudioSource::Fm);
+        subsys.handle_button(CarKey::SwcTrackNext, true, 1_000, &mut eng, 1.0);
+        subsys.handle_button(CarKey::SwcTrackPrev, true, 1_100, &mut eng, 1.1);
+        assert_eq!(
+            subsys.outbox_hal.iter().cloned().collect::<Vec<_>>(),
+            vec![
+                HalCommand::SeekRadio { up: true },
+                HalCommand::SeekRadio { up: false },
+            ]
+        );
+        subsys.outbox_hal.clear();
+
+        // 2. Native USB with empty library: cleanly no-op without panic or HAL seek.
+        eng.set_audio_source_silent(AudioSource::Usb);
+        eng.set_usb_tracks(UsbDriveState::MountedEmpty, &[]);
+        let _ = eng.drain_actions().count();
+        subsys.handle_button(CarKey::SwcTrackNext, true, 1_200, &mut eng, 1.2);
+        assert!(subsys.outbox_hal.is_empty());
+        assert_eq!(eng.drain_actions().count(), 0);
+
+        // 3. Native USB with 3 tracks: SwcTrackNext/Prev wrap cleanly and queue UsbSelectTrack!
+        let tracks = [
+            UsbTrack::new(
+                "Track One",
+                "Artist A",
+                "Album",
+                "FLAC",
+                180.0,
+                0.0,
+                0.5,
+                120.0,
+            ),
+            UsbTrack::new(
+                "Track Two",
+                "Artist B",
+                "Album",
+                "FLAC",
+                210.0,
+                0.0,
+                0.5,
+                120.0,
+            ),
+            UsbTrack::new(
+                "Track Three",
+                "Artist C",
+                "Album",
+                "FLAC",
+                240.0,
+                0.0,
+                0.5,
+                120.0,
+            ),
+        ];
+        eng.set_usb_tracks(UsbDriveState::Ready, &tracks);
+        assert_eq!(eng.frame().usb_idx, 0);
+        let _ = eng.drain_actions().count();
+
+        subsys.handle_button(CarKey::SwcTrackNext, true, 1_300, &mut eng, 1.3);
+        assert_eq!(eng.frame().usb_idx, 1);
+        assert_eq!(
+            eng.drain_actions().collect::<Vec<_>>(),
+            vec![KodoAction::UsbSelectTrack(1)]
+        );
+
+        // Wrap backward 1 -> 0 -> 2.
+        subsys.handle_button(CarKey::SwcTrackPrev, true, 1_400, &mut eng, 1.4);
+        assert_eq!(eng.frame().usb_idx, 0);
+        assert_eq!(
+            eng.drain_actions().collect::<Vec<_>>(),
+            vec![KodoAction::UsbSelectTrack(0)]
+        );
+
+        subsys.handle_button(CarKey::SwcTrackPrev, true, 1_500, &mut eng, 1.5);
+        assert_eq!(eng.frame().usb_idx, 2);
+        assert_eq!(
+            eng.drain_actions().collect::<Vec<_>>(),
+            vec![KodoAction::UsbSelectTrack(2)]
+        );
+        assert!(subsys.outbox_hal.is_empty());
     }
 }

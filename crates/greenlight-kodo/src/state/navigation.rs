@@ -646,4 +646,25 @@ impl KodoEngine {
             .snap(if src == AudioSource::Usb { 1.0 } else { 0.0 });
         self.sync_frame_immediate();
     }
+
+    /// Step the active native USB Audio track forward (`delta > 0`) or backward (`delta < 0`)
+    /// regardless of the current foreground screen (used by steering-wheel `SwcTrackNext` /
+    /// `SwcTrackPrev` when native USB audio owns playback).
+    ///
+    /// Resets elapsed track progress, marks USB playback active, updates `frame().usb_idx`, and
+    /// queues `KodoAction::UsbSelectTrack(new_idx)` so `UsbAudioPlayer` switches tracks cleanly.
+    pub fn step_usb_track(&mut self, delta: i32) -> Option<usize> {
+        if self.usb_tracks.is_empty() || delta == 0 {
+            return None;
+        }
+        let len = self.usb_tracks.len() as i32;
+        let next = ((self.usb_idx as i32) + delta).rem_euclid(len) as usize;
+        self.usb_idx = next;
+        self.usb_tracks[next].pos_s = 0.0;
+        self.usb_playing = true;
+        self.ripple_energy = 1.0;
+        self.push_action(KodoAction::UsbSelectTrack(next));
+        self.sync_frame_immediate();
+        Some(next)
+    }
 }

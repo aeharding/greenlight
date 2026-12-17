@@ -972,7 +972,7 @@ impl KodoRenderer {
                     (gl.uniform_2f)(mist.u_focus_pos, 0.5, 0.5);
                     (gl.uniform_1f)(mist.u_home_shift, 0.0);
                     (gl.uniform_1f)(mist.u_day_w, 0.0);
-                    (gl.uniform_4f)(mist.u_ripple, 0.5, 0.5, 0.0, 0.0);
+                    (gl.uniform_1f)(mist.u_ripple, 0.0);
                     self.draw_static_2d_strip(self.vbo_fs_quad);
                 });
             }

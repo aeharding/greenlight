@@ -1942,3 +1942,60 @@ fn cprxd_v1_fork_b_ipc_roundtrip_and_validation() {
         })
     ));
 }
+
+#[test]
+fn wave17a_sync_main_audio_snapshot_unlocks_swc_tracks_and_music_routing() {
+    let mut arb = ModeArbitrator::new();
+    let mut router = ButtonRouter::new(ButtonRouterConfig::default());
+
+    // Disconnected guard: remote Controller snapshot is ignored while CarPlay is disconnected.
+    arb.sync_main_audio_snapshot(Entity::Controller, Entity::Controller, false);
+    assert_eq!(arb.main_audio_owner(), Entity::Accessory);
+
+    // Connected, native audio owns mainAudio -> SwcTrackNext/Prev yield None for native fallback.
+    let _ = arb.on_carplay_connected();
+    arb.sync_main_audio_snapshot(Entity::Accessory, Entity::Accessory, false);
+    assert_eq!(arb.main_audio_owner(), Entity::Accessory);
+    assert_eq!(
+        router.handle_button(CarKey::SwcTrackNext, true, 100, &arb),
+        RouteAction::None
+    );
+    assert_eq!(
+        router.handle_button(CarKey::SwcTrackPrev, true, 150, &arb),
+        RouteAction::None
+    );
+
+    // CarPlay takes permanent mainAudio -> SwcTrackNext/Prev & Music now route to CarPlay!
+    arb.sync_main_audio_snapshot(Entity::Controller, Entity::Controller, false);
+    assert_eq!(arb.main_audio_permanent_owner(), Entity::Controller);
+    assert_eq!(arb.main_audio_owner(), Entity::Controller);
+    assert!(!arb.is_borrowed(ResourceKind::MainAudio));
+    assert_eq!(
+        router.handle_button(CarKey::SwcTrackNext, true, 200, &arb),
+        RouteAction::CarPlayHid(CarPlayHidAction::NextTrackPulse)
+    );
+    assert_eq!(
+        router.handle_button(CarKey::SwcTrackPrev, true, 250, &arb),
+        RouteAction::CarPlayHid(CarPlayHidAction::PrevTrackPulse)
+    );
+    let _ = arb.take_resource(ResourceKind::Screen, Entity::Controller);
+    assert_eq!(
+        router.handle_button(CarKey::Music, true, 300, &arb),
+        RouteAction::CarPlayRequestUi(CarPlayUiUrl::NowPlaying)
+    );
+
+    // Transient mainAudio borrow by Controller over native Accessory, then unborrow back to Accessory.
+    arb.sync_main_audio_snapshot(Entity::Accessory, Entity::Controller, true);
+    assert_eq!(arb.main_audio_permanent_owner(), Entity::Accessory);
+    assert_eq!(arb.main_audio_owner(), Entity::Controller);
+    assert!(arb.is_borrowed(ResourceKind::MainAudio));
+
+    arb.sync_main_audio_snapshot(Entity::Accessory, Entity::Accessory, false);
+    assert_eq!(arb.main_audio_permanent_owner(), Entity::Accessory);
+    assert_eq!(arb.main_audio_owner(), Entity::Accessory);
+    assert!(!arb.is_borrowed(ResourceKind::MainAudio));
+    assert_eq!(
+        router.handle_button(CarKey::SwcTrackNext, true, 350, &arb),
+        RouteAction::None
+    );
+}

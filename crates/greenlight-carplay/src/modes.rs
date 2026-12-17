@@ -928,6 +928,51 @@ impl ModeArbitrator {
         effects
     }
 
+    /// Reconcile `mainAudio` ownership & borrow state from an authoritative remote
+    /// [`ModeStateSnapshot`] (`ContinuityEvent::ModesChanged`) without echoing `SendModeChange`.
+    pub fn sync_main_audio_snapshot(
+        &mut self,
+        permanent_owner: Entity,
+        effective_owner: Entity,
+        borrowed: bool,
+    ) {
+        if !self.carplay_connected
+            && (permanent_owner == Entity::Controller || effective_owner == Entity::Controller)
+        {
+            return;
+        }
+        self.main_audio.permanent_owner = permanent_owner;
+        if !borrowed {
+            self.main_audio
+                .remove_borrow(Entity::Controller, BorrowReason::TransientUi);
+            self.main_audio
+                .remove_borrow(Entity::Accessory, BorrowReason::TransientUi);
+            if self.main_audio.effective_owner() != effective_owner {
+                self.main_audio.borrows.clear();
+            }
+            return;
+        }
+        let other = match effective_owner {
+            Entity::Controller => Entity::Accessory,
+            Entity::Accessory => Entity::Controller,
+        };
+        self.main_audio
+            .remove_borrow(other, BorrowReason::TransientUi);
+        if self.main_audio.effective_owner() != effective_owner {
+            self.main_audio.remove_entity_borrows(other);
+        }
+        if self.main_audio.effective_owner() != effective_owner
+            || !self.is_borrowed(ResourceKind::MainAudio)
+        {
+            let seq = self.alloc_seq();
+            self.main_audio.upsert_borrow(BorrowEntry {
+                entity: effective_owner,
+                reason: BorrowReason::TransientUi,
+                seq,
+            });
+        }
+    }
+
     fn apply_resource_transfer_remote(
         &mut self,
         resource: ResourceKind,
