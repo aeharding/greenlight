@@ -243,7 +243,8 @@ void main() {
             if (bm >= 0.999) {
                 col = blurCol;
             } else {
-                vec3 revCol = texture2D(uReverseTex, uvTop).rgb;
+                vec2 zRevUv = clamp((uvTop - 0.5) / rz + 0.5, 0.0, 1.0);
+                vec3 revCol = texture2D(uReverseTex, zRevUv).rgb;
                 col = mix(revCol, blurCol, bm);
             }
         }

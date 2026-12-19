@@ -224,7 +224,10 @@ pub mod linux_gles {
     use greenlight_kodo::msdf::MsdfAtlas;
     use greenlight_kodo::renderer::gl::{GLuint, Gl};
     use greenlight_kodo::renderer::{FrameDrawStats, KodoRenderer};
-    use mzd_display::{DisplayBackendKind, FlipSubmission, GlDisplay, SwapTelemetry};
+    use mzd_display::{
+        DRM_FORMAT_NV12, DirectOverlaySlotDesc, DisplayBackendKind, FlipSubmission, GlDisplay,
+        SwapTelemetry,
+    };
     use mzd_dmabuf_egl::{
         DmabufFrameDesc, DmabufGeometry, DmabufSlotRing, EglDmabufImporter, TextureTarget,
     };
@@ -241,6 +244,27 @@ pub mod linux_gles {
     /// while awake on Home/CarPlay so Home's animated radio waves never see back-to-back GPU bursts
     /// (zero cooldown during Door-Open Stealth Pre-Wake while LVDS is dark!).
     const NV12_WARM_AWAKE_COOLDOWN_FRAMES: u8 = 4;
+
+    /// Pure geometry gate for zero-GPU `DP-FG` atomic `NV12` direct scanout:
+    /// requires exact `800x480` (matching display surface) linear `DRM_FORMAT_NV12` with full-frame
+    /// crop so non-native resolutions or cropped streams transparently fall back to GLES2 scaling.
+    #[inline]
+    pub(crate) const fn is_direct_overlay_geometry_supported(
+        geom: DmabufGeometry,
+        display_w: u32,
+        display_h: u32,
+    ) -> bool {
+        let full_crop = geom.crop.x == 0
+            && geom.crop.y == 0
+            && (geom.crop.width == 0 || geom.crop.width == geom.width)
+            && (geom.crop.height == 0 || geom.crop.height == geom.height);
+        geom.resolved_fourcc() == DRM_FORMAT_NV12
+            && geom.width > 0
+            && geom.height > 0
+            && geom.width == display_w
+            && geom.height == display_h
+            && full_crop
+    }
 
     #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
     pub(crate) enum Nv12PrewarmAction {
@@ -337,6 +361,20 @@ pub mod linux_gles {
         tex_reverse_ext: GLuint,
         dmabuf_ring: DmabufSlotRing,
         camera_dmabuf_ring: DmabufSlotRing,
+        /// Mirrored raw FDs for the live `dmabuf_ring` pool (strictly cleared before dropping
+        /// `dmabuf_ring` `OwnedFd`s) used for zero-GPU `DP-FG` atomic `NV12` overlay registration
+        /// and on-exit GLES2 resynchronization.
+        carplay_slot_raw_fds: Vec<RawFd>,
+        /// True when the current `dmabuf_ring` `NV12` pool is registered on `GlDisplay`'s
+        /// hardware `DP-FG` atomic overlay plane and ready for zero-GPU direct scanout.
+        direct_overlay_pool_ready: bool,
+        /// True whenever `DP-FG` direct scanout has advanced `dmabuf_ring.displayed()` past the
+        /// slot last bound to `tex_carplay_ext`; cleared by [`Self::ensure_gles_carplay_synced`]
+        /// or [`Self::bind_pending_dmabuf`] before any GLES2 render or blur snapshot.
+        direct_overlay_needs_gles_resync: bool,
+        /// Latched `true` for the current DMABUF pool if `begin_direct_overlay_flip()` returns an
+        /// error, falling back seamlessly to GLES2 until the next `register_dmabufs()` pool.
+        direct_overlay_failed_this_pool: bool,
         /// Deferred CarPlay DMABUF generation evictions (`(old_generation, old_fds)`) held across
         /// active `CarPlay <-> Home` transitions so Vivante `eglDestroyImageKHR` + `close(fd)`
         /// never stalls a transition frame; flushed strictly after swap once settled (`cp_w <= 0.001`),
@@ -479,12 +517,13 @@ pub mod linux_gles {
                 display.renderer_info()
             );
             gl_log!(
-                "GREENLIGHT_KODO_GLES2_READY: {} | oes_ext={} | bgra_ext={} | dmabuf_importer={} | cam_dmabuf={}",
+                "GREENLIGHT_KODO_GLES2_READY: {} | oes_ext={} | bgra_ext={} | dmabuf_importer={} | cam_dmabuf={} | direct_overlay={}",
                 display.renderer_info(),
                 renderer.gl().has_external_oes,
                 renderer.gl().has_bgra_ext,
                 dmabuf_importer.is_some(),
-                camera_dmabuf_importer.is_some()
+                camera_dmabuf_importer.is_some(),
+                display.supports_direct_overlay()
             );
 
             Ok(Self {
@@ -496,6 +535,10 @@ pub mod linux_gles {
                 tex_reverse_ext,
                 dmabuf_ring: DmabufSlotRing::new(),
                 camera_dmabuf_ring: DmabufSlotRing::new(),
+                carplay_slot_raw_fds: Vec::new(),
+                direct_overlay_pool_ready: false,
+                direct_overlay_needs_gles_resync: false,
+                direct_overlay_failed_this_pool: false,
                 deferred_dmabuf_evicts: Vec::new(),
                 prewarm_nv12_slot0: None,
                 nv12_pacer: Nv12PrewarmPacer::default(),
@@ -545,14 +588,129 @@ pub mod linux_gles {
                 && self.dmabuf_stream_live()
         }
 
+        /// True when the hardware `DP-FG` atomic `NV12` overlay plane is registered and healthy
+        /// for zero-GPU direct CarPlay scanout (bypassing GC2000 & EGL completely).
+        pub fn is_direct_overlay_carplay_ready(&self) -> bool {
+            self.direct_overlay_pool_ready
+                && !self.direct_overlay_failed_this_pool
+                && self.is_demand_carplay_host_ready()
+        }
+
+        /// True while the hardware `DP-FG` overlay plane is actively scanning out (or pending).
+        pub fn is_direct_overlay_active(&self) -> bool {
+            self.display.is_direct_overlay_active()
+        }
+
         /// Relinquish DRM master cleanly on `EvtYieldDrmMaster` while preserving EGL/GL context & shaders.
         pub fn drop_master(&mut self) -> Result<(), String> {
+            // `GlDisplay::drop_master()` synchronously clears the DRM overlay pool; mirror that
+            // state locally while retaining `carplay_slot_raw_fds` for `reclaim_master()`.
+            self.direct_overlay_pool_ready = false;
+            self.direct_overlay_failed_this_pool = false;
             self.display.drop_master().map_err(|e| e.to_string())
         }
 
         /// Reclaim DRM master cleanly after `CmdClaimDrmMaster` succeeds.
         pub fn reclaim_master(&mut self) -> Result<(), String> {
-            self.display.reclaim_master().map_err(|e| e.to_string())
+            self.display.reclaim_master().map_err(|e| e.to_string())?;
+            if self.dmabuf_ring.is_live() && !self.carplay_slot_raw_fds.is_empty() {
+                self.register_direct_overlay_from_ring();
+            }
+            Ok(())
+        }
+
+        /// Synchronously disable `DP-FG` and release all cached KMS overlay FBs/GEM handles
+        /// strictly BEFORE releasing or closing any `dmabuf_ring` slot or FD!
+        fn clear_direct_overlay_state(&mut self) {
+            self.display.clear_direct_overlay_pool();
+            self.direct_overlay_pool_ready = false;
+            self.direct_overlay_needs_gles_resync = false;
+        }
+
+        /// Register the active `800x480` linear `NV12` `dmabuf_ring` pool on `GlDisplay`'s
+        /// hardware `DP-FG` atomic overlay plane (no-op when unsupported or non-native geometry).
+        fn register_direct_overlay_from_ring(&mut self) {
+            self.direct_overlay_pool_ready = false;
+            self.direct_overlay_failed_this_pool = false;
+            if !self.display.supports_direct_overlay() || self.carplay_slot_raw_fds.is_empty() {
+                return;
+            }
+            let Some(geom) = self.dmabuf_ring.geometry() else {
+                return;
+            };
+            if !is_direct_overlay_geometry_supported(
+                geom,
+                self.display.width(),
+                self.display.height(),
+            ) {
+                return;
+            }
+            let slots: Vec<DirectOverlaySlotDesc> = self
+                .carplay_slot_raw_fds
+                .iter()
+                .map(|&dmabuf_fd| DirectOverlaySlotDesc {
+                    dmabuf_fd,
+                    width: geom.width,
+                    height: geom.height,
+                    fourcc: DRM_FORMAT_NV12,
+                    y_stride: geom.y_stride,
+                    u_offset: geom.u_offset,
+                    uv_stride: geom.uv_stride,
+                })
+                .collect();
+            match self.display.register_direct_overlay_pool(&slots) {
+                Ok(true) => {
+                    self.direct_overlay_pool_ready = true;
+                    gl_log!(
+                        "GREENLIGHT_KODO_DIRECT_OVERLAY_READY: slots={} {}x{} NV12",
+                        slots.len(),
+                        geom.width,
+                        geom.height
+                    );
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    gl_warn!("GREENLIGHT_KODO_DIRECT_OVERLAY_REG_ERR: {e} (using GLES2 CarPlay)");
+                }
+            }
+        }
+
+        /// Ensure GLES2 `tex_carplay_ext` is bound to the exact slot last displayed by zero-GPU
+        /// `DP-FG` direct scanout before any GLES2 render or Kawase blur snapshot.
+        fn ensure_gles_carplay_synced(&mut self) {
+            if !self.direct_overlay_needs_gles_resync {
+                return;
+            }
+            self.direct_overlay_needs_gles_resync = false;
+            let Some((slot_idx, _)) = self.dmabuf_ring.displayed() else {
+                return;
+            };
+            let Some(geometry) = self.dmabuf_ring.geometry() else {
+                return;
+            };
+            let Some(&dmabuf_fd) = self.carplay_slot_raw_fds.get(slot_idx as usize) else {
+                return;
+            };
+            let Some(ref mut importer) = self.dmabuf_importer else {
+                return;
+            };
+            let frame = DmabufFrameDesc {
+                dmabuf_fd,
+                geometry,
+            };
+            match importer.bind_frame(self.dmabuf_ring.generation(), &frame, self.tex_carplay_ext) {
+                Ok(target) => {
+                    self.renderer.set_external_carplay_texture(Some((
+                        self.tex_carplay_ext,
+                        target.is_external_oes(),
+                    )));
+                }
+                Err(e) => {
+                    gl_warn!(
+                        "GREENLIGHT_KODO_DIRECT_OVERLAY_GLES_RESYNC_ERR(slot={slot_idx}): {e}"
+                    );
+                }
+            }
         }
 
         /// Pre-compile ONLY the single-pass Reverse blit shader when cold-booting or respawning
@@ -597,6 +755,9 @@ pub mod linux_gles {
             if self.display.is_flip_pending() {
                 let _ = self.display.wait_flip(Duration::from_millis(100));
             }
+            // CRITICAL ORDER: disable DP-FG & release prior KMS overlay FBs BEFORE releasing
+            // prior VPU buffer indices or closing `old_fds`!
+            self.clear_direct_overlay_state();
             self.prewarm_nv12_slot0 = None;
             self.nv12_pacer.reset();
             // Reclaim any prior deferred generation before importing a fresh CMA DMABUF pool.
@@ -605,7 +766,8 @@ pub mod linux_gles {
             // CarPlay after Home/Reverse never flashes black before the first fresh IDR binds!
             self.renderer.set_external_carplay_texture(None);
             let geom = DmabufGeometry::from(info);
-            let slot0_fd = fds.first().map(AsRawFd::as_raw_fd);
+            self.carplay_slot_raw_fds = fds.iter().map(AsRawFd::as_raw_fd).collect();
+            let slot0_fd = self.carplay_slot_raw_fds.first().copied();
             let tr = self.dmabuf_ring.register(geom, fds);
             if geom.texture_target() == TextureTarget::ExternalOes
                 && let Some(dmabuf_fd) = slot0_fd
@@ -628,13 +790,15 @@ pub mod linux_gles {
                 }
             }
             drop(tr.old_fds);
+            self.register_direct_overlay_from_ring();
             gl_log!(
-                "GREENLIGHT_KODO_DMABUF_REGISTERED: count={} {}x{} stride={} format={}",
+                "GREENLIGHT_KODO_DMABUF_REGISTERED: count={} {}x{} stride={} format={} direct_overlay={}",
                 self.dmabuf_ring.slot_count(),
                 info.width,
                 info.height,
                 info.y_stride,
-                geom.format_name()
+                geom.format_name(),
+                self.direct_overlay_pool_ready
             );
         }
 
@@ -642,6 +806,7 @@ pub mod linux_gles {
             if self.display.is_flip_pending() {
                 let _ = self.display.wait_flip(Duration::from_millis(100));
             }
+            self.clear_direct_overlay_state();
             self.prewarm_nv12_slot0 = None;
             self.nv12_pacer.reset();
             let was_live = self.dmabuf_ring.is_live();
@@ -670,13 +835,20 @@ pub mod linux_gles {
             if self.display.is_flip_pending() {
                 let _ = self.display.wait_flip(Duration::from_millis(100));
             }
+            // If DP-FG direct scanout was displaying a newer slot than GLES2, sync `tex_carplay_ext`
+            // first so the Home bokeh snapshot captures the exact latest frame!
+            self.ensure_gles_carplay_synced();
             self.prewarm_nv12_slot0 = None;
             self.nv12_pacer.reset();
             self.renderer.snapshot_carplay_blur_before_detach(day_w);
+            // CRITICAL ORDER: synchronously disable DP-FG & destroy KMS FBs BEFORE releasing
+            // buffer slots back to `mzd-vpu` or deferring/closing `OwnedFd`s!
+            self.clear_direct_overlay_state();
             self.renderer.set_external_carplay_texture(None);
             if defer_egl_destroy && self.dmabuf_importer.is_some() {
                 // Keep pending evicts strictly bounded (<= 1 held generation).
                 self.flush_deferred_dmabuf_evicts();
+                self.carplay_slot_raw_fds.clear();
                 let tr = self.dmabuf_ring.clear();
                 if let Some(ipc) = ipc {
                     for idx in tr.release_indices {
@@ -698,8 +870,10 @@ pub mod linux_gles {
         }
 
         fn detach_dmabuf_ring(&mut self, ipc: Option<&PacedDmabufClient>) {
+            self.clear_direct_overlay_state();
             self.prewarm_nv12_slot0 = None;
             self.nv12_pacer.reset();
+            self.carplay_slot_raw_fds.clear();
             let tr = self.dmabuf_ring.clear();
             // CRITICAL ORDER: destroy EGLImages BEFORE dropping `tr.old_fds`!
             if let Some(ref mut imp) = self.dmabuf_importer {
@@ -744,6 +918,7 @@ pub mod linux_gles {
             match importer.bind_frame(pending.generation, &pending.frame, self.tex_carplay_ext) {
                 Ok(target) => {
                     self.prewarm_nv12_slot0 = None;
+                    self.direct_overlay_needs_gles_resync = false;
                     self.dmabuf_ring.commit_bound(pending.slot_index);
                     self.renderer.set_external_carplay_texture(Some((
                         self.tex_carplay_ext,
@@ -929,6 +1104,7 @@ pub mod linux_gles {
             cam_ipc: Option<&PacedDmabufClient>,
             map_frame: Option<&greenlight_maps::ViewportFrame>,
         ) -> Result<KodoSwapMetrics, String> {
+            self.ensure_gles_carplay_synced();
             let t_ren = Instant::now();
             self.renderer.render_frame_with_map(
                 engine,
@@ -962,6 +1138,7 @@ pub mod linux_gles {
             cam_ipc: Option<&PacedDmabufClient>,
             map_frame: Option<&greenlight_maps::ViewportFrame>,
         ) -> Result<KodoFlipSubmit, String> {
+            self.ensure_gles_carplay_synced();
             let t_ren = Instant::now();
             self.renderer.render_frame_with_map(
                 engine,
@@ -989,6 +1166,78 @@ pub mod linux_gles {
                     kawase_ran: st.kawase_ran,
                     stats: st,
                 })),
+            }
+        }
+
+        /// Submit a zero-GPU asynchronous atomic `DP-FG` overlay flip for the latest pending
+        /// CODA960 `NV12` CarPlay DMABUF slot, bypassing Vivante GC2000 & EGL completely.
+        ///
+        /// Two-phase commit:
+        /// - Commits `dmabuf_ring` ownership ONLY after `begin_direct_overlay_flip()` returns `Ok`;
+        ///   prior displayed slot stays pinned until `poll_pending_flip()` / `wait_pending_flip()`
+        ///   confirms VSync completion (CODA960 never overwrites a live `DP-FG` scanout buffer!).
+        /// - On `Err`, leaves `dmabuf_ring` untouched, disables `DP-FG` cleanly, latches
+        ///   `direct_overlay_failed_this_pool = true`, and returns `Err` so the caller falls back
+        ///   to GLES2 on this exact same frame.
+        pub fn begin_direct_overlay_carplay_flip(
+            &mut self,
+            engine: &KodoEngine,
+            rev_hw: bool,
+            ipc: Option<&PacedDmabufClient>,
+            cam_ipc: Option<&PacedDmabufClient>,
+        ) -> Result<Option<(u32, KodoFlipSubmit)>, String> {
+            if !self.is_direct_overlay_carplay_ready() {
+                return Ok(None);
+            }
+            let Some(pending) = self.dmabuf_ring.peek_pending() else {
+                return Ok(None);
+            };
+            let slot_idx = pending.slot_index as usize;
+            if slot_idx >= self.carplay_slot_raw_fds.len() {
+                return Ok(None);
+            }
+            let t_swap = Instant::now();
+            match self.display.begin_direct_overlay_flip(slot_idx) {
+                Ok(FlipSubmission::Completed(telem)) => {
+                    self.prewarm_nv12_slot0 = None;
+                    self.dmabuf_ring.commit_bound(pending.slot_index);
+                    self.direct_overlay_needs_gles_resync = true;
+                    let swap_us = t_swap.elapsed().as_micros() as u64;
+                    let st = FrameDrawStats::default();
+                    self.finish_swapped_frame(engine, rev_hw, ipc, cam_ipc, 0, swap_us, st);
+                    Ok(Some((
+                        pending.slot_index,
+                        KodoFlipSubmit::Completed(KodoSwapMetrics {
+                            telem,
+                            render_us: 0,
+                            swap_us,
+                            kawase_ran: false,
+                            stats: st,
+                        }),
+                    )))
+                }
+                Ok(FlipSubmission::Pending) => {
+                    self.prewarm_nv12_slot0 = None;
+                    self.dmabuf_ring.commit_bound(pending.slot_index);
+                    self.direct_overlay_needs_gles_resync = true;
+                    Ok(Some((
+                        pending.slot_index,
+                        KodoFlipSubmit::Pending(PendingKodoFlip {
+                            render_us: 0,
+                            submit_t0: t_swap,
+                            kawase_ran: false,
+                            stats: FrameDrawStats::default(),
+                        }),
+                    )))
+                }
+                Err(e) => {
+                    gl_warn!(
+                        "GREENLIGHT_KODO_DIRECT_OVERLAY_FLIP_ERR(slot={slot_idx}): {e} (falling back to GLES2)"
+                    );
+                    self.clear_direct_overlay_state();
+                    self.direct_overlay_failed_this_pool = true;
+                    Err(e.to_string())
+                }
             }
         }
 
@@ -1210,6 +1459,10 @@ pub mod linux_gles {
             if self.display.is_flip_pending() {
                 let _ = self.display.wait_flip(Duration::from_millis(100));
             }
+            // Synchronously disable DP-FG & destroy KMS overlay FBs strictly BEFORE dropping
+            // `dmabuf_ring` `OwnedFd`s or tearing down `display`!
+            self.clear_direct_overlay_state();
+            self.carplay_slot_raw_fds.clear();
             self.prewarm_nv12_slot0 = None;
             self.nv12_pacer.reset();
             self.renderer.set_external_carplay_texture(None);
@@ -1566,5 +1819,35 @@ mod tests {
         ring.commit_bound(3);
         let (retired2, n2) = ring.on_post_vsync_swap();
         assert_eq!(&retired2[..n2], &[1]);
+    }
+
+    #[test]
+    fn wave19c_direct_overlay_geometry_requires_native_nv12_full_crop() {
+        use linux_gles::is_direct_overlay_geometry_supported;
+        use mzd_dmabuf_egl::{CropRect, DmabufGeometry};
+
+        let nv12_native = DmabufGeometry::nv12(800, 480, 800, 800 * 480, 800);
+        assert!(is_direct_overlay_geometry_supported(nv12_native, 800, 480));
+
+        // Zeroed crop (legacy V1/unset crop) is accepted as full frame.
+        let mut zero_crop = nv12_native;
+        zero_crop.crop = CropRect::default();
+        assert!(is_direct_overlay_geometry_supported(zero_crop, 800, 480));
+
+        // Sub-cropped stream falls back to GLES2 scaling.
+        let mut sub_crop = nv12_native;
+        sub_crop.crop = CropRect {
+            x: 8,
+            y: 0,
+            width: 784,
+            height: 480,
+        };
+        assert!(!is_direct_overlay_geometry_supported(sub_crop, 800, 480));
+
+        // Non-native resolution or non-NV12 pixel format (e.g. RG16 camera) falls back to GLES2.
+        let nv12_scaled = DmabufGeometry::nv12(1280, 720, 1280, 1280 * 720, 1280);
+        assert!(!is_direct_overlay_geometry_supported(nv12_scaled, 800, 480));
+        let rg16 = DmabufGeometry::rgb565(800, 480, 1600);
+        assert!(!is_direct_overlay_geometry_supported(rg16, 800, 480));
     }
 }

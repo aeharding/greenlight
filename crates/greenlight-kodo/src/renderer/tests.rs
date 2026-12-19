@@ -5598,3 +5598,210 @@ fn wave17a_mist_predraw_uses_gl_uniform_1f_for_scalar_uripple() {
         "MIST_FRAG pre-draw must upload uRipple via glUniform1f"
     );
 }
+
+#[test]
+fn wave19c_reverse_exit_native_and_carplay_never_flash_backup_cam_on_any_frame() {
+    use crate::state::{KodoInput, ReverseExitPhase, Screen};
+
+    let _guard = mock_gl::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut renderer = KodoRenderer::new(
+        mock_gl::make_gl(mock_gl::MODE_GLES2_GC2000),
+        MsdfAtlas::builtin(),
+    )
+    .expect("GLES2 GC2000 renderer");
+    let mut engine = KodoEngine::new_live();
+    let dt = 1.0 / 60.0;
+    let mut now = 0.0f64;
+
+    // Warm all deferred shaders & FBOs on settled Home.
+    for _ in 0..40 {
+        now += dt as f64;
+        engine.step(dt, now);
+    }
+    renderer.render_frame(&engine, 0);
+    while renderer.warm_next_deferred() {}
+    renderer.render_frame(&engine, 0);
+    assert!(renderer.mist_valid);
+
+    // ── A. Home -> Reverse -> Home (`DissolvingToNative` final frames `d <= 0.001`) ──
+    // Proves: (1) Home->Reverse reuses already-valid `fbo_mist` (0 redundant `MIST_FRAG` pass),
+    // and (2) `DissolvingToNative` NEVER false-triggers `unblurring_cp` / `COMPOSITE_FRAG:256`
+    // on the final 1-2 frames (`d = 0.00075`, `0.000003`) to flash 100% backup cam!
+    renderer.set_external_reverse_texture(Some((88, false)));
+    engine.handle_input(
+        KodoInput::ReverseCameraSignal {
+            locked: true,
+            warming_up: false,
+        },
+        now,
+    );
+    engine.handle_input(KodoInput::ReverseChanged { engaged: true }, now);
+    now += dt as f64;
+    engine.step(dt, now);
+    renderer.render_frame(&engine, 0);
+    let entry_f0 = renderer.last_stats();
+    assert!(entry_f0.kawase_ran);
+    assert!(
+        !entry_f0.mist_ran,
+        "Home -> Reverse Frame 0 must reuse valid fbo_mist instead of running MIST_FRAG + 2-pass Kawase"
+    );
+    for _ in 0..16 {
+        now += dt as f64;
+        engine.step(dt, now);
+        renderer.render_frame(&engine, 0);
+    }
+    assert!(engine.frame().reverse_video_alpha >= 0.999);
+
+    // Exit Reverse back to Home and inspect EVERY SINGLE 60 Hz frame of Blurring + DissolvingToNative!
+    engine.handle_input(KodoInput::ReverseChanged { engaged: false }, now);
+    let mut saw_dissolve_tail_d_le_001 = false;
+    for _ in 0..40 {
+        now += dt as f64;
+        engine.step(dt, now);
+        let phase = engine.frame().reverse_exit_phase;
+        let prog = engine.frame().reverse_exit_progress;
+        renderer.render_frame(&engine, 0);
+        let st = renderer.last_stats();
+        assert!(
+            !st.flashed_reverse_blur_in_composite,
+            "Reverse -> Home must NEVER flash fbo_blur_b backup cam (phase={phase:?} prog={prog})"
+        );
+        if phase == ReverseExitPhase::DissolvingToNative {
+            assert!(
+                !st.composite_unblur_branch,
+                "DissolvingToNative must NEVER enter unblurring_cp branch (prog={prog}, d={})",
+                1.0 - prog
+            );
+            assert!(!st.sampled_ext_carplay_composite);
+            if 1.0 - prog <= 0.001 {
+                saw_dissolve_tail_d_le_001 = true;
+            }
+        }
+    }
+    assert!(
+        saw_dissolve_tail_d_le_001,
+        "test must exercise final DissolvingToNative frames where d = 1 - progress <= 0.001"
+    );
+    assert_eq!(engine.frame().reverse_exit_phase, ReverseExitPhase::Idle);
+    assert!(!renderer.blur_holds_reverse);
+
+    // ── B. CarPlay -> Reverse -> CarPlay + Mid-Unblur DMABUF Drop / Re-Negotiation ──
+    renderer.set_external_carplay_texture(Some((92, true)));
+    engine.handle_input(KodoInput::CarPlayConnected(true), now);
+    engine.handle_input(KodoInput::CarPlayVideoReady(true), now);
+    engine.handle_input(KodoInput::GoScreen(Screen::CarPlay), now);
+    for _ in 0..30 {
+        now += dt as f64;
+        engine.step(dt, now);
+        renderer.render_frame(&engine, 0);
+    }
+    assert_eq!(engine.frame().screen, Screen::CarPlay);
+
+    // Enter Reverse from live NV12 CarPlay: Frame 0 clamps bm=1.0 so NV12 K1 never stacks with RG16!
+    renderer.set_external_reverse_texture(Some((88, false)));
+    engine.handle_input(KodoInput::ReverseChanged { engaged: true }, now);
+    now += dt as f64;
+    engine.step(dt, now);
+    renderer.render_frame(&engine, 0);
+    let cp_rev_f0 = renderer.last_stats();
+    assert!(cp_rev_f0.kawase_ran);
+    assert_eq!(
+        cp_rev_f0.reverse_single_pass_bm,
+        Some(1.0),
+        "CarPlay NV12 -> Reverse Frame 0 must clamp bm=1.0 to avoid stacking NV12 K1 + RG16"
+    );
+    for _ in 0..16 {
+        now += dt as f64;
+        engine.step(dt, now);
+        renderer.render_frame(&engine, 0);
+    }
+
+    // Exit Reverse back to CarPlay -> Blurring -> HoldingCarPlay -> UnblurringCarPlay.
+    renderer.set_external_carplay_texture(None);
+    engine.handle_input(KodoInput::CarPlayVideoReady(false), now);
+    engine.handle_input(KodoInput::ReverseChanged { engaged: false }, now);
+    for _ in 0..12 {
+        now += dt as f64;
+        engine.step(dt, now);
+        renderer.render_frame(&engine, 0);
+    }
+    assert_eq!(
+        engine.frame().reverse_exit_phase,
+        ReverseExitPhase::HoldingCarPlay
+    );
+    assert!(renderer.blur_holds_reverse);
+    renderer.reset_reverse_to_black();
+
+    // First IDR binds -> UnblurringCarPlay starts; progress to ~85%, then simulate mid-unblur
+    // CarPlay DMABUF stop WITH snapshot_carplay_blur_before_detach!
+    renderer.set_external_carplay_texture(Some((93, true)));
+    engine.handle_input(KodoInput::CarPlayVideoReady(true), now);
+    for _ in 0..8 {
+        now += dt as f64;
+        engine.step(dt, now);
+        renderer.render_frame(&engine, 0);
+    }
+    assert_eq!(
+        engine.frame().reverse_exit_phase,
+        ReverseExitPhase::UnblurringCarPlay
+    );
+    assert!(engine.frame().reverse_exit_progress > 0.5);
+
+    // Mid-unblur DMABUF detach with snapshot MUST replace fbo_blur_b with CarPlay blur & clear blur_holds_reverse!
+    renderer.snapshot_carplay_blur_before_detach(engine.frame().day_w);
+    renderer.set_external_carplay_texture(None);
+    assert!(
+        !renderer.blur_holds_reverse,
+        "snapshot_carplay_blur_before_detach during live UnblurringCarPlay must clear blur_holds_reverse"
+    );
+    now += dt as f64;
+    engine.step(dt, now);
+    renderer.render_frame(&engine, 0);
+    assert!(!renderer.last_stats().flashed_reverse_blur_in_composite);
+
+    // Defensive check: even if `blur_holds_reverse` were STILL true when `external_carplay_tex`
+    // drops mid-UnblurringCarPlay (no snapshot), draw_base_composite MUST NOT flash backup cam!
+    renderer.blur_holds_reverse = true;
+    now += dt as f64;
+    engine.step(dt, now);
+    renderer.render_frame(&engine, 0);
+    assert!(!renderer.last_stats().flashed_reverse_blur_in_composite);
+
+    // Finish UnblurringCarPlay -> Idle clears blur_holds_reverse cleanly!
+    renderer.set_external_carplay_texture(Some((94, true)));
+    for _ in 0..12 {
+        now += dt as f64;
+        engine.step(dt, now);
+        renderer.render_frame(&engine, 0);
+        assert!(!renderer.last_stats().flashed_reverse_blur_in_composite);
+    }
+    assert_eq!(engine.frame().reverse_exit_phase, ReverseExitPhase::Idle);
+    assert!(!renderer.blur_holds_reverse);
+
+    // ── C. Settings -> Reverse never reuses stale CarPlay bokeh from earlier Home Stop 0 ──
+    engine.handle_input(KodoInput::GoScreen(Screen::Home), now);
+    for _ in 0..24 {
+        now += dt as f64;
+        engine.step(dt, now);
+        renderer.render_frame(&engine, 0);
+    }
+    renderer.snapshot_carplay_blur_before_detach(engine.frame().day_w);
+    renderer.set_external_carplay_texture(None);
+    assert!(renderer.retained_cp_blur);
+
+    engine.handle_input(KodoInput::GoScreen(Screen::Settings), now);
+    for _ in 0..24 {
+        now += dt as f64;
+        engine.step(dt, now);
+        renderer.render_frame(&engine, 0);
+    }
+    renderer.set_external_reverse_texture(Some((88, false)));
+    engine.handle_input(KodoInput::ReverseChanged { engaged: true }, now);
+    now += dt as f64;
+    engine.step(dt, now);
+    renderer.render_frame(&engine, 0);
+    assert!(
+        renderer.last_stats().kawase_ran,
+        "Settings -> Reverse must capture fresh Settings mist instead of flashing stale CarPlay bokeh"
+    );
+}

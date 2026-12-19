@@ -634,6 +634,22 @@ pub struct GuestSubsystems {
     speech_active: bool,
     alt_audio_active: bool,
     reverse_borrowed: bool,
+    /// True on Bose-amplified Mazdas where the hardware Bose amp already owns `nav_vol`
+    /// (so `cprxd` software Nav gain MUST remain at unity `0.0 dB` to prevent clipping).
+    bose_amp_present: bool,
+    /// Latest `(level, max_level)` reported for `MzdAudioStream::Nav` (`HalEvent::VolumeUi`).
+    last_nav_vol_step: Option<(u8, u8)>,
+    /// Last software Nav gain (`dB`) pushed via `ContinuityCommand::SetNavGain` on the active
+    /// `/run/cprxd/control.sock` connection (`None` until synced on this connection).
+    last_sent_nav_gain_db: Option<f32>,
+    /// True while Kodo's Volume HUD is open and latched on `Nav` (drives Bose `SetNavSplit.hold`).
+    nav_hud_hold_active: bool,
+    /// 80 ms post-HUD release tail deadline (`ms`) so Bose drops `0x0187` BEFORE `cprxd`
+    /// crossfades Music back onto Ch 0 LEFT.
+    nav_split_hold_release_at_ms: Option<u64>,
+    /// Last `(enabled, hold)` pair pushed via `ContinuityCommand::SetNavSplit` on the active
+    /// `/run/cprxd/control.sock` connection (`None` until synced on this connection).
+    last_sent_nav_split: Option<(bool, bool)>,
     bench_loc_feed: Option<BenchLocationFeed>,
     location_streaming: bool,
     location_mask: NmeaSentenceMask,
@@ -682,6 +698,12 @@ impl GuestSubsystems {
             speech_active: false,
             alt_audio_active: false,
             reverse_borrowed: false,
+            bose_amp_present: false,
+            last_nav_vol_step: None,
+            last_sent_nav_gain_db: None,
+            nav_hud_hold_active: false,
+            nav_split_hold_release_at_ms: None,
+            last_sent_nav_split: None,
             bench_loc_feed,
             location_streaming: false,
             location_mask: NmeaSentenceMask::default(),
@@ -1070,6 +1092,98 @@ impl GuestSubsystems {
         }
     }
 
+    fn emit_nav_gain_if_changed(&mut self, target_db: f32) {
+        let changed = self
+            .last_sent_nav_gain_db
+            .is_none_or(|prev| (prev - target_db).abs() > 0.01);
+        if changed {
+            self.last_sent_nav_gain_db = Some(target_db);
+            self.push_continuity(ContinuityCommand::SetNavGain { gain_db: target_db });
+        }
+    }
+
+    fn emit_nav_split_if_changed(&mut self, enabled: bool, hold: bool) {
+        let pair = (enabled, enabled && hold);
+        if self.last_sent_nav_split != Some(pair) && (pair.0 || self.last_sent_nav_split.is_some())
+        {
+            self.last_sent_nav_split = Some(pair);
+            self.push_continuity(ContinuityCommand::SetNavSplit {
+                enabled: pair.0,
+                hold: pair.1,
+            });
+        }
+    }
+
+    fn sync_nav_split(&mut self, now_ms: u64) {
+        let enabled = self.bose_amp_present;
+        if !enabled {
+            self.nav_split_hold_release_at_ms = None;
+            self.emit_nav_split_if_changed(false, false);
+            return;
+        }
+        let tail_active = self
+            .nav_split_hold_release_at_ms
+            .is_some_and(|dl| now_ms < dl);
+        if !tail_active {
+            self.nav_split_hold_release_at_ms = None;
+        }
+        let hold = self.nav_hud_hold_active || tail_active;
+        self.emit_nav_split_if_changed(true, hold);
+    }
+
+    /// Synchronize Bose amplifier presence (`HalHello` / `HalEvent::Audio`):
+    /// - On Bose cars, Bose hardware owns `nav_vol`, so `cprxd` software Nav gain MUST stay at
+    ///   unity (`0.0 dB`) — immediately cancelling any pre-discovery software boost (`+12 dB`) —
+    ///   and Bose L/R `SetNavSplit { enabled: true, hold }` is activated.
+    /// - On non-Bose cars, disable `SetNavSplit` and re-apply `mazda_nav_step_to_gain_db` if known.
+    pub fn on_bose_amp_changed(&mut self, bose_amp: bool, now_ms: u64) {
+        self.bose_amp_present = bose_amp;
+        if bose_amp {
+            if self
+                .last_sent_nav_gain_db
+                .is_some_and(|prev| prev.abs() > 0.01)
+                || (self.continuity_hid_peer && self.last_sent_nav_gain_db.is_none())
+            {
+                self.emit_nav_gain_if_changed(0.0);
+            }
+        } else if let Some((level, max_level)) = self.last_nav_vol_step {
+            let gain_db = mazda_nav_step_to_gain_db(level, max_level);
+            self.emit_nav_gain_if_changed(gain_db);
+        }
+        self.sync_nav_split(now_ms);
+    }
+
+    /// Synchronize Bose Ch-0 LEFT hold while Kodo's Volume HUD is open and latched on `Nav`.
+    /// When `nav_hud_hold_active` transitions `true -> false` on Bose, arms an 80 ms release tail
+    /// so Bose finishes dropping `0x0187` BEFORE `cprxd` crossfades Music back onto Ch 0 LEFT.
+    pub fn sync_nav_hud_hold(&mut self, nav_hud_hold_active: bool, now_ms: u64) {
+        const BOSE_NAV_SPLIT_HOLD_TAIL_MS: u64 = 80;
+        if nav_hud_hold_active {
+            self.nav_hud_hold_active = true;
+            self.nav_split_hold_release_at_ms = None;
+        } else if self.nav_hud_hold_active {
+            self.nav_hud_hold_active = false;
+            if self.bose_amp_present {
+                self.nav_split_hold_release_at_ms =
+                    Some(now_ms.saturating_add(BOSE_NAV_SPLIT_HOLD_TAIL_MS));
+            }
+        }
+        self.sync_nav_split(now_ms);
+    }
+
+    /// Synchronize `MzdAudioStream::Nav` volume updates from `mzdd` (`HalEvent::VolumeUi`):
+    /// - Bose cars: strictly unity (`0.0 dB`, never boost/attenuate in `cprxd` software).
+    /// - Non-Bose cars: apply Mazda Nav curve (`mazda_nav_step_to_gain_db`), deduplicated.
+    pub fn on_nav_volume_ui(&mut self, level: u8, max_level: u8) {
+        self.last_nav_vol_step = Some((level, max_level));
+        let gain_db = if self.bose_amp_present {
+            0.0
+        } else {
+            mazda_nav_step_to_gain_db(level, max_level)
+        };
+        self.emit_nav_gain_if_changed(gain_db);
+    }
+
     pub fn on_reverse_changed(
         &mut self,
         engaged: bool,
@@ -1104,6 +1218,14 @@ impl GuestSubsystems {
             if self.reverse_sent_carplay_borrow {
                 self.reverse_sent_carplay_borrow = false;
                 if self.modes.carplay_connected() {
+                    if matches!(self.carplay_focus, CarPlayFocus::Foreground { .. }) {
+                        // Arm post-Reverse focus grace so any delayed `Borrow(Accessory)`
+                        // `ModesChanged` snapshot arriving during the `Unborrow` round-trip
+                        // cannot falsely kick `CarPlay -> Home` mid-exit!
+                        self.carplay_focus = CarPlayFocus::Foreground {
+                            entering_until_ms: now_ms.saturating_add(CARPLAY_FOCUS_GRACE_MS),
+                        };
+                    }
                     let req = ModeChangeRequest {
                         screen: Some(transient_transfer(
                             ModeTransferType::Unborrow,
@@ -1316,9 +1438,19 @@ impl GuestSubsystems {
     /// state BEFORE the first CarPlay RTSP `/info` exchange.
     pub fn on_continuity_connected(&mut self) {
         self.continuity_hid_peer = true;
+        self.last_sent_nav_gain_db = None;
+        self.last_sent_nav_split = None;
         self.push_continuity(ContinuityCommand::SetNightMode {
             enabled: self.night_sync.effective_night_mode(),
         });
+        if self.bose_amp_present {
+            self.emit_nav_gain_if_changed(0.0);
+            let hold = self.nav_hud_hold_active || self.nav_split_hold_release_at_ms.is_some();
+            self.emit_nav_split_if_changed(true, hold);
+        } else if let Some((level, max_level)) = self.last_nav_vol_step {
+            let gain_db = mazda_nav_step_to_gain_db(level, max_level);
+            self.emit_nav_gain_if_changed(gain_db);
+        }
         if self.bt_pairing_active {
             self.push_continuity(ContinuityCommand::SetPairingMode { active: true });
         }
@@ -1333,6 +1465,8 @@ impl GuestSubsystems {
     /// CarPlay session state and immediately restore balanced Wi-Fi/BT radio coexistence in `mzdd`.
     pub fn on_continuity_disconnected(&mut self, now_ms: u64, engine: &mut KodoEngine, now_s: f64) {
         self.continuity_hid_peer = false;
+        self.last_sent_nav_gain_db = None;
+        self.last_sent_nav_split = None;
         self.continuity_session_active = false;
         self.deferred_wifi_priority_during_pairing = false;
         self.pairing_handoff = None;
@@ -2487,6 +2621,13 @@ impl GuestSubsystems {
         {
             self.ac_home_release_at_ms = None;
             self.push_directive(DaemonDirective::CarPlayHidHome { pressed: false });
+        }
+
+        if let Some(rel_at) = self.nav_split_hold_release_at_ms
+            && now_ms >= rel_at
+        {
+            self.nav_split_hold_release_at_ms = None;
+            self.sync_nav_split(now_ms);
         }
 
         if let Some(drop_since) = self.video_drop_since_ms
@@ -5085,5 +5226,159 @@ mod tests {
             vec![KodoAction::UsbSelectTrack(2)]
         );
         assert!(subsys.outbox_hal.is_empty());
+    }
+
+    #[test]
+    fn wave19c_bose_nav_gain_unity_and_nav_split_hold_with_80ms_tail() {
+        let mut eng = KodoEngine::new_live();
+        let mut subsys = GuestSubsystems::new(ButtonRouterConfig::default(), None);
+        subsys.on_continuity_connected();
+        subsys.outbox_continuity.clear();
+
+        // 1. Non-Bose car applies Mazda Nav gain curve (+12.0 dB at max step 63/63).
+        subsys.on_nav_volume_ui(63, 63);
+        let non_bose_cmds: Vec<_> = subsys.outbox_continuity.drain(..).collect();
+        assert_eq!(
+            non_bose_cmds,
+            vec![ContinuityCommand::SetNavGain { gain_db: 12.0 }]
+        );
+
+        // 2. Bose amp discovered mid-boot (real-car `bose=false -> bose=true` transition!):
+        //    IMMEDIATELY resets `SetNavGain` to `0.0 dB` AND enables `SetNavSplit { enabled: true, hold: false }`.
+        subsys.on_bose_amp_changed(true, 1_000);
+        let bose_init_cmds: Vec<_> = subsys.outbox_continuity.drain(..).collect();
+        assert_eq!(
+            bose_init_cmds,
+            vec![
+                ContinuityCommand::SetNavGain { gain_db: 0.0 },
+                ContinuityCommand::SetNavSplit {
+                    enabled: true,
+                    hold: false,
+                },
+            ]
+        );
+
+        // 3. Subsequent Nav volume turns on Bose MUST NEVER send +12 dB (stays deduplicated at 0.0 dB!).
+        subsys.on_nav_volume_ui(63, 63);
+        subsys.on_nav_volume_ui(10, 63);
+        assert!(
+            subsys.outbox_continuity.is_empty(),
+            "Bose nav volume changes must never emit software gain boost/attenuation: {:?}",
+            subsys.outbox_continuity
+        );
+
+        // 4. Nav Volume HUD opens -> immediately sets `SetNavSplit { enabled: true, hold: true }`.
+        subsys.sync_nav_hud_hold(true, 2_000);
+        assert_eq!(
+            subsys.outbox_continuity.drain(..).collect::<Vec<_>>(),
+            vec![ContinuityCommand::SetNavSplit {
+                enabled: true,
+                hold: true,
+            }]
+        );
+
+        // 5. Nav Volume HUD dismisses at t=5000 -> holds Ch 0 LEFT clear for 80 ms tail so Bose
+        //    drops `0x0187` BEFORE `cprxd` restores Music onto Ch 0 LEFT!
+        subsys.sync_nav_hud_hold(false, 5_000);
+        subsys.tick(5_079, &mut eng, 5.079);
+        assert!(
+            subsys.outbox_continuity.is_empty(),
+            "hold must stay asserted throughout the 80 ms Bose 0x0187 drop tail"
+        );
+        subsys.tick(5_080, &mut eng, 5.080);
+        assert_eq!(
+            subsys.outbox_continuity.drain(..).collect::<Vec<_>>(),
+            vec![ContinuityCommand::SetNavSplit {
+                enabled: true,
+                hold: false,
+            }]
+        );
+
+        // 6. Continuity reconnect re-syncs unity `SetNavGain(0.0)` and `SetNavSplit(true, false)`.
+        subsys.on_continuity_disconnected(6_000, &mut eng, 6.0);
+        subsys.outbox_continuity.clear();
+        subsys.on_continuity_connected();
+        let reconn_cmds: Vec<_> = subsys.outbox_continuity.drain(..).collect();
+        assert!(reconn_cmds.contains(&ContinuityCommand::SetNavGain { gain_db: 0.0 }));
+        assert!(reconn_cmds.contains(&ContinuityCommand::SetNavSplit {
+            enabled: true,
+            hold: false,
+        }));
+    }
+
+    #[test]
+    fn wave19c_reverse_exit_arms_carplay_focus_grace_against_late_borrow_modes_changed() {
+        let mut eng = KodoEngine::new_live();
+        let mut subsys = GuestSubsystems::new(ButtonRouterConfig::default(), None);
+
+        // Connect live CarPlay and enter foreground CarPlay.
+        eng.handle_input(KodoInput::CarPlayVideoReady(true), 0.1);
+        subsys.on_continuity_event(
+            ContinuityEvent::SessionState {
+                connected: true,
+                device_name: Some("Alex's iPhone".into()),
+                wireless: true,
+            },
+            100,
+            &mut eng,
+            0.1,
+        );
+        subsys.focus_carplay(false, 200, &mut eng, 0.2);
+        // Clear initial focus grace as settled CarPlay does when Controller confirms screen.
+        subsys.on_continuity_event(
+            ContinuityEvent::ModesChanged {
+                snapshot: ModeStateSnapshot {
+                    carplay_connected: true,
+                    screen_owner: Entity::Controller,
+                    screen_permanent_owner: Entity::Controller,
+                    screen_borrowed: false,
+                    main_audio_owner: Entity::Controller,
+                    main_audio_permanent_owner: Entity::Controller,
+                    main_audio_borrowed: false,
+                    turn_by_turn: None,
+                    phone_call: None,
+                    speech: None,
+                    reverse_active: false,
+                },
+            },
+            300,
+            &mut eng,
+            0.3,
+        );
+        assert_eq!(eng.frame().screen, Screen::CarPlay);
+
+        // Engage Reverse (sends Borrow(Accessory)) then disengage Reverse (sends Unborrow(Accessory)).
+        subsys.on_reverse_changed(true, 1_000, &mut eng, 1.0);
+        assert_eq!(eng.frame().screen, Screen::Reverse);
+        subsys.on_reverse_changed(false, 2_000, &mut eng, 2.0);
+        assert_eq!(eng.frame().screen, Screen::CarPlay);
+
+        // Delayed `ModesChanged(screen_owner=Accessory)` arrives 50 ms after Reverse exit during
+        // the `Unborrow` round-trip -> focus grace MUST prevent kicking CarPlay -> Home!
+        subsys.on_continuity_event(
+            ContinuityEvent::ModesChanged {
+                snapshot: ModeStateSnapshot {
+                    carplay_connected: true,
+                    screen_owner: Entity::Accessory,
+                    screen_permanent_owner: Entity::Accessory,
+                    screen_borrowed: false,
+                    main_audio_owner: Entity::Controller,
+                    main_audio_permanent_owner: Entity::Controller,
+                    main_audio_borrowed: false,
+                    turn_by_turn: None,
+                    phone_call: None,
+                    speech: None,
+                    reverse_active: false,
+                },
+            },
+            2_050,
+            &mut eng,
+            2.05,
+        );
+        assert_eq!(
+            eng.frame().screen,
+            Screen::CarPlay,
+            "delayed Borrow(Accessory) ModesChanged right after Reverse exit must not hijack CarPlay -> Home"
+        );
     }
 }

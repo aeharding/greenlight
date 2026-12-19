@@ -6422,3 +6422,137 @@ fn wave14_clear_pairings_lives_at_bottom_of_phones_tab_not_system() {
     ]);
     check_layout(&eng, 7);
 }
+
+#[test]
+fn wave19c_double_mute_while_hud_shows_music_during_nav_latch_unmutes_cleanly() {
+    let mut eng = KodoEngine::new_live();
+
+    // Seed baseline Music volume silently (HUD hidden) while Nav is latched.
+    eng.handle_input(
+        KodoInput::VolumeUiSync {
+            display_stream: AudioStream::Music,
+            latched_stream: AudioStream::Nav,
+            level: 16,
+            music_muted: false,
+            show_overlay: false,
+            is_user_mute: false,
+        },
+        0.1,
+    );
+    assert_eq!(eng.frame().vol_phase, VolHudPhase::Hidden);
+
+    // Press #1 Mute while HUD is hidden & Nav latched -> HUD opens showing Music muted!
+    eng.handle_input(
+        KodoInput::VolumeUiSync {
+            display_stream: AudioStream::Music,
+            latched_stream: AudioStream::Nav,
+            level: 16,
+            music_muted: true,
+            show_overlay: true,
+            is_user_mute: true,
+        },
+        1.0,
+    );
+    assert_ne!(eng.frame().vol_phase, VolHudPhase::Hidden);
+    assert_eq!(eng.frame().vol_stream, AudioStream::Music);
+    assert_eq!(eng.latched_vol_stream(), Some(AudioStream::Nav));
+    assert!(eng.frame().vol_muted);
+    assert!(eng.frame().music_muted);
+    assert_eq!(eng.frame().vol_level, 0);
+
+    // Press #2 Mute while HUD is STILL open displaying Music -> MUST unmute Music cleanly
+    // instead of flipping the open HUD into a broken muted Nav slider at level 0!
+    eng.handle_input(
+        KodoInput::VolumeUiSync {
+            display_stream: AudioStream::Music,
+            latched_stream: AudioStream::Nav,
+            level: 16,
+            music_muted: false,
+            show_overlay: true,
+            is_user_mute: true,
+        },
+        1.4,
+    );
+    assert_eq!(eng.frame().vol_stream, AudioStream::Music);
+    assert_eq!(eng.latched_vol_stream(), Some(AudioStream::Nav));
+    assert!(!eng.frame().vol_muted);
+    assert!(!eng.frame().music_muted);
+    assert_eq!(eng.frame().vol_level, 16);
+}
+
+#[test]
+fn wave19c_touch_drag_pins_latched_vol_stream_against_background_sync() {
+    let mut eng = KodoEngine::new_live();
+    eng.handle_input(
+        KodoInput::VolumeUiSync {
+            display_stream: AudioStream::Nav,
+            latched_stream: AudioStream::Nav,
+            level: 20,
+            music_muted: false,
+            show_overlay: false,
+            is_user_mute: false,
+        },
+        0.1,
+    );
+    // Open HUD first and step until vol_alpha > 0.35 so right-edge crescent hit-test is active.
+    eng.handle_input(
+        KodoInput::VolumeUiSync {
+            display_stream: AudioStream::Nav,
+            latched_stream: AudioStream::Nav,
+            level: 20,
+            music_muted: false,
+            show_overlay: true,
+            is_user_mute: false,
+        },
+        0.5,
+    );
+    for i in 1..=12 {
+        eng.step(1.0 / 60.0, 0.5 + (i as f64) / 60.0);
+    }
+    assert!(eng.frame().vol_alpha > 0.35);
+    // Clear latched_vol_stream to simulate an unpinned drag start where active_audio_stream == Nav.
+    eng.latched_vol_stream = None;
+    let _ = eng.drain_actions().count();
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Down,
+            x: 760.0,
+            y: 220.0,
+        },
+        0.75,
+    );
+    assert_eq!(eng.latched_vol_stream(), Some(AudioStream::Nav));
+
+    // Silent background VolumeUiSync changing active_audio_stream mid-drag must NOT hijack stream!
+    eng.handle_input(
+        KodoInput::VolumeUiSync {
+            display_stream: AudioStream::Music,
+            latched_stream: AudioStream::Music,
+            level: 12,
+            music_muted: false,
+            show_overlay: false,
+            is_user_mute: false,
+        },
+        0.80,
+    );
+    let _ = eng.drain_actions().count();
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Move,
+            x: 760.0,
+            y: 160.0,
+        },
+        0.85,
+    );
+    let actions: Vec<_> = eng.drain_actions().collect();
+    assert!(
+        actions.iter().any(|a| matches!(
+            a,
+            KodoAction::SetVolume {
+                stream: AudioStream::Nav,
+                ..
+            }
+        )),
+        "ongoing touch drag must remain pinned to Nav: {actions:?}"
+    );
+}

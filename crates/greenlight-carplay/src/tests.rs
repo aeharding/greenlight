@@ -1999,3 +1999,40 @@ fn wave17a_sync_main_audio_snapshot_unlocks_swc_tracks_and_music_routing() {
         RouteAction::None
     );
 }
+
+#[test]
+fn wave19c_set_nav_split_wire_contract() {
+    let cmd_on = ContinuityEnvelope::command(
+        6001,
+        ContinuityCommand::SetNavSplit {
+            enabled: true,
+            hold: true,
+        },
+    );
+    let wire_on = cmd_on.to_ndjson_line().unwrap();
+    assert_eq!(
+        wire_on.trim(),
+        r#"{"v":1,"ts_ms":6001,"cmd":{"type":"set_nav_split","enabled":true,"hold":true}}"#
+    );
+    assert_eq!(
+        ContinuityEnvelope::from_ndjson_line(&wire_on).unwrap(),
+        cmd_on
+    );
+
+    let cmd_off = ContinuityEnvelope::command(
+        6081,
+        ContinuityCommand::SetNavSplit {
+            enabled: false,
+            hold: false,
+        },
+    );
+    let wire_off = cmd_off.to_ndjson_line().unwrap();
+    assert_eq!(
+        wire_off.trim(),
+        r#"{"v":1,"ts_ms":6081,"cmd":{"type":"set_nav_split","enabled":false,"hold":false}}"#
+    );
+    assert_eq!(
+        ContinuityEnvelope::from_ndjson_line(&wire_off).unwrap(),
+        cmd_off
+    );
+}

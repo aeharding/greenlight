@@ -322,6 +322,7 @@ pub struct CarPlayVideoFpsReport {
     pub gap_p99_ms: f32,
     pub gap_max_ms: f32,
     pub demand_flips: u32,
+    pub direct_flips: u32,
     pub present_to_flip_avg_us: u32,
     pub present_to_vsync_avg_ms: f32,
 }
@@ -330,19 +331,36 @@ impl CarPlayVideoFpsReport {
     /// Format the exact `UI_FPS` log suffix for live CarPlay video telemetry.
     pub fn format_log_suffix(self) -> String {
         if self.demand_flips > 0 {
-            format!(
-                " cp_vid_fps={:.1} cp_vid_frames={} cp_dropped={} cp_gap_p50={:.1} cp_gap_p95={:.1} cp_gap_p99={:.1} cp_gap_max={:.1} cp_demand_flips={} cp_present_to_flip_us={} cp_present_to_vsync_ms={:.1}",
-                self.vid_fps,
-                self.vid_frames,
-                self.dropped,
-                self.gap_p50_ms,
-                self.gap_p95_ms,
-                self.gap_p99_ms,
-                self.gap_max_ms,
-                self.demand_flips,
-                self.present_to_flip_avg_us,
-                self.present_to_vsync_avg_ms,
-            )
+            if self.direct_flips > 0 {
+                format!(
+                    " cp_vid_fps={:.1} cp_vid_frames={} cp_dropped={} cp_gap_p50={:.1} cp_gap_p95={:.1} cp_gap_p99={:.1} cp_gap_max={:.1} cp_demand_flips={} cp_direct_flips={} cp_present_to_flip_us={} cp_present_to_vsync_ms={:.1}",
+                    self.vid_fps,
+                    self.vid_frames,
+                    self.dropped,
+                    self.gap_p50_ms,
+                    self.gap_p95_ms,
+                    self.gap_p99_ms,
+                    self.gap_max_ms,
+                    self.demand_flips,
+                    self.direct_flips,
+                    self.present_to_flip_avg_us,
+                    self.present_to_vsync_avg_ms,
+                )
+            } else {
+                format!(
+                    " cp_vid_fps={:.1} cp_vid_frames={} cp_dropped={} cp_gap_p50={:.1} cp_gap_p95={:.1} cp_gap_p99={:.1} cp_gap_max={:.1} cp_demand_flips={} cp_present_to_flip_us={} cp_present_to_vsync_ms={:.1}",
+                    self.vid_fps,
+                    self.vid_frames,
+                    self.dropped,
+                    self.gap_p50_ms,
+                    self.gap_p95_ms,
+                    self.gap_p99_ms,
+                    self.gap_max_ms,
+                    self.demand_flips,
+                    self.present_to_flip_avg_us,
+                    self.present_to_vsync_avg_ms,
+                )
+            }
         } else {
             format!(
                 " cp_vid_fps={:.1} cp_vid_frames={} cp_dropped={} cp_gap_p50={:.1} cp_gap_p95={:.1} cp_gap_p99={:.1} cp_gap_max={:.1}",
@@ -373,6 +391,7 @@ pub struct CarPlayVideoFpsTracker {
     gap_count: usize,
     max_gap_us: u32,
     demand_flips: u32,
+    direct_flips: u32,
     present_to_flip_sum_us: u64,
     present_to_flip_samples: u32,
     present_to_vsync_sum_us: u64,
@@ -391,6 +410,7 @@ impl CarPlayVideoFpsTracker {
             gap_count: 0,
             max_gap_us: 0,
             demand_flips: 0,
+            direct_flips: 0,
             present_to_flip_sum_us: 0,
             present_to_flip_samples: 0,
             present_to_vsync_sum_us: 0,
@@ -425,16 +445,20 @@ impl CarPlayVideoFpsTracker {
         self.last_present_us = Some(now_us);
     }
 
-    /// Record one demand-driven non-blocking CarPlay video flip with optional `video.sock` RX ->
-    /// `begin_flip()` submission latency and RX -> VSync completion latency.
+    /// Record one demand-driven non-blocking CarPlay video flip (either GLES2 or zero-GPU `DP-FG`
+    /// direct overlay) with optional `video.sock` RX -> submit latency and RX -> VSync latency.
     pub fn record_demand_present(
         &mut self,
         vsync_now_us: u64,
         present_to_flip_us: Option<u64>,
         present_to_vsync_us: Option<u64>,
+        direct_overlay: bool,
     ) {
         self.record_present(vsync_now_us);
         self.demand_flips = self.demand_flips.saturating_add(1);
+        if direct_overlay {
+            self.direct_flips = self.direct_flips.saturating_add(1);
+        }
         if let Some(us) = present_to_flip_us {
             self.present_to_flip_sum_us = self.present_to_flip_sum_us.saturating_add(us);
             self.present_to_flip_samples = self.present_to_flip_samples.saturating_add(1);
@@ -455,6 +479,7 @@ impl CarPlayVideoFpsTracker {
         let n = self.gap_count;
         let max_gap_us = self.max_gap_us;
         let demand_flips = self.demand_flips;
+        let direct_flips = self.direct_flips;
         let present_to_flip_avg_us = if self.present_to_flip_samples > 0 {
             (self.present_to_flip_sum_us / u64::from(self.present_to_flip_samples))
                 .min(u64::from(u32::MAX)) as u32
@@ -490,6 +515,7 @@ impl CarPlayVideoFpsTracker {
                 gap_p99_ms: p99_us as f32 / 1_000.0,
                 gap_max_ms: max_gap_us as f32 / 1_000.0,
                 demand_flips,
+                direct_flips,
                 present_to_flip_avg_us,
                 present_to_vsync_avg_ms,
             })
@@ -504,6 +530,7 @@ impl CarPlayVideoFpsTracker {
         self.gap_count = 0;
         self.max_gap_us = 0;
         self.demand_flips = 0;
+        self.direct_flips = 0;
         self.present_to_flip_sum_us = 0;
         self.present_to_flip_samples = 0;
         self.present_to_vsync_sum_us = 0;
@@ -705,15 +732,17 @@ mod tests {
     #[test]
     fn wave16b_carplay_video_tracker_records_demand_flips_and_rx_to_flip_vsync_latency() {
         let mut tr = CarPlayVideoFpsTracker::new(1_000_000);
-        tr.record_demand_present(1_016_667, Some(1_400), Some(9_000));
-        tr.record_demand_present(1_033_334, Some(1_600), Some(11_000));
+        tr.record_demand_present(1_016_667, Some(1_400), Some(9_000), false);
+        tr.record_demand_present(1_033_334, Some(1_600), Some(11_000), true);
         let rep = tr.take_report(2_000_000, true).expect("demand report");
         assert_eq!(rep.vid_frames, 2);
         assert_eq!(rep.demand_flips, 2);
+        assert_eq!(rep.direct_flips, 1);
         assert_eq!(rep.present_to_flip_avg_us, 1_500);
         assert!((rep.present_to_vsync_avg_ms - 10.0).abs() < 0.05);
         let suffix = rep.format_log_suffix();
         assert!(suffix.contains("cp_demand_flips=2"));
+        assert!(suffix.contains("cp_direct_flips=1"));
         assert!(suffix.contains("cp_present_to_flip_us=1500"));
         assert!(suffix.contains("cp_present_to_vsync_ms=10.0"));
 
@@ -721,6 +750,8 @@ mod tests {
         tr.record_present(3_000_000);
         let rep2 = tr.take_report(4_000_000, true).unwrap();
         assert_eq!(rep2.demand_flips, 0);
+        assert_eq!(rep2.direct_flips, 0);
         assert!(!rep2.format_log_suffix().contains("cp_demand_flips="));
+        assert!(!rep2.format_log_suffix().contains("cp_direct_flips="));
     }
 }

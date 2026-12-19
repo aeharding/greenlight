@@ -387,7 +387,11 @@ impl KodoEngine {
             display_stream == AudioStream::Music && (self.music_muted || self.vol_music == 0);
 
         if show_overlay {
-            if !was_hidden && is_user_mute && latched_stream != display_stream {
+            if !was_hidden
+                && is_user_mute
+                && latched_stream != display_stream
+                && prev_hud_stream == latched_stream
+            {
                 // Nav/Phone HUD is open and latched; keep slider locked on `latched_stream`
                 // while `self.music_muted` updates the muted-music badge cleanly!
                 self.vol_hud_stream = Some(latched_stream);

@@ -1073,6 +1073,7 @@ impl KodoEngine {
         let s = self.latched_vol_stream.unwrap_or(self.active_audio_stream);
         let stream_changed = !was_hidden && prev_hud_stream != s;
         self.vol_hud_stream = Some(s);
+        self.latched_vol_stream = Some(s);
         let vis_norm =
             ((VOL_TOUCH_Y_BOT - y) / (VOL_TOUCH_Y_BOT - VOL_TOUCH_Y_TOP)).clamp(0.0, 1.0);
         let norm = inverse_perceptual_volume_taper(vis_norm);

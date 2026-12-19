@@ -485,6 +485,15 @@ pub struct FrameDrawStats {
     /// Dark-obsidian reveal weight passed in `UNBLUR_EXT_FRAG` `uParams.w` / `COMPOSITE_FRAG` unblur.
     #[cfg(test)]
     pub unblur_fade_from_dark: f32,
+    /// True when Pass 3 entered the optical CarPlay un-blur path (`reverse_unblur_cp || direct_cp_unblur`).
+    #[cfg(test)]
+    pub composite_unblur_branch: bool,
+    /// True if `COMPOSITE_FRAG` mistakenly took the unblur branch with `blur_holds_reverse` (MUST be false!).
+    #[cfg(test)]
+    pub flashed_reverse_blur_in_composite: bool,
+    /// `bm` weight passed into `draw_reverse_single_pass` this frame (`None` if not called).
+    #[cfg(test)]
+    pub reverse_single_pass_bm: Option<f32>,
 }
 
 pub struct KodoRenderer {
@@ -758,8 +767,15 @@ impl KodoRenderer {
     /// (e.g. switching CarPlay -> Home/Reverse while the CarPlay session remains connected).
     /// Preserves the vibrant blurred CarPlay Home backdrop with ZERO leaked DMABUF FDs!
     pub fn snapshot_carplay_blur_before_detach(&mut self, day_w: f32) {
-        if self.reverse_entry_blur_captured || self.blur_holds_reverse {
-            // Active Reverse transition already owns `fbo_blur_b` — never overwrite or re-run Kawase!
+        if self.reverse_entry_blur_captured {
+            // Active Reverse entry already owns `fbo_blur_b` — never overwrite or re-run Kawase!
+            return;
+        }
+        if self.blur_holds_reverse && !self.has_sharp_carplay_surface() {
+            // Reverse exit Blurring/HoldingCarPlay owns `fbo_blur_b` until sharp CarPlay arrives.
+            // Once CarPlay IS sharp (e.g. `UnblurringCarPlay` mid-flight re-negotiation), fall
+            // through to replace `fbo_blur_b` with blurred live CarPlay and clear `blur_holds_reverse`
+            // so detaching CarPlay mid-unblur NEVER flashes blurred backup cam back onto screen!
             return;
         }
         if let CarPlayBlurStage::Stage1PendingK2 { vib_gain_q } = self.blur_stage {
@@ -1436,7 +1452,9 @@ impl KodoRenderer {
         if f.reverse_exit_phase == crate::state::ReverseExitPhase::Idle {
             self.reverse_exit_blur_captured = false;
             if self.blur_holds_reverse {
-                // Reverse exit finished — do NOT let blurred Reverse leak as CarPlay Home bokeh!
+                // Reverse exit finished — clear `fbo_blur_b` VRAM (`80x48`, `< 0.02 ms`) so zero
+                // stale backup-camera pixels can ever leak as CarPlay Home bokeh or cold-unblur bleed!
+                self.clear_blur_b_to_black(target_fbo);
                 self.blur_holds_reverse = false;
                 self.blur_valid = false;
                 self.blur_stage = CarPlayBlurStage::Empty;
@@ -1451,18 +1469,28 @@ impl KodoRenderer {
                 ReverseVisualMode::LiveVideo { alpha } => {
                     if alpha < 0.999 {
                         // 200 ms easeOutCubic single-pass optical crossfade: blurred outgoing -> crisp Reverse
+                        let mut frame0_ext_cp_kawase = false;
                         if !self.reverse_entry_blur_captured {
                             self.reverse_entry_blur_captured = true;
-                            let already_has_blur = (self.blur_valid || self.retained_cp_blur)
+                            let outgoing_matches_cp_blur = f.prev_screen == Screen::CarPlay
+                                || (f.prev_screen == Screen::Home
+                                    && f.carplay_live
+                                    && f.cp_bg_vis >= 0.5);
+                            let already_has_blur = outgoing_matches_cp_blur
+                                && !self.carplay_dirty
+                                && (self.blur_valid || self.retained_cp_blur)
                                 && !self.blur_holds_reverse;
                             if !already_has_blur {
                                 if self.has_sharp_carplay_surface()
                                     && (f.prev_screen == Screen::CarPlay
-                                        || (f.prev_screen == Screen::Home && f.carplay_live))
+                                        || (f.prev_screen == Screen::Home
+                                            && f.carplay_live
+                                            && f.cp_bg_vis >= 0.5))
                                 {
                                     let (src_tex, is_ext) = self
                                         .external_carplay_tex
                                         .unwrap_or((self.tex_carplay, false));
+                                    frame0_ext_cp_kawase = is_ext;
                                     self.run_kawase_2pass(
                                         src_tex,
                                         is_ext,
@@ -1472,7 +1500,11 @@ impl KodoRenderer {
                                     );
                                     self.last_stats.kawase_ran = true;
                                 } else if self.is_mist_composite_ready() {
-                                    self.run_mist_pass(f);
+                                    // Reuse already-valid `fbo_mist` to avoid a redundant `MIST_FRAG`
+                                    // pass on Frame 0 (kills the 26.2 ms `Home -> Reverse` hitch!).
+                                    if !self.mist_valid {
+                                        self.run_mist_pass(f);
+                                    }
                                     if let Some(m) = self.fbo_mist.get() {
                                         self.run_kawase_2pass(m.tex, false, m.tex, 1.0, 0.0);
                                         self.last_stats.kawase_ran = true;
@@ -1493,7 +1525,14 @@ impl KodoRenderer {
                                 self.blur_holds_reverse = false;
                             }
                         }
-                        let blur_mix = (1.0 - alpha).clamp(0.0, 1.0);
+                        // On Frame 0 when `K1` just sampled 800x480 NV12 CarPlay, draw `bm = 1.0`
+                        // (single 80x48 blur fetch, zero 800x480 RG16 fetch stacked on the same
+                        // frame -> stays strictly < 12 ms on GC2000 with 0 missed VSync!).
+                        let blur_mix = if frame0_ext_cp_kawase {
+                            1.0
+                        } else {
+                            (1.0 - alpha).clamp(0.0, 1.0)
+                        };
                         let rev_zoom = 1.0 + 0.04 * blur_mix;
                         self.draw_reverse_single_pass(target_fbo, blur_mix, rev_zoom, 0.0);
                         if f.vol_phase != crate::state::VolHudPhase::Hidden || f.vol_alpha > 0.015 {
@@ -1945,10 +1984,18 @@ impl KodoRenderer {
             }
         } else if reverse_dissolve_native {
             let d = (1.0 - f.reverse_exit_progress.clamp(0.0, 1.0)).clamp(0.0, 1.0);
-            [modal_w, 1.06, 0.14, d]
+            // CRITICAL: once `d <= 0.001` (final 1-2 frames of 220 ms easeOutCubic), clear
+            // `transition[1]` back to `0.0` so `COMPOSITE_FRAG`'s `uTransition.y > 0.5 &&
+            // uTransition.w <= 0.001` branch NEVER false-triggers and flashes 100% backup cam!
+            if d > 0.001 {
+                [modal_w, 1.06, 0.14, d]
+            } else {
+                [modal_w, 0.0, 0.0, 0.0]
+            }
         } else {
             [modal_w, 0.0, 0.0, 0.0]
         };
+        let unblurring_cp = reverse_unblur_cp || direct_cp_unblur;
 
         let unblur_fade_from_dark = if direct_cp_unblur && f.cp_enter_from.is_some() {
             (1.0 - f.cp_enter_start_bg_vis).clamp(0.0, 1.0)
@@ -1986,6 +2033,7 @@ impl KodoRenderer {
                 f,
                 target_fbo,
                 composite_transition,
+                unblurring_cp,
                 unblur_fade_from_dark,
                 kawase_capture_fast_blit,
             );

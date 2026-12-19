@@ -373,6 +373,31 @@ pub const fn kodo_stream_to_mzd(stream: KodoAudioStream) -> MzdAudioStream {
     }
 }
 
+/// Map Kodo's 3-stream indicator back to `mzd_protocol::AudioStream`, preserving the exact
+/// Layer-1 latched sub-stream (`Voice` vs `Call`, `Chime` vs `Nav`) when the Kodo bucket matches.
+pub const fn kodo_stream_to_mzd_with_latch(
+    stream: KodoAudioStream,
+    last_latched: Option<MzdAudioStream>,
+) -> MzdAudioStream {
+    if let Some(latched) = last_latched
+        && matches!(
+            (stream, latched),
+            (KodoAudioStream::Music, MzdAudioStream::Media)
+                | (
+                    KodoAudioStream::Nav,
+                    MzdAudioStream::Nav | MzdAudioStream::Chime
+                )
+                | (
+                    KodoAudioStream::Phone,
+                    MzdAudioStream::Voice | MzdAudioStream::Call
+                )
+        )
+    {
+        return latched;
+    }
+    kodo_stream_to_mzd(stream)
+}
+
 /// Scale authoritative Layer-1 hardware volume (`0..=max_volume`) onto Kodo's `0..=40` volume bar
 /// without imposing any synthetic Guest-side floor clamp (Layer 1 owns stream floors).
 pub const fn mzd_vol_to_kodo(level: u8, max_volume: u8) -> u8 {

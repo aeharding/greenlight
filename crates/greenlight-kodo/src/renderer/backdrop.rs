@@ -242,6 +242,24 @@ impl KodoRenderer {
         }
     }
 
+    /// Clear `fbo_blur_b` (`80x48` = 3,840 px, `< 0.02 ms`) to pure `#000000` when Reverse exit
+    /// completes so zero stale backup-camera pixels can ever survive in `fbo_blur_b` VRAM.
+    pub(super) fn clear_blur_b_to_black(&mut self, restore_fbo: GLuint) {
+        let Some((_, fbo_b, _)) = self.fbo_blur_abc.get() else {
+            return;
+        };
+        let gl = &self.gl;
+        unsafe {
+            (gl.bind_framebuffer)(GL_FRAMEBUFFER, fbo_b.fbo);
+            (gl.viewport)(0, 0, fbo_b.w, fbo_b.h);
+            (gl.disable)(GL_BLEND);
+            (gl.clear_color)(0.0, 0.0, 0.0, 1.0);
+            (gl.clear)(GL_COLOR_BUFFER_BIT);
+            (gl.bind_framebuffer)(GL_FRAMEBUFFER, restore_fbo);
+            (gl.viewport)(0, 0, SCREEN_W as GLsizei, SCREEN_H as GLsizei);
+        }
+    }
+
     /// Render Reverse camera video (settled live, 200 ms blurred-outgoing -> crisp entry, 160 ms
     /// crisp -> blurred exit, or serene blurred hold) in ONE single non-blended (`GL_BLEND` OFF)
     /// full-screen pass (Drive #8 — 0 stacked alpha-blended passes, locked 60.0 fps on GC2000!).
@@ -253,6 +271,10 @@ impl KodoRenderer {
         rev_smoke: f32,
     ) {
         let bm = rev_blur_mix.clamp(0.0, 1.0);
+        #[cfg(test)]
+        {
+            self.last_stats.reverse_single_pass_bm = Some(bm);
+        }
         // FMVSS 111 external zero-copy ADV7180 CSI Reverse camera direct blit when settled crisp
         if bm <= 0.001
             && let Some((rev_tex, true)) = self.external_reverse_tex
@@ -271,6 +293,46 @@ impl KodoRenderer {
                     (gl.uniform_1f)(rev_ext.u_rev_alpha, 1.0);
                 }
                 self.draw_static_2d_strip(self.vbo_fs_quad);
+                (gl.bind_texture)(GL_TEXTURE_EXTERNAL_OES, 0);
+            }
+            self.last_stats.draw_calls += 1;
+            self.last_stats.fullscreen_passes += 1;
+            return;
+        }
+        // Future-proof external-OES camera optical blur mix (0.001 < bm < 0.999): route through
+        // `UNBLUR_EXT_FRAG` (`t = 1 - bm`) instead of falling back to 1x1 black 2D `tex_reverse`.
+        if bm > 0.001
+            && bm < 0.999
+            && let Some((rev_tex, true)) = self.external_reverse_tex
+            && let Some(unblur_ext) = self.ensure_unblur_ext()
+        {
+            let blur_tex_2d = self
+                .fbo_blur_abc
+                .get()
+                .map(|(_, b, _)| b.tex)
+                .unwrap_or(self.tex_carplay);
+            let t = (1.0 - bm).clamp(0.0, 1.0);
+            let gl = &self.gl;
+            unsafe {
+                (gl.bind_framebuffer)(GL_FRAMEBUFFER, target_fbo);
+                (gl.viewport)(0, 0, SCREEN_W as GLsizei, SCREEN_H as GLsizei);
+                (gl.disable)(GL_BLEND);
+                (gl.use_program)(unblur_ext.prog);
+                (gl.active_texture)(GL_TEXTURE0);
+                (gl.bind_texture)(GL_TEXTURE_EXTERNAL_OES, rev_tex);
+                (gl.uniform_1i)(unblur_ext.u_cp_sharp, 0);
+                (gl.active_texture)(GL_TEXTURE0 + 1);
+                (gl.bind_texture)(GL_TEXTURE_2D, blur_tex_2d);
+                (gl.uniform_1i)(unblur_ext.u_cp_blur, 1);
+                (gl.uniform_4f)(
+                    unblur_ext.u_params,
+                    t,
+                    rev_zoom.max(1.0),
+                    rev_smoke.clamp(0.0, 1.0),
+                    0.0,
+                );
+                self.draw_static_2d_strip(self.vbo_fs_quad);
+                (gl.active_texture)(GL_TEXTURE0);
                 (gl.bind_texture)(GL_TEXTURE_EXTERNAL_OES, 0);
             }
             self.last_stats.draw_calls += 1;
@@ -409,17 +471,18 @@ impl KodoRenderer {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn draw_base_composite(
         &mut self,
         f: &KodoFrameState,
         target_fbo: GLuint,
         transition: [f32; 4],
+        unblurring_cp: bool,
         unblur_fade_from_dark: f32,
         force_direct_cp_blit: bool,
     ) {
         let has_sharp_cp = self.has_sharp_carplay_surface();
         let modal_scrim_w = transition[0].clamp(0.0, 1.0);
-        let unblurring_cp = transition[1] > 0.5 && transition[3] <= 0.001;
         let unblurring_from_rev = unblurring_cp
             && f.reverse_exit_phase == crate::state::ReverseExitPhase::UnblurringCarPlay;
         let fade_from_dark = if unblurring_cp && !unblurring_from_rev {
@@ -430,6 +493,7 @@ impl KodoRenderer {
         #[cfg(test)]
         {
             self.last_stats.unblur_fade_from_dark = fade_from_dark;
+            self.last_stats.composite_unblur_branch = unblurring_cp;
         }
 
         // Effective optical CarPlay un-blur weight (`0.0` = serene blurred hold until fresh DMABUF
@@ -445,6 +509,24 @@ impl KodoRenderer {
         } else {
             f.cp_w.clamp(0.0, 1.0) * (1.0 - modal_scrim_w)
         };
+
+        // Guard against full-screen backup-cam flash during `ReverseExitPhase::UnblurringCarPlay`
+        // if CarPlay video drops/re-negotiates (`external_carplay_tex == None`) mid-unblur while
+        // `fbo_blur_b` still holds blurred Reverse: NEVER collapse `t` back to `0.0` sampling
+        // backup cam! Once CarPlay has begun revealing (`optical_cp_w > 0.05`), hold calm obsidian
+        // `#000000` until the fresh IDR binds instead of flashing Reverse back onto glass.
+        if unblurring_from_rev && !has_sharp_cp && self.blur_holds_reverse && optical_cp_w > 0.05 {
+            let gl = &self.gl;
+            unsafe {
+                (gl.bind_framebuffer)(GL_FRAMEBUFFER, target_fbo);
+                (gl.viewport)(0, 0, SCREEN_W as GLsizei, SCREEN_H as GLsizei);
+                (gl.disable)(GL_BLEND);
+                (gl.clear_color)(0.0, 0.0, 0.0, 1.0);
+                (gl.clear)(GL_COLOR_BUFFER_BIT);
+            }
+            self.last_stats.fullscreen_passes += 1;
+            return;
+        }
 
         // Vivante GC2000 60.0 FPS fast-path: settled fullscreen live external-OES CarPlay
         // (OR the 1-shot CarPlay->Home Kawase capture frame where `force_direct_cp_blit` keeps
@@ -663,6 +745,21 @@ impl KodoRenderer {
         } else {
             transition[0]
         };
+        // Never allow `COMPOSITE_FRAG`'s `uTransition.y > 0.5 && uTransition.w <= 0.001` unblur
+        // branch to false-trigger when `!unblurring_cp` (e.g. final frames of `DissolvingToNative`
+        // where `d <= 0.001` would otherwise flash 100% `fbo_blur_b` backup cam onto Home!).
+        let (comp_t1, comp_t2, comp_t3) = if !unblurring_cp && transition[3] <= 0.001 {
+            (0.0, transition_z, 0.0)
+        } else {
+            (transition[1], transition_z, transition[3])
+        };
+        #[cfg(test)]
+        {
+            if comp_t1 > 0.5 && comp_t3 <= 0.001 && self.blur_holds_reverse {
+                self.last_stats.flashed_reverse_blur_in_composite =
+                    !unblurring_from_rev || effective_cp_w <= 0.001 && optical_cp_w > 0.05;
+            }
+        }
         self.draw_composite_to_fbo(
             comp,
             target_fbo,
@@ -677,9 +774,9 @@ impl KodoRenderer {
             f.wake,
             f.day_w,
             comp_t0,
-            transition[1],
-            transition_z,
-            transition[3],
+            comp_t1,
+            comp_t2,
+            comp_t3,
         );
         self.last_stats.draw_calls += 1;
         self.last_stats.fullscreen_passes += 1;

@@ -363,6 +363,11 @@ pub enum ContinuityCommand {
     },
     /// Adjust independent CarPlay spoken navigation (`AltAudio`) software gain (`-24.0..=+12.0` dB).
     SetNavGain { gain_db: f32 },
+    /// Enable/disable Bose stereo L/R navigation split in `cprxd` (`enabled = bose_amp_present`)
+    /// and optionally hold Ch 0 LEFT clear of Music (`hold = true`) while the Volume HUD is
+    /// latched on `Nav` (plus an ~80 ms release tail after `SetVolumeHudHold(false)` so Bose
+    /// finishes dropping `0x0187` before Music crossfades back onto Ch 0 LEFT).
+    SetNavSplit { enabled: bool, hold: bool },
     /// Tear down any active CarPlay RTSP/iAP2 session and optionally clear `bt-last.txt` +
     /// in-memory auto-reconnect targets.
     DisconnectSession {

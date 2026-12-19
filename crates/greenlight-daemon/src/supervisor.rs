@@ -25,9 +25,9 @@ use crate::log_ts::{CarPlayVideoFpsTracker, UiFpsLogTracker, mono_now_ms, mono_n
 use crate::maps::MapRuntime;
 use crate::media::{self, UsbAudioPlayer};
 use crate::mzd_adapter::{
-    MzdGuestClient, kodo_stream_to_mzd, kodo_vol_to_mzd, mzd_hello_to_kodo_vehicle_state,
-    mzd_lifecycle_to_kodo_ui, mzd_stream_to_kodo, mzd_usb_bundle_to_kodo_ui, mzd_vol_to_kodo,
-    mzd_volume_ui_to_kodo_input,
+    MzdGuestClient, kodo_stream_to_mzd_with_latch, kodo_vol_to_mzd,
+    mzd_hello_to_kodo_vehicle_state, mzd_lifecycle_to_kodo_ui, mzd_stream_to_kodo,
+    mzd_usb_bundle_to_kodo_ui, mzd_vol_to_kodo, mzd_volume_ui_to_kodo_input,
 };
 use crate::pairing::{
     TimezoneChoice, apply_bt_event_to_kodo, apply_bt_ssp_to_kodo, clear_bt_ssp_in_kodo,
@@ -36,7 +36,7 @@ use crate::pairing::{
 use crate::subsystems::unix_ipc::ContinuityIpcBridge;
 use crate::subsystems::{
     DaemonDirective, GnssMapsAction, GuestSubsystems, button_router_config_from_env,
-    mazda_nav_step_to_gain_db, normalize_device_name, try_load_oem_icons_in,
+    normalize_device_name, try_load_oem_icons_in,
 };
 use greenlight_carplay::{ContinuityCommand, ContinuityEvent, NightModeOverride};
 use greenlight_compositor::projection_shm::{self, ShmPixelFormat};
@@ -1332,19 +1332,56 @@ impl DisplayBackend {
 ///
 /// Only `AudioStream::Music` emits `HalCommand::SetMute` — adjusting Nav, Voice, or Phone prompt
 /// volume MUST NEVER send `SetMute { muted: false }` and accidentally unmute muted Music!
+/// Preserves the exact Layer-1 latched sub-stream (`Voice` vs `Call`, `Chime` vs `Nav`) so
+/// touch-dragging the slider while Siri (`Voice`) is latched never writes `Call` instead.
 fn volume_action_to_hal_cmds(
     stream: KodoAudioStream,
     level: u8,
     muted: bool,
     max_vol: u8,
+    last_latched_mzd: Option<MzdAudioStream>,
 ) -> (HalCommand, Option<HalCommand>) {
     let vol_cmd = HalCommand::SetVolume {
         level: kodo_vol_to_mzd(level, max_vol),
-        stream: Some(kodo_stream_to_mzd(stream)),
+        stream: Some(kodo_stream_to_mzd_with_latch(stream, last_latched_mzd)),
     };
     let mute_cmd =
         matches!(stream, KodoAudioStream::Music).then_some(HalCommand::SetMute { muted });
     (vol_cmd, mute_cmd)
+}
+
+/// Resolve Reverse camera `(locked, warming_up)` signal state for `KodoEngine`.
+///
+/// When zero-copy DMABUF camera IPC (`/run/mzd/camera.sock`) is active (`cam_ipc_connected`),
+/// require an actually bound `RG16` camera frame (`cam_dmabuf_live == true`) before reporting
+/// `locked = true` so Reverse entry NEVER blends a 1-frame solid-black `tex_reverse` while
+/// waiting <= 16.67 ms for the first camera DMABUF to bind. Hardware fault (`sig == 1`) still
+/// reports `(false, false)` immediately for FMVSS 111 `SignalUnavailable`.
+const fn resolve_reverse_camera_signal(
+    last_cam_ipc_sig: Option<u8>,
+    snap_camera_sig_state: u8,
+    cam_ipc_connected: bool,
+    cam_dmabuf_live: bool,
+    cam_shm_active_locked: bool,
+) -> (bool, bool) {
+    let explicit_sig = match last_cam_ipc_sig {
+        Some(s) => Some(s),
+        None if snap_camera_sig_state > 0 => Some(snap_camera_sig_state),
+        None => None,
+    };
+    if matches!(explicit_sig, Some(1)) {
+        return (false, false);
+    }
+    let locked = if cam_ipc_connected {
+        cam_dmabuf_live && matches!(explicit_sig, Some(2) | None)
+    } else {
+        match explicit_sig {
+            Some(2) => true,
+            _ => cam_dmabuf_live || cam_shm_active_locked,
+        }
+    };
+    let warming = !locked;
+    (locked, warming)
 }
 
 /// Silently hydrate all persisted Display & CarPlay settings into `KodoEngine` and `GuestSubsystems`
@@ -1701,6 +1738,22 @@ fn is_demand_carplay_eligible(
         && !modal_active
 }
 
+/// Pure eligibility check for zero-GPU hardware `DP-FG` atomic `NV12` overlay scanout on settled
+/// fullscreen CarPlay.
+///
+/// Requires full demand-driven CarPlay eligibility, a registered `NV12` overlay pool, and zero
+/// software night scrim (`night_scrim_alpha <= 0.001`, since `DP-FG` scans raw `NV12` directly).
+/// Whenever any overlay (Volume HUD / Confirm / LifecycleOp), Reverse, night scrim, or transition
+/// activates, `false` immediately triggers an atomic 0-seam GLES exit commit (`Primary` + `DP-FG=0`).
+#[inline]
+fn is_direct_overlay_carplay_eligible(
+    demand_eligible: bool,
+    host_direct_overlay_ready: bool,
+    ef: &KodoFrameState,
+) -> bool {
+    demand_eligible && host_direct_overlay_ready && ef.night_scrim_alpha <= 0.001
+}
+
 /// Evaluate whether a completed demand-driven CarPlay flip represents a genuine VSync miss / GPU
 /// stall (as opposed to an intentional VFR idle gap between incoming CarPlay frames).
 const fn is_demand_flip_missed_vsync(
@@ -1790,6 +1843,7 @@ struct InFlightDemandFlip {
     bound_dmabuf_idx: Option<u32>,
     present_rx_us: Option<u64>,
     submit_done_us: u64,
+    direct_overlay: bool,
     was_idle_parked: bool,
     in_transition: bool,
     screen_at_submit: Screen,
@@ -1930,6 +1984,7 @@ struct CompletedGlesFrameMeta {
     bound_dmabuf_idx: Option<u32>,
     proj_frame_updated: bool,
     demand_driven: bool,
+    direct_overlay: bool,
     was_idle_parked: bool,
     present_rx_us: Option<u64>,
     submit_done_us: Option<u64>,
@@ -2019,6 +2074,7 @@ impl<'a> FrameTelemetryState<'a> {
                         now_us,
                         rx_to_flip_us,
                         rx_to_vsync_us,
+                        meta.direct_overlay,
                     );
                 } else {
                     self.cp_vid_tracker.record_present(now_us);
@@ -2035,7 +2091,7 @@ impl<'a> FrameTelemetryState<'a> {
             self.last_overlay_flip = Instant::now();
             self.ui_rec.emit(FlightEvent::DrmFlip {
                 seq: self.dmabuf_frames_presented as u32,
-                plane: 0,
+                plane: u32::from(meta.direct_overlay),
                 fb: buf_idx,
                 flip_us: telem.gpu_wait_us as u32,
                 gap_us,
@@ -2230,6 +2286,7 @@ impl InFlightDemandFlip {
             bound_dmabuf_idx: self.bound_dmabuf_idx,
             proj_frame_updated: false,
             demand_driven: true,
+            direct_overlay: self.direct_overlay,
             was_idle_parked: self.was_idle_parked,
             present_rx_us: self.present_rx_us,
             submit_done_us: Some(self.submit_done_us),
@@ -2276,9 +2333,11 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
     hydrate_kodo_and_subsys_from_settings(storage.settings(), &mut engine, &mut subsys);
     let mut vehicle_state = KodoVehicleState::default();
     let mut last_max_vol: u8 = init_snap.max_volume.max(1);
+    let mut last_latched_mzd_stream: Option<MzdAudioStream> = None;
     if init_snap.seq != 0 {
         let mzd_stream =
             MzdAudioStream::try_from(init_snap.active_stream).unwrap_or(MzdAudioStream::Media);
+        last_latched_mzd_stream = Some(mzd_stream);
         let kodo_stream = mzd_stream_to_kodo(mzd_stream);
         engine.handle_input(
             KodoInput::VolumeUiSync {
@@ -2715,6 +2774,7 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                     }
                     last_max_vol = hello.max_volume.max(1);
                     let next_veh = mzd_hello_to_kodo_vehicle_state(&hello, &vehicle_state);
+                    subsys.on_bose_amp_changed(next_veh.bose_amp_present, now_ms);
                     if next_veh != vehicle_state {
                         vehicle_state = next_veh;
                         engine.handle_input(
@@ -2733,10 +2793,10 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                         if ui.max_level > 0 {
                             last_max_vol = ui.max_level;
                         }
+                        last_latched_mzd_stream = Some(ui.latched_stream);
                         engine.handle_input(mzd_volume_ui_to_kodo_input(ui), elapsed_s);
                         if matches!(ui.display_stream, MzdAudioStream::Nav) {
-                            let gain_db = mazda_nav_step_to_gain_db(ui.level, ui.max_level);
-                            subsys.push_continuity(ContinuityCommand::SetNavGain { gain_db });
+                            subsys.on_nav_volume_ui(ui.level, ui.max_level);
                         }
                     }
                     HalEvent::Audio {
@@ -2748,6 +2808,7 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                         if max_volume > 0 {
                             last_max_vol = max_volume;
                         }
+                        subsys.on_bose_amp_changed(bose_amp, now_ms);
                         let mut next_veh = vehicle_state;
                         next_veh.bose_amp_present = bose_amp;
                         for (param, val) in eq {
@@ -3180,15 +3241,38 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
             }
         }
 
-        // Only bind a fresh CarPlay DMABUF slot when no non-blocking DRM flip is currently in
-        // flight (`on_post_vsync_swap()` must retire the previous slot strictly AFTER VSync!).
+        // Only bind a fresh CarPlay DMABUF slot into GLES when no non-blocking DRM flip is in
+        // flight (`on_post_vsync_swap()` must retire the previous slot strictly AFTER VSync!) AND
+        // we are not deferring the slot for zero-GPU `DP-FG` atomic overlay scanout!
         if !demand_flip.is_in_flight()
             && let Some(DisplayBackend::KodoGles(ref mut host)) = backend
             && !host.is_flip_pending()
         {
-            bound_dmabuf_idx = host.bind_pending_dmabuf(video_ipc.as_ref());
-            if bound_dmabuf_idx.is_some() {
-                bound_present_rx_us = demand_flip.take_present_rx();
+            let ef_pre = engine.frame();
+            let defer_bind_for_direct_overlay = !rev_hw
+                && last_carplay_live
+                && telemetry.guest_warmed_emitted
+                && host.is_direct_overlay_carplay_ready()
+                && ef_pre.screen == Screen::CarPlay
+                && ef_pre.awake
+                && ef_pre.wake >= 0.999
+                && ef_pre.cp_w >= 0.999
+                && ef_pre.cp_unblur >= 0.999
+                && ef_pre.cp_enter_from.is_none()
+                && ef_pre.reverse_exit_phase == ReverseExitPhase::Idle
+                && ef_pre.rev_w <= 0.001
+                && ef_pre.night_scrim_alpha <= 0.001
+                && ef_pre.vol_phase == VolHudPhase::Hidden
+                && ef_pre.vol_alpha <= 0.015
+                && ef_pre.confirm_active.is_none()
+                && ef_pre.confirm_visual.is_none()
+                && ef_pre.confirm_w <= 0.005
+                && matches!(ef_pre.lifecycle_op_visible, LifecycleOpState::Idle);
+            if !defer_bind_for_direct_overlay {
+                bound_dmabuf_idx = host.bind_pending_dmabuf(video_ipc.as_ref());
+                if bound_dmabuf_idx.is_some() {
+                    bound_present_rx_us = demand_flip.take_present_rx();
+                }
             }
         }
         let dmabuf_live = backend
@@ -3262,10 +3346,26 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
 
         // Camera DMABUF binding, lazy read-only `/run/mzd/camera.shm` open & signal state.
         let cam_visible_pre = rev_hw || engine.frame().screen == Screen::Reverse;
+        // When shifting straight from demand-driven CarPlay into Reverse while a non-blocking
+        // flip is in flight, settle it immediately before binding so Tick 0 already binds the
+        // live `RG16` camera frame with zero extra frame latency and zero black flash!
+        if cam_visible_pre && demand_flip.is_in_flight() {
+            telemetry.settle_in_flight_blocking(
+                &mut demand_flip,
+                &mut backend,
+                &engine,
+                rev_hw,
+                video_ipc.as_ref(),
+                camera_ipc.as_ref(),
+                mzd.run_dir(),
+            );
+            demand_flip.on_leave_demand_mode();
+        }
+        let cam_ipc_connected = camera_ipc
+            .as_ref()
+            .is_some_and(PacedDmabufClient::is_connected);
         if cam_reader.is_none()
-            && !camera_ipc
-                .as_ref()
-                .is_some_and(PacedDmabufClient::is_connected)
+            && !cam_ipc_connected
             && last_cam_shm_retry.is_none_or(|t| t.elapsed() >= CAM_SHM_RETRY_INTERVAL)
         {
             last_cam_shm_retry = Some(Instant::now());
@@ -3284,23 +3384,23 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                 last_cam_ipc_sig = None;
             }
         }
+        let cam_ipc_connected = camera_ipc
+            .as_ref()
+            .is_some_and(PacedDmabufClient::is_connected);
         let cam_dmabuf_live = backend
             .as_ref()
             .is_some_and(DisplayBackend::camera_dmabuf_stream_live);
         let cam_hdr = cam_reader.as_ref().map(|r| r.header());
-        let cam_locked = match last_cam_ipc_sig
-            .or_else(|| (snap.camera_sig_state > 0).then_some(snap.camera_sig_state))
-        {
-            Some(2) => true,
-            Some(1) => false,
-            _ => {
-                cam_dmabuf_live
-                    || cam_hdr
-                        .map(|h| h.active != 0 && h.reserved[2] != 1)
-                        .unwrap_or(false)
-            }
-        };
-        let cam_warming = !cam_locked && last_cam_ipc_sig != Some(1) && snap.camera_sig_state != 1;
+        let cam_shm_active_locked = cam_hdr
+            .map(|h| h.active != 0 && h.reserved[2] != 1)
+            .unwrap_or(false);
+        let (cam_locked, cam_warming) = resolve_reverse_camera_signal(
+            last_cam_ipc_sig,
+            snap.camera_sig_state,
+            cam_ipc_connected,
+            cam_dmabuf_live,
+            cam_shm_active_locked,
+        );
         let cam_signal = (cam_locked, cam_warming);
         if Some(cam_signal) != last_cam_signal {
             last_cam_signal = Some(cam_signal);
@@ -3788,8 +3888,13 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                     level,
                     muted,
                 } => {
-                    let (vol_cmd, mute_cmd) =
-                        volume_action_to_hal_cmds(stream, level, muted, last_max_vol);
+                    let (vol_cmd, mute_cmd) = volume_action_to_hal_cmds(
+                        stream,
+                        level,
+                        muted,
+                        last_max_vol,
+                        last_latched_mzd_stream,
+                    );
                     let _ = mzd.send_cmd(vol_cmd);
                     if let Some(mc) = mute_cmd {
                         let _ = mzd.send_cmd(mc);
@@ -4111,12 +4216,19 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
             }
         }
 
-        // Sync Volume HUD hold state with `mzdd` (keeps Nav/Voice/Call latched during ~3 s HUD).
-        let hud_hold = engine.frame().vol_phase != VolHudPhase::Hidden;
+        // Sync Volume HUD hold state with `mzdd` (keeps Nav/Voice/Call latched during ~3 s HUD)
+        // and sync Bose Ch-0 LEFT hold with `cprxd` (80 ms release tail after `SetVolumeHudHold(false)`
+        // so Bose drops `0x0187` BEFORE `cprxd` crossfades Music back onto Ch 0 LEFT!).
+        let ef_vol = engine.frame();
+        let hud_hold = ef_vol.vol_phase != VolHudPhase::Hidden;
+        let nav_hud_hold = hud_hold
+            && (ef_vol.vol_stream == KodoAudioStream::Nav
+                || engine.latched_vol_stream() == Some(KodoAudioStream::Nav));
         if hud_hold != last_hud_hold {
             last_hud_hold = hud_hold;
             let _ = mzd.send_cmd(HalCommand::SetVolumeHudHold { active: hud_hold });
         }
+        subsys.sync_nav_hud_hold(nav_hud_hold, now_ms);
 
         if let Some(ref mut cb) = continuity_bridge {
             while let Some(cmd) = subsys.outbox_continuity.pop_front() {
@@ -4417,6 +4529,11 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                         in_transition,
                         ef,
                     );
+                    let direct_overlay_eligible = is_direct_overlay_carplay_eligible(
+                        demand_eligible,
+                        host.is_direct_overlay_carplay_ready(),
+                        ef,
+                    );
                     let scrim_dirty = demand_flip.scrim_dirty(ef.night_scrim_alpha);
 
                     if demand_eligible {
@@ -4425,20 +4542,23 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                             // without blocking or submitting a duplicate flip.
                             enter_demand_poll = Some(host.drm_fd());
                         } else {
-                            let needs_present = !demand_flip.is_settled_rendered()
-                                || bound_dmabuf_idx.is_some()
-                                || scrim_dirty;
-                            if needs_present {
+                            let mut submitted_direct = false;
+                            if direct_overlay_eligible && host.has_pending_dmabuf() {
+                                // Zero-GPU `DP-FG` atomic `NV12` scanout: bypass GC2000 & EGL
+                                // completely (`0` draw calls, `0` fence wait -> ~8.5 ms VSync floor!).
                                 let flip_t0 = Instant::now();
                                 let rendered_scrim = ef.night_scrim_alpha;
-                                match host.render_and_begin_flip_with_camera(
+                                let direct_rx_us = bound_present_rx_us
+                                    .take()
+                                    .or_else(|| demand_flip.take_present_rx());
+                                match host.begin_direct_overlay_carplay_flip(
                                     &engine,
                                     rev_hw,
                                     video_ipc.as_ref(),
                                     camera_ipc.as_ref(),
-                                    map_frame,
                                 ) {
-                                    Ok(KodoFlipSubmit::Completed(metrics)) => {
+                                    Ok(Some((slot_idx, KodoFlipSubmit::Completed(metrics)))) => {
+                                        submitted_direct = true;
                                         let was_idle_parked =
                                             demand_flip.on_demand_flip_completed(rendered_scrim);
                                         let done_us = mono_now_us();
@@ -4453,24 +4573,27 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                                                 in_live_carplay,
                                                 rev_hw,
                                                 in_transition,
-                                                bound_dmabuf_idx,
+                                                bound_dmabuf_idx: Some(slot_idx),
                                                 proj_frame_updated,
                                                 demand_driven: true,
+                                                direct_overlay: true,
                                                 was_idle_parked,
-                                                present_rx_us: bound_present_rx_us,
+                                                present_rx_us: direct_rx_us,
                                                 submit_done_us: Some(done_us),
                                             },
                                             mzd.run_dir(),
                                         );
                                     }
-                                    Ok(KodoFlipSubmit::Pending(pending)) => {
+                                    Ok(Some((slot_idx, KodoFlipSubmit::Pending(pending)))) => {
+                                        submitted_direct = true;
                                         demand_flip.on_demand_flip_pending(
                                             rendered_scrim,
                                             |was_idle_parked| InFlightDemandFlip {
                                                 pending,
-                                                bound_dmabuf_idx,
-                                                present_rx_us: bound_present_rx_us,
+                                                bound_dmabuf_idx: Some(slot_idx),
+                                                present_rx_us: direct_rx_us,
                                                 submit_done_us: mono_now_us(),
+                                                direct_overlay: true,
                                                 was_idle_parked,
                                                 in_transition,
                                                 screen_at_submit: screen_now,
@@ -4481,21 +4604,107 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                                         );
                                         enter_demand_poll = Some(host.drm_fd());
                                     }
-                                    Err(e) => {
-                                        gl_warn!("GREENLIGHT_KODO_SWAP_ERR: {e}");
-                                        thread::sleep(Duration::from_millis(2));
+                                    Ok(None) | Err(_) => {
+                                        // Seamless fail-safe fallback to GLES2 on this exact frame!
+                                        bound_present_rx_us = direct_rx_us;
                                     }
                                 }
-                            } else if !host.has_pending_dmabuf() {
-                                // Settled crisp CarPlay frame already on glass with CRTC flip slot
-                                // OPEN: park in unified `poll()` so the next `video.sock` `PRESENT`
-                                // wakes in `< 0.1 ms` and lands on `V_{N+1}` instead of `V_{N+2}`!
-                                demand_flip.mark_parked_idle();
-                                telemetry.fps_tracker.note_demand_idle();
-                                enter_demand_poll = Some(None);
+                            }
+                            if !submitted_direct {
+                                if bound_dmabuf_idx.is_none()
+                                    && let Some(idx) = host.bind_pending_dmabuf(video_ipc.as_ref())
+                                {
+                                    bound_dmabuf_idx = Some(idx);
+                                    if bound_present_rx_us.is_none() {
+                                        bound_present_rx_us = demand_flip.take_present_rx();
+                                    }
+                                }
+                                let needs_present = !demand_flip.is_settled_rendered()
+                                    || bound_dmabuf_idx.is_some()
+                                    || scrim_dirty
+                                    || (!direct_overlay_eligible
+                                        && host.is_direct_overlay_active());
+                                if needs_present {
+                                    let flip_t0 = Instant::now();
+                                    let rendered_scrim = ef.night_scrim_alpha;
+                                    match host.render_and_begin_flip_with_camera(
+                                        &engine,
+                                        rev_hw,
+                                        video_ipc.as_ref(),
+                                        camera_ipc.as_ref(),
+                                        map_frame,
+                                    ) {
+                                        Ok(KodoFlipSubmit::Completed(metrics)) => {
+                                            let was_idle_parked = demand_flip
+                                                .on_demand_flip_completed(rendered_scrim);
+                                            let done_us = mono_now_us();
+                                            let frame_us = flip_t0.elapsed().as_micros() as u64;
+                                            telemetry.record_completed_gles(
+                                                host,
+                                                metrics,
+                                                CompletedGlesFrameMeta {
+                                                    flip_t0,
+                                                    frame_us,
+                                                    screen_now,
+                                                    in_live_carplay,
+                                                    rev_hw,
+                                                    in_transition,
+                                                    bound_dmabuf_idx,
+                                                    proj_frame_updated,
+                                                    demand_driven: true,
+                                                    direct_overlay: false,
+                                                    was_idle_parked,
+                                                    present_rx_us: bound_present_rx_us,
+                                                    submit_done_us: Some(done_us),
+                                                },
+                                                mzd.run_dir(),
+                                            );
+                                        }
+                                        Ok(KodoFlipSubmit::Pending(pending)) => {
+                                            demand_flip.on_demand_flip_pending(
+                                                rendered_scrim,
+                                                |was_idle_parked| InFlightDemandFlip {
+                                                    pending,
+                                                    bound_dmabuf_idx,
+                                                    present_rx_us: bound_present_rx_us,
+                                                    submit_done_us: mono_now_us(),
+                                                    direct_overlay: false,
+                                                    was_idle_parked,
+                                                    in_transition,
+                                                    screen_at_submit: screen_now,
+                                                    in_live_carplay_at_submit: in_live_carplay,
+                                                    rev_hw_at_submit: rev_hw,
+                                                    timeout_logged: false,
+                                                },
+                                            );
+                                            enter_demand_poll = Some(host.drm_fd());
+                                        }
+                                        Err(e) => {
+                                            gl_warn!("GREENLIGHT_KODO_SWAP_ERR: {e}");
+                                            thread::sleep(Duration::from_millis(2));
+                                        }
+                                    }
+                                } else if !host.has_pending_dmabuf() {
+                                    // Settled crisp CarPlay frame already on glass with CRTC flip
+                                    // slot OPEN: park in unified `poll()` so the next `video.sock`
+                                    // `PRESENT` wakes in `< 0.1 ms` and lands on `V_{N+1}`!
+                                    demand_flip.mark_parked_idle();
+                                    telemetry.fps_tracker.note_demand_idle();
+                                    enter_demand_poll = Some(None);
+                                }
                             }
                         }
                     } else {
+                        // Exiting demand/direct-overlay CarPlay into GLES2 (Volume HUD, Reverse,
+                        // Home, modal, or transition): bind any deferred pending CarPlay DMABUF
+                        // first so Frame 0 composites against the freshest frame, then atomically
+                        // flip Primary + disable DP-FG in one tear-free commit!
+                        if bound_dmabuf_idx.is_none()
+                            && let Some(idx) = host.bind_pending_dmabuf(video_ipc.as_ref())
+                        {
+                            bound_dmabuf_idx = Some(idx);
+                            let _ = demand_flip.take_present_rx();
+                        }
                         let flip_t0 = Instant::now();
                         let rendered_scrim = ef.night_scrim_alpha;
                         match host.render_and_swap_with_camera(
@@ -4522,6 +4731,7 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                                         bound_dmabuf_idx,
                                         proj_frame_updated,
                                         demand_driven: false,
+                                        direct_overlay: false,
                                         was_idle_parked,
                                         present_rx_us: None,
                                         submit_done_us: None,
@@ -4691,7 +4901,7 @@ mod tests {
     #[test]
     fn p1_1_volume_set_only_mutes_music_and_l1_consumed_inputs_are_skipped() {
         // (a) Adjusting Nav/Phone prompt volume must NOT emit HalCommand::SetMute!
-        let (v_nav, m_nav) = volume_action_to_hal_cmds(KodoAudioStream::Nav, 50, false, 63);
+        let (v_nav, m_nav) = volume_action_to_hal_cmds(KodoAudioStream::Nav, 50, false, 63, None);
         assert!(matches!(
             v_nav,
             HalCommand::SetVolume {
@@ -4701,7 +4911,8 @@ mod tests {
         ));
         assert!(m_nav.is_none(), "Nav volume must never emit SetMute");
 
-        let (v_phone, m_phone) = volume_action_to_hal_cmds(KodoAudioStream::Phone, 40, false, 63);
+        let (v_phone, m_phone) =
+            volume_action_to_hal_cmds(KodoAudioStream::Phone, 40, false, 63, None);
         assert!(matches!(
             v_phone,
             HalCommand::SetVolume {
@@ -4711,7 +4922,24 @@ mod tests {
         ));
         assert!(m_phone.is_none(), "Phone volume must never emit SetMute");
 
-        let (_, m_music) = volume_action_to_hal_cmds(KodoAudioStream::Music, 40, true, 63);
+        // Touch-drag while Siri (`MzdAudioStream::Voice`) is latched preserves `Voice`!
+        let (v_voice, m_voice) = volume_action_to_hal_cmds(
+            KodoAudioStream::Phone,
+            40,
+            false,
+            63,
+            Some(MzdAudioStream::Voice),
+        );
+        assert!(matches!(
+            v_voice,
+            HalCommand::SetVolume {
+                stream: Some(MzdAudioStream::Voice),
+                ..
+            }
+        ));
+        assert!(m_voice.is_none(), "Voice volume must never emit SetMute");
+
+        let (_, m_music) = volume_action_to_hal_cmds(KodoAudioStream::Music, 40, true, 63, None);
         assert_eq!(m_music, Some(HalCommand::SetMute { muted: true }));
 
         // (b) Wake-consumed and stealth-dark inputs MUST be skipped by Guest
@@ -7033,5 +7261,84 @@ mod tests {
 
         drop(bridge);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wave19c_resolve_reverse_camera_signal_gates_lock_on_bound_dmabuf_and_preserves_fmvss_fault()
+    {
+        // When camera.sock DMABUF IPC is active, `sig=2` WITHOUT a bound DMABUF stays warming
+        // (<= 1 frame, zero solid-black Frame-0 blend!).
+        assert_eq!(
+            resolve_reverse_camera_signal(None, 2, true, false, false),
+            (false, true)
+        );
+        assert_eq!(
+            resolve_reverse_camera_signal(Some(2), 2, true, false, false),
+            (false, true)
+        );
+
+        // Once `bind_pending_camera_dmabuf()` binds a real `RG16` frame -> locked immediately!
+        assert_eq!(
+            resolve_reverse_camera_signal(Some(2), 2, true, true, false),
+            (true, false)
+        );
+        assert_eq!(
+            resolve_reverse_camera_signal(None, 0, true, true, false),
+            (true, false)
+        );
+
+        // Hardware camera fault (`sig == 1`) ALWAYS fails closed to `(false, false)` (FMVSS 111).
+        assert_eq!(
+            resolve_reverse_camera_signal(Some(1), 2, true, true, true),
+            (false, false)
+        );
+        assert_eq!(
+            resolve_reverse_camera_signal(None, 1, true, true, true),
+            (false, false)
+        );
+
+        // Legacy SHM / `mzd-vm` (`cam_ipc_connected == false`) preserves existing lock detection.
+        assert_eq!(
+            resolve_reverse_camera_signal(None, 2, false, false, false),
+            (true, false)
+        );
+        assert_eq!(
+            resolve_reverse_camera_signal(None, 0, false, false, true),
+            (true, false)
+        );
+        assert_eq!(
+            resolve_reverse_camera_signal(None, 0, false, false, false),
+            (false, true)
+        );
+    }
+
+    #[test]
+    fn wave19c_direct_overlay_eligibility_gates_scrim_overlays_reverse_and_host_ready() {
+        let mut ef = KodoFrameState {
+            screen: Screen::CarPlay,
+            awake: true,
+            wake: 1.0,
+            cp_w: 1.0,
+            cp_unblur: 1.0,
+            night_scrim_alpha: 0.0,
+            ..Default::default()
+        };
+
+        let demand_ok = is_demand_carplay_eligible(true, false, true, true, true, false, &ef);
+        assert!(demand_ok);
+        assert!(is_direct_overlay_carplay_eligible(demand_ok, true, &ef));
+        assert!(!is_direct_overlay_carplay_eligible(demand_ok, false, &ef));
+        assert!(!is_direct_overlay_carplay_eligible(false, true, &ef));
+
+        // Night scrim > 0.001 drops back to GLES2 so dimming renders over CarPlay!
+        ef.night_scrim_alpha = 0.25;
+        assert!(!is_direct_overlay_carplay_eligible(demand_ok, true, &ef));
+
+        // Volume HUD / Reverse / transitions drop `demand_eligible` -> atomic 0-seam GLES exit!
+        ef.night_scrim_alpha = 0.0;
+        ef.vol_phase = VolHudPhase::Shown;
+        let demand_vol = is_demand_carplay_eligible(true, false, true, true, true, false, &ef);
+        assert!(!demand_vol);
+        assert!(!is_direct_overlay_carplay_eligible(demand_vol, true, &ef));
     }
 }
