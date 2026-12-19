@@ -554,17 +554,57 @@ impl KodoEngine {
         self.screen = target;
         self.reverse_warmup_elapsed_s = 0.0;
         self.reverse_fade_elapsed_s = 0.0;
+        self.reverse_exit_elapsed_s = 0.0;
         if had_live_camera {
-            // Phase 1 (160 ms easeOutCubic): blur crisp Reverse -> blurred Reverse glass (1.06x, 0.14 smoke)
-            self.reverse_exit_phase = ReverseExitPhase::Blurring;
-            self.reverse_exit_elapsed_s = 0.0;
-            self.springs.rev_w.snap(1.0);
+            // Single seamless 240 ms easeOutCubic cross-dissolve (zero 2-phase blur-pause-unblur,
+            // zero 1.06x scale zoom-out — symmetric mirror of the single-phase Reverse entry!).
+            if target == Screen::CarPlay {
+                if self.carplay_video_ready {
+                    self.reverse_exit_phase = ReverseExitPhase::UnblurringCarPlay;
+                    self.springs.rev_w.snap(0.0);
+                } else if self.carplay_live {
+                    self.reverse_exit_phase = ReverseExitPhase::HoldingCarPlay;
+                    self.springs.rev_w.snap(1.0);
+                } else {
+                    self.screen = Screen::Home;
+                    self.home_idx = super::HOME_STOP_CARPLAY;
+                    self.snap_native_plane_weights(Screen::Home);
+                    self.reverse_exit_phase = ReverseExitPhase::DissolvingToNative;
+                    self.springs.rev_w.snap(0.0);
+                }
+            } else {
+                self.snap_native_plane_weights(target);
+                self.reverse_exit_phase = ReverseExitPhase::DissolvingToNative;
+                self.springs.rev_w.snap(0.0);
+            }
         } else {
             // Exited while still in crisp WarmingUpPassthrough (or SignalUnavailable) -> 0 ms clean return!
             self.reverse_exit_phase = ReverseExitPhase::Idle;
-            self.reverse_exit_elapsed_s = 0.0;
             self.springs.rev_w.snap(0.0);
         }
+    }
+
+    fn snap_native_plane_weights(&mut self, dest: Screen) {
+        self.springs
+            .home_w
+            .snap(if dest == Screen::Home { 1.0 } else { 0.0 });
+        self.springs
+            .set_w
+            .snap(if dest == Screen::Settings { 1.0 } else { 0.0 });
+        self.springs
+            .fm_w
+            .snap(if dest == Screen::Fm { 1.0 } else { 0.0 });
+        self.springs
+            .maps_w
+            .snap(if dest == Screen::Maps { 1.0 } else { 0.0 });
+        self.springs
+            .standby_w
+            .snap(if dest == Screen::CarPlayStandby {
+                1.0
+            } else {
+                0.0
+            });
+        self.springs.cp_w.snap(0.0);
     }
 
     pub(crate) fn set_audio_source(&mut self, src: AudioSource) {

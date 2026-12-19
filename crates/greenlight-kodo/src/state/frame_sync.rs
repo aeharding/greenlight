@@ -7,10 +7,10 @@ use super::glyph::morph_glyph_into;
 use super::pose::ComputedPoses;
 use super::{
     CARPLAY_ENTER_DISSOLVE_END, CARPLAY_UNBLUR_SECS, KodoEngine, LifecycleOpState, MAP_ZOOM_MAX,
-    MAP_ZOOM_MIN, MapFrameState, MapOrientation, REVERSE_EXIT_BLUR_SECS,
-    REVERSE_EXIT_CARPLAY_UNBLUR_SECS, REVERSE_EXIT_NATIVE_DISSOLVE_SECS,
-    REVERSE_WARMUP_TIMEOUT_SECS, ReverseExitPhase, SET_ROW_PITCH, SET_VISIBLE_ROWS, Screen,
-    ease_out_cubic, ease_out_cubic_01, ease_out_quart, reverse_fade_ease_out, smoothstep,
+    MAP_ZOOM_MIN, MapFrameState, MapOrientation, REVERSE_EXIT_CARPLAY_UNBLUR_SECS,
+    REVERSE_EXIT_NATIVE_DISSOLVE_SECS, REVERSE_WARMUP_TIMEOUT_SECS, ReverseExitPhase,
+    SET_ROW_PITCH, SET_VISIBLE_ROWS, Screen, ease_out_cubic, ease_out_cubic_01,
+    reverse_fade_ease_out, smoothstep,
 };
 
 impl KodoEngine {
@@ -93,11 +93,8 @@ impl KodoEngine {
         self.frame.reverse_exit_phase = self.reverse_exit_phase;
         self.frame.reverse_exit_progress = match self.reverse_exit_phase {
             ReverseExitPhase::Idle => 0.0,
-            ReverseExitPhase::Blurring => {
-                ease_out_cubic(self.reverse_exit_elapsed_s, REVERSE_EXIT_BLUR_SECS)
-            }
             ReverseExitPhase::HoldingCarPlay => 1.0,
-            ReverseExitPhase::UnblurringCarPlay => ease_out_quart(
+            ReverseExitPhase::UnblurringCarPlay => ease_out_cubic(
                 self.reverse_exit_elapsed_s,
                 REVERSE_EXIT_CARPLAY_UNBLUR_SECS,
             ),

@@ -414,14 +414,9 @@ impl KodoEngine {
                             3.0,
                         );
                     } else {
-                        // Track 3 drives Step-3 `InProgress { RebootToStock }` authoritatively when
-                        // executing `kexec-stock`, keeping bench/sim (no CMUBOOT) non-wedged.
-                        let notice = if self.lifecycle.live_usb_try {
-                            "Returning to Mazda Connect…"
-                        } else {
-                            "Restarting to Mazda Connect…"
-                        };
-                        self.set_status_notice_for(notice, 3.0);
+                        // Do NOT paint a transient ~200-500 ms "Restarting…" / "Returning…"
+                        // notice right before `mzdd` blanks LVDS and reboots; keep the UI calm
+                        // until hardware blank (errors/interlocks still show a 3 s notice).
                         self.push_action(KodoAction::RequestRebootToStock);
                     }
                 }
@@ -497,7 +492,8 @@ impl KodoEngine {
                         );
                     } else {
                         self.usb_os_bundle_dismissed_fp = Some(bundle.fingerprint);
-                        self.set_status_notice_for("Starting from USB…", 3.0);
+                        // Keep UI calm until `mzdd` blanks LVDS and hands off to `mzd-boot`
+                        // (no transient ~200-500 ms "Starting from USB…" flash).
                         self.push_action(KodoAction::RequestUsbOsUpdate {
                             mode: UsbUpdateMode::Try,
                         });
@@ -513,7 +509,8 @@ impl KodoEngine {
                         );
                     } else {
                         self.usb_os_bundle_dismissed_fp = Some(bundle.fingerprint);
-                        self.set_status_notice_for("Restarting to installer…", 3.0);
+                        // Keep UI calm until `mzdd` blanks LVDS and hands off to `mzd-boot`
+                        // (no transient ~200-500 ms "Restarting to installer…" flash).
                         self.push_action(KodoAction::RequestUsbOsUpdate {
                             mode: UsbUpdateMode::Install,
                         });

@@ -494,6 +494,9 @@ pub struct FrameDrawStats {
     /// `bm` weight passed into `draw_reverse_single_pass` this frame (`None` if not called).
     #[cfg(test)]
     pub reverse_single_pass_bm: Option<f32>,
+    /// Scale zoom factor passed on Reverse exit (`Some(1.0)` = zero scale zoom-out!).
+    #[cfg(test)]
+    pub reverse_exit_zoom: Option<f32>,
 }
 
 pub struct KodoRenderer {
@@ -1622,34 +1625,35 @@ impl KodoRenderer {
             }
         }
 
-        // Reverse Exit Phase 1 (Blurring 160 ms) & Phase 2 (HoldingCarPlay serene still blur):
-        // Single GL_BLEND-OFF full-screen pass + 1-shot Kawase snapshot on frame 0!
+        // Single-phase seamless Reverse Exit: capture 1-shot Reverse snapshot ONCE on Frame 0 for
+        // whichever exit phase begins (`HoldingCarPlay`, `UnblurringCarPlay`, or `DissolvingToNative`).
         if !in_reverse_screen
-            && matches!(
-                f.reverse_exit_phase,
-                crate::state::ReverseExitPhase::Blurring
-                    | crate::state::ReverseExitPhase::HoldingCarPlay
-            )
+            && f.reverse_exit_phase != crate::state::ReverseExitPhase::Idle
+            && !self.reverse_exit_blur_captured
         {
-            if !self.reverse_exit_blur_captured {
-                self.reverse_exit_blur_captured = true;
-                let rev_2d = self.active_reverse_tex();
-                let (rev_src, rev_ext) = self.external_reverse_tex.unwrap_or((rev_2d, false));
-                self.run_kawase_2pass(rev_src, rev_ext, rev_2d, 1.0, 0.0);
-                self.blur_valid = false;
-                self.blur_stage = CarPlayBlurStage::Empty;
-                self.retained_cp_blur = false;
-                self.blur_holds_reverse = true;
-                self.last_stats.kawase_ran = true;
+            self.reverse_exit_blur_captured = true;
+            let rev_2d = self.active_reverse_tex();
+            let (rev_src, rev_ext) = self.external_reverse_tex.unwrap_or((rev_2d, false));
+            self.run_kawase_2pass(rev_src, rev_ext, rev_2d, 1.0, 0.0);
+            self.blur_valid = false;
+            self.blur_stage = CarPlayBlurStage::Empty;
+            self.retained_cp_blur = false;
+            self.blur_holds_reverse = true;
+            self.blur_b_gen = self.blur_b_gen.wrapping_add(1);
+            self.fbo_backdrop_cache = None;
+            self.last_stats.kawase_ran = true;
+        }
+
+        // Reverse Exit `HoldingCarPlay` (rare `!carplay_video_ready` wait): hold calm `1.00x`
+        // Reverse snapshot (ZERO 1.06x zoom-in, ZERO 0.14 smoke bounce!) until first IDR binds.
+        if !in_reverse_screen
+            && f.reverse_exit_phase == crate::state::ReverseExitPhase::HoldingCarPlay
+        {
+            #[cfg(test)]
+            {
+                self.last_stats.reverse_exit_zoom = Some(1.0);
             }
-            let p = if f.reverse_exit_phase == crate::state::ReverseExitPhase::Blurring {
-                f.reverse_exit_progress.clamp(0.0, 1.0)
-            } else {
-                1.0
-            };
-            let rev_zoom = 1.0 + 0.06 * p;
-            let rev_smoke = 0.14 * p;
-            self.draw_reverse_single_pass(target_fbo, p, rev_zoom, rev_smoke);
+            self.draw_reverse_single_pass(target_fbo, 1.0, 1.0, 0.0);
             if f.vol_phase != crate::state::VolHudPhase::Hidden || f.vol_alpha > 0.015 {
                 self.draw_volume_layer(f, true);
             }
@@ -1973,7 +1977,12 @@ impl KodoRenderer {
         // PASS 3: Single Non-Blended Full-Screen Base Composite (GL_BLEND OFF!)
         // ------------------------------------------------------------------
         let composite_transition = if reverse_unblur_cp {
-            [0.0, 1.06, 0.14, 0.0]
+            #[cfg(test)]
+            {
+                self.last_stats.reverse_exit_zoom = Some(1.0);
+            }
+            // Single seamless 240 ms easeOutCubic cross-dissolve: Reverse (1.00x) -> crisp CarPlay (1.00x).
+            [0.0, 1.0, 0.0, 0.0]
         } else if direct_cp_unblur {
             if self.blur_valid && !self.blur_holds_reverse {
                 // Optical 1.18x -> 1.00x rack-focus un-blur from retained CarPlay bokeh
@@ -1984,11 +1993,15 @@ impl KodoRenderer {
             }
         } else if reverse_dissolve_native {
             let d = (1.0 - f.reverse_exit_progress.clamp(0.0, 1.0)).clamp(0.0, 1.0);
-            // CRITICAL: once `d <= 0.001` (final 1-2 frames of 220 ms easeOutCubic), clear
+            #[cfg(test)]
+            {
+                self.last_stats.reverse_exit_zoom = Some(1.0);
+            }
+            // CRITICAL: once `d <= 0.001` (final 1-2 frames of 240 ms easeOutCubic), clear
             // `transition[1]` back to `0.0` so `COMPOSITE_FRAG`'s `uTransition.y > 0.5 &&
             // uTransition.w <= 0.001` branch NEVER false-triggers and flashes 100% backup cam!
             if d > 0.001 {
-                [modal_w, 1.06, 0.14, d]
+                [modal_w, 1.0, 0.0, d]
             } else {
                 [modal_w, 0.0, 0.0, 0.0]
             }

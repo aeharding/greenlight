@@ -15,7 +15,10 @@ use crate::carplay_hid::{
     CarPlayHidReport, CarPlayHidSender, CarPlayHidState, CarPlayKeyResult, emit_carplay_hid_report,
 };
 use crate::display::{CpuDrmDisplay, CpuPresentArgs};
-use crate::guest_storage::{AsyncGuestStorageFlusher, GuestSettings, GuestStorage};
+use crate::guest_storage::{
+    AsyncGuestStorageFlusher, CachedPairedDevice, GuestSettings, GuestStorage,
+    MAX_CACHED_PAIRED_DEVICES,
+};
 use crate::input::{self, UiEvent};
 use crate::kodo_host::linux_gles::{
     KodoFlipSubmit, KodoGlesHost, KodoSwapMetrics, PendingKodoFlip,
@@ -52,8 +55,8 @@ use greenlight_kodo::state::{
     CAT_DISPLAY, DISPLAY_ROW_AUDIO_BREATH, DISPLAY_ROW_AUTO_SCREEN_OFF, DISPLAY_ROW_ILLUMINATION,
     DISPLAY_ROW_NIGHT_TRIM, DISPLAY_ROW_TIME_FORMAT, DISPLAY_ROW_TIMEZONE,
     DISPLAY_ROW_WAKE_FOR_NAV, KodoAction, KodoEngine, KodoInput, KodoSettingValue,
-    KodoVehicleState, LifecycleOpState, MapOrientation, ReverseExitPhase, Screen, SettingRowId,
-    TouchEventKind, VolHudPhase,
+    KodoVehicleState, LifecycleOpState, MapOrientation, PairedDeviceUi, ReverseExitPhase, Screen,
+    SettingRowId, TouchEventKind, VolHudPhase,
 };
 use greenlight_maps::{GeoCoord, GpsFix};
 use greenlight_recorder::{FlightEmitter, FlightEvent};
@@ -98,6 +101,130 @@ const DRM_RECOVERY_SETTLE_GRACE: Duration = Duration::from_millis(250);
 /// Bounded grace while `mzdd` enables BlueZ `Powered -> Pairable -> Discoverable` (up to <= 3 s
 /// retries before `mzdd` emits `discoverable=true` or `fault=Some(...)`), plus post-cancel grace.
 const PAIRING_ACK_GRACE: Duration = Duration::from_secs(4);
+/// Bounded cold-boot grace during which `mzdd`'s pre-`bluetoothd` initial empty `HalEvent::Bluetooth`
+/// replay (`t ~ 1.8 s`, ~2.6 s before `bt_ready` at `t ~ 4.4 s`) MUST NOT erase persisted
+/// `cached_paired_devices` from Home Frame 1 (eliminates the `"Pair Phone"` boot flash).
+const BOOT_BT_CACHE_GRACE: Duration = Duration::from_secs(8);
+
+#[derive(Debug, Default, Clone, Copy)]
+struct BootBtCacheState {
+    /// `true` while cold-boot UI is displaying persisted `cached_paired_devices` awaiting
+    /// authoritative BlueZ startup (or user forget/clear/pairing action).
+    active: bool,
+    /// `true` if `mzdd` emitted an initial empty `HalEvent::Bluetooth` before `bt_ready`.
+    observed_empty_hal_bt: bool,
+}
+
+impl BootBtCacheState {
+    const fn new(has_cached_devices: bool) -> Self {
+        Self {
+            active: has_cached_devices,
+            observed_empty_hal_bt: false,
+        }
+    }
+
+    fn on_user_mutation(&mut self) {
+        self.active = false;
+    }
+
+    /// Returns `true` when an early empty `HalEvent::Bluetooth` should preserve the hydrated
+    /// paired-phone cache instead of flashing `"Pair Phone"` before `bluetoothd` finishes loading.
+    fn should_preserve_cached_on_bt_event(
+        &mut self,
+        devices: &[BluetoothDevice],
+        discoverable: bool,
+        fault: Option<&str>,
+        boot_elapsed: Duration,
+    ) -> bool {
+        if !self.active {
+            return false;
+        }
+        if !devices.is_empty() || discoverable {
+            self.active = false;
+            return false;
+        }
+        if fault.is_some() {
+            return true;
+        }
+        self.observed_empty_hal_bt = true;
+        if boot_elapsed < BOOT_BT_CACHE_GRACE {
+            true
+        } else {
+            self.active = false;
+            false
+        }
+    }
+
+    /// Reconcile back to empty `[]` if `BOOT_BT_CACHE_GRACE` elapses with BlueZ never reporting
+    /// any paired phone and no live CarPlay session (e.g. Bluetooth DB wiped offline).
+    fn should_expire_grace(&mut self, boot_elapsed: Duration, carplay_live: bool) -> bool {
+        if self.active && !carplay_live && boot_elapsed >= BOOT_BT_CACHE_GRACE {
+            self.active = false;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+fn cached_paired_devices_to_ui(cached: &[CachedPairedDevice]) -> Vec<PairedDeviceUi> {
+    cached
+        .iter()
+        .take(MAX_CACHED_PAIRED_DEVICES)
+        .map(|d| PairedDeviceUi::new(&d.name, false, false))
+        .collect()
+}
+
+fn cached_paired_devices_to_bt(cached: &[CachedPairedDevice]) -> Vec<BluetoothDevice> {
+    cached
+        .iter()
+        .take(MAX_CACHED_PAIRED_DEVICES)
+        .filter(|d| !d.address.is_empty())
+        .map(|d| BluetoothDevice {
+            address: d.address.clone(),
+            name: d.name.clone(),
+            connected: false,
+            connecting: false,
+        })
+        .collect()
+}
+
+/// Convert live BlueZ `BluetoothDevice` list into compact `CachedPairedDevice` entries, placing the
+/// active/most-recently-connected phone first so next boot shows the primary phone from Frame 0.
+fn bt_devices_to_cached(
+    devices: &[BluetoothDevice],
+    preferred_name: Option<&str>,
+    prev_primary_name: Option<&str>,
+) -> Vec<CachedPairedDevice> {
+    let mut out: Vec<CachedPairedDevice> = devices
+        .iter()
+        .take(MAX_CACHED_PAIRED_DEVICES)
+        .filter(|d| !d.name.trim().is_empty())
+        .map(|d| CachedPairedDevice {
+            name: d.name.trim().to_string(),
+            address: d.address.trim().to_ascii_uppercase(),
+        })
+        .collect();
+    let priority_name = preferred_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            devices
+                .iter()
+                .find(|d| d.connected || d.connecting)
+                .map(|d| d.name.trim())
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| prev_primary_name.map(str::trim).filter(|s| !s.is_empty()));
+    if let Some(target) = priority_name
+        && let Some(pos) = out.iter().position(|d| d.name.eq_ignore_ascii_case(target))
+        && pos > 0
+    {
+        let primary = out.remove(pos);
+        out.insert(0, primary);
+    }
+    out
+}
 
 fn snapshot_bt_devices(devices: &[BluetoothDevice]) -> HashMap<String, bool> {
     devices
@@ -1438,6 +1565,14 @@ fn hydrate_kodo_and_subsys_from_settings(
         cfg.favorites_mapping = fav;
         subsys.buttons.set_config(cfg);
     }
+
+    // Hydrate cached paired phones strictly before Frame 1 (never overwriting live BlueZ state on
+    // a later `adopt_hello_storage` reload) so Home Stop 0 & Standby immediately show the known
+    // phone (`"Starting CarPlay…"` / `"Connecting to …"`) instead of flashing `"Pair Phone"`.
+    if engine.paired_devices().is_empty() && !settings.cached_paired_devices.is_empty() {
+        let ui_devs = cached_paired_devices_to_ui(&settings.cached_paired_devices);
+        engine.set_paired_devices(&ui_devs);
+    }
 }
 
 /// Push persisted Guest display preferences to `mzdd` (called on boot and on `mzdd` reconnect).
@@ -2482,7 +2617,10 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
     let mut udp_batch: Vec<UiEvent> = Vec::with_capacity(16);
     let mut kodo_actions: Vec<KodoAction> = Vec::with_capacity(16);
     let mut prev_set_scroll_sample = (0.0f32, 0.0f32, 0.0f32);
-    let mut bt_devices: Vec<BluetoothDevice> = Vec::new();
+    let mut bt_devices: Vec<BluetoothDevice> =
+        cached_paired_devices_to_bt(&storage.settings().cached_paired_devices);
+    let mut boot_bt_cache =
+        BootBtCacheState::new(!storage.settings().cached_paired_devices.is_empty());
     let mut bt_pairing = BtPairingSync::default();
     let mut pending_ssp_addr: Option<String> = None;
     let mut active_connect_bt_mac: Option<String> = None;
@@ -2770,6 +2908,14 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                             &mut engine,
                             &mut subsys,
                         );
+                        if bt_devices.is_empty()
+                            && !storage.settings().cached_paired_devices.is_empty()
+                        {
+                            bt_devices = cached_paired_devices_to_bt(
+                                &storage.settings().cached_paired_devices,
+                            );
+                            boot_bt_cache = BootBtCacheState::new(true);
+                        }
                         last_1hz_sec = u64::MAX;
                     }
                     last_max_vol = hello.max_volume.max(1);
@@ -2965,30 +3111,61 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                         fault,
                         ..
                     } => {
-                        let outcome = bt_pairing.on_bt_event(
-                            &adapter_name,
-                            discoverable,
-                            remaining_s,
+                        if boot_bt_cache.should_preserve_cached_on_bt_event(
                             &devices,
+                            discoverable,
                             fault.as_deref(),
-                            now,
-                            now_ms,
-                            elapsed_s,
-                            &mut subsys,
-                            &mut engine,
-                        );
-                        if outcome.new_phone_paired {
-                            if let Some(ref mac) = outcome.paired_mac {
-                                active_connect_bt_mac = Some(mac.clone());
-                            }
-                            gl_log!(
-                                "BT_NEW_PHONE_PAIRED: devices={} discoverable={discoverable} mac={} name='{}'",
-                                devices.len(),
-                                outcome.paired_mac.as_deref().unwrap_or("<unknown>"),
-                                outcome.paired_name.as_deref().unwrap_or("<unnamed>")
+                            boot_t.elapsed(),
+                        ) {
+                            engine.set_pairing_state(
+                                discoverable,
+                                f32::from(remaining_s),
+                                false,
+                                adapter_name.trim(),
                             );
+                            let fault_val = fault
+                                .as_deref()
+                                .map(greenlight_kodo::state::StackStr::from_str_trunc);
+                            engine.handle_input(KodoInput::CarPlayFault(fault_val), elapsed_s);
+                        } else {
+                            let outcome = bt_pairing.on_bt_event(
+                                &adapter_name,
+                                discoverable,
+                                remaining_s,
+                                &devices,
+                                fault.as_deref(),
+                                now,
+                                now_ms,
+                                elapsed_s,
+                                &mut subsys,
+                                &mut engine,
+                            );
+                            if outcome.new_phone_paired {
+                                if let Some(ref mac) = outcome.paired_mac {
+                                    active_connect_bt_mac = Some(mac.clone());
+                                }
+                                gl_log!(
+                                    "BT_NEW_PHONE_PAIRED: devices={} discoverable={discoverable} mac={} name='{}'",
+                                    devices.len(),
+                                    outcome.paired_mac.as_deref().unwrap_or("<unknown>"),
+                                    outcome.paired_name.as_deref().unwrap_or("<unnamed>")
+                                );
+                            }
+                            bt_devices = devices;
+                            if fault.is_none() {
+                                let prev_primary = storage
+                                    .settings()
+                                    .cached_paired_devices
+                                    .first()
+                                    .map(|d| d.name.clone());
+                                let next_cached = bt_devices_to_cached(
+                                    &bt_devices,
+                                    subsys.last_carplay_device(),
+                                    prev_primary.as_deref(),
+                                );
+                                let _ = storage.sync_cached_paired_devices(&next_cached);
+                            }
                         }
-                        bt_devices = devices;
                     }
                     HalEvent::BtSspRequest {
                         address,
@@ -3327,6 +3504,9 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
             last_carplay_live = carplay_live;
             hid_sender.reset_session_log();
             if carplay_live {
+                if let Some(cp_name) = subsys.last_carplay_device() {
+                    let _ = storage.promote_cached_paired_device_name(cp_name);
+                }
                 last_active_carplay_bt_mac = resolve_active_carplay_bt_mac(
                     &bt_devices,
                     active_connect_bt_mac.as_deref(),
@@ -3930,6 +4110,7 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                     }
                 }
                 KodoAction::StartBtPairing => {
+                    boot_bt_cache.on_user_mutation();
                     active_connect_bt_mac = None;
                     bt_pairing.on_start_pairing(&bt_devices, now);
                     let active_mac = resolve_active_carplay_bt_mac(
@@ -4074,10 +4255,13 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                     }
                 }
                 KodoAction::ForgetPairedDevice { index, name } => {
+                    boot_bt_cache.on_user_mutation();
                     if let Some(dev) = bt_devices.get(index).filter(|d| d.name == name.as_str()) {
                         let addr = dev.address.clone();
                         let forgetting_last_device =
                             is_forgetting_last_bt_device(&bt_devices, &addr);
+                        let _ =
+                            storage.remove_cached_paired_device(Some(&addr), Some(name.as_str()));
                         active_connect_bt_mac = None;
                         if carplay_live {
                             teardown_local_carplay_video(
@@ -4114,6 +4298,8 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                             );
                         }
                         let _ = mzd.send_cmd(HalCommand::BtForget { address: addr });
+                    } else {
+                        let _ = storage.remove_cached_paired_device(None, Some(name.as_str()));
                     }
                 }
                 KodoAction::RespondSspConfirm { accepted } => {
@@ -4145,6 +4331,8 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                     }
                 }
                 KodoAction::RequestClearPairings => {
+                    boot_bt_cache.on_user_mutation();
+                    let _ = storage.clear_cached_paired_devices();
                     active_connect_bt_mac = None;
                     if carplay_live {
                         teardown_local_carplay_video(
@@ -4206,6 +4394,9 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                         gl_warn!("MZD_USB_OS_UPDATE_STORAGE_FLUSH_ERR: {e}");
                     }
                     pending_usb_update_cmd_id = mzd.send_cmd_ack(HalCommand::UsbUpdate { mode });
+                    if pending_usb_update_cmd_id.is_none() && !rev_hw {
+                        engine.set_status_notice_for("Mazda HAL unavailable", 3.0);
+                    }
                 }
                 KodoAction::RequestDeepSleep => {
                     if !engine.frame().awake && !rev_hw {
@@ -4272,7 +4463,7 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
         let screen_now = engine.frame().screen;
         let cam_visible = rev_hw || screen_now == Screen::Reverse;
         let keep_cam_for_exit_blur =
-            !cam_visible && engine.frame().reverse_exit_phase == ReverseExitPhase::Blurring;
+            !cam_visible && engine.frame().reverse_exit_phase != ReverseExitPhase::Idle;
         if !cam_visible && !keep_cam_for_exit_blur {
             if let Some(DisplayBackend::KodoGles(ref mut host)) = backend {
                 host.release_active_camera_dmabufs(camera_ipc.as_ref());
@@ -4387,6 +4578,11 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
         let sec = elapsed_s as u64;
         if sec != last_1hz_sec {
             last_1hz_sec = sec;
+            if boot_bt_cache.should_expire_grace(boot_t.elapsed(), carplay_live) {
+                bt_devices.clear();
+                engine.set_paired_devices(&[]);
+                let _ = storage.clear_cached_paired_devices();
+            }
             let unix_s = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map(|d| d.as_secs() as i64)
@@ -7340,5 +7536,103 @@ mod tests {
         let demand_vol = is_demand_carplay_eligible(true, false, true, true, true, false, &ef);
         assert!(!demand_vol);
         assert!(!is_direct_overlay_carplay_eligible(demand_vol, true, &ef));
+    }
+
+    #[test]
+    fn wave20c_boot_cached_paired_phone_hydrates_frame0_and_reconciles_bluez() {
+        use greenlight_kodo::state::CarPlayLinkStatus;
+
+        let settings = GuestSettings {
+            cached_paired_devices: vec![CachedPairedDevice {
+                name: "Alexander's iPhone".into(),
+                address: "02:00:00:00:00:AA".into(),
+            }],
+            ..Default::default()
+        };
+
+        // 1. Pre-Frame-1 hydration populates `paired_devices` & `CarPlayLinkStatus::Connecting`
+        //    immediately so Home Stop 0 & Standby NEVER flash `"Pair Phone"` on boot!
+        let mut engine = KodoEngine::new_live();
+        let mut subsys = GuestSubsystems::new(ButtonRouterConfig::default(), None);
+        hydrate_kodo_and_subsys_from_settings(&settings, &mut engine, &mut subsys);
+        assert_eq!(engine.paired_devices().len(), 1);
+        assert_eq!(
+            engine.paired_devices()[0].name.as_str(),
+            "Alexander's iPhone"
+        );
+        assert_eq!(
+            engine.frame().carplay_device_name.as_str(),
+            "Alexander's iPhone"
+        );
+        assert_eq!(engine.frame().carplay_status, CarPlayLinkStatus::Connecting);
+
+        // 2. Early pre-BlueZ empty `HalEvent::Bluetooth` replay (`t < 8 s`) preserves cache!
+        let mut cache_state = BootBtCacheState::new(true);
+        assert!(cache_state.should_preserve_cached_on_bt_event(
+            &[],
+            false,
+            None,
+            Duration::from_millis(1_850),
+        ));
+        assert!(cache_state.should_preserve_cached_on_bt_event(
+            &[],
+            false,
+            Some("Bluetooth initializing"),
+            Duration::from_secs(10),
+        ));
+        assert!(!cache_state.should_expire_grace(Duration::from_secs(4), false));
+
+        // 3. Authoritative live BlueZ snapshot (`t = 4.4 s`) promotes immediately & prioritizes
+        //    last connected CarPlay phone at index 0.
+        let live_devs = vec![
+            BluetoothDevice {
+                address: "02:00:00:00:00:BB".into(),
+                name: "Passenger iPhone".into(),
+                connected: false,
+                connecting: false,
+            },
+            BluetoothDevice {
+                address: "02:00:00:00:00:aa".into(),
+                name: "Alexander's iPhone".into(),
+                connected: true,
+                connecting: false,
+            },
+        ];
+        assert!(!cache_state.should_preserve_cached_on_bt_event(
+            &live_devs,
+            false,
+            None,
+            Duration::from_millis(4_420),
+        ));
+        let cached_out = bt_devices_to_cached(&live_devs, None, None);
+        assert_eq!(cached_out.len(), 2);
+        assert_eq!(cached_out[0].name, "Alexander's iPhone");
+        assert_eq!(cached_out[0].address, "02:00:00:00:00:AA");
+
+        // 4. Subsequent empty snapshot (after BlueZ became authoritative, e.g. user cleared
+        //    pairings) is NOT suppressed so `"Pair Phone"` shows honestly.
+        assert!(!cache_state.should_preserve_cached_on_bt_event(
+            &[],
+            false,
+            None,
+            Duration::from_secs(5),
+        ));
+
+        // 5. Offline Bluetooth DB wipe (`>= 8 s` with no live BlueZ phones and `!carplay_live`)
+        //    expires grace cleanly; active CarPlay keeps grace from wiping the live phone.
+        let mut wiped = BootBtCacheState::new(true);
+        assert!(!wiped.should_expire_grace(Duration::from_secs(9), true));
+        assert!(wiped.should_expire_grace(Duration::from_secs(8), false));
+        assert!(!wiped.should_expire_grace(Duration::from_secs(9), false));
+
+        // 6. User forget/clear/pair immediately disables cache grace.
+        let mut mutated = BootBtCacheState::new(true);
+        mutated.on_user_mutation();
+        assert!(!mutated.should_preserve_cached_on_bt_event(
+            &[],
+            false,
+            None,
+            Duration::from_secs(1),
+        ));
     }
 }

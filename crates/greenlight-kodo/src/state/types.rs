@@ -25,12 +25,10 @@ pub const CONNECT_HANDOFF_HOLD_SECS: f32 = 10.0;
 pub const FIRST_BOOT_USB_NOTICE: &str = "Greenlight ready — you can remove the USB drive";
 /// Smooth single-pass Reverse entry optical crossfade (`200 ms easeOutCubic`) once CVBS locks (Drive #8).
 pub const REVERSE_ENTRY_TRANSITION_SECS: f32 = 0.200;
-/// Reverse exit Phase 1: crisp Reverse (1.00x) -> blurred Reverse glass (1.06x, 0.14 smoke) over `160 ms easeOutCubic`.
-pub const REVERSE_EXIT_BLUR_SECS: f32 = 0.160;
-/// Reverse exit Phase 3 (to CarPlay): blurred Reverse (1.06x) -> crisp CarPlay (1.00x) over `240 ms easeOutQuart`.
+/// Single seamless Reverse -> CarPlay exit cross-dissolve (`240 ms easeOutCubic`, zero zoom-out).
 pub const REVERSE_EXIT_CARPLAY_UNBLUR_SECS: f32 = 0.240;
-/// Reverse exit Phase 3 (to native Home/Settings/FM/Maps): blurred Reverse -> destination over `220 ms easeOutCubic`.
-pub const REVERSE_EXIT_NATIVE_DISSOLVE_SECS: f32 = 0.220;
+/// Single seamless Reverse -> native (Home/Settings/FM/Maps) exit cross-dissolve (`240 ms easeOutCubic`, zero zoom-out).
+pub const REVERSE_EXIT_NATIVE_DISSOLVE_SECS: f32 = 0.240;
 /// Safety ceiling (`4.0 s`) for holding blurred Reverse while waiting for fresh CarPlay DMABUF.
 pub const REVERSE_EXIT_HOLD_TIMEOUT_SECS: f32 = 4.0;
 /// Unified Greenlight -> CarPlay rack-focus entry duration (`320 ms easeOutCubic`, `1.18x -> 1.00x`).
@@ -176,18 +174,16 @@ pub fn acc_off_exhale_wake(elapsed_s: f32, start_wake: f32) -> f32 {
     start_wake.clamp(0.0, 1.0) * (1.0 - ease)
 }
 
-/// Clean-slate single-pass Reverse exit choreography (Drive #8 — 0 stacked GL_BLEND passes).
+/// Single-phase seamless Reverse exit choreography (0 stacked GL_BLEND passes, 0 scale zoom-out).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ReverseExitPhase {
     #[default]
     Idle,
-    /// Phase 1 (160 ms easeOutCubic): crisp Reverse (1.00x) -> blurred Reverse (1.06x, 0.14 smoke).
-    Blurring,
-    /// Phase 2 (wait for fresh CarPlay DMABUF): serene still blurred Reverse (1.06x, 0.14 smoke).
+    /// Brief calm hold on 1.00x Reverse snapshot only if CarPlay video needs a fresh IDR to bind.
     HoldingCarPlay,
-    /// Phase 3 (240 ms easeOutQuart on fresh DMABUF): blurred Reverse (1.06x) -> crisp CarPlay (1.00x).
+    /// Single seamless `240 ms easeOutCubic` cross-dissolve: Reverse (1.00x) -> crisp CarPlay (1.00x).
     UnblurringCarPlay,
-    /// Phase 3 (220 ms easeOutCubic to native view): blurred Reverse (1.06x) -> destination scene.
+    /// Single seamless `240 ms easeOutCubic` cross-dissolve: Reverse (1.00x) -> native destination.
     DissolvingToNative,
 }
 

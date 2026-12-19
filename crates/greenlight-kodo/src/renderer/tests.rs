@@ -2138,34 +2138,31 @@ fn gc2000_fillrate_pass_budget_hard_gate_all_views_and_transitions() {
     renderer.render_frame(&engine, 0);
     assert_frame_budget("settled:Reverse_LiveVideo", renderer.last_stats());
 
-    // ── D. REVERSE -> CARPLAY (BLUR 160ms + HOLD + UNBLUR 240ms) ─────────
+    // ── D. REVERSE -> CARPLAY (HOLD ON PAUSED VIDEO + SINGLE 240ms UNBLUR) ──
     engine.handle_input(KodoInput::ReverseChanged { engaged: false }, now);
     let mut rev_exit_cp_kawase = 0u32;
-    // Phase 1: Blurring (160 ms)
-    for _ in 0..12 {
-        now += dt as f64;
-        engine.step(dt, now);
-        renderer.render_frame(&engine, 0);
-        let st = renderer.last_stats();
-        assert_frame_budget("transition:Reverse_Exit_Blurring", st);
-        if st.kawase_ran {
-            rev_exit_cp_kawase += 1;
-        }
-    }
     assert_eq!(
         engine.frame().reverse_exit_phase,
         ReverseExitPhase::HoldingCarPlay
     );
-    // Phase 2: HoldingCarPlay (serene still blurred Reverse awaiting fresh CarPlay IDR)
-    for _ in 0..24 {
+    // HoldingCarPlay (1-shot Reverse snapshot on Frame 0, then 0 Kawase passes while awaiting IDR)
+    for frame_i in 0..24 {
         now += dt as f64;
         engine.step(dt, now);
         renderer.render_frame(&engine, 0);
         let st = renderer.last_stats();
         assert_frame_budget("transition:Reverse_Exit_HoldingCarPlay", st);
-        assert!(!st.kawase_ran, "HoldingCarPlay MUST run 0 Kawase passes");
+        if st.kawase_ran {
+            rev_exit_cp_kawase += 1;
+        }
+        if frame_i > 0 {
+            assert!(
+                !st.kawase_ran,
+                "HoldingCarPlay frame {frame_i} MUST run 0 Kawase passes"
+            );
+        }
     }
-    // Phase 3: Fresh CarPlay IDR binds -> UnblurringCarPlay (240 ms)
+    // Fresh CarPlay IDR binds -> single 240 ms UnblurringCarPlay (0 Kawase passes, 1.00x zoom!)
     renderer.set_external_carplay_texture(Some((92, true)));
     engine.handle_input(KodoInput::CarPlayVideoReady(true), now);
     for _ in 0..18 {
@@ -2442,7 +2439,7 @@ fn gc2000_fillrate_pass_budget_hard_gate_all_views_and_transitions() {
         "Home->CarPlay with retained Home blur MUST run 0 Kawase passes"
     );
 
-    // ── G. REVERSE -> HOME (BLUR 160ms + DISSOLVE TO NATIVE 220ms) ───────
+    // ── G. REVERSE -> HOME (SINGLE SEAMLESS 240ms DISSOLVE TO NATIVE) ────
     engine.handle_input(KodoInput::GoScreen(Screen::Home), now);
     renderer.set_external_carplay_texture(None);
     engine.handle_input(KodoInput::CarPlayVideoReady(false), now);
@@ -2466,17 +2463,17 @@ fn gc2000_fillrate_pass_budget_hard_gate_all_views_and_transitions() {
     }
     engine.handle_input(KodoInput::ReverseChanged { engaged: false }, now);
     let mut rev_exit_home_kawase = 0u32;
-    for _ in 0..32 {
+    for frame_i in 0..24 {
         now += dt as f64;
         engine.step(dt, now);
         let phase = engine.frame().reverse_exit_phase;
         renderer.render_frame(&engine, 0);
         let st = renderer.last_stats();
         assert_frame_budget("transition:Reverse_Exit_to_Home", st);
-        if phase == ReverseExitPhase::DissolvingToNative {
+        if phase == ReverseExitPhase::DissolvingToNative && frame_i > 0 {
             assert!(
                 !st.kawase_ran,
-                "DissolvingToNative MUST run 0 Kawase passes"
+                "DissolvingToNative frame {frame_i} MUST run 0 Kawase passes"
             );
         }
         if phase != ReverseExitPhase::Idle && st.kawase_ran {
@@ -5804,4 +5801,141 @@ fn wave19c_reverse_exit_native_and_carplay_never_flash_backup_cam_on_any_frame()
         renderer.last_stats().kawase_ran,
         "Settings -> Reverse must capture fresh Settings mist instead of flashing stale CarPlay bokeh"
     );
+}
+
+#[test]
+fn wave20c_single_phase_reverse_exit_zero_zoom_out_and_frame0_paired_home() {
+    use crate::state::{CarPlayLinkStatus, KodoInput, PairedDeviceUi, ReverseExitPhase, Screen};
+
+    let _guard = mock_gl::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut renderer = KodoRenderer::new(
+        mock_gl::make_gl(mock_gl::MODE_GLES2_GC2000),
+        MsdfAtlas::builtin(),
+    )
+    .expect("GLES2 GC2000 renderer");
+    let mut engine = KodoEngine::new_live();
+    // Pillar 1: Hydrate cached paired phone strictly before Frame 1 -> Home Stop 0 renders
+    // "Alexander's iPhone" + "Starting CarPlay…" (`Connecting`) on Frame 1 (zero "Pair Phone" flash!).
+    engine.set_paired_devices(&[PairedDeviceUi::new("Alexander's iPhone", false, false)]);
+    assert_eq!(engine.frame().carplay_status, CarPlayLinkStatus::Connecting);
+    let dt = 1.0 / 60.0;
+    let mut now = 0.0f64;
+    for _ in 0..40 {
+        now += dt as f64;
+        engine.step(dt, now);
+    }
+    renderer.render_frame(&engine, 0);
+    while renderer.warm_next_deferred() {}
+    renderer.render_frame(&engine, 0);
+
+    // Pillar 2A: Live CarPlay -> Reverse -> CarPlay (with live NV12 CarPlay still bound!)
+    // MUST run ONE single seamless 240 ms dissolve with zoom == 1.00 (ZERO zoom-out!),
+    // exactly 1 Kawase snapshot on Frame 0, and ZERO backup-cam flash frames!
+    renderer.set_external_carplay_texture(Some((92, true)));
+    engine.handle_input(KodoInput::CarPlayConnected(true), now);
+    engine.handle_input(KodoInput::CarPlayVideoReady(true), now);
+    engine.handle_input(KodoInput::GoScreen(Screen::CarPlay), now);
+    for _ in 0..25 {
+        now += dt as f64;
+        engine.step(dt, now);
+        renderer.render_frame(&engine, 0);
+    }
+
+    renderer.set_external_reverse_texture(Some((88, false)));
+    engine.handle_input(
+        KodoInput::ReverseCameraSignal {
+            locked: true,
+            warming_up: false,
+        },
+        now,
+    );
+    engine.handle_input(KodoInput::ReverseChanged { engaged: true }, now);
+    for _ in 0..16 {
+        now += dt as f64;
+        engine.step(dt, now);
+        renderer.render_frame(&engine, 0);
+    }
+    assert!(engine.frame().reverse_video_alpha >= 0.999);
+
+    engine.handle_input(KodoInput::ReverseChanged { engaged: false }, now);
+    assert_eq!(
+        engine.frame().reverse_exit_phase,
+        ReverseExitPhase::UnblurringCarPlay
+    );
+    let mut cp_exit_kawase = 0u32;
+    let mut cp_exit_frames = 0u32;
+    for _ in 0..20 {
+        now += dt as f64;
+        engine.step(dt, now);
+        let phase = engine.frame().reverse_exit_phase;
+        renderer.render_frame(&engine, 0);
+        let st = renderer.last_stats();
+        assert!(!st.flashed_reverse_blur_in_composite);
+        if phase == ReverseExitPhase::UnblurringCarPlay {
+            cp_exit_frames += 1;
+            if st.kawase_ran {
+                cp_exit_kawase += 1;
+            }
+            assert_eq!(
+                st.reverse_exit_zoom,
+                Some(1.0),
+                "Reverse -> CarPlay exit must use 1.00x zoom (zero zoom-out jump)"
+            );
+            assert!(st.fullscreen_passes <= 1 && st.fullscreen_blended_passes == 0);
+        }
+    }
+    assert_eq!(
+        cp_exit_kawase, 1,
+        "Reverse -> CarPlay must run exactly 1 Kawase capture"
+    );
+    assert!(
+        (12..=16).contains(&cp_exit_frames),
+        "expected ~14 frames (240 ms), got {cp_exit_frames}"
+    );
+    assert_eq!(engine.frame().reverse_exit_phase, ReverseExitPhase::Idle);
+    assert!(!renderer.blur_holds_reverse);
+
+    // Pillar 2B: Reverse -> Home MUST also run ONE single seamless 240 ms dissolve with zoom == 1.00!
+    engine.handle_input(KodoInput::GoScreen(Screen::Home), now);
+    for _ in 0..25 {
+        now += dt as f64;
+        engine.step(dt, now);
+        renderer.render_frame(&engine, 0);
+    }
+    engine.handle_input(KodoInput::ReverseChanged { engaged: true }, now);
+    for _ in 0..16 {
+        now += dt as f64;
+        engine.step(dt, now);
+        renderer.render_frame(&engine, 0);
+    }
+    engine.handle_input(KodoInput::ReverseChanged { engaged: false }, now);
+    assert_eq!(
+        engine.frame().reverse_exit_phase,
+        ReverseExitPhase::DissolvingToNative
+    );
+    let mut home_exit_kawase = 0u32;
+    for _ in 0..20 {
+        now += dt as f64;
+        engine.step(dt, now);
+        let phase = engine.frame().reverse_exit_phase;
+        renderer.render_frame(&engine, 0);
+        let st = renderer.last_stats();
+        assert!(!st.flashed_reverse_blur_in_composite);
+        if phase == ReverseExitPhase::DissolvingToNative {
+            if st.kawase_ran {
+                home_exit_kawase += 1;
+            }
+            assert_eq!(
+                st.reverse_exit_zoom,
+                Some(1.0),
+                "Reverse -> Home exit must use 1.00x zoom (zero zoom-out jump)"
+            );
+        }
+    }
+    assert_eq!(
+        home_exit_kawase, 1,
+        "Reverse -> Home must run exactly 1 Kawase capture"
+    );
+    assert_eq!(engine.frame().reverse_exit_phase, ReverseExitPhase::Idle);
+    assert!(!renderer.blur_holds_reverse);
 }

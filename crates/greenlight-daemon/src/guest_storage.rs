@@ -21,6 +21,7 @@ use std::thread::{self, JoinHandle};
 pub const DEFAULT_GUEST_DIR: &str = "/var/lib/mzd/guest/greenlight";
 pub const DEFAULT_TIMEZONE: &str = "America/Chicago";
 pub const MAX_RADIO_PRESETS: usize = 12;
+pub const MAX_CACHED_PAIRED_DEVICES: usize = 6;
 const SETTINGS_FILE_NAME: &str = "settings.json";
 const MAX_SETTINGS_BYTES: usize = 64 * 1024;
 
@@ -29,6 +30,49 @@ pub struct FmPreset {
     pub slot: u8,
     pub freq_khz: u32,
     pub label: String,
+}
+
+/// Compact persisted paired-phone summary stored strictly inside `$MZD_GUEST_DIR/settings.json`
+/// so cold-boot Home Frame 1 immediately shows the known phone (`"Starting CarPlay…"` /
+/// `"Connecting to …"`) instead of briefly flashing `"Pair Phone"` before BlueZ finishes loading.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CachedPairedDevice {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub address: String,
+}
+
+fn sanitize_cached_paired_devices(raw: &[CachedPairedDevice]) -> Vec<CachedPairedDevice> {
+    let mut out: Vec<CachedPairedDevice> =
+        Vec::with_capacity(raw.len().min(MAX_CACHED_PAIRED_DEVICES));
+    for dev in raw {
+        let name: String = dev.name.trim().chars().take(48).collect();
+        if name.is_empty() {
+            continue;
+        }
+        let address: String = dev
+            .address
+            .trim()
+            .chars()
+            .take(32)
+            .collect::<String>()
+            .to_ascii_uppercase();
+        let dup = out.iter().any(|existing| {
+            if !address.is_empty() && !existing.address.is_empty() {
+                existing.address.eq_ignore_ascii_case(&address)
+            } else {
+                existing.name.eq_ignore_ascii_case(&name)
+            }
+        });
+        if dup {
+            continue;
+        }
+        out.push(CachedPairedDevice { name, address });
+        if out.len() >= MAX_CACHED_PAIRED_DEVICES {
+            break;
+        }
+    }
+    out
 }
 
 fn default_true() -> bool {
@@ -54,6 +98,8 @@ pub struct GuestSettings {
     pub map_north_up: bool,
     pub nav_gain_db: f32,
     pub fm_presets: Vec<FmPreset>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cached_paired_devices: Vec<CachedPairedDevice>,
 }
 
 impl Default for GuestSettings {
@@ -74,6 +120,7 @@ impl Default for GuestSettings {
             map_north_up: false,
             nav_gain_db: 0.0,
             fm_presets: Vec::new(),
+            cached_paired_devices: Vec::new(),
         }
     }
 }
@@ -98,6 +145,7 @@ impl GuestSettings {
             usize::from(p.slot) < MAX_RADIO_PRESETS && (87_700..=107_900).contains(&p.freq_khz)
         });
         self.fm_presets.truncate(MAX_RADIO_PRESETS);
+        self.cached_paired_devices = sanitize_cached_paired_devices(&self.cached_paired_devices);
     }
 
     pub fn night_mode_policy(&self) -> NightModePolicy {
@@ -303,6 +351,82 @@ impl GuestStorage {
 
     pub fn is_dirty(&self) -> bool {
         self.dirty
+    }
+
+    /// Update `cached_paired_devices` ONLY when the sanitized list actually changed, preventing
+    /// unnecessary steady-state eMMC writes when BlueZ/CarPlay re-emit identical snapshots.
+    pub fn sync_cached_paired_devices(&mut self, next: &[CachedPairedDevice]) -> bool {
+        let sanitized = sanitize_cached_paired_devices(next);
+        if self.settings.cached_paired_devices == sanitized {
+            return false;
+        }
+        self.settings.cached_paired_devices = sanitized;
+        self.dirty = true;
+        true
+    }
+
+    /// Promote (or insert) the most recently connected CarPlay phone name to index 0 so the next
+    /// boot immediately displays that phone on Home Stop 0 from Frame 0.
+    pub fn promote_cached_paired_device_name(&mut self, raw_name: &str) -> bool {
+        let name: String = raw_name.trim().chars().take(48).collect();
+        if name.is_empty() {
+            return false;
+        }
+        let mut next = self.settings.cached_paired_devices.clone();
+        if let Some(pos) = next.iter().position(|d| d.name.eq_ignore_ascii_case(&name)) {
+            if pos == 0 && next[0].name == name {
+                return false;
+            }
+            let mut item = next.remove(pos);
+            item.name = name;
+            next.insert(0, item);
+        } else {
+            next.insert(
+                0,
+                CachedPairedDevice {
+                    name,
+                    address: String::new(),
+                },
+            );
+        }
+        self.sync_cached_paired_devices(&next)
+    }
+
+    /// Remove a forgotten phone from `cached_paired_devices` immediately so an immediate ignition
+    /// cycle cannot resurrect a forgotten phone on the next boot.
+    pub fn remove_cached_paired_device(
+        &mut self,
+        address: Option<&str>,
+        name: Option<&str>,
+    ) -> bool {
+        let addr_norm = address.map(str::trim).filter(|s| !s.is_empty());
+        let name_norm = name.map(str::trim).filter(|s| !s.is_empty());
+        if addr_norm.is_none() && name_norm.is_none() {
+            return false;
+        }
+        let before = self.settings.cached_paired_devices.len();
+        self.settings.cached_paired_devices.retain(|d| {
+            let match_addr = addr_norm
+                .is_some_and(|a| !d.address.is_empty() && d.address.eq_ignore_ascii_case(a));
+            let match_name = name_norm.is_some_and(|n| d.name.eq_ignore_ascii_case(n));
+            !(match_addr || match_name)
+        });
+        if self.settings.cached_paired_devices.len() != before {
+            self.dirty = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Clear all cached paired phones immediately (e.g. on `ClearPairings` or authoritative 0-phone reconcile).
+    pub fn clear_cached_paired_devices(&mut self) -> bool {
+        if self.settings.cached_paired_devices.is_empty() {
+            return false;
+        }
+        self.settings.cached_paired_devices.clear();
+        self.dirty = true;
+        true
     }
 
     /// Prepare a sanitized snapshot for off-thread persistence and clear `dirty`.
@@ -827,5 +951,86 @@ mod tests {
         drop(flusher);
         let _ = fs::remove_dir_all(&dir1);
         let _ = fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn wave20c_cached_paired_devices_persist_dedup_and_avoid_redundant_dirty_writes() {
+        let dir = tmp_dir("cached-bt");
+        // Legacy settings.json without `cached_paired_devices` loads cleanly with empty cache.
+        fs::write(
+            dir.join(SETTINGS_FILE_NAME),
+            r#"{"schema":1,"day_brightness_pct":75}"#,
+        )
+        .unwrap();
+        let mut store = GuestStorage::open(dir.clone(), 4 * 1024 * 1024);
+        assert!(store.settings().cached_paired_devices.is_empty());
+        assert!(!store.is_dirty());
+
+        // First sync sanitizes whitespace/casing, deduplicates by MAC, and marks dirty ONCE.
+        let devs = vec![
+            CachedPairedDevice {
+                name: "  Alexander's iPhone  ".into(),
+                address: "aa:bb:cc:dd:ee:01".into(),
+            },
+            CachedPairedDevice {
+                name: "Duplicate MAC".into(),
+                address: "AA:BB:CC:DD:EE:01".into(),
+            },
+            CachedPairedDevice {
+                name: "   ".into(),
+                address: "aa:bb:cc:dd:ee:02".into(),
+            },
+            CachedPairedDevice {
+                name: "Work iPhone".into(),
+                address: "aa:bb:cc:dd:ee:03".into(),
+            },
+        ];
+        assert!(store.sync_cached_paired_devices(&devs));
+        assert!(store.is_dirty());
+        assert_eq!(store.settings().cached_paired_devices.len(), 2);
+        assert_eq!(
+            store.settings().cached_paired_devices[0],
+            CachedPairedDevice {
+                name: "Alexander's iPhone".into(),
+                address: "AA:BB:CC:DD:EE:01".into(),
+            }
+        );
+        assert!(store.flush().unwrap());
+        assert!(!store.is_dirty());
+
+        // Re-syncing identical data MUST NOT mark dirty (zero steady-state eMMC wear!).
+        assert!(!store.sync_cached_paired_devices(&devs));
+        assert!(!store.is_dirty());
+
+        // Reloading from disk hydrates exact persisted cache before Frame 1.
+        let mut reloaded = GuestStorage::open(dir.clone(), 4 * 1024 * 1024);
+        assert_eq!(
+            reloaded.settings().cached_paired_devices,
+            store.settings().cached_paired_devices
+        );
+
+        // Promoting second phone moves it to index 0 while preserving its MAC; repeating is a no-op.
+        assert!(reloaded.promote_cached_paired_device_name("Work iPhone"));
+        assert_eq!(
+            reloaded.settings().cached_paired_devices[0],
+            CachedPairedDevice {
+                name: "Work iPhone".into(),
+                address: "AA:BB:CC:DD:EE:03".into(),
+            }
+        );
+        assert!(reloaded.flush().unwrap());
+        assert!(!reloaded.promote_cached_paired_device_name("Work iPhone"));
+        assert!(!reloaded.is_dirty());
+
+        // Remove by MAC and clear all behave cleanly.
+        assert!(reloaded.remove_cached_paired_device(Some("aa:bb:cc:dd:ee:03"), None));
+        assert_eq!(reloaded.settings().cached_paired_devices.len(), 1);
+        assert!(reloaded.clear_cached_paired_devices());
+        assert!(reloaded.settings().cached_paired_devices.is_empty());
+        assert!(reloaded.flush().unwrap());
+        assert!(!reloaded.clear_cached_paired_devices());
+        assert!(!reloaded.is_dirty());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

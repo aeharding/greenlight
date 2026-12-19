@@ -5,7 +5,7 @@ use super::{
     ACC_OFF_EXHALE_SECS, AudioSource, AudioStream, CARPLAY_ENTER_DISSOLVE_END,
     CARPLAY_ENTER_HOLD_TIMEOUT_SECS, CARPLAY_EXIT_SECS, CARPLAY_UNBLUR_SECS, FmMode,
     HOME_STOP_CARPLAY, KodoAction, KodoEngine, KodoFrameState, MapOrientation,
-    REVERSE_ENTRY_TRANSITION_SECS, REVERSE_EXIT_BLUR_SECS, REVERSE_EXIT_CARPLAY_UNBLUR_SECS,
+    REVERSE_ENTRY_TRANSITION_SECS, REVERSE_EXIT_CARPLAY_UNBLUR_SECS,
     REVERSE_EXIT_HOLD_TIMEOUT_SECS, REVERSE_EXIT_NATIVE_DISSOLVE_SECS, REVERSE_WARMUP_TIMEOUT_SECS,
     ReverseExitPhase, SET_ROW_PITCH, SET_ROW_TOP, SET_VISIBLE_ROWS, STANDBY_ROW_PITCH,
     STANDBY_ROW_TOP, Screen, SettingsZone, StandbyMode, VOL_ENTER_SECS, VOL_EXIT_SECS,
@@ -78,11 +78,12 @@ impl KodoEngine {
             }
         }
 
-        // Drive #8: Clean-slate 60.0 FPS single-pass Reverse & Home<->CarPlay transitions!
+        // Clean-slate 60.0 FPS single-pass Reverse & Home<->CarPlay transitions:
         // 1. Reverse Entry: stay 100% crisp during <=1.5 s ADV7182 warmup; on locked=true run
         //    200 ms easeOutCubic single-pass optical crossfade from blurred outgoing -> live Reverse.
-        // 2. Reverse Exit: 160 ms easeOutCubic blur Reverse -> serene hold until CarPlay DMABUF
-        //    binds -> 240 ms easeOutQuart un-blur to crisp CarPlay (or 220 ms dissolve to native).
+        // 2. Reverse Exit: ONE single seamless 240 ms easeOutCubic cross-dissolve directly into
+        //    crisp CarPlay or native Home/Settings/FM/Maps (zero 2-phase blur-pause-unblur, zero
+        //    scale zoom-out; holds calm 1.00x snapshot only if CarPlay video needs a fresh IDR).
         if self.screen == Screen::Reverse {
             self.reverse_exit_phase = ReverseExitPhase::Idle;
             self.reverse_exit_elapsed_s = 0.0;
@@ -100,26 +101,6 @@ impl KodoEngine {
                 ReverseExitPhase::Idle => {
                     self.springs.rev_w.snap(0.0);
                 }
-                ReverseExitPhase::Blurring => {
-                    self.reverse_exit_elapsed_s =
-                        (self.reverse_exit_elapsed_s + dt).min(REVERSE_EXIT_BLUR_SECS);
-                    self.springs.rev_w.snap(1.0);
-                    if self.reverse_exit_elapsed_s >= REVERSE_EXIT_BLUR_SECS {
-                        self.reverse_exit_elapsed_s = 0.0;
-                        if self.screen == Screen::CarPlay {
-                            if self.carplay_video_ready {
-                                self.reverse_exit_phase = ReverseExitPhase::UnblurringCarPlay;
-                                self.springs.rev_w.snap(0.0);
-                            } else {
-                                self.reverse_exit_phase = ReverseExitPhase::HoldingCarPlay;
-                                self.springs.rev_w.snap(1.0);
-                            }
-                        } else {
-                            self.reverse_exit_phase = ReverseExitPhase::DissolvingToNative;
-                            self.springs.rev_w.snap(0.0);
-                        }
-                    }
-                }
                 ReverseExitPhase::HoldingCarPlay => {
                     self.reverse_exit_elapsed_s = (self.reverse_exit_elapsed_s + dt)
                         .min(REVERSE_EXIT_HOLD_TIMEOUT_SECS + 1.0);
@@ -136,6 +117,12 @@ impl KodoEngine {
                     {
                         self.screen = Screen::Home;
                         self.home_idx = HOME_STOP_CARPLAY;
+                        self.springs.home_w.snap(1.0);
+                        self.springs.cp_w.snap(0.0);
+                        self.springs.set_w.snap(0.0);
+                        self.springs.fm_w.snap(0.0);
+                        self.springs.maps_w.snap(0.0);
+                        self.springs.standby_w.snap(0.0);
                         self.reverse_exit_phase = ReverseExitPhase::DissolvingToNative;
                         self.reverse_exit_elapsed_s = 0.0;
                         self.springs.rev_w.snap(0.0);

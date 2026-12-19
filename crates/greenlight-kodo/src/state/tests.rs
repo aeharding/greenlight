@@ -598,11 +598,14 @@ fn reverse_fmvss_111_0ms_preemption_and_touch_lockout() {
         assert_eq!(eng.frame().rev_w, 1.0);
     }
 
-    // Hardware reverse disengages -> immediate screen return to prev_screen (FM) + smooth 160 ms blur exit!
+    // Hardware reverse disengages -> immediate screen return to prev_screen (FM) + single seamless 240 ms dissolve!
     eng.handle_input(KodoInput::ReverseChanged { engaged: false }, 2.5);
     assert_eq!(eng.frame().screen, Screen::Fm);
-    assert_eq!(eng.frame().reverse_exit_phase, ReverseExitPhase::Blurring);
-    let _ = step_frames(&mut eng, 25, 1.0 / 60.0, 2.5);
+    assert_eq!(
+        eng.frame().reverse_exit_phase,
+        ReverseExitPhase::DissolvingToNative
+    );
+    let _ = step_frames(&mut eng, 20, 1.0 / 60.0, 2.5);
     assert_eq!(eng.frame().reverse_exit_phase, ReverseExitPhase::Idle);
     assert_eq!(eng.frame().rev_w, 0.0);
 }
@@ -1479,12 +1482,13 @@ fn fmvss_111_inhibits_sleep_and_commander_steering_during_hw_reverse() {
         "RequestDeepSleep must never be emitted during live hardware Reverse"
     );
 
-    // 3. Releasing hw Reverse initiates smooth 220 ms exit crossfade & deferred sleep exhale -> RequestDeepSleep
+    // 3. Releasing hw Reverse initiates single seamless 240 ms exit dissolve & deferred sleep exhale -> RequestDeepSleep
     eng.handle_input(KodoInput::ReverseChanged { engaged: false }, t);
     assert_eq!(eng.frame().screen, Screen::Home);
-    assert!(
-        eng.frame().rev_w > 0.99,
-        "Reverse exit starts smooth 220 ms crossfade from live alpha"
+    assert_eq!(
+        eng.frame().reverse_exit_phase,
+        ReverseExitPhase::DissolvingToNative,
+        "Reverse exit starts single seamless 240 ms cross-dissolve directly into Home"
     );
     assert!(
         !eng.frame().awake,
@@ -1492,10 +1496,11 @@ fn fmvss_111_inhibits_sleep_and_commander_steering_during_hw_reverse() {
     );
     t = step_frames(&mut eng, 16, 1.0 / 60.0, t);
     assert_eq!(
-        eng.frame().rev_w,
-        0.0,
-        "Reverse exit crossfade must complete within 220 ms"
+        eng.frame().reverse_exit_phase,
+        ReverseExitPhase::Idle,
+        "Reverse exit crossfade must complete within 240 ms"
     );
+    assert_eq!(eng.frame().rev_w, 0.0);
     t = step_frames(&mut eng, 20, 1.0 / 60.0, t);
     assert!(
         eng.drain_actions()
@@ -3129,7 +3134,11 @@ fn boot_options_direct_handoff_commander_touch_and_interlock_safety() {
     eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.02);
     assert!(eng.frame().confirm_active.is_none());
     assert_eq!(eng.frame().lifecycle_op_visible, LifecycleOpState::Idle);
-    assert_eq!(eng.frame().status_notice.as_str(), "Opening Boot Options…");
+    assert!(
+        eng.frame().status_notice.is_empty(),
+        "BootOptions happy path must not flash transient Opening notice: {:?}",
+        eng.frame().status_notice.as_str()
+    );
     assert_eq!(
         eng.drain_actions().collect::<Vec<_>>(),
         vec![KodoAction::RequestEnterBootMenu]
@@ -3910,28 +3919,28 @@ fn drive8_single_pass_reverse_transitions_home_carplay_choreography_and_acc_off_
     t = step_frames(&mut eng, 8, 1.0 / 60.0, t); // 233 ms >= 200 ms
     assert!((eng.frame().reverse_video_alpha - 1.0).abs() < 1e-4);
 
-    // 3. Reverse -> Native Home exit: 160 ms Blurring -> 220 ms DissolvingToNative -> Idle!
+    // 3. Reverse -> Native Home exit: single seamless 240 ms easeOutCubic DissolvingToNative -> Idle!
     eng.handle_input(KodoInput::ReverseChanged { engaged: false }, t);
     assert_eq!(eng.frame().screen, Screen::Home);
-    assert_eq!(eng.frame().reverse_exit_phase, ReverseExitPhase::Blurring);
-    t = step_frames(&mut eng, 5, 1.0 / 60.0, t); // 83 ms mid-blur
-    assert_eq!(eng.frame().reverse_exit_phase, ReverseExitPhase::Blurring);
-    assert!(
-        eng.frame().reverse_exit_progress > 0.4 && eng.frame().reverse_exit_progress < 0.99,
-        "83 ms Reverse exit blur should be mid-ramp, got {}",
-        eng.frame().reverse_exit_progress
-    );
-    t = step_frames(&mut eng, 6, 1.0 / 60.0, t); // >= 160 ms -> DissolvingToNative
     assert_eq!(
         eng.frame().reverse_exit_phase,
         ReverseExitPhase::DissolvingToNative
     );
-    t = step_frames(&mut eng, 16, 1.0 / 60.0, t); // >= 220 ms -> Idle
+    t = step_frames(&mut eng, 6, 1.0 / 60.0, t); // 100 ms mid-dissolve
+    assert_eq!(
+        eng.frame().reverse_exit_phase,
+        ReverseExitPhase::DissolvingToNative
+    );
+    assert!(
+        eng.frame().reverse_exit_progress > 0.4 && eng.frame().reverse_exit_progress < 0.99,
+        "100 ms Reverse exit dissolve should be mid-ramp, got {}",
+        eng.frame().reverse_exit_progress
+    );
+    t = step_frames(&mut eng, 10, 1.0 / 60.0, t); // >= 240 ms -> Idle
     assert_eq!(eng.frame().reverse_exit_phase, ReverseExitPhase::Idle);
     assert_eq!(eng.frame().rev_w, 0.0);
 
-    // 4. Reverse -> CarPlay exit: Blurring (160 ms) -> HoldingCarPlay until CarPlayVideoReady(true)
-    //    -> UnblurringCarPlay (240 ms) -> settled crisp CarPlay!
+    // 4. Reverse -> CarPlay exit when video paused during Reverse: HoldingCarPlay -> 240 ms UnblurringCarPlay -> Idle!
     eng.handle_input(KodoInput::CarPlayConnected(true), t);
     eng.handle_input(KodoInput::CarPlayVideoReady(true), t);
     eng.handle_input(KodoInput::GoScreen(Screen::CarPlay), t);
@@ -3952,20 +3961,23 @@ fn drive8_single_pass_reverse_transitions_home_carplay_choreography_and_acc_off_
     eng.handle_input(KodoInput::CarPlayVideoReady(false), t);
     eng.handle_input(KodoInput::ReverseChanged { engaged: false }, t);
     assert_eq!(eng.frame().screen, Screen::CarPlay);
-    assert_eq!(eng.frame().reverse_exit_phase, ReverseExitPhase::Blurring);
-    t = step_frames(&mut eng, 11, 1.0 / 60.0, t); // >= 160 ms -> HoldingCarPlay
     assert_eq!(
         eng.frame().reverse_exit_phase,
         ReverseExitPhase::HoldingCarPlay
     );
-    // Stays serenely holding blurred Reverse while awaiting fresh CarPlay DMABUF
+    // Stays serenely holding 1.00x Reverse snapshot while awaiting fresh CarPlay DMABUF
     t = step_frames(&mut eng, 20, 1.0 / 60.0, t);
     assert_eq!(
         eng.frame().reverse_exit_phase,
         ReverseExitPhase::HoldingCarPlay
     );
-    // Fresh CarPlay IDR binds -> immediately transitions to 240 ms UnblurringCarPlay!
+    // Fresh CarPlay IDR binds -> immediately transitions to single 240 ms UnblurringCarPlay!
     eng.handle_input(KodoInput::CarPlayVideoReady(true), t);
+    assert_eq!(
+        eng.frame().reverse_exit_phase,
+        ReverseExitPhase::UnblurringCarPlay
+    );
+    assert_eq!(eng.frame().rev_w, 0.0);
     t = step_frames(&mut eng, 4, 1.0 / 60.0, t);
     assert_eq!(
         eng.frame().reverse_exit_phase,
@@ -4845,12 +4857,13 @@ fn usb_os_bundle_modal_commander_touch_single_screen_install_and_try() {
     }
 
     // 4. Push Install on single-screen modal -> IMMEDIATELY emits RequestUsbOsUpdate { Install }
-    //    and dismisses (zero Step-2 confirm in Kodo; `mzd-boot` owns the Install confirm!).
+    //    and dismisses cleanly with ZERO transient ~200-500 ms "Restarting to installer…" flash!
     eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.10);
     assert!(eng.frame().confirm_active.is_none());
-    assert_eq!(
-        eng.frame().status_notice.as_str(),
-        "Restarting to installer…"
+    assert!(
+        eng.frame().status_notice.is_empty(),
+        "happy-path Install trigger must not flash transient Restarting notice: {:?}",
+        eng.frame().status_notice.as_str()
     );
     assert_eq!(
         eng.drain_actions().collect::<Vec<_>>(),
@@ -4919,7 +4932,11 @@ fn usb_os_bundle_modal_commander_touch_single_screen_install_and_try() {
     let _ = eng.drain_actions().count();
     eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.60);
     assert!(eng.frame().confirm_active.is_none());
-    assert_eq!(eng.frame().status_notice.as_str(), "Starting from USB…");
+    assert!(
+        eng.frame().status_notice.is_empty(),
+        "happy-path Try trigger must not flash transient Starting notice: {:?}",
+        eng.frame().status_notice.as_str()
+    );
     assert_eq!(
         eng.drain_actions().collect::<Vec<_>>(),
         vec![KodoAction::RequestUsbOsUpdate {
@@ -5289,16 +5306,17 @@ fn walkup_bug1_and_bug4_live_usb_try_mode_suppresses_usb_popup_and_uses_exit_try
     );
 
     // 3. Activating Return to Mazda Connect opens ConfirmKind::RebootToStock and emits RequestRebootToStock
-    //    with calm "Returning to Mazda Connect…" status notice!
+    //    with ZERO transient half-second "Returning to Mazda Connect…" flash!
     let _ = eng.drain_actions().count();
     eng.activate_settings_action(SettingsRowAction::RebootToStock);
     assert_eq!(eng.frame().confirm_active, Some(ConfirmKind::RebootToStock));
     eng.handle_input(KodoInput::CommanderRotate(1), t + 0.02);
     eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.04);
     assert!(eng.frame().confirm_active.is_none());
-    assert_eq!(
-        eng.frame().status_notice.as_str(),
-        "Returning to Mazda Connect…"
+    assert!(
+        eng.frame().status_notice.is_empty(),
+        "happy-path Return to Mazda Connect must not flash transient Restarting notice: {:?}",
+        eng.frame().status_notice.as_str()
     );
     assert_eq!(
         eng.drain_actions().collect::<Vec<_>>(),
@@ -6555,4 +6573,114 @@ fn wave19c_touch_drag_pins_latched_vol_stream_against_background_sync() {
         )),
         "ongoing touch drag must remain pinned to Nav: {actions:?}"
     );
+}
+
+#[test]
+fn wave20c_single_phase_reverse_exit_and_zero_transient_restarting_flash() {
+    let mut eng = wake_engine();
+    let mut t = 2.0;
+
+    // 1. Pillar 2: Live CarPlay -> Reverse -> CarPlay enters UnblurringCarPlay on Frame 0 (single
+    //    240 ms easeOutCubic cross-dissolve, zero 2-phase Blurring step!).
+    eng.handle_input(KodoInput::CarPlayConnected(true), t);
+    eng.handle_input(KodoInput::CarPlayVideoReady(true), t);
+    eng.handle_input(KodoInput::GoScreen(Screen::CarPlay), t);
+    t = step_frames(&mut eng, 24, 1.0 / 60.0, t);
+    assert_eq!(eng.frame().screen, Screen::CarPlay);
+
+    eng.handle_input(
+        KodoInput::ReverseCameraSignal {
+            locked: true,
+            warming_up: false,
+        },
+        t,
+    );
+    eng.handle_input(KodoInput::ReverseChanged { engaged: true }, t);
+    t = step_frames(&mut eng, 16, 1.0 / 60.0, t);
+    assert_eq!(eng.frame().screen, Screen::Reverse);
+
+    eng.handle_input(KodoInput::ReverseChanged { engaged: false }, t);
+    assert_eq!(eng.frame().screen, Screen::CarPlay);
+    assert_eq!(
+        eng.frame().reverse_exit_phase,
+        ReverseExitPhase::UnblurringCarPlay
+    );
+    assert_eq!(eng.frame().rev_w, 0.0);
+    // Mid-sweep progress is monotonic easeOutCubic over 240 ms and settles cleanly to Idle.
+    let mut prev_p = 0.0f32;
+    for _ in 0..14 {
+        t += 1.0 / 60.0;
+        eng.step(1.0 / 60.0, t);
+        if eng.frame().reverse_exit_phase == ReverseExitPhase::UnblurringCarPlay {
+            assert!(eng.frame().reverse_exit_progress > prev_p);
+            prev_p = eng.frame().reverse_exit_progress;
+        }
+    }
+    t = step_frames(&mut eng, 2, 1.0 / 60.0, t);
+    assert_eq!(eng.frame().reverse_exit_phase, ReverseExitPhase::Idle);
+    assert!((eng.frame().cp_unblur - 1.0).abs() < 1e-4);
+
+    // 2. Pillar 2 edge case: CarPlay disconnects while in Reverse -> exits cleanly into Home
+    //    via single-phase DissolvingToNative (never stuck in HoldingCarPlay!).
+    eng.handle_input(KodoInput::ReverseChanged { engaged: true }, t);
+    t = step_frames(&mut eng, 16, 1.0 / 60.0, t);
+    eng.handle_input(KodoInput::CarPlayVideoReady(false), t);
+    eng.handle_input(KodoInput::CarPlayConnected(false), t);
+    eng.handle_input(KodoInput::ReverseChanged { engaged: false }, t);
+    assert_eq!(eng.frame().screen, Screen::Home);
+    assert_eq!(
+        eng.frame().reverse_exit_phase,
+        ReverseExitPhase::DissolvingToNative
+    );
+    t = step_frames(&mut eng, 1, 1.0 / 60.0, t);
+    assert!((eng.frame().screen_w[0] - 1.0).abs() < 1e-4);
+    t = step_frames(&mut eng, 15, 1.0 / 60.0, t);
+    assert_eq!(eng.frame().reverse_exit_phase, ReverseExitPhase::Idle);
+
+    // 3. Pillar 3: Boot Options & RebootToStock emit their KodoAction cleanly with ZERO transient
+    //    "Opening Boot Options…" / "Restarting to Mazda Connect…" flash, while interlocks STILL show!
+    eng.set_system_lifecycle(SystemLifecycleUiState::default()); // parked, no interlocks
+    let _ = eng.drain_actions().count();
+    eng.activate_settings_action(SettingsRowAction::BootOptions);
+    assert!(
+        eng.frame().status_notice.is_empty(),
+        "BootOptions must not flash transient Opening notice: {:?}",
+        eng.frame().status_notice.as_str()
+    );
+    assert!(matches!(
+        eng.frame().lifecycle_op_visible,
+        LifecycleOpState::Idle
+    ));
+    assert_eq!(
+        eng.drain_actions().collect::<Vec<_>>(),
+        vec![KodoAction::RequestEnterBootMenu]
+    );
+
+    eng.activate_settings_action(SettingsRowAction::RebootToStock);
+    assert_eq!(eng.frame().confirm_active, Some(ConfirmKind::RebootToStock));
+    eng.handle_input(KodoInput::CommanderRotate(1), t + 0.02);
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.04);
+    assert!(eng.frame().confirm_active.is_none());
+    assert!(
+        eng.frame().status_notice.is_empty(),
+        "RebootToStock confirm must not flash transient Restarting notice: {:?}",
+        eng.frame().status_notice.as_str()
+    );
+    assert!(matches!(
+        eng.frame().lifecycle_op_visible,
+        LifecycleOpState::Idle
+    ));
+    assert_eq!(
+        eng.drain_actions().collect::<Vec<_>>(),
+        vec![KodoAction::RequestRebootToStock]
+    );
+
+    // Safety interlock block MUST still display clear 3 s feedback (does NOT reboot!).
+    eng.set_vehicle_speed_kph_x10(120);
+    eng.activate_settings_action(SettingsRowAction::BootOptions);
+    assert!(
+        !eng.frame().status_notice.is_empty(),
+        "interlock block must still display park-required notice"
+    );
+    assert!(eng.drain_actions().next().is_none());
 }

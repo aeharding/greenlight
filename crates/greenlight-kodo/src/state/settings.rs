@@ -445,8 +445,8 @@ impl KodoEngine {
                     return;
                 }
                 // Hand off directly to standalone `mzd-boot`'s interactive menu (Stock Mazda
-                // Connect, Restore Factory, USB boot — zero double-confirm inside Greenlight).
-                self.set_status_notice_for("Opening Boot Options…", 3.0);
+                // Connect, Restore Factory, USB boot — zero double-confirm inside Greenlight and
+                // zero transient ~200-500 ms "Opening Boot Options…" flash before LVDS blanks).
                 self.push_action(KodoAction::RequestEnterBootMenu);
             }
             SettingsRowAction::RebootToStock => {

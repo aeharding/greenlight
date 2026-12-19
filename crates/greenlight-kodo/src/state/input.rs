@@ -319,6 +319,7 @@ impl KodoEngine {
                     } else if self.reverse_exit_phase == ReverseExitPhase::HoldingCarPlay {
                         self.reverse_exit_phase = ReverseExitPhase::UnblurringCarPlay;
                         self.reverse_exit_elapsed_s = 0.0;
+                        self.springs.rev_w.snap(0.0);
                     }
                 } else if !ready && self.screen == Screen::CarPlay {
                     // Keep blur ready if video drops before unblur completes.
