@@ -601,6 +601,12 @@ pub mod linux_gles {
             self.display.is_direct_overlay_active()
         }
 
+        /// True once Frame 0 of the active Reverse exit has captured its 1-shot Kawase snapshot
+        /// into `fbo_blur_b`, allowing `supervisor` to release camera DMABUFs immediately.
+        pub fn has_captured_reverse_exit_blur(&self) -> bool {
+            self.renderer.has_captured_reverse_exit_blur()
+        }
+
         /// Relinquish DRM master cleanly on `EvtYieldDrmMaster` while preserving EGL/GL context & shaders.
         pub fn drop_master(&mut self) -> Result<(), String> {
             // `GlDisplay::drop_master()` synchronously clears the DRM overlay pool; mirror that

@@ -584,7 +584,7 @@ impl KodoEngine {
         }
     }
 
-    fn snap_native_plane_weights(&mut self, dest: Screen) {
+    pub(super) fn snap_native_plane_weights(&mut self, dest: Screen) {
         self.springs
             .home_w
             .snap(if dest == Screen::Home { 1.0 } else { 0.0 });

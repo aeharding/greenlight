@@ -5862,6 +5862,7 @@ fn wave20c_single_phase_reverse_exit_zero_zoom_out_and_frame0_paired_home() {
         engine.frame().reverse_exit_phase,
         ReverseExitPhase::UnblurringCarPlay
     );
+    assert!(!renderer.has_captured_reverse_exit_blur());
     let mut cp_exit_kawase = 0u32;
     let mut cp_exit_frames = 0u32;
     for _ in 0..20 {
@@ -5872,6 +5873,7 @@ fn wave20c_single_phase_reverse_exit_zero_zoom_out_and_frame0_paired_home() {
         let st = renderer.last_stats();
         assert!(!st.flashed_reverse_blur_in_composite);
         if phase == ReverseExitPhase::UnblurringCarPlay {
+            assert!(renderer.has_captured_reverse_exit_blur());
             cp_exit_frames += 1;
             if st.kawase_ran {
                 cp_exit_kawase += 1;
@@ -5893,6 +5895,7 @@ fn wave20c_single_phase_reverse_exit_zero_zoom_out_and_frame0_paired_home() {
         "expected ~14 frames (240 ms), got {cp_exit_frames}"
     );
     assert_eq!(engine.frame().reverse_exit_phase, ReverseExitPhase::Idle);
+    assert!(!renderer.has_captured_reverse_exit_blur());
     assert!(!renderer.blur_holds_reverse);
 
     // Pillar 2B: Reverse -> Home MUST also run ONE single seamless 240 ms dissolve with zoom == 1.00!

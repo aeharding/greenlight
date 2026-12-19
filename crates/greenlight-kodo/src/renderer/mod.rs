@@ -831,6 +831,13 @@ impl KodoRenderer {
         self.tex_reverse[self.tex_reverse_active]
     }
 
+    /// True once Frame 0 of the active Reverse exit has captured its 1-shot Kawase snapshot into
+    /// `fbo_blur_b` (resets to `false` once `ReverseExitPhase::Idle` is reached).
+    #[inline]
+    pub fn has_captured_reverse_exit_blur(&self) -> bool {
+        self.reverse_exit_blur_captured
+    }
+
     /// Upload a new 800x480 RGBA8 CarPlay frame (desktop simulator / CPU fallback path).
     pub fn upload_carplay_rgba(&mut self, rgba: &[u8]) {
         if rgba.len() < (SCREEN_W * SCREEN_H * 4) as usize {

@@ -117,12 +117,7 @@ impl KodoEngine {
                     {
                         self.screen = Screen::Home;
                         self.home_idx = HOME_STOP_CARPLAY;
-                        self.springs.home_w.snap(1.0);
-                        self.springs.cp_w.snap(0.0);
-                        self.springs.set_w.snap(0.0);
-                        self.springs.fm_w.snap(0.0);
-                        self.springs.maps_w.snap(0.0);
-                        self.springs.standby_w.snap(0.0);
+                        self.snap_native_plane_weights(Screen::Home);
                         self.reverse_exit_phase = ReverseExitPhase::DissolvingToNative;
                         self.reverse_exit_elapsed_s = 0.0;
                         self.springs.rev_w.snap(0.0);

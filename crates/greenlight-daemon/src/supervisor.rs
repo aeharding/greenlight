@@ -144,6 +144,7 @@ impl BootBtCacheState {
             return false;
         }
         if fault.is_some() {
+            self.observed_empty_hal_bt = false;
             return true;
         }
         self.observed_empty_hal_bt = true;
@@ -155,10 +156,15 @@ impl BootBtCacheState {
         }
     }
 
-    /// Reconcile back to empty `[]` if `BOOT_BT_CACHE_GRACE` elapses with BlueZ never reporting
-    /// any paired phone and no live CarPlay session (e.g. Bluetooth DB wiped offline).
+    /// Reconcile back to empty `[]` ONLY if a healthy empty `HalEvent::Bluetooth` (`fault=None`)
+    /// was actually observed, `BOOT_BT_CACHE_GRACE` has elapsed, and CarPlay is not live
+    /// (never wipes persisted cache during Bluetooth init faults or delayed `adopt_hello_storage`).
     fn should_expire_grace(&mut self, boot_elapsed: Duration, carplay_live: bool) -> bool {
-        if self.active && !carplay_live && boot_elapsed >= BOOT_BT_CACHE_GRACE {
+        if self.active
+            && self.observed_empty_hal_bt
+            && !carplay_live
+            && boot_elapsed >= BOOT_BT_CACHE_GRACE
+        {
             self.active = false;
             true
         } else {
@@ -4462,8 +4468,16 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
         //     Offline Maps viewport, and present at locked 60 Hz VSYNC.
         let screen_now = engine.frame().screen;
         let cam_visible = rev_hw || screen_now == Screen::Reverse;
-        let keep_cam_for_exit_blur =
-            !cam_visible && engine.frame().reverse_exit_phase != ReverseExitPhase::Idle;
+        // Retain active camera DMABUF strictly until Frame 0 of Reverse exit captures its 1-shot
+        // Kawase snapshot into `fbo_blur_b` (releasing on Frame 1 so `mzd-cam` stays warm even
+        // across rare > 3 s `HoldingCarPlay` IDR waits!).
+        let exit_blur_captured = match backend {
+            Some(DisplayBackend::KodoGles(ref host)) => host.has_captured_reverse_exit_blur(),
+            _ => false,
+        };
+        let keep_cam_for_exit_blur = !cam_visible
+            && engine.frame().reverse_exit_phase != ReverseExitPhase::Idle
+            && !exit_blur_captured;
         if !cam_visible && !keep_cam_for_exit_blur {
             if let Some(DisplayBackend::KodoGles(ref mut host)) = backend {
                 host.release_active_camera_dmabufs(camera_ipc.as_ref());
@@ -7618,9 +7632,35 @@ mod tests {
             Duration::from_secs(5),
         ));
 
-        // 5. Offline Bluetooth DB wipe (`>= 8 s` with no live BlueZ phones and `!carplay_live`)
-        //    expires grace cleanly; active CarPlay keeps grace from wiping the live phone.
+        // 5. Offline Bluetooth DB wipe vs fault/uninitialized protection (`P1-1`):
+        //    (a) Before any healthy empty `HalEvent::Bluetooth` arrives (e.g. delayed
+        //        `adopt_hello_storage`), grace MUST NEVER expire or wipe disk cache at >= 8 s!
+        let mut uninit = BootBtCacheState::new(true);
+        assert!(!uninit.should_expire_grace(Duration::from_secs(12), false));
+
+        //    (b) Faulted BT (`fault: Some(...)`) clears `observed_empty_hal_bt` so a transient
+        //        BT init fault NEVER wipes persisted `cached_paired_devices` at >= 8 s!
+        let mut faulted = BootBtCacheState::new(true);
+        assert!(faulted.should_preserve_cached_on_bt_event(
+            &[],
+            false,
+            None,
+            Duration::from_secs(2),
+        ));
+        assert!(faulted.should_preserve_cached_on_bt_event(
+            &[],
+            false,
+            Some("Bluetooth initializing"),
+            Duration::from_secs(3),
+        ));
+        assert!(!faulted.should_expire_grace(Duration::from_secs(10), false));
+
+        //    (c) Healthy empty `HalEvent::Bluetooth` (`fault: None`, `devices: []`) followed by
+        //        `>= 8 s` expires cleanly when `!carplay_live` (while live CarPlay stays protected).
         let mut wiped = BootBtCacheState::new(true);
+        assert!(
+            wiped.should_preserve_cached_on_bt_event(&[], false, None, Duration::from_secs(2),)
+        );
         assert!(!wiped.should_expire_grace(Duration::from_secs(9), true));
         assert!(wiped.should_expire_grace(Duration::from_secs(8), false));
         assert!(!wiped.should_expire_grace(Duration::from_secs(9), false));
