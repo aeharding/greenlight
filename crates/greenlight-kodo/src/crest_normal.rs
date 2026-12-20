@@ -25,10 +25,13 @@ pub struct CrestNormalMap {
 pub fn decode_embedded() -> CrestNormalMap {
     decode_glnr(EMBEDDED_CREST_NORMAL_RLE)
         .filter(|m| m.width == CREST_NORMAL_WIDTH && m.height == CREST_NORMAL_HEIGHT)
-        .unwrap_or_else(|| CrestNormalMap {
-            width: 1,
-            height: 1,
-            rgba: vec![128, 128, 0, 0],
+        .unwrap_or_else(|| {
+            eprintln!("KODO_CREST_NORMAL_ERR: embedded GLNR decode failed");
+            CrestNormalMap {
+                width: 1,
+                height: 1,
+                rgba: vec![128, 128, 0, 0],
+            }
         })
 }
 

@@ -984,6 +984,10 @@ fn drain_subsys_directives(
 /// - Cold Boot Veil (`!init_rev && !stealth_prewake`): `28%` Day / `65%` Night over `380 ms`
 ///   strictly BEFORE `CmdGuestReady` (starts LEDs smoothly from `0` with zero full-Day flash!).
 /// - Cold Boot 0-Phone Home: `100%` over `280 ms` strictly BEFORE `CmdGuestReady`.
+/// - Door-Open Stealth Pre-Wake (`!init_rev && stealth_prewake`): pins `0%` (`ramp_ms: 0`)
+///   strictly BEFORE `CmdGuestReady` so `set_stealth_dark(false)` on ACC ON never flashes full-Day
+///   PWM, then smoothly ramps UP (`0 -> 28%/65%` over `380 ms` for Veil, or `0 -> 100%` over
+///   `280 ms` for 0-phone Home / pre-connected CarPlay).
 /// - Veil -> CarPlay / Home / modal / timeout / `bt_ready` empty: `100%` over `320 ms` phase-locked
 ///   with CarPlay unblur / Home bloom.
 /// - Live Day <-> Night flip while in Veil: gentle `28 <-> 65%` over `250 ms`.
@@ -1020,7 +1024,7 @@ impl BacklightScaleSync {
     }
 
     /// Compute the initial pre-`CmdGuestReady` backlight ramp command (strictly before Layer 1
-    /// lifts the LVDS backlight so physical LEDs ramp smoothly from `0` with zero flash!).
+    /// lifts the LVDS backlight so physical LEDs start smoothly from `0` with zero flash!).
     fn initial_cold_boot_cmd(
         &mut self,
         boot_veil_active: bool,
@@ -1033,9 +1037,17 @@ impl BacklightScaleSync {
             return None;
         }
         if stealth_prewake_boot {
-            // Keep `None` while dark so ACC-ON wake triggers the smooth reveal ramp.
-            self.last_sent_scale_pct = None;
-            return None;
+            // Pin `mzdd`'s transient scale to `0%` strictly BEFORE `CmdGuestReady` so when ACC
+            // turns ON (`set_stealth_dark(false)` -> `snap_awake()`), physical PWM remains 0
+            // (zero full-Day flash!) until `sync_for_frame` ramps smoothly UP (`0 -> 28%/65%`
+            // over `380 ms` for Boot Veil or `0 -> 100%` over `280 ms` for 0-phone Home /
+            // pre-connected CarPlay). FMVSS 111 Reverse bypasses `scale_pct == 0` in 0 ms inside
+            // `mzdd`, and `on_shutdown_reset()` resets `Some(0) -> 100%` on pre-wake timeout.
+            self.last_sent_scale_pct = Some(0);
+            return Some(HalCommand::SetBacklightScale {
+                scale_pct: 0,
+                ramp_ms: 0,
+            });
         }
         if boot_veil_active {
             let scale_pct = Self::veil_scale_pct(night_mode);
@@ -1061,8 +1073,8 @@ impl BacklightScaleSync {
         night_mode: bool,
     ) -> Option<HalCommand> {
         let in_rev = rev_hw || ef.screen == Screen::Reverse;
-        if !in_rev && !ef.awake && self.last_sent_scale_pct.is_none() {
-            // Still asleep in Door-Open Stealth Pre-Wake before ACC ON.
+        if !in_rev && !ef.awake && matches!(self.last_sent_scale_pct, None | Some(0)) {
+            // Still asleep in Door-Open Stealth Pre-Wake before ACC ON (pinned at 0% PWM).
             return None;
         }
         let in_active_veil = !in_rev
@@ -1082,7 +1094,7 @@ impl BacklightScaleSync {
             0
         } else {
             match self.last_sent_scale_pct {
-                None => {
+                None | Some(0) => {
                     if desired < Self::FULL_SCALE_PCT {
                         Self::VEIL_REVEAL_RAMP_MS
                     } else {
@@ -1105,8 +1117,9 @@ impl BacklightScaleSync {
         })
     }
 
-    /// Re-sync backlight scale after an `mzdd` reconnect (`HalFrame::Hello`) before re-signaling
-    /// `CmdGuestReady` (uses `ramp_ms: 0` so a mid-drive `mzdd` watchdog restart never dips brightness).
+    /// Re-sync backlight scale after an `mzdd` reconnect or late initial connect (`HalFrame::Hello`)
+    /// before signaling `CmdGuestReady` (uses `ramp_ms: 0` so a mid-drive `mzdd` watchdog restart
+    /// never dips brightness, while preserving a `0%` Door-Open Stealth Pre-Wake pin).
     fn on_hal_reconnect(
         &mut self,
         ef: &KodoFrameState,
@@ -1115,6 +1128,12 @@ impl BacklightScaleSync {
     ) -> Option<HalCommand> {
         let in_rev = rev_hw || ef.screen == Screen::Reverse;
         if !in_rev && !ef.awake {
+            if self.last_sent_scale_pct == Some(0) {
+                return Some(HalCommand::SetBacklightScale {
+                    scale_pct: 0,
+                    ramp_ms: 0,
+                });
+            }
             self.last_sent_scale_pct = None;
             return None;
         }
@@ -1135,7 +1154,7 @@ impl BacklightScaleSync {
         })
     }
 
-    /// Reset transient scale cleanly on shutdown if currently dimmed.
+    /// Reset transient scale cleanly on shutdown if currently dimmed (including stealth `0%` pin).
     fn on_shutdown_reset(&mut self) -> Option<HalCommand> {
         if self
             .last_sent_scale_pct
@@ -1149,6 +1168,32 @@ impl BacklightScaleSync {
         } else {
             None
         }
+    }
+}
+
+/// Re-sync transient backlight scale and signal `CmdGuestReady` on `HalFrame::Hello` strictly when
+/// this `hal.sock` connection has NOT already sent `CmdGuestReady` (genuine `mzdd` reconnect or
+/// late initial connect).
+///
+/// On normal cold boot, `MzdGuestClient::connect_with_wait()` connects `hal.sock` without draining
+/// the initial `HalFrame::Hello` that `mzdd` queues on accept, then cold boot sends
+/// `initial_cold_boot_cmd()` (`380 ms` / `280 ms` ramp, or `0%` stealth pin) +
+/// `signal_guest_ready()` (`is_guest_ready_sent() == true`). Skipping `on_hal_reconnect()` when
+/// `is_guest_ready_sent()` is already `true` ensures Loop Iteration #1's drained initial `Hello`
+/// never stomps the active cold-boot PWM ramp with `ramp_ms: 0`!
+fn handle_hal_hello_guest_ready(
+    mzd: &mut MzdGuestClient,
+    backlight_scale: &mut BacklightScaleSync,
+    ef: &KodoFrameState,
+    rev_hw: bool,
+    night_mode: bool,
+    caps: u32,
+) {
+    if !mzd.is_guest_ready_sent() {
+        if let Some(cmd) = backlight_scale.on_hal_reconnect(ef, rev_hw, night_mode) {
+            let _ = mzd.send_cmd(cmd);
+        }
+        let _ = mzd.signal_guest_ready(caps);
     }
 }
 
@@ -3219,15 +3264,18 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                             elapsed_s,
                         );
                     }
-                    // Always re-signal CmdGuestReady on Hello (mzd_adapter resets `guest_ready_sent`
-                    // on reconnect, so an `mzdd` restart receives accurate DRM capability flags).
-                    if let Some(cmd) =
-                        backlight_scale.on_hal_reconnect(engine.frame(), rev_hw, last_night)
-                    {
-                        let _ = mzd.send_cmd(cmd);
-                    }
+                    // Re-sync backlight scale + signal CmdGuestReady strictly on reconnect or late
+                    // initial connect (`!mzd.is_guest_ready_sent()`), so Loop Iteration #1's
+                    // drained initial `HalFrame::Hello` never overrides the cold-boot PWM ramp.
                     let caps = backend.as_ref().map_or(0, DisplayBackend::guest_ready_caps);
-                    let _ = mzd.signal_guest_ready(caps);
+                    handle_hal_hello_guest_ready(
+                        &mut mzd,
+                        &mut backlight_scale,
+                        engine.frame(),
+                        rev_hw,
+                        last_night,
+                        caps,
+                    );
                     push_display_prefs_to_mzdd(storage.settings(), &mut mzd);
                 }
                 HalFrame::Event(ev) => match ev {
@@ -8214,7 +8262,9 @@ mod tests {
             None
         );
 
-        // 8. Door-Open Stealth Pre-Wake stays silent while dark, then ramps 0 -> 28% / 380 ms on ACC ON!
+        // 8. Door-Open Stealth Pre-Wake pins `0%` before `CmdGuestReady` (zero full-Day flash on
+        //    ACC ON!), stays silent while dark, preserves `0%` across a late/reconnect Hello, and
+        //    ramps smoothly UP `0 -> 28% / 380 ms` on ACC ON!
         let mut bl_pw = BacklightScaleSync::new();
         let mut eng_pw = KodoEngine::new_live();
         eng_pw.set_paired_devices(&[PairedDeviceUi::new("Alexander’s iPhone", false, true)]);
@@ -8225,14 +8275,73 @@ mod tests {
             false,
             true
         ));
-        assert_eq!(bl_pw.initial_cold_boot_cmd(false, false, true, false), None);
+        assert_eq!(
+            bl_pw.initial_cold_boot_cmd(false, false, true, false),
+            Some(HalCommand::SetBacklightScale {
+                scale_pct: 0,
+                ramp_ms: 0,
+            })
+        );
         assert_eq!(bl_pw.sync_for_frame(eng_pw.frame(), false, false), None);
+        assert_eq!(
+            bl_pw.on_hal_reconnect(eng_pw.frame(), false, false),
+            Some(HalCommand::SetBacklightScale {
+                scale_pct: 0,
+                ramp_ms: 0,
+            })
+        );
         eng_pw.handle_input(KodoInput::WakeSleep { awake: true }, 2.0);
         assert_eq!(
             bl_pw.sync_for_frame(eng_pw.frame(), false, false),
             Some(HalCommand::SetBacklightScale {
                 scale_pct: 28,
                 ramp_ms: 380,
+            })
+        );
+
+        // 8b. 0-Phone Door-Open Stealth Pre-Wake pins `0%`, then ramps UP `0 -> 100% / 280 ms` on ACC ON,
+        //     and resets `0% -> 100%` cleanly if pre-wake times out into shutdown before ACC ON.
+        let mut bl_pw_home = BacklightScaleSync::new();
+        let mut eng_pw_home = KodoEngine::new_live();
+        assert!(!prepare_cold_boot_engine(
+            &mut eng_pw_home,
+            false,
+            false,
+            false,
+            true
+        ));
+        assert_eq!(
+            bl_pw_home.initial_cold_boot_cmd(false, false, true, false),
+            Some(HalCommand::SetBacklightScale {
+                scale_pct: 0,
+                ramp_ms: 0,
+            })
+        );
+        assert_eq!(
+            bl_pw_home.sync_for_frame(eng_pw_home.frame(), false, false),
+            None
+        );
+        let mut bl_pw_timeout = BacklightScaleSync::new();
+        assert_eq!(
+            bl_pw_timeout.initial_cold_boot_cmd(false, false, true, false),
+            Some(HalCommand::SetBacklightScale {
+                scale_pct: 0,
+                ramp_ms: 0,
+            })
+        );
+        assert_eq!(
+            bl_pw_timeout.on_shutdown_reset(),
+            Some(HalCommand::SetBacklightScale {
+                scale_pct: 100,
+                ramp_ms: 0,
+            })
+        );
+        eng_pw_home.handle_input(KodoInput::WakeSleep { awake: true }, 2.0);
+        assert_eq!(
+            bl_pw_home.sync_for_frame(eng_pw_home.frame(), false, false),
+            Some(HalCommand::SetBacklightScale {
+                scale_pct: 100,
+                ramp_ms: 280,
             })
         );
 
@@ -8245,5 +8354,270 @@ mod tests {
             })
         );
         assert_eq!(bl_pw.on_shutdown_reset(), None);
+    }
+
+    #[test]
+    fn wave22c_p1_1_and_p1_2_hal_wire_handshake_preserves_cold_ramp_and_stealth_prewake_zero() {
+        use mzd_protocol::{
+            CapabilitySupport, GUEST_CAP_REVERSE_RENDER, GuestStorageBacking, GuestStorageInfo,
+            HAL_SOCK_FILE, HalHello, HalServer, INPUT_SOCK_FILE, InputServer, MzdFlags,
+            STATE_SHM_FILE, StateShmWriter, StateSnapshot, VehicleRegion,
+        };
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static WIRE_TEST_SEQ: AtomicU64 = AtomicU64::new(1);
+
+        struct CleanupDir(std::path::PathBuf);
+        impl Drop for CleanupDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        fn make_hello(guest_dir: &std::path::Path) -> HalHello {
+            HalHello {
+                board_id: "mazda-gen1-w22c-test".into(),
+                display: [800, 480],
+                has_backup_camera: true,
+                has_carplay: true,
+                has_tuner: true,
+                has_hud: false,
+                hud_support: CapabilitySupport::Verified,
+                hud_live_tx_enabled: false,
+                bose_amp: true,
+                max_volume: 63,
+                region: VehicleRegion::NorthAmerica,
+                boot1_bytes: 0,
+                verified_eq_mask: 0,
+                verified_bcm_mask: 0,
+                audio_eq: Vec::new(),
+                vehicle_settings: Vec::new(),
+                guest_storage: GuestStorageInfo {
+                    path: guest_dir.to_string_lossy().into_owned(),
+                    backing: GuestStorageBacking::Memory,
+                    quota_bytes: 16 * 1024 * 1024,
+                },
+            }
+        }
+
+        fn drain_server_cmds(conn: &mut mzd_protocol::HalConn) -> Vec<HalCommand> {
+            let mut cmds = Vec::new();
+            let deadline = Instant::now() + Duration::from_millis(50);
+            loop {
+                match conn.try_recv() {
+                    Ok(Some(HalFrame::Command { cmd, .. })) => cmds.push(cmd),
+                    Ok(Some(_)) => {}
+                    Ok(None) => {
+                        if !cmds.is_empty() || Instant::now() >= deadline {
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                    Err(_) => break,
+                }
+            }
+            cmds
+        }
+
+        let seq = WIRE_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("gl-w22c-hal-wire-{}-{seq}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp run dir");
+        let _guard = CleanupDir(dir.clone());
+
+        let init_snap = StateSnapshot {
+            flags: MzdFlags::HAL_READY,
+            backlight_pct: 80,
+            volume: 20,
+            max_volume: 63,
+            ..Default::default()
+        };
+        let _shm_w = StateShmWriter::create(&dir.join(STATE_SHM_FILE), &init_snap).unwrap();
+        let mut inp_srv = InputServer::bind(&dir.join(INPUT_SOCK_FILE)).unwrap();
+        let hal_srv = HalServer::bind(&dir.join(HAL_SOCK_FILE)).unwrap();
+        let guest_dir = dir.join("guest");
+
+        // --- Subtest A (P1-1): Normal Cold Boot Veil -> Initial Hello MUST NOT stomp 380 ms ramp;
+        //     genuine `mzdd` drop + reconnect MUST re-sync with `ramp_ms: 0` + `GuestReady`! ---
+        let mut mzd = MzdGuestClient::new(&dir);
+        assert!(mzd.connect_with_wait(Duration::from_millis(50)));
+        let _ = inp_srv.accept_ready();
+        let mut srv_conn = hal_srv
+            .accept_nonblocking()
+            .unwrap()
+            .expect("server accepts cold-boot hal.sock");
+        srv_conn.send_hello(make_hello(&guest_dir)).unwrap();
+
+        let mut eng = KodoEngine::new_live();
+        eng.set_paired_devices(&[PairedDeviceUi::new("Alexander’s iPhone", false, true)]);
+        assert!(prepare_cold_boot_engine(
+            &mut eng, false, false, false, false
+        ));
+
+        let mut bl = BacklightScaleSync::new();
+        let init_cmd = bl
+            .initial_cold_boot_cmd(eng.is_boot_veil_active(), false, false, false)
+            .expect("cold-boot Veil ramp cmd");
+        assert!(mzd.send_cmd(init_cmd).is_some());
+        assert!(mzd.signal_guest_ready(GUEST_CAP_REVERSE_RENDER));
+        assert!(mzd.is_guest_ready_sent());
+
+        let cold_cmds = drain_server_cmds(&mut srv_conn);
+        assert_eq!(
+            cold_cmds,
+            vec![
+                HalCommand::SetBacklightScale {
+                    scale_pct: 28,
+                    ramp_ms: 380,
+                },
+                HalCommand::GuestReady {
+                    caps: GUEST_CAP_REVERSE_RENDER,
+                },
+            ]
+        );
+
+        // Loop Iteration #1 drains the initial `HalFrame::Hello` that `mzdd` queued on accept:
+        // `handle_hal_hello_guest_ready` MUST NOT emit a `ramp_ms: 0` override or duplicate `GuestReady`!
+        let mut frames = Vec::new();
+        mzd.drain_hal(&mut frames);
+        assert!(matches!(frames.as_slice(), [HalFrame::Hello(_)]));
+        handle_hal_hello_guest_ready(
+            &mut mzd,
+            &mut bl,
+            eng.frame(),
+            false,
+            false,
+            GUEST_CAP_REVERSE_RENDER,
+        );
+        assert!(
+            matches!(srv_conn.try_recv(), Ok(None)),
+            "initial HalFrame::Hello MUST NOT stomp active 380 ms cold-boot ramp"
+        );
+
+        // Genuine `mzdd` disconnect + reconnect resets `guest_ready_sent = false`, so the new
+        // `HalFrame::Hello` MUST re-sync `SetBacklightScale(28, 0)` strictly before `GuestReady`!
+        drop(srv_conn);
+        mzd.drain_hal(&mut frames);
+        assert!(!mzd.is_connected());
+        mzd.maybe_reconnect();
+        assert!(mzd.is_connected());
+        assert!(!mzd.is_guest_ready_sent());
+
+        let mut srv_conn2 = hal_srv
+            .accept_nonblocking()
+            .unwrap()
+            .expect("server accepts reconnected hal.sock");
+        srv_conn2.send_hello(make_hello(&guest_dir)).unwrap();
+        mzd.drain_hal(&mut frames);
+        assert!(matches!(frames.as_slice(), [HalFrame::Hello(_)]));
+        handle_hal_hello_guest_ready(
+            &mut mzd,
+            &mut bl,
+            eng.frame(),
+            false,
+            false,
+            GUEST_CAP_REVERSE_RENDER,
+        );
+        assert!(mzd.is_guest_ready_sent());
+        let reconnect_cmds = drain_server_cmds(&mut srv_conn2);
+        assert_eq!(
+            reconnect_cmds,
+            vec![
+                HalCommand::SetBacklightScale {
+                    scale_pct: 28,
+                    ramp_ms: 0,
+                },
+                HalCommand::GuestReady {
+                    caps: GUEST_CAP_REVERSE_RENDER,
+                },
+            ]
+        );
+        drop(srv_conn2);
+
+        // --- Subtest B (P1-2): Door-Open Stealth Pre-Wake wire sequence ---
+        //     `[SetBacklightScale(0, 0), GuestReady]` -> initial Hello (0 extra cmds) ->
+        //     ACC ON `SetBacklightScale(28, 380)` -> CarPlay IDR `SetBacklightScale(100, 320)`.
+        let mut mzd_pw = MzdGuestClient::new(&dir);
+        assert!(mzd_pw.connect_with_wait(Duration::from_millis(50)));
+        let _ = inp_srv.accept_ready();
+        let mut srv_pw = hal_srv
+            .accept_nonblocking()
+            .unwrap()
+            .expect("server accepts stealth pre-wake hal.sock");
+        srv_pw.send_hello(make_hello(&guest_dir)).unwrap();
+
+        let mut eng_pw = KodoEngine::new_live();
+        eng_pw.set_paired_devices(&[PairedDeviceUi::new("Alexander’s iPhone", false, true)]);
+        assert!(!prepare_cold_boot_engine(
+            &mut eng_pw,
+            false,
+            false,
+            false,
+            true
+        ));
+
+        let mut bl_pw = BacklightScaleSync::new();
+        let pw_init = bl_pw
+            .initial_cold_boot_cmd(eng_pw.is_boot_veil_active(), false, true, false)
+            .expect("stealth pre-wake must pin 0% before GuestReady");
+        assert!(mzd_pw.send_cmd(pw_init).is_some());
+        assert!(mzd_pw.signal_guest_ready(GUEST_CAP_REVERSE_RENDER));
+
+        let pw_cold_cmds = drain_server_cmds(&mut srv_pw);
+        assert_eq!(
+            pw_cold_cmds,
+            vec![
+                HalCommand::SetBacklightScale {
+                    scale_pct: 0,
+                    ramp_ms: 0,
+                },
+                HalCommand::GuestReady {
+                    caps: GUEST_CAP_REVERSE_RENDER,
+                },
+            ]
+        );
+
+        mzd_pw.drain_hal(&mut frames);
+        assert!(matches!(frames.as_slice(), [HalFrame::Hello(_)]));
+        handle_hal_hello_guest_ready(
+            &mut mzd_pw,
+            &mut bl_pw,
+            eng_pw.frame(),
+            false,
+            false,
+            GUEST_CAP_REVERSE_RENDER,
+        );
+        assert!(matches!(srv_pw.try_recv(), Ok(None)));
+        assert_eq!(bl_pw.sync_for_frame(eng_pw.frame(), false, false), None);
+
+        // ACC ON wakes into Sculpted Crest Boot Veil -> ramps smoothly UP `0 -> 28% / 380 ms`!
+        eng_pw.handle_input(KodoInput::WakeSleep { awake: true }, 2.0);
+        let wake_cmd = bl_pw
+            .sync_for_frame(eng_pw.frame(), false, false)
+            .expect("ACC ON from stealth pre-wake ramps UP to 28%");
+        assert!(mzd_pw.send_cmd(wake_cmd).is_some());
+        assert_eq!(
+            drain_server_cmds(&mut srv_pw),
+            vec![HalCommand::SetBacklightScale {
+                scale_pct: 28,
+                ramp_ms: 380,
+            }]
+        );
+
+        // CarPlay IDR arrives -> dissolves Veil and ramps `28% -> 100% / 320 ms`!
+        eng_pw.handle_input(KodoInput::CarPlayConnected(true), 4.0);
+        eng_pw.handle_input(KodoInput::CarPlayVideoReady(true), 4.1);
+        let exit_cmd = bl_pw
+            .sync_for_frame(eng_pw.frame(), false, false)
+            .expect("CarPlay IDR ramps Veil exit to 100%");
+        assert!(mzd_pw.send_cmd(exit_cmd).is_some());
+        assert_eq!(
+            drain_server_cmds(&mut srv_pw),
+            vec![HalCommand::SetBacklightScale {
+                scale_pct: 100,
+                ramp_ms: 320,
+            }]
+        );
     }
 }

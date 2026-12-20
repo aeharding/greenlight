@@ -283,6 +283,12 @@ impl MzdGuestClient {
         Some(id)
     }
 
+    /// Returns `true` iff `CmdGuestReady` has already been sent on the current `hal.sock`
+    /// connection (reset to `false` on any fresh connect / reconnect).
+    pub fn is_guest_ready_sent(&self) -> bool {
+        self.guest_ready_sent
+    }
+
     /// Notify `mzdd` that Frame 0 rendered (`CmdGuestReady { caps }`).
     ///
     /// Under Fork A, `mzdd` itself owns `/run/mzd/healthy` and sets `MzdFlags::GUEST_READY`
