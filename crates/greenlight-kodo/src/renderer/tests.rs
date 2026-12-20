@@ -6079,3 +6079,72 @@ fn wave22b_boot_veil_renderer_fast_path_transitions_volume_and_zero_fullscreen_b
     assert!(saw_veil_exit_home);
     assert!(!renderer.last_stats().boot_veil_drawn);
 }
+
+#[test]
+fn wave23b_prewake_direct_carplay_renders_zero_home_frames_and_lifts_from_obsidian() {
+    use crate::state::KodoInput;
+
+    let _guard = mock_gl::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut renderer = KodoRenderer::new(
+        mock_gl::make_gl(mock_gl::MODE_GLES2_GC2000),
+        MsdfAtlas::builtin(),
+    )
+    .expect("GLES2 GC2000 renderer");
+    let mut engine = KodoEngine::new_live();
+    engine.set_paired_devices(&[crate::state::PairedDeviceUi::new(
+        "Alexander’s iPhone",
+        false,
+        true,
+    )]);
+    engine.enter_cold_stealth_sleep();
+    engine.arm_boot_veil_for_wake();
+
+    let dt = 1.0 / 60.0;
+    let mut now = 0.0f64;
+    // Pre-warm shaders/FBOs calmly while dark (matching real Door-Open Stealth Pre-Wake!).
+    for _ in 0..45 {
+        now += dt as f64;
+        engine.step(dt, now);
+        renderer.render_frame(&engine, 0);
+        assert_eq!(renderer.last_stats().active_ui_planes, 0);
+    }
+
+    // Wireless CarPlay connects and binds its first NV12 DMABUF IDR in the dark before ACC ON.
+    renderer.set_external_carplay_texture(Some((77, true)));
+    engine.handle_input(KodoInput::CarPlayConnected(true), now);
+    engine.handle_input(KodoInput::CarPlayVideoReady(true), now);
+    now += dt as f64;
+    engine.step(dt, now);
+    renderer.render_frame(&engine, 0);
+    assert_eq!(renderer.last_stats().active_ui_planes, 0);
+
+    // ACC ON: wakes directly into CarPlay (`320 ms easeOutCubic` obsidian unblur, ZERO Home planes!).
+    engine.handle_input(KodoInput::WakeSleep { awake: true }, now);
+    let mut saw_obsidian_unblur = false;
+    for _ in 0..24 {
+        now += dt as f64;
+        engine.step(dt, now);
+        renderer.render_frame(&engine, 0);
+        let st = renderer.last_stats();
+        assert_eq!(
+            st.active_ui_planes, 0,
+            "Pre-wake direct CarPlay must NEVER render a Home/native UI plane!"
+        );
+        assert!(
+            !st.mist_ran,
+            "Pre-wake direct CarPlay must NEVER render mist!"
+        );
+        assert!(!st.boot_veil_drawn);
+        assert_eq!(st.fullscreen_blended_passes, 0);
+        if engine.frame().cp_unblur < 0.999 {
+            saw_obsidian_unblur = true;
+            assert!(
+                (st.unblur_fade_from_dark - 1.0).abs() < 1e-4,
+                "Pre-wake direct CarPlay must lift cleanly from pure #000000 obsidian"
+            );
+        }
+    }
+    assert!(saw_obsidian_unblur);
+    assert!(engine.frame().cp_unblur >= 0.999);
+    assert!(engine.frame().cp_w >= 0.999);
+}

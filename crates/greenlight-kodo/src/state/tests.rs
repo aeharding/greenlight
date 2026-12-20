@@ -6894,3 +6894,116 @@ fn wave22b_boot_veil_lifecycle_carplay_user_inputs_timeout_modals_and_reverse() 
     assert_eq!(eng_pw.boot_veil_phase(), BootVeilPhase::Active);
     assert_eq!(eng_pw.frame().boot_veil_elapsed_s, 0.0);
 }
+
+#[test]
+fn wave23b_stealth_prewake_acc_on_direct_carplay_pending_idr_veil_modal_and_reverse() {
+    let dt = 1.0 / 60.0;
+
+    // 1. Pre-wake + CarPlay live + DMABUF IDR ready -> ACC ON wakes straight into Screen::CarPlay
+    //    with ZERO Home frames (`cp_enter_from_boot_veil = true`, `cp_enter_plane_alpha = 0.0`,
+    //    `home_w = 0.0`, `wake = 1.0`)!
+    let mut eng = KodoEngine::new_live();
+    eng.set_paired_devices(&[PairedDeviceUi::new("Alexander’s iPhone", false, true)]);
+    eng.enter_cold_stealth_sleep();
+    eng.arm_boot_veil_for_wake();
+    assert!(!eng.frame().awake);
+    assert!(eng.frame().boot_auto_launch_armed);
+
+    eng.handle_input(KodoInput::CarPlayConnected(true), 5.8);
+    eng.handle_input(KodoInput::CarPlayVideoReady(true), 6.0);
+    assert!(!eng.frame().awake);
+    assert_eq!(eng.frame().screen, Screen::Home);
+    assert!(eng.frame().boot_auto_launch_armed);
+    assert!(eng.frame().carplay_live);
+    assert!(eng.frame().carplay_video_ready);
+
+    // ACC ON at t = 24.5 s: wakes straight into CarPlay!
+    eng.handle_input(KodoInput::WakeSleep { awake: true }, 24.5);
+    assert!(eng.frame().awake);
+    assert_eq!(eng.frame().screen, Screen::CarPlay);
+    assert_eq!(eng.boot_veil_phase(), BootVeilPhase::Inactive);
+    assert!(!eng.frame().boot_auto_launch_armed);
+    assert!(!eng.is_pending_carplay_foreground());
+    assert!(eng.frame().cp_enter_from_boot_veil);
+    assert_eq!(eng.frame().cp_enter_start_bg_vis, 0.0);
+    assert_eq!(eng.frame().cp_enter_plane_alpha, 0.0);
+    assert!((eng.frame().wake - 1.0).abs() < 1e-4);
+    assert_eq!(eng.frame().screen_w[0], 0.0);
+
+    let mut t = 24.5;
+    for _ in 0..24 {
+        t += dt as f64;
+        eng.step(dt, t);
+        assert_eq!(eng.frame().screen, Screen::CarPlay);
+        assert_eq!(eng.frame().screen_w[0], 0.0);
+        assert_eq!(eng.frame().cp_enter_plane_alpha, 0.0);
+    }
+    assert!(eng.frame().cp_unblur >= 0.999);
+    assert!(eng.frame().cp_w >= 0.999);
+    assert_eq!(eng.carplay_return_target.screen, Screen::Home);
+    assert_eq!(eng.carplay_return_target.home_idx, HOME_STOP_CARPLAY);
+
+    // 2. Pre-wake + CarPlay live WITHOUT first IDR yet -> ACC ON holds Sculpted Mazda Crest Boot
+    //    Veil with `pending_carplay_foreground = true` (zero Home flash!), then enters CarPlay on
+    //    `CarPlayVideoReady(true)`!
+    let mut eng_no_idr = KodoEngine::new_live();
+    eng_no_idr.set_paired_devices(&[PairedDeviceUi::new("Alexander’s iPhone", false, true)]);
+    eng_no_idr.enter_cold_stealth_sleep();
+    eng_no_idr.arm_boot_veil_for_wake();
+    eng_no_idr.handle_input(KodoInput::CarPlayConnected(true), 5.95);
+    assert!(!eng_no_idr.frame().carplay_video_ready);
+
+    eng_no_idr.handle_input(KodoInput::WakeSleep { awake: true }, 6.0);
+    assert!(eng_no_idr.frame().awake);
+    assert_eq!(eng_no_idr.boot_veil_phase(), BootVeilPhase::Active);
+    assert!(eng_no_idr.is_pending_carplay_foreground());
+    assert_eq!(eng_no_idr.frame().screen, Screen::Home);
+    assert!(!eng_no_idr.frame().boot_auto_launch_armed);
+
+    eng_no_idr.handle_input(KodoInput::CarPlayVideoReady(true), 6.1);
+    assert_eq!(eng_no_idr.frame().screen, Screen::CarPlay);
+    assert_eq!(
+        eng_no_idr.boot_veil_phase(),
+        BootVeilPhase::ExitingToCarPlay
+    );
+    assert!(eng_no_idr.frame().cp_enter_from_boot_veil);
+    assert!(!eng_no_idr.is_pending_carplay_foreground());
+
+    // 3. Pre-wake + CarPlay live + Reverse engaged -> FMVSS 111 Reverse wins (0 ms)!
+    let mut eng_rev = KodoEngine::new_live();
+    eng_rev.set_paired_devices(&[PairedDeviceUi::new("Alexander’s iPhone", false, true)]);
+    eng_rev.enter_cold_stealth_sleep();
+    eng_rev.arm_boot_veil_for_wake();
+    eng_rev.handle_input(KodoInput::CarPlayConnected(true), 5.0);
+    eng_rev.handle_input(KodoInput::CarPlayVideoReady(true), 5.1);
+    eng_rev.handle_input(KodoInput::ReverseChanged { engaged: true }, 5.5);
+    eng_rev.handle_input(KodoInput::WakeSleep { awake: true }, 6.0);
+    assert_eq!(eng_rev.frame().screen, Screen::Reverse);
+    assert_eq!(eng_rev.boot_veil_phase(), BootVeilPhase::Inactive);
+
+    // 4. Pre-wake + CarPlay live + USB OS Bundle modal -> blocking modal wins over direct CarPlay!
+    let mut eng_modal = KodoEngine::new_live();
+    eng_modal.set_paired_devices(&[PairedDeviceUi::new("Alexander’s iPhone", false, true)]);
+    eng_modal.enter_cold_stealth_sleep();
+    eng_modal.arm_boot_veil_for_wake();
+    eng_modal.handle_input(KodoInput::CarPlayConnected(true), 5.0);
+    eng_modal.handle_input(KodoInput::CarPlayVideoReady(true), 5.1);
+    eng_modal.handle_input(
+        KodoInput::UsbOsBundleChanged(Some(UsbOsBundleUi {
+            label: StackStr::from_str_trunc("Greenlight 2.3.0"),
+            name: StackStr::from_str_trunc("Greenlight"),
+            version: StackStr::from_str_trunc("2.3.0"),
+            fingerprint: StackStr::from_str_trunc("fp-w23b"),
+            can_install: true,
+        })),
+        5.2,
+    );
+    eng_modal.handle_input(KodoInput::WakeSleep { awake: true }, 6.0);
+    assert!(eng_modal.frame().awake);
+    assert_eq!(eng_modal.frame().screen, Screen::Home);
+    assert_eq!(eng_modal.boot_veil_phase(), BootVeilPhase::Inactive);
+    assert!(matches!(
+        eng_modal.frame().confirm_active,
+        Some(ConfirmKind::UsbOsBundlePrompt { .. })
+    ));
+}

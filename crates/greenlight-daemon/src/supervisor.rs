@@ -986,8 +986,9 @@ fn drain_subsys_directives(
 /// - Cold Boot 0-Phone Home: `100%` over `280 ms` strictly BEFORE `CmdGuestReady`.
 /// - Door-Open Stealth Pre-Wake (`!init_rev && stealth_prewake`): pins `0%` (`ramp_ms: 0`)
 ///   strictly BEFORE `CmdGuestReady` so `set_stealth_dark(false)` on ACC ON never flashes full-Day
-///   PWM, then smoothly ramps UP (`0 -> 28%/65%` over `380 ms` for Veil, or `0 -> 100%` over
-///   `280 ms` for 0-phone Home / pre-connected CarPlay).
+///   PWM, then smoothly ramps UP (`0 -> 28%/65%` over `380 ms` for Veil, `0 -> 100%` over `320 ms`
+///   when waking straight into pre-connected CarPlay, or `0 -> 100%` over `280 ms` for 0-phone
+///   Home / modal).
 /// - Veil -> CarPlay / Home / modal / timeout / `bt_ready` empty: `100%` over `320 ms` phase-locked
 ///   with CarPlay unblur / Home bloom.
 /// - Live Day <-> Night flip while in Veil: gentle `28 <-> 65%` over `250 ms`.
@@ -1097,6 +1098,8 @@ impl BacklightScaleSync {
                 None | Some(0) => {
                     if desired < Self::FULL_SCALE_PCT {
                         Self::VEIL_REVEAL_RAMP_MS
+                    } else if ef.screen == Screen::CarPlay {
+                        Self::VEIL_EXIT_RAMP_MS
                     } else {
                         Self::HOME_REVEAL_RAMP_MS
                     }
@@ -1194,6 +1197,82 @@ fn handle_hal_hello_guest_ready(
             let _ = mzd.send_cmd(cmd);
         }
         let _ = mzd.signal_guest_ready(caps);
+    }
+}
+
+/// Wave 23B: One-line reveal path classifier for `GREENLIGHT_BOOT_REVEAL` drive diagnostics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BootRevealMode {
+    BootVeil,
+    PrewakeDirectCarPlay,
+    HomeZeroPhone,
+    Reverse,
+    Modal,
+}
+
+impl BootRevealMode {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::BootVeil => "boot_veil",
+            Self::PrewakeDirectCarPlay => "prewake_direct_carplay",
+            Self::HomeZeroPhone => "home_0phone",
+            Self::Reverse => "reverse",
+            Self::Modal => "modal",
+        }
+    }
+}
+
+fn classify_boot_reveal_mode(ef: &KodoFrameState, rev_hw: bool) -> BootRevealMode {
+    if rev_hw || ef.screen == Screen::Reverse {
+        BootRevealMode::Reverse
+    } else if ef.confirm_active.is_some()
+        || !matches!(ef.lifecycle_op_visible, LifecycleOpState::Idle)
+        || ef.pairing_active
+    {
+        BootRevealMode::Modal
+    } else if ef.screen == Screen::CarPlay {
+        BootRevealMode::PrewakeDirectCarPlay
+    } else if ef.boot_veil_phase == greenlight_kodo::state::BootVeilPhase::Active {
+        BootRevealMode::BootVeil
+    } else {
+        BootRevealMode::HomeZeroPhone
+    }
+}
+
+/// Apply an ignition/display `WakeSleep` edge across `KodoEngine`, `GuestSubsystems` (Wave 23B
+/// Door-Open Stealth Pre-Wake -> direct CarPlay / Boot Veil focus sync), and one-shot reveal
+/// diagnostics (`acc_on_reveal` + `GREENLIGHT_BOOT_REVEAL`).
+#[allow(clippy::too_many_arguments)]
+fn apply_power_wake_sleep(
+    awake: bool,
+    rev_hw: bool,
+    dmabuf_live: bool,
+    now_ms: u64,
+    elapsed_s: f64,
+    snap: &StateSnapshot,
+    day_brightness_pct: u8,
+    acc_on_reveal_emitted: &mut bool,
+    waterfall: &BootWaterfall,
+    engine: &mut KodoEngine,
+    subsys: &mut GuestSubsystems,
+) {
+    let was_awake = engine.frame().awake;
+    engine.handle_input(KodoInput::WakeSleep { awake }, elapsed_s);
+    if awake && !was_awake {
+        subsys.on_wake_from_sleep(now_ms, engine, elapsed_s);
+        if !*acc_on_reveal_emitted {
+            *acc_on_reveal_emitted = true;
+            let wake_bl = snap.backlight_pct.max(day_brightness_pct);
+            waterfall.emit_custom("acc_on_reveal", Some(&format!("brightness_pct={wake_bl}")));
+            let mode = classify_boot_reveal_mode(engine.frame(), rev_hw);
+            gl_log!(
+                "GREENLIGHT_BOOT_REVEAL: mode={} paired={} cp_live={} dmabuf={}",
+                mode.as_str(),
+                engine.paired_devices().len(),
+                engine.frame().carplay_live,
+                dmabuf_live,
+            );
+        }
     }
 }
 
@@ -2902,6 +2981,13 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
             "backlight_revealed",
             Some(&format!("brightness_pct={reveal_bl}")),
         );
+        let reveal_mode = classify_boot_reveal_mode(engine.frame(), init_rev);
+        gl_log!(
+            "GREENLIGHT_BOOT_REVEAL: mode={} paired={} cp_live={} dmabuf=false",
+            reveal_mode.as_str(),
+            engine.paired_devices().len(),
+            engine.frame().carplay_live,
+        );
     }
     if engine.is_cold_boot_reveal_armed() && !power_sync.initial_should_sleep() {
         engine.begin_cold_boot_reveal();
@@ -3208,7 +3294,22 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
         if power_sync.on_screen_off_observed((snap.flags & MzdFlags::SCREEN_OFF) != 0, &snap)
             && !engine.frame().awake
         {
-            engine.handle_input(KodoInput::WakeSleep { awake: true }, elapsed_s);
+            let dmabuf_now = backend
+                .as_ref()
+                .is_some_and(DisplayBackend::dmabuf_stream_live);
+            apply_power_wake_sleep(
+                true,
+                rev_hw,
+                dmabuf_now,
+                now_ms,
+                elapsed_s,
+                &snap,
+                storage.settings().day_brightness_pct,
+                &mut acc_on_reveal_emitted,
+                &waterfall,
+                &mut engine,
+                &mut subsys,
+            );
         }
         if snap.steering_deg_x10 != last_steer_x10 {
             last_steer_x10 = snap.steering_deg_x10;
@@ -3251,6 +3352,9 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                                 &storage.settings().cached_paired_devices,
                             );
                             boot_bt_cache.arm_cached_devices();
+                            if !acc_on_reveal_emitted && !engine.frame().awake {
+                                engine.arm_boot_veil_for_wake();
+                            }
                         }
                         last_1hz_sec = u64::MAX;
                     }
@@ -3399,7 +3503,22 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                         if power_sync.on_screen_off_observed(screen_off, &snap)
                             && !engine.frame().awake
                         {
-                            engine.handle_input(KodoInput::WakeSleep { awake: true }, elapsed_s);
+                            let dmabuf_now = backend
+                                .as_ref()
+                                .is_some_and(DisplayBackend::dmabuf_stream_live);
+                            apply_power_wake_sleep(
+                                true,
+                                rev_hw,
+                                dmabuf_now,
+                                now_ms,
+                                elapsed_s,
+                                &snap,
+                                storage.settings().day_brightness_pct,
+                                &mut acc_on_reveal_emitted,
+                                &waterfall,
+                                &mut engine,
+                                &mut subsys,
+                            );
                         }
                     }
                     HalEvent::Power {
@@ -3410,17 +3529,22 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                         let (wake_opt, clear_screen_off) =
                             power_sync.on_power_event(acc_on, stealth_dark, &snap);
                         if let Some(awake) = wake_opt {
-                            engine.handle_input(KodoInput::WakeSleep { awake }, elapsed_s);
-                            if awake && !acc_on_reveal_emitted {
-                                acc_on_reveal_emitted = true;
-                                let wake_bl = snap
-                                    .backlight_pct
-                                    .max(storage.settings().day_brightness_pct);
-                                waterfall.emit_custom(
-                                    "acc_on_reveal",
-                                    Some(&format!("brightness_pct={wake_bl}")),
-                                );
-                            }
+                            let dmabuf_now = backend
+                                .as_ref()
+                                .is_some_and(DisplayBackend::dmabuf_stream_live);
+                            apply_power_wake_sleep(
+                                awake,
+                                rev_hw,
+                                dmabuf_now,
+                                now_ms,
+                                elapsed_s,
+                                &snap,
+                                storage.settings().day_brightness_pct,
+                                &mut acc_on_reveal_emitted,
+                                &waterfall,
+                                &mut engine,
+                                &mut subsys,
+                            );
                         }
                         if clear_screen_off {
                             let _ = mzd.send_cmd(HalCommand::SetScreenOff { off: false });
@@ -3502,6 +3626,12 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                                 );
                             }
                             bt_devices = devices;
+                            if !acc_on_reveal_emitted
+                                && !engine.frame().awake
+                                && !bt_devices.is_empty()
+                            {
+                                engine.arm_boot_veil_for_wake();
+                            }
                             if boot_bt_cache.should_sync_disk_cache(
                                 bt_ready,
                                 fault.as_deref(),
@@ -3843,9 +3973,8 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
             engine.handle_input(KodoInput::CarPlayVideoReady(cp_video_ready), elapsed_s);
         }
         // Suppress raw-video auto-focus while Door-Open Stealth Pre-Wake is dark (`!is_power_awake`),
-        // while still delivering `cp_video_ready == false` disconnects. If CarPlay connects over
-        // Continuity IPC while dark, `on_carplay_connected_inner()` intentionally keeps it calmly
-        // backgrounded on Home Stop 0 so ACC-ON First Breath reveal is never preempted mid-wake.
+        // while still delivering `CarPlayVideoReady(true)` above so `carplay_video_ready` is already
+        // hot when ACC ON wakes straight into live CarPlay (`Wave 23B`).
         if (!cp_video_ready || power_sync.is_power_awake())
             && subsys.on_video_stream_live(cp_video_ready, now_ms, &mut engine, elapsed_s)
         {
@@ -8618,6 +8747,169 @@ mod tests {
                 scale_pct: 100,
                 ramp_ms: 320,
             }]
+        );
+    }
+
+    #[test]
+    fn wave23b_prewake_direct_carplay_pwm_320ms_and_boot_reveal_classifier() {
+        use greenlight_carplay::{ButtonRouterConfig, ContinuityEvent};
+
+        let snap = StateSnapshot {
+            backlight_pct: 80,
+            ..Default::default()
+        };
+        let waterfall = BootWaterfall::new(FlightEmitter::new("w23b-test"));
+
+        // 1. Pre-wake + CarPlay live + IDR ready -> ACC ON wakes straight into `Screen::CarPlay`
+        //    with `mode=prewake_direct_carplay` and hardware PWM `0 -> 100% / 320 ms`!
+        let mut eng = KodoEngine::new_live();
+        eng.set_paired_devices(&[PairedDeviceUi::new("Alexander’s iPhone", false, true)]);
+        assert!(!prepare_cold_boot_engine(
+            &mut eng, false, false, false, true
+        ));
+        let mut bl = BacklightScaleSync::new();
+        assert_eq!(
+            bl.initial_cold_boot_cmd(false, false, true, false),
+            Some(HalCommand::SetBacklightScale {
+                scale_pct: 0,
+                ramp_ms: 0,
+            })
+        );
+        let mut subsys = GuestSubsystems::new(ButtonRouterConfig::default(), None);
+        subsys.on_continuity_event(
+            ContinuityEvent::SessionState {
+                connected: true,
+                device_name: Some("Alexander’s iPhone".into()),
+                wireless: true,
+            },
+            5_800,
+            &mut eng,
+            5.8,
+        );
+        eng.handle_input(KodoInput::CarPlayVideoReady(true), 6.0);
+        assert_eq!(bl.sync_for_frame(eng.frame(), false, false), None);
+
+        let mut acc_emitted = false;
+        apply_power_wake_sleep(
+            true,
+            false,
+            true,
+            24_500,
+            24.5,
+            &snap,
+            80,
+            &mut acc_emitted,
+            &waterfall,
+            &mut eng,
+            &mut subsys,
+        );
+        assert!(acc_emitted);
+        assert_eq!(eng.frame().screen, Screen::CarPlay);
+        assert_eq!(
+            classify_boot_reveal_mode(eng.frame(), false),
+            BootRevealMode::PrewakeDirectCarPlay
+        );
+        assert_eq!(
+            bl.sync_for_frame(eng.frame(), false, false),
+            Some(HalCommand::SetBacklightScale {
+                scale_pct: 100,
+                ramp_ms: 320,
+            })
+        );
+        // After 320 ms unblur completes, DP-FG NV12 demand CarPlay flips become immediately eligible!
+        for i in 0..24 {
+            eng.step(1.0 / 60.0, 24.5 + f64::from(i + 1) / 60.0);
+        }
+        assert!(is_demand_carplay_eligible(
+            true,
+            false,
+            true,
+            true,
+            true,
+            false,
+            eng.frame(),
+        ));
+
+        // 2. Pre-wake + CarPlay live WITHOUT IDR yet -> `mode=boot_veil` (`0 -> 28% / 380 ms`) ->
+        //    first IDR dissolves straight into CarPlay (`28% -> 100% / 320 ms`)!
+        let mut eng_wait = KodoEngine::new_live();
+        eng_wait.set_paired_devices(&[PairedDeviceUi::new("Alexander’s iPhone", false, true)]);
+        assert!(!prepare_cold_boot_engine(
+            &mut eng_wait,
+            false,
+            false,
+            false,
+            true
+        ));
+        let mut bl_wait = BacklightScaleSync::new();
+        let _ = bl_wait.initial_cold_boot_cmd(false, false, true, false);
+        let mut subsys_wait = GuestSubsystems::new(ButtonRouterConfig::default(), None);
+        subsys_wait.on_continuity_event(
+            ContinuityEvent::SessionState {
+                connected: true,
+                device_name: Some("Alexander’s iPhone".into()),
+                wireless: true,
+            },
+            5_950,
+            &mut eng_wait,
+            5.95,
+        );
+        let mut acc_wait = false;
+        apply_power_wake_sleep(
+            true,
+            false,
+            false,
+            6_000,
+            6.0,
+            &snap,
+            80,
+            &mut acc_wait,
+            &waterfall,
+            &mut eng_wait,
+            &mut subsys_wait,
+        );
+        assert_eq!(
+            classify_boot_reveal_mode(eng_wait.frame(), false),
+            BootRevealMode::BootVeil
+        );
+        assert_eq!(
+            bl_wait.sync_for_frame(eng_wait.frame(), false, false),
+            Some(HalCommand::SetBacklightScale {
+                scale_pct: 28,
+                ramp_ms: 380,
+            })
+        );
+        eng_wait.handle_input(KodoInput::CarPlayVideoReady(true), 6.1);
+        assert_eq!(eng_wait.frame().screen, Screen::CarPlay);
+        assert_eq!(
+            bl_wait.sync_for_frame(eng_wait.frame(), false, false),
+            Some(HalCommand::SetBacklightScale {
+                scale_pct: 100,
+                ramp_ms: 320,
+            })
+        );
+
+        // 3. Classifier covers remaining modes (`home_0phone`, `reverse`, `modal`).
+        let eng_home = KodoEngine::new_live();
+        assert_eq!(
+            classify_boot_reveal_mode(eng_home.frame(), false),
+            BootRevealMode::HomeZeroPhone
+        );
+        assert_eq!(
+            classify_boot_reveal_mode(eng_home.frame(), true),
+            BootRevealMode::Reverse
+        );
+        let mut eng_modal = KodoEngine::new_live();
+        eng_modal.handle_input(
+            KodoInput::SspConfirmRequest {
+                device_name: greenlight_kodo::state::StackStr::from_str_trunc("iPhone"),
+                passkey: 123456,
+            },
+            1.0,
+        );
+        assert_eq!(
+            classify_boot_reveal_mode(eng_modal.frame(), false),
+            BootRevealMode::Modal
         );
     }
 }

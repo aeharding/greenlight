@@ -145,9 +145,47 @@ impl KodoEngine {
             self.pending_sleep_after_reverse = false;
             self.deep_sleep_requested = false;
             self.maybe_present_usb_os_bundle_prompt();
-            if !was_awake && self.boot_veil_armed_for_wake {
-                self.boot_veil_armed_for_wake = false;
-                let _ = self.try_arm_boot_veil();
+            if !was_awake {
+                let blocked_by_reverse = self.hw_reverse_engaged || self.screen == Screen::Reverse;
+                let blocked_by_modal = self.confirm.is_some()
+                    || self.is_lifecycle_op_blocking_input()
+                    || self.pairing_active;
+                if blocked_by_reverse || blocked_by_modal {
+                    self.boot_veil_armed_for_wake = false;
+                } else if self.carplay_live
+                    && self.boot_auto_launch_armed
+                    && self.screen == Screen::Home
+                    && self.home_idx == HOME_STOP_CARPLAY
+                    && !self.device_horizon_open
+                {
+                    // Wave 23B: Door-Open Stealth Pre-Wake already connected CarPlay in the dark
+                    // before ACC ON! Wake straight into CarPlay with ZERO Home flash.
+                    self.boot_auto_launch_armed = false;
+                    self.boot_veil_armed_for_wake = false;
+                    if self.live_mode && !self.carplay_video_ready {
+                        // Session connected just before ACC ON and first CODA960 IDR hasn't bound
+                        // yet: hold Sculpted Mazda Crest Boot Veil with `pending_carplay_foreground`
+                        // (zero Home flash!) until `CarPlayVideoReady(true)` dissolves into CarPlay.
+                        self.activate_boot_veil_now();
+                        self.pending_carplay_foreground = true;
+                        self.sync_frame_immediate();
+                    } else {
+                        // First IDR is already hot in `mzd-vpu`'s DMABUF ring (`boot-003/004/005`):
+                        // snap `wake = 1.0` (no wake spark) and open `Screen::CarPlay` straight from
+                        // pure `#000000` obsidian (`0` Home frames) while hardware PWM blooms
+                        // `0 -> 100%` over `320 ms easeOutCubic`.
+                        self.pending_carplay_foreground = false;
+                        self.stop_pairing_if_active();
+                        self.close_device_horizon(false);
+                        self.cold_boot_reveal_step_clamps = 0;
+                        self.wake_reveal_elapsed_s = WAKE_REVEAL_SECS;
+                        self.springs.wake.snap(1.0);
+                        self.go_screen_from_dark_into_carplay();
+                    }
+                } else if self.boot_veil_armed_for_wake {
+                    self.boot_veil_armed_for_wake = false;
+                    let _ = self.try_arm_boot_veil();
+                }
             }
         } else {
             self.cancel_boot_veil_immediate();
@@ -172,6 +210,28 @@ impl KodoEngine {
 
     pub(crate) fn go_screen_silent(&mut self, scr: Screen) {
         self.go_screen_inner(scr, false, false);
+    }
+
+    /// Enter `Screen::CarPlay` straight from pure `#000000` Door-Open Stealth Pre-Wake dark
+    /// (`0` Home frames, `0` wake spark, `0` Top Bar / outgoing Home dissolve) using the same
+    /// `320 ms easeOutCubic` (`1.12x -> 1.00x`, `fade_from_dark = 1.0`) obsidian lift as
+    /// Boot Veil -> CarPlay, phase-locked with hardware PWM `0 -> 100% / 320 ms`.
+    fn go_screen_from_dark_into_carplay(&mut self) {
+        self.go_screen_inner(Screen::CarPlay, false, false);
+        self.cp_enter_from_boot_veil = true;
+        self.cp_enter_start_bg_vis = 0.0;
+        self.springs.home_w.snap(0.0);
+        self.springs.set_w.snap(0.0);
+        self.springs.fm_w.snap(0.0);
+        self.springs.maps_w.snap(0.0);
+        self.springs.standby_w.snap(0.0);
+        self.cp_unblur_elapsed_s = 0.0;
+        self.springs.cp_w.snap(0.0);
+        self.frame.screen_w = [0.0, 0.0, 0.0];
+        self.frame.maps_w = 0.0;
+        self.frame.standby_w = 0.0;
+        self.frame.cp_w = 0.0;
+        self.sync_frame_immediate();
     }
 
     /// Stateful OS-switcher return from CarPlay (Long-Press Home / Favorites toggle):

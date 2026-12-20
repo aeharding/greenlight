@@ -542,6 +542,24 @@ impl KodoEngine {
         self.cold_boot_reveal_armed
     }
 
+    /// Internal: enter `BootVeilPhase::Active` immediately (`wake = 1.0`, `t_veil = 0.0`, zero Home
+    /// flash), shared by cold-boot [`Self::try_arm_boot_veil`] and Door-Open Stealth Pre-Wake when
+    /// `CarPlayConnected(true)` arrived right before ACC ON without a bound IDR yet.
+    pub(crate) fn activate_boot_veil_now(&mut self) {
+        self.boot_veil_armed_for_wake = false;
+        self.boot_veil_phase = BootVeilPhase::Active;
+        self.boot_veil_elapsed_s = 0.0;
+        self.boot_veil_exit_elapsed_s = 0.0;
+        self.cp_enter_from_boot_veil = false;
+        self.cold_boot_reveal_armed = false;
+        self.cold_boot_reveal_step_clamps = 0;
+        self.awake = true;
+        self.wake_reveal_elapsed_s = WAKE_REVEAL_SECS;
+        self.springs.wake.snap(1.0);
+        self.springs.home_w.snap(1.0);
+        self.sync_frame_immediate();
+    }
+
     /// Arm the Wave 22B Sculpted Mazda Crest Boot Veil strictly on cold boot when at least one
     /// paired phone is known, `boot_auto_launch_armed == true`, and no higher-priority Reverse,
     /// pairing, or blocking confirmation/lifecycle overlay is active.
@@ -560,19 +578,17 @@ impl KodoEngine {
         {
             return false;
         }
-        self.boot_veil_armed_for_wake = false;
-        self.boot_veil_phase = BootVeilPhase::Active;
-        self.boot_veil_elapsed_s = 0.0;
-        self.boot_veil_exit_elapsed_s = 0.0;
-        self.cp_enter_from_boot_veil = false;
-        self.cold_boot_reveal_armed = false;
-        self.cold_boot_reveal_step_clamps = 0;
-        self.awake = true;
-        self.wake_reveal_elapsed_s = WAKE_REVEAL_SECS;
-        self.springs.wake.snap(1.0);
-        self.springs.home_w.snap(1.0);
-        self.sync_frame_immediate();
+        self.activate_boot_veil_now();
         true
+    }
+
+    /// Dismiss an active Sculpted Mazda Crest Boot Veil smoothly into Home (e.g., if a pending
+    /// first-IDR timeout expires after ACC ON so the driver is never stranded on the Veil).
+    pub fn dismiss_boot_veil_if_active(&mut self, disarm_auto_launch: bool) {
+        if self.boot_veil_phase == BootVeilPhase::Active {
+            self.dismiss_boot_veil_to_home(disarm_auto_launch);
+            self.sync_frame_immediate();
+        }
     }
 
     /// Arm Door-Open Stealth Pre-Wake so transitioning `awake: false -> true` opens directly onto
