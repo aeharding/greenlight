@@ -14,8 +14,8 @@ use crate::msdf::{FontWeight, TextAlign, TextBatcher};
 use crate::renderer::gl::*;
 use crate::state::{
     AudioSource, CarPlayLinkStatus, ConfirmKind, KodoEngine, KodoFrameState, LifecycleOpKind,
-    LifecycleOpState, Screen, UsbKeyKind, VOL_ARC_CX, VOL_ARC_CY, VOL_ARC_HALF_ANGLE,
-    VOL_ARC_RADIUS, format_ssp_passkey, perceptual_volume_taper,
+    LifecycleOpState, Screen, UsbKeyKind, UsbOsBundleUi, VOL_ARC_CX, VOL_ARC_CY,
+    VOL_ARC_HALF_ANGLE, VOL_ARC_RADIUS, format_ssp_passkey, perceptual_volume_taper,
 };
 use crate::tokens::{
     CONFIRM_ACTION_Y, CONFIRM_B3_ACTION_MAX_W, CONFIRM_B3_ACTION_TEXT_X, CONFIRM_B3_AURA_CX,
@@ -28,6 +28,28 @@ use crate::tokens::{
     RGB_WIFI_OFFLINE, RGB_WIFI_ONLINE, SCREEN_CENTER_X, STROKE_HAIRLINE, STROKE_STANDARD,
     TOP_BAR_Y, rgba,
 };
+
+/// Action button label for the third (`can_install == true`) row on [`ConfirmKind::UsbOsBundlePrompt`].
+///
+/// Returns `"Upgrade"` when upgrading an already-installed Greenlight system with a Greenlight USB
+/// bundle, and `"Install"` on Live-USB Try first-time installs or when installing a different OS.
+#[inline]
+pub(crate) fn usb_bundle_install_action_label(
+    bundle: &UsbOsBundleUi,
+    live_usb_try: bool,
+) -> &'static str {
+    if !live_usb_try
+        && bundle
+            .name
+            .as_str()
+            .trim()
+            .eq_ignore_ascii_case("Greenlight")
+    {
+        "Upgrade"
+    } else {
+        "Install"
+    }
+}
 
 /// Pure Z-depth orthographic 800x480 projection scaled cleanly around screen center `(400, 240)`
 /// (zero horizontal `translateX` drift, bit-exact match with `ORTHO_800X480` at `scale == 1.0`).
@@ -384,9 +406,11 @@ impl KodoRenderer {
 
         // 4. Right column (x=469..744): spacious 78 px vertical rotary rows (29 px Med / 25 px Reg)
         let labels: [&str; 3] = match kind {
-            ConfirmKind::UsbOsBundlePrompt { bundle } if bundle.can_install => {
-                ["Cancel", "Try", "Install"]
-            }
+            ConfirmKind::UsbOsBundlePrompt { bundle } if bundle.can_install => [
+                "Cancel",
+                "Try",
+                usb_bundle_install_action_label(&bundle, f.lifecycle.live_usb_try),
+            ],
             ConfirmKind::UsbOsBundlePrompt { .. } => ["Cancel", "Try", ""],
             ConfirmKind::ClearPairings => ["Cancel", "Clear All", ""],
             ConfirmKind::RebootToStock if f.lifecycle.live_usb_try => ["Cancel", "Restart", ""],
@@ -478,7 +502,7 @@ impl KodoRenderer {
                     ),
                     LifecycleOpKind::UsbUpdate => (
                         "System Update",
-                        "Updating Greenlight…",
+                        "Upgrading Greenlight…",
                         "Do not turn off ignition or remove USB",
                         [0.52, 0.88, 0.96],
                     ),

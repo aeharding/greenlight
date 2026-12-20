@@ -29,6 +29,8 @@ mod tests;
 pub use boot_veil::{CrestLightState, compute_crest_light_state};
 #[cfg(any(test, feature = "preview"))]
 pub use demo_textures::{fill_demo_carplay_rgba, fill_demo_reverse_rgba};
+#[cfg(test)]
+pub(crate) use overlays::usb_bundle_install_action_label;
 
 use core::ffi::c_void;
 use core::fmt::Write;

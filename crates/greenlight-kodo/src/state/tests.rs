@@ -7218,3 +7218,33 @@ fn wave25b_prewake_redundant_sleep_preserves_boot_veil_while_crank_dip_stays_one
     assert_eq!(eng_cp.frame().screen_w[0], 0.0);
     assert_eq!(eng_cp.frame().cp_enter_plane_alpha, 0.0);
 }
+
+#[test]
+fn wave25c_usb_bundle_install_action_label_uses_upgrade_only_for_installed_greenlight() {
+    use crate::renderer::usb_bundle_install_action_label;
+
+    let gl_bundle = UsbOsBundleUi::new("Greenlight", "2.5.0", "fp-gl", true);
+    let gl_lower = UsbOsBundleUi::new("greenlight", "2.5.0", "fp-gl-lc", true);
+    let gl_upper = UsbOsBundleUi::new("GREENLIGHT", "2.5.0", "fp-gl-uc", true);
+    let other_os = UsbOsBundleUi::new("Hello CMU", "1.0.0", "fp-hello", true);
+    let empty_name = UsbOsBundleUi::new("", "1.0.0", "fp-empty", true);
+
+    // 1. Installed Greenlight + Greenlight USB bundle -> "Upgrade" (case-insensitive)
+    assert_eq!(
+        usb_bundle_install_action_label(&gl_bundle, false),
+        "Upgrade"
+    );
+    assert_eq!(usb_bundle_install_action_label(&gl_lower, false), "Upgrade");
+    assert_eq!(usb_bundle_install_action_label(&gl_upper, false), "Upgrade");
+
+    // 2. Live-USB Try + Greenlight USB bundle -> "Install" (first-time install, NOT Upgrade)
+    assert_eq!(usb_bundle_install_action_label(&gl_bundle, true), "Install");
+
+    // 3. Installed Greenlight (or Live-USB Try) + different OS USB bundle -> "Install"
+    assert_eq!(usb_bundle_install_action_label(&other_os, false), "Install");
+    assert_eq!(usb_bundle_install_action_label(&other_os, true), "Install");
+    assert_eq!(
+        usb_bundle_install_action_label(&empty_name, false),
+        "Install"
+    );
+}
