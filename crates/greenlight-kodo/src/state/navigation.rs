@@ -185,7 +185,12 @@ impl KodoEngine {
                 self.boot_veil_consumed = true;
             }
         } else {
-            self.cancel_boot_veil_immediate();
+            // Only cancel/consume Boot Veil on a real `Awake -> Dark` transition (preserving
+            // `boot_veil_armed_for_wake` across redundant `false -> false` Pre-Wake power ticks
+            // while still enforcing strict one-shot crank-dip immunity after real wake!).
+            if was_awake {
+                self.cancel_boot_veil_immediate();
+            }
             if matches!(
                 self.confirm,
                 Some(ConfirmKind::UsbKeyPrompt { .. } | ConfirmKind::UsbOsBundlePrompt { .. })

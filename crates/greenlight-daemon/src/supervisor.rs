@@ -1410,7 +1410,11 @@ impl DisplayPowerSync {
         let prev = self.last_power_awake;
         self.last_power_awake = awake;
         if !awake {
-            (Some(false), false)
+            if prev {
+                (Some(false), false)
+            } else {
+                (None, false)
+            }
         } else if !prev {
             let clear_screen_off = (snap.flags & MzdFlags::SCREEN_OFF) != 0 || self.last_screen_off;
             (Some(true), clear_screen_off)
@@ -9103,5 +9107,87 @@ mod tests {
                 ramp_ms: 280,
             })
         );
+    }
+
+    #[test]
+    fn wave25b_display_power_sync_ignores_redundant_prewake_dark_and_preserves_boot_veil() {
+        use greenlight_carplay::ButtonRouterConfig;
+
+        // 1. Exact `W25/boot-002` Pre-Wake sequence: starts in `STEALTH_DARK` (`!acc_on`),
+        //    receives redundant `HalEvent::Power(acc_on=false)` updates while still dark ->
+        //    `on_power_event` MUST return `(None, false)` (NOT `(Some(false), false)`!),
+        //    then ACC ON (`false -> true`) wakes directly into Sculpted Mazda Crest Boot Veil
+        //    (`mode=boot_veil`, NEVER `mode=home_0phone`!).
+        let mut snap = StateSnapshot {
+            seq: 1,
+            flags: MzdFlags::STEALTH_DARK,
+            backlight_pct: 80,
+            ..Default::default()
+        };
+        let mut sync = DisplayPowerSync::from_initial_snapshot(&snap);
+        assert!(sync.initial_should_sleep());
+        assert!(!sync.is_power_awake());
+
+        // Redundant `false -> false` power events during Pre-Wake MUST return `(None, false)`.
+        assert_eq!(sync.on_power_event(false, true, &snap), (None, false));
+        assert_eq!(sync.on_power_event(false, false, &snap), (None, false));
+        assert_eq!(sync.on_power_event(true, true, &snap), (None, false));
+        assert!(!sync.is_power_awake());
+
+        // Full supervisor Boot Veil wiring mirrors `run_cmu_supervisor`:
+        let mut eng = KodoEngine::new_live();
+        eng.set_paired_devices(&[PairedDeviceUi::new("Alexander’s iPhone", false, true)]);
+        assert!(!prepare_cold_boot_engine(
+            &mut eng,
+            false,
+            false,
+            false,
+            sync.initial_should_sleep(),
+        ));
+        let mut subsys = GuestSubsystems::new(ButtonRouterConfig::default(), None);
+        let waterfall = BootWaterfall::new(FlightEmitter::new("w25b-test"));
+        let mut acc_emitted = false;
+
+        // Redundant Pre-Wake power events produce `None`, leaving Boot Veil armed for wake.
+        for (acc_on, stealth) in [(false, true), (false, false), (true, true)] {
+            let (wake_opt, clear_off) = sync.on_power_event(acc_on, stealth, &snap);
+            assert_eq!((wake_opt, clear_off), (None, false));
+        }
+
+        // Real `false -> true` ACC ON wakes straight into `BootRevealMode::BootVeil`!
+        snap.flags = MzdFlags::ACC_ON;
+        let (wake_opt, clear_off) = sync.on_power_event(true, false, &snap);
+        assert_eq!((wake_opt, clear_off), (Some(true), false));
+        apply_power_wake_sleep(
+            true,
+            false,
+            false,
+            5_420,
+            5.42,
+            &snap,
+            80,
+            &mut acc_emitted,
+            &waterfall,
+            &mut eng,
+            &mut subsys,
+        );
+        assert!(acc_emitted);
+        assert!(eng.is_boot_veil_active());
+        assert_eq!(
+            classify_boot_reveal_mode(eng.frame(), false),
+            BootRevealMode::BootVeil
+        );
+
+        // 2. Real `true -> false` transition emits `(Some(false), false)` ONCE; a subsequent
+        //    redundant `false -> false` emits `(None, false)`; then `false -> true` with
+        //    `SCREEN_OFF=1` emits `(Some(true), true)`.
+        snap.flags = MzdFlags::SCREEN_OFF;
+        assert_eq!(
+            sync.on_power_event(false, false, &snap),
+            (Some(false), false)
+        );
+        assert_eq!(sync.on_power_event(false, false, &snap), (None, false));
+        assert_eq!(sync.on_power_event(true, false, &snap), (Some(true), true));
+        assert_eq!(sync.on_power_event(true, false, &snap), (None, false));
     }
 }

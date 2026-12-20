@@ -7149,3 +7149,72 @@ fn wave25_cold_reverse_exit_to_carplay_mid_reverse_lock_loss_oneshot_veil_and_st
     assert_eq!(eng_rot.boot_veil_phase(), BootVeilPhase::ExitingToHome);
     assert!(!eng_rot.is_pending_carplay_foreground());
 }
+
+#[test]
+fn wave25b_prewake_redundant_sleep_preserves_boot_veil_while_crank_dip_stays_oneshot() {
+    let dt = 1.0 / 60.0;
+
+    // 1. Cold Door-Open Stealth Pre-Wake (CarPlay NOT yet live) + redundant `WakeSleep(false)`
+    //    MUST preserve `boot_veil_armed_for_wake = true` & `boot_veil_consumed = false`, so ACC ON
+    //    wakes directly into Sculpted Mazda Crest Boot Veil with ZERO Home screen reveal!
+    let mut eng_veil = KodoEngine::new_live();
+    eng_veil.set_paired_devices(&[PairedDeviceUi::new("Alexander’s iPhone", false, true)]);
+    eng_veil.enter_cold_stealth_sleep();
+    eng_veil.arm_boot_veil_for_wake();
+    assert!(!eng_veil.frame().awake);
+    assert!(eng_veil.boot_veil_armed_for_wake);
+    assert!(!eng_veil.boot_veil_consumed);
+
+    // Redundant `false -> false` sleep ticks during Pre-Wake:
+    eng_veil.handle_input(KodoInput::WakeSleep { awake: false }, 0.5);
+    eng_veil.handle_input(KodoInput::WakeSleep { awake: false }, 1.0);
+    let _ = step_frames(&mut eng_veil, 10, dt, 1.0);
+    assert!(!eng_veil.frame().awake);
+    assert_eq!(eng_veil.frame().wake, 0.0);
+    assert!(
+        eng_veil.boot_veil_armed_for_wake,
+        "redundant Pre-Wake set_awake(false) MUST NOT disarm boot_veil_armed_for_wake"
+    );
+    assert!(
+        !eng_veil.boot_veil_consumed,
+        "redundant Pre-Wake set_awake(false) MUST NOT prematurely set boot_veil_consumed"
+    );
+
+    // ACC ON (`false -> true`): arms Boot Veil immediately (zero Home flash!) and consumes one-shot.
+    eng_veil.handle_input(KodoInput::WakeSleep { awake: true }, 5.42);
+    assert!(eng_veil.frame().awake);
+    assert_eq!(eng_veil.boot_veil_phase(), BootVeilPhase::Active);
+    assert!(eng_veil.boot_veil_consumed);
+    assert!(!eng_veil.boot_veil_armed_for_wake);
+
+    // Real `Awake -> Dark -> Awake` crank dip MUST cancel Boot Veil and NEVER replay it!
+    eng_veil.handle_input(KodoInput::WakeSleep { awake: false }, 5.60);
+    assert_eq!(eng_veil.boot_veil_phase(), BootVeilPhase::Inactive);
+    assert!(eng_veil.boot_veil_consumed);
+    eng_veil.arm_boot_veil_for_wake(); // one-shot latch blocks re-arming
+    assert!(!eng_veil.boot_veil_armed_for_wake);
+    eng_veil.handle_input(KodoInput::WakeSleep { awake: true }, 5.80);
+    assert_eq!(
+        eng_veil.boot_veil_phase(),
+        BootVeilPhase::Inactive,
+        "crank-dip Awake -> Dark -> Awake must never replay Boot Veil"
+    );
+
+    // 2. Cold Door-Open Stealth Pre-Wake + redundant `WakeSleep(false)` + CarPlay connects in the
+    //    dark -> ACC ON wakes straight into `Screen::CarPlay` from obsidian (zero Home flash!).
+    let mut eng_cp = KodoEngine::new_live();
+    eng_cp.set_paired_devices(&[PairedDeviceUi::new("Alexander’s iPhone", false, true)]);
+    eng_cp.enter_cold_stealth_sleep();
+    eng_cp.arm_boot_veil_for_wake();
+    eng_cp.handle_input(KodoInput::WakeSleep { awake: false }, 0.5);
+    eng_cp.handle_input(KodoInput::CarPlayConnected(true), 4.0);
+    eng_cp.handle_input(KodoInput::CarPlayVideoReady(true), 4.2);
+    eng_cp.handle_input(KodoInput::WakeSleep { awake: false }, 4.5);
+    eng_cp.handle_input(KodoInput::WakeSleep { awake: true }, 5.42);
+    assert!(eng_cp.frame().awake);
+    assert_eq!(eng_cp.frame().screen, Screen::CarPlay);
+    assert_eq!(eng_cp.boot_veil_phase(), BootVeilPhase::Inactive);
+    assert!(eng_cp.frame().cp_enter_from_boot_veil);
+    assert_eq!(eng_cp.frame().screen_w[0], 0.0);
+    assert_eq!(eng_cp.frame().cp_enter_plane_alpha, 0.0);
+}
