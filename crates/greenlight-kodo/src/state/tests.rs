@@ -6684,3 +6684,213 @@ fn wave20c_single_phase_reverse_exit_and_zero_transient_restarting_flash() {
     );
     assert!(eng.drain_actions().next().is_none());
 }
+
+#[test]
+fn wave22b_boot_veil_lifecycle_carplay_user_inputs_timeout_modals_and_reverse() {
+    let dt = 1.0 / 60.0;
+
+    // 1. Cold boot with 0 paired phones MUST skip Boot Veil cleanly to Home.
+    let mut empty = KodoEngine::new_live();
+    assert!(!empty.try_arm_boot_veil());
+    assert_eq!(empty.boot_veil_phase(), BootVeilPhase::Inactive);
+    assert_eq!(empty.boot_veil_device_label(), "Connecting…");
+
+    // 2. Cold boot with cached paired phone arms Boot Veil with exact device label.
+    let mut eng = KodoEngine::new_live();
+    eng.set_paired_devices(&[PairedDeviceUi::new("Alexander’s iPhone", false, true)]);
+    assert!(eng.try_arm_boot_veil());
+    assert_eq!(eng.boot_veil_phase(), BootVeilPhase::Active);
+    assert!(eng.frame().boot_veil_visible());
+    assert_eq!(eng.boot_veil_device_label(), "Alexander’s iPhone");
+    assert_eq!(eng.frame().boot_veil_alpha, 1.0);
+    assert_eq!(eng.frame().boot_veil_scale, 1.0);
+
+    // 3. Volume knob + right-edge Volume crescent touch drag over Boot Veil MUST NOT disarm
+    //    boot_auto_launch_armed or dismiss the Boot Veil!
+    let mut t = 0.0f64;
+    eng.handle_input(
+        KodoInput::VolumeUiSync {
+            display_stream: AudioStream::Music,
+            latched_stream: AudioStream::Music,
+            level: 28,
+            music_muted: false,
+            show_overlay: true,
+            is_user_mute: false,
+        },
+        t,
+    );
+    t = step_frames(&mut eng, 20, dt, t);
+    assert_eq!(eng.boot_veil_phase(), BootVeilPhase::Active);
+    assert!(eng.frame().boot_auto_launch_armed);
+    assert_ne!(eng.frame().vol_phase, VolHudPhase::Hidden);
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Down,
+            x: 720.0,
+            y: 240.0,
+        },
+        t,
+    );
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Up,
+            x: 720.0,
+            y: 220.0,
+        },
+        t + 0.05,
+    );
+    assert_eq!(eng.boot_veil_phase(), BootVeilPhase::Active);
+    assert!(eng.frame().boot_auto_launch_armed);
+    let _ = eng.drain_actions().count();
+
+    // 4. Touching glass outside Volume crescent disarms boot_auto_launch_armed, dissolves Veil
+    //    (140 ms, 1.00 -> 0.96 scale, 1 -> 0 alpha), and swallows matching Up without blind click!
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Down,
+            x: 400.0,
+            y: 240.0,
+        },
+        t + 0.1,
+    );
+    assert_eq!(eng.boot_veil_phase(), BootVeilPhase::ExitingToHome);
+    assert!(!eng.frame().boot_auto_launch_armed);
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Up,
+            x: 400.0,
+            y: 240.0,
+        },
+        t + 0.15,
+    );
+    assert!(
+        eng.drain_actions().next().is_none(),
+        "dismiss tap on Boot Veil must not blindly trigger a Home Stop 0 action"
+    );
+    t = step_frames(&mut eng, 4, dt, t + 0.2);
+    assert_eq!(eng.boot_veil_phase(), BootVeilPhase::ExitingToHome);
+    assert!(eng.frame().boot_veil_alpha > 0.05 && eng.frame().boot_veil_alpha < 0.95);
+    assert!(eng.frame().boot_veil_scale < 1.0 && eng.frame().boot_veil_scale >= 0.96);
+    let _ = step_frames(&mut eng, 10, dt, t);
+    assert_eq!(eng.boot_veil_phase(), BootVeilPhase::Inactive);
+    assert!(!eng.frame().boot_veil_visible());
+
+    // 5. HardKey::Music & HardKey::Nav disarm auto-launch, dissolve Veil, AND jump straight to target!
+    let mut eng_m = KodoEngine::new_live();
+    eng_m.set_paired_devices(&[PairedDeviceUi::new("Alexander’s iPhone", false, true)]);
+    assert!(eng_m.try_arm_boot_veil());
+    eng_m.handle_input(KodoInput::KeyPress(HardKey::Music), 1.0);
+    assert_eq!(eng_m.frame().screen, Screen::Fm);
+    assert_eq!(eng_m.boot_veil_phase(), BootVeilPhase::ExitingToHome);
+    assert!(!eng_m.frame().boot_auto_launch_armed);
+
+    let mut eng_n = KodoEngine::new_live();
+    eng_n.set_paired_devices(&[PairedDeviceUi::new("Alexander’s iPhone", false, true)]);
+    assert!(eng_n.try_arm_boot_veil());
+    eng_n.handle_input(KodoInput::KeyPress(HardKey::Nav), 1.0);
+    assert_eq!(eng_n.frame().screen, Screen::Maps);
+    assert_eq!(eng_n.boot_veil_phase(), BootVeilPhase::ExitingToHome);
+    assert!(!eng_n.frame().boot_auto_launch_armed);
+
+    // 6. Phone-absent 8.0 s fallback cleanly dissolves Veil to Home (never stuck on black!).
+    let mut eng_to = KodoEngine::new_live();
+    eng_to.set_paired_devices(&[PairedDeviceUi::new("Alexander’s iPhone", false, true)]);
+    assert!(eng_to.try_arm_boot_veil());
+    let mut t_to = 0.0f64;
+    t_to = step_frames(&mut eng_to, 470, dt, t_to); // ~7.83 s
+    assert_eq!(eng_to.boot_veil_phase(), BootVeilPhase::Active);
+    t_to = step_frames(&mut eng_to, 15, dt, t_to); // >= 8.0 s
+    assert_eq!(eng_to.boot_veil_phase(), BootVeilPhase::ExitingToHome);
+    let _ = step_frames(&mut eng_to, 12, dt, t_to);
+    assert_eq!(eng_to.boot_veil_phase(), BootVeilPhase::Inactive);
+    assert_eq!(eng_to.frame().screen, Screen::Home);
+
+    // 7. BlueZ `bt_ready=true && devices=[]` immediately exits Veil to Home.
+    let mut eng_bt = KodoEngine::new_live();
+    eng_bt.set_paired_devices(&[PairedDeviceUi::new("Alexander’s iPhone", false, true)]);
+    assert!(eng_bt.try_arm_boot_veil());
+    eng_bt.set_paired_devices(&[]);
+    assert_eq!(eng_bt.boot_veil_phase(), BootVeilPhase::ExitingToHome);
+
+    // 8. Blocking modal (USB OS bundle prompt / SSP passkey) immediately clears Veil.
+    let mut eng_usb = KodoEngine::new_live();
+    eng_usb.set_paired_devices(&[PairedDeviceUi::new("Alexander’s iPhone", false, true)]);
+    assert!(eng_usb.try_arm_boot_veil());
+    eng_usb.handle_input(
+        KodoInput::UsbOsBundleChanged(Some(UsbOsBundleUi::new(
+            "Greenlight",
+            "2.2.0",
+            "fp-w22b",
+            true,
+        ))),
+        1.0,
+    );
+    assert_eq!(eng_usb.boot_veil_phase(), BootVeilPhase::Inactive);
+    assert!(matches!(
+        eng_usb.frame().confirm_active,
+        Some(ConfirmKind::UsbOsBundlePrompt { .. })
+    ));
+
+    // 9. CarPlay connects before first IDR (`pending_carplay_foreground`): Veil holds smooth, then
+    //    first live IDR (`CarPlayVideoReady(true)`) triggers 140 ms `ExitingToCarPlay` + 320 ms unblur!
+    let mut eng_cp = KodoEngine::new_live();
+    eng_cp.set_paired_devices(&[PairedDeviceUi::new("Alexander’s iPhone", false, true)]);
+    assert!(eng_cp.try_arm_boot_veil());
+    let mut t_cp = step_frames(&mut eng_cp, 120, dt, 0.0);
+    eng_cp.handle_input(KodoInput::CarPlayConnected(true), t_cp);
+    assert!(eng_cp.is_pending_carplay_foreground());
+    assert_eq!(
+        eng_cp.boot_veil_phase(),
+        BootVeilPhase::Active,
+        "Veil must hold cleanly while waiting on first CarPlay IDR"
+    );
+    eng_cp.handle_input(KodoInput::CarPlayVideoReady(true), t_cp + 0.2);
+    assert_eq!(eng_cp.frame().screen, Screen::CarPlay);
+    assert_eq!(eng_cp.boot_veil_phase(), BootVeilPhase::ExitingToCarPlay);
+    assert!(eng_cp.frame().cp_enter_from_boot_veil);
+    assert_eq!(
+        eng_cp.frame().cp_enter_plane_alpha,
+        0.0,
+        "Home plane must never flash during Veil -> CarPlay!"
+    );
+    t_cp = step_frames(&mut eng_cp, 10, dt, t_cp + 0.2); // 167 ms: Veil done, unblur still running
+    assert_eq!(eng_cp.boot_veil_phase(), BootVeilPhase::Inactive);
+    assert!(eng_cp.frame().cp_enter_from_boot_veil);
+    let _ = step_frames(&mut eng_cp, 15, dt, t_cp); // >= 320 ms: fully settled CarPlay
+    assert!(!eng_cp.frame().cp_enter_from_boot_veil);
+    assert!(eng_cp.frame().cp_unblur >= 0.999);
+
+    // 10. Reverse gear preemption & return:
+    //     (a) Still disconnected & < 8 s -> resumes Boot Veil cleanly!
+    let mut eng_rev = KodoEngine::new_live();
+    eng_rev.set_paired_devices(&[PairedDeviceUi::new("Alexander’s iPhone", false, true)]);
+    assert!(eng_rev.try_arm_boot_veil());
+    let mut t_rev = step_frames(&mut eng_rev, 60, dt, 0.0); // 1.0 s elapsed
+    eng_rev.handle_input(KodoInput::ReverseChanged { engaged: true }, t_rev);
+    assert_eq!(eng_rev.frame().screen, Screen::Reverse);
+    t_rev = step_frames(&mut eng_rev, 120, dt, t_rev); // 2 s in Reverse (does NOT eat 8 s budget!)
+    assert!((eng_rev.frame().boot_veil_elapsed_s - 1.0).abs() < 0.05);
+    eng_rev.handle_input(KodoInput::ReverseChanged { engaged: false }, t_rev);
+    assert_eq!(eng_rev.frame().screen, Screen::Home);
+    assert_eq!(eng_rev.boot_veil_phase(), BootVeilPhase::Active);
+
+    //     (b) CarPlay connects during Reverse -> Reverse exit goes straight to CarPlay!
+    eng_rev.handle_input(KodoInput::ReverseChanged { engaged: true }, t_rev + 0.1);
+    eng_rev.handle_input(KodoInput::CarPlayConnected(true), t_rev + 0.2);
+    eng_rev.handle_input(KodoInput::CarPlayVideoReady(true), t_rev + 0.3);
+    eng_rev.handle_input(KodoInput::ReverseChanged { engaged: false }, t_rev + 0.4);
+    assert_eq!(eng_rev.frame().screen, Screen::CarPlay);
+    assert_eq!(eng_rev.boot_veil_phase(), BootVeilPhase::Inactive);
+
+    // 11. Door-Open Stealth Pre-Wake: armed during sleep, wakes directly into Boot Veil at t=0!
+    let mut eng_pw = KodoEngine::new_live();
+    eng_pw.set_paired_devices(&[PairedDeviceUi::new("Alexander’s iPhone", false, true)]);
+    eng_pw.enter_cold_stealth_sleep();
+    eng_pw.arm_boot_veil_for_wake();
+    assert!(!eng_pw.frame().awake);
+    assert_eq!(eng_pw.boot_veil_phase(), BootVeilPhase::Inactive);
+    eng_pw.handle_input(KodoInput::WakeSleep { awake: true }, 2.0);
+    assert!(eng_pw.frame().awake);
+    assert_eq!(eng_pw.boot_veil_phase(), BootVeilPhase::Active);
+    assert_eq!(eng_pw.frame().boot_veil_elapsed_s, 0.0);
+}

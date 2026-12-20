@@ -18,7 +18,7 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   RUST_TOOLCHAIN_VERSION: "1.100.1"
-  MZD_KIT_REF: "9b3f8dcd6b1962d6e51434224fb06d5692da0740e55358a8f58c84d5f38a86c0"
+  MZD_KIT_REF: "c9490e3cdcf7fb9eb96d734be188dbecb901d06a0f85f853c840263da738142c"
 
 jobs:
   safety-gate:
@@ -175,6 +175,9 @@ jobs:
             $(pkg-config --cflags freetype2 libpng)
           g++ -std=c++17 -O2 -Wall -Wextra -Werror -fsyntax-only \
             tools/kodo-atlas-baker/mazda_icon.cpp \
+            $(pkg-config --cflags libpng)
+          g++ -std=c++17 -O2 -Wall -Wextra -Werror -fsyntax-only \
+            tools/kodo-atlas-baker/mazda_crest_normal.cpp \
             $(pkg-config --cflags libpng)
 
       - name: Cross-Compile ARMv7 HIL Bench Probes (C99 -Wall -Wextra -Werror)

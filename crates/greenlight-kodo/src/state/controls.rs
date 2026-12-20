@@ -1,10 +1,10 @@
 //! Commander rotary knob, hard-key routing, and audio stream volume controls.
 
 use super::{
-    AudioSource, AudioStream, FM_PRESETS, FmMode, HOME_ITEMS, HOME_STOP_CARPLAY, HOME_STOP_FM,
-    HOME_STOP_MAPS, HOME_STOP_SETTINGS, HardKey, KodoAction, KodoEngine, LifecycleOpState,
-    MapGuidanceUiState, PAIRING_WINDOW_SECS, SET_ROW_PITCH, SET_ROW_TOP, Screen, SettingKind,
-    SettingsRowAction, SettingsZone, StandbyMode,
+    AudioSource, AudioStream, BootVeilPhase, FM_PRESETS, FmMode, HOME_ITEMS, HOME_STOP_CARPLAY,
+    HOME_STOP_FM, HOME_STOP_MAPS, HOME_STOP_SETTINGS, HardKey, KodoAction, KodoEngine,
+    LifecycleOpState, MapGuidanceUiState, PAIRING_WINDOW_SECS, SET_ROW_PITCH, SET_ROW_TOP, Screen,
+    SettingKind, SettingsRowAction, SettingsZone, StandbyMode,
 };
 
 impl KodoEngine {
@@ -36,6 +36,12 @@ impl KodoEngine {
         if self.confirm.is_some() {
             self.ripple_energy = 1.0;
             self.step_confirm_focus(delta);
+            return;
+        }
+
+        // Wave 22B: Any Commander turn immediately disarms boot auto-launch & dissolves Boot Veil to Home.
+        if self.boot_veil_phase == BootVeilPhase::Active && self.screen == Screen::Home {
+            self.dismiss_boot_veil_to_home(true);
             return;
         }
 
@@ -230,6 +236,12 @@ impl KodoEngine {
         if self.confirm.is_some() {
             self.ripple_energy = 1.0;
             self.confirm_focused_overlay();
+            return;
+        }
+
+        // Wave 22B: Commander push while on Boot Veil cleanly reveals Greenlight Home (no blind click!).
+        if self.boot_veil_phase == BootVeilPhase::Active && self.screen == Screen::Home {
+            self.dismiss_boot_veil_to_home(true);
             return;
         }
 
@@ -451,6 +463,10 @@ impl KodoEngine {
             self.cancel_confirm();
             return;
         }
+        if self.boot_veil_phase == BootVeilPhase::Active && self.screen == Screen::Home {
+            self.dismiss_boot_veil_to_home(true);
+            return;
+        }
         match self.screen {
             Screen::Reverse => {}
             Screen::CarPlayStandby => {
@@ -532,6 +548,10 @@ impl KodoEngine {
                 }
                 self.disarm_boot_auto_launch();
                 self.pending_carplay_foreground = false;
+                if self.boot_veil_phase == BootVeilPhase::Active && self.screen == Screen::Home {
+                    self.dismiss_boot_veil_to_home(true);
+                    return;
+                }
                 match self.screen {
                     Screen::CarPlay | Screen::CarPlayStandby => {
                         self.home_idx = HOME_STOP_CARPLAY;
@@ -576,6 +596,7 @@ impl KodoEngine {
                 if self.confirm.is_some() {
                     self.cancel_confirm();
                 }
+                self.dismiss_boot_veil_to_home(true);
                 self.disarm_boot_auto_launch();
                 let native_tbt_active = matches!(
                     self.map_guidance_state,
@@ -612,6 +633,7 @@ impl KodoEngine {
                 if self.confirm.is_some() {
                     self.cancel_confirm();
                 }
+                self.dismiss_boot_veil_to_home(true);
                 self.disarm_boot_auto_launch();
                 if self.screen == Screen::Fm {
                     let next = match self.audio_source {
@@ -633,6 +655,10 @@ impl KodoEngine {
                 }
                 if self.confirm.is_some() && self.screen != Screen::Reverse {
                     self.step_confirm_focus(1);
+                    return;
+                }
+                if self.boot_veil_phase == BootVeilPhase::Active && self.screen == Screen::Home {
+                    self.dismiss_boot_veil_to_home(true);
                     return;
                 }
                 if self.screen == Screen::Maps {
@@ -677,6 +703,10 @@ impl KodoEngine {
                     self.step_confirm_focus(-1);
                     return;
                 }
+                if self.boot_veil_phase == BootVeilPhase::Active && self.screen == Screen::Home {
+                    self.dismiss_boot_veil_to_home(true);
+                    return;
+                }
                 if self.screen == Screen::Maps {
                     if self.map_pack_loaded {
                         self.apply_map_pan_screen_delta(0.0, 85.0);
@@ -709,6 +739,10 @@ impl KodoEngine {
                     self.step_confirm_focus(-1);
                     return;
                 }
+                if self.boot_veil_phase == BootVeilPhase::Active && self.screen == Screen::Home {
+                    self.dismiss_boot_veil_to_home(true);
+                    return;
+                }
                 if self.screen == Screen::Maps {
                     if self.map_pack_loaded {
                         self.apply_map_pan_screen_delta(85.0, 0.0);
@@ -729,6 +763,10 @@ impl KodoEngine {
                 }
                 if self.confirm.is_some() && self.screen != Screen::Reverse {
                     self.step_confirm_focus(1);
+                    return;
+                }
+                if self.boot_veil_phase == BootVeilPhase::Active && self.screen == Screen::Home {
+                    self.dismiss_boot_veil_to_home(true);
                     return;
                 }
                 if self.screen == Screen::Maps {

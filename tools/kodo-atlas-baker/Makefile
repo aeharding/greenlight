@@ -13,14 +13,17 @@ ASSETS_DIR := $(REPO_ROOT)/crates/greenlight-kodo/assets
 OEM_ASSETS_DIR := $(REPO_ROOT)/assets/carplay-oem
 PREVIEW_DIR := $(HOME)/.local/share/mini-preview/greenlight/kodo-rust-preview
 
-.PHONY: all bake icons clean
+.PHONY: all bake icons crest-normal clean
 
-all: msdf_baker mazda_icon
+all: msdf_baker mazda_icon mazda_crest_normal
 
 msdf_baker: msdf_baker.cpp
 	$(CXX) $(CXXFLAGS) $(FT_CFLAGS) $(PNG_CFLAGS) -o $@ $< $(FT_LIBS) $(PNG_LIBS)
 
-mazda_icon: mazda_icon.cpp
+mazda_icon: mazda_icon.cpp mazda_emblem_sdf.hpp
+	$(CXX) $(CXXFLAGS) $(PNG_CFLAGS) -o $@ $< $(PNG_LIBS)
+
+mazda_crest_normal: mazda_crest_normal.cpp mazda_emblem_sdf.hpp
 	$(CXX) $(CXXFLAGS) $(PNG_CFLAGS) -o $@ $< $(PNG_LIBS)
 
 bake: msdf_baker
@@ -36,5 +39,11 @@ icons: mazda_icon
 	mkdir -p $(ASSETS_DIR) $(OEM_ASSETS_DIR) $(PREVIEW_DIR)
 	./mazda_icon --out-dir "$(ASSETS_DIR)" --mirror-dir "$(OEM_ASSETS_DIR)" --preview-256 "$(PREVIEW_DIR)/carplay-mazda-oem-256.png"
 
+crest-normal: mazda_crest_normal
+	mkdir -p $(ASSETS_DIR) $(PREVIEW_DIR)
+	./mazda_crest_normal \
+		--out-rle "$(ASSETS_DIR)/mazda-crest-normal.rle" \
+		--out-png "$(PREVIEW_DIR)/mazda-crest-normal.png"
+
 clean:
-	rm -f msdf_baker mazda_icon
+	rm -f msdf_baker mazda_icon mazda_crest_normal

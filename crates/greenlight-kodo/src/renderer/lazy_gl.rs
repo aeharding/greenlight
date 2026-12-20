@@ -13,7 +13,7 @@ use std::time::Instant;
 
 use super::{
     BLUR_A_H, BLUR_A_W, BLUR_B_H, BLUR_B_W, BLUR_C_H, BLUR_C_W, Blit2dProgram, CompositeProgram,
-    FboTarget, INIT_PRIMARY_RIBBON_VBO_VERTS, INIT_PRIMARY_TEXT_VBO_VERTS,
+    CrestVeilProgram, FboTarget, INIT_PRIMARY_RIBBON_VBO_VERTS, INIT_PRIMARY_TEXT_VBO_VERTS,
     INIT_SECONDARY_RIBBON_VBO_VERTS, INIT_SECONDARY_TEXT_VBO_VERTS, KawaseProgram, KodoRenderer,
     MIST_H, MIST_W, MercuryProgram, MistProgram, MsdfProgram, ReverseExtProgram, RibbonProgram,
     UnblurExtProgram, VolVeilProgram, create_fbo, create_rgba_texture, shaders,
@@ -637,6 +637,67 @@ impl KodoRenderer {
         }
     }
 
+    pub(super) fn ensure_crest_veil(&mut self) -> Option<CrestVeilProgram> {
+        match self.crest_veil {
+            LazySlot::Ready(p) => Some(p),
+            LazySlot::Failed => None,
+            LazySlot::Uninit => {
+                let t0 = Instant::now();
+                match self.gl.compile_program(
+                    "crest_veil",
+                    shaders::CREST_VEIL_VERT,
+                    shaders::CREST_VEIL_FRAG,
+                    &[(0, "aPos")],
+                ) {
+                    Ok(prog) => {
+                        let p = CrestVeilProgram {
+                            u_quad_rect: self.gl.uniform_loc(prog, "uQuadRect"),
+                            u_normal_map: self.gl.uniform_loc(prog, "uNormalMap"),
+                            u_light_pos: self.gl.uniform_loc(prog, "uLightPos"),
+                            u_veil_params: self.gl.uniform_loc(prog, "uVeilParams"),
+                            prog,
+                        };
+                        self.log_lazy_ms("crest_veil", t0);
+                        self.crest_veil = LazySlot::Ready(p);
+                        Some(p)
+                    }
+                    Err(e) => {
+                        eprintln!("KODO_SHADER_ERR(crest_veil): {e}");
+                        self.crest_veil = LazySlot::Failed;
+                        None
+                    }
+                }
+            }
+        }
+    }
+
+    pub(super) fn ensure_tex_crest_normal(&mut self) -> Option<GLuint> {
+        match self.tex_crest_normal {
+            LazySlot::Ready(t) => Some(t),
+            LazySlot::Failed => None,
+            LazySlot::Uninit => {
+                let t0 = Instant::now();
+                let map = crate::crest_normal::decode_embedded();
+                let tex = create_rgba_texture(&self.gl, map.width as _, map.height as _, &map.rgba);
+                self.log_lazy_ms("tex_crest_normal", t0);
+                self.tex_crest_normal = LazySlot::Ready(tex);
+                Some(tex)
+            }
+        }
+    }
+
+    /// Pre-compile ONLY the Wave 22B Sculpted Mazda Crest Boot Veil shaders (`crest_veil`,
+    /// `ribbon`, `msdf`) + `384x308` normal map + `RGBA8` MSDF atlas (3 shaders total — half of
+    /// `warm_home_fast_path()`) so Frame 1 swaps pure `#000000` obsidian + traveling point-light
+    /// Mazda crest + bottom-right paired device whisper strictly BEFORE `backlight_revealed`!
+    pub fn warm_boot_veil_fast_path(&mut self) {
+        let _ = self.ensure_tex_crest_normal();
+        let _ = self.ensure_crest_veil();
+        let _ = self.ensure_ribbon();
+        let _ = self.ensure_tex_msdf();
+        let _ = self.ensure_msdf();
+    }
+
     /// Pre-compile the Home cold-boot shaders (`ribbon`, `msdf`, `mist`, `blit_2d`, `mercury`,
     /// `composite`) + `fbo_mist` / `fbo_backdrop` + 4-byte-aligned `RGBA8` MSDF atlas (~7-11 ms
     /// total on warm Mesa 24.0.9 cache) so Frame 1 ALREADY renders the real atmospheric halo and
@@ -681,9 +742,17 @@ impl KodoRenderer {
         }
         let has_oes = self.gl.is_gles && self.gl.has_external_oes;
 
-        // 0. Cover fast-boot Home shaders FIRST when booting in Door-Open Pre-Wake stealth dark
-        //    or Reverse-at-t=0 (already Ready on normal Home boots -> 3 single-branch no-ops!)
-        //    so even a brief < 200 ms stealth Pre-Wake has Frame-1 Home shaders warmed first!
+        // 0. Cover fast-boot Veil & Home shaders FIRST when booting in Door-Open Pre-Wake stealth
+        //    dark or Reverse-at-t=0 (already Ready on normal boots -> single-branch no-ops!)
+        //    so even a brief < 200 ms stealth Pre-Wake has Frame-1 Veil/Home shaders warmed first!
+        if self.tex_crest_normal.is_uninit() {
+            let _ = self.ensure_tex_crest_normal();
+            return true;
+        }
+        if self.crest_veil.is_uninit() {
+            let _ = self.ensure_crest_veil();
+            return true;
+        }
         if self.ribbon_prog.is_uninit() {
             let _ = self.ensure_ribbon();
             return true;
@@ -1175,5 +1244,6 @@ impl KodoRenderer {
             + usize::from(self.mercury.is_ready())
             + usize::from(self.vol_veil.is_ready())
             + usize::from(self.msdf_prog.is_ready())
+            + usize::from(self.crest_veil.is_ready())
     }
 }

@@ -6,11 +6,11 @@ use super::data::{HOME_ITEMS, compute_map_scale_bar};
 use super::glyph::morph_glyph_into;
 use super::pose::ComputedPoses;
 use super::{
-    CARPLAY_ENTER_DISSOLVE_END, CARPLAY_UNBLUR_SECS, KodoEngine, LifecycleOpState, MAP_ZOOM_MAX,
-    MAP_ZOOM_MIN, MapFrameState, MapOrientation, REVERSE_EXIT_CARPLAY_UNBLUR_SECS,
-    REVERSE_EXIT_NATIVE_DISSOLVE_SECS, REVERSE_WARMUP_TIMEOUT_SECS, ReverseExitPhase,
-    SET_ROW_PITCH, SET_VISIBLE_ROWS, Screen, ease_out_cubic, ease_out_cubic_01,
-    reverse_fade_ease_out, smoothstep,
+    BOOT_VEIL_EXIT_SCALE_END, BOOT_VEIL_EXIT_SECS, BootVeilPhase, CARPLAY_ENTER_DISSOLVE_END,
+    CARPLAY_UNBLUR_SECS, KodoEngine, LifecycleOpState, MAP_ZOOM_MAX, MAP_ZOOM_MIN, MapFrameState,
+    MapOrientation, REVERSE_EXIT_CARPLAY_UNBLUR_SECS, REVERSE_EXIT_NATIVE_DISSOLVE_SECS,
+    REVERSE_WARMUP_TIMEOUT_SECS, ReverseExitPhase, SET_ROW_PITCH, SET_VISIBLE_ROWS, Screen,
+    ease_out_cubic, ease_out_cubic_01, reverse_fade_ease_out, smoothstep,
 };
 
 impl KodoEngine {
@@ -141,15 +141,34 @@ impl KodoEngine {
         } else {
             0.0
         };
-        self.frame.cp_enter_plane_alpha = if active_cp_enter_from.is_some() {
-            if !self.carplay_video_ready {
-                1.0
-            } else {
-                1.0 - smoothstep(0.0, CARPLAY_ENTER_DISSOLVE_END, self.frame.cp_unblur)
+        let (veil_a, veil_sc) = match self.boot_veil_phase {
+            BootVeilPhase::Inactive => (0.0, 1.0),
+            BootVeilPhase::Active => (1.0, 1.0),
+            BootVeilPhase::ExitingToCarPlay | BootVeilPhase::ExitingToHome => {
+                let p = ease_out_cubic(self.boot_veil_exit_elapsed_s, BOOT_VEIL_EXIT_SECS);
+                (
+                    (1.0 - p).clamp(0.0, 1.0),
+                    1.0 - (1.0 - BOOT_VEIL_EXIT_SCALE_END) * p,
+                )
             }
-        } else {
-            0.0
         };
+        self.frame.boot_veil_phase = self.boot_veil_phase;
+        self.frame.boot_veil_elapsed_s = self.boot_veil_elapsed_s;
+        self.frame.boot_veil_alpha = veil_a;
+        self.frame.boot_veil_scale = veil_sc;
+        self.frame.cp_enter_from_boot_veil = self.cp_enter_from_boot_veil
+            && self.screen == Screen::CarPlay
+            && self.reverse_exit_phase == ReverseExitPhase::Idle;
+        self.frame.cp_enter_plane_alpha =
+            if active_cp_enter_from.is_some() && !self.frame.cp_enter_from_boot_veil {
+                if !self.carplay_video_ready {
+                    1.0
+                } else {
+                    1.0 - smoothstep(0.0, CARPLAY_ENTER_DISSOLVE_END, self.frame.cp_unblur)
+                }
+            } else {
+                0.0
+            };
         self.frame.pending_carplay_foreground = self.pending_carplay_foreground;
         self.frame.is_24h = self.is_24h_enabled();
         self.frame.ripple = self.ripple_energy;

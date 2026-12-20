@@ -1,11 +1,12 @@
 //! Screen transitions, FMVSS 111 Reverse preemption, wake/sleep exhale, telemetry, and FM/USB hydration.
 
 use super::{
-    AudioSource, CARPLAY_EXIT_SECS, CARPLAY_UNBLUR_SECS, CarPlayReturnTarget, ConfirmKind,
-    FM_PRESETS, FmMode, HOME_STOP_CARPLAY, HOME_STOP_MAPS, KodoAction, KodoEngine, LiveRdsOverlay,
-    REVERSE_ENTRY_TRANSITION_SECS, ReverseExitPhase, RowText, Screen, SettingKind, SettingRowId,
-    SettingsZone, StackStr, StandbyMode, UsbDriveState, UsbTrack, WAKE_REVEAL_D, WAKE_REVEAL_K,
-    WAKE_REVEAL_SECS, WAKE_SLEEP_D, WAKE_SLEEP_K, freq_to_x, preset_center_x,
+    AudioSource, BOOT_VEIL_TIMEOUT_SECS, BootVeilPhase, CARPLAY_EXIT_SECS, CARPLAY_UNBLUR_SECS,
+    CarPlayReturnTarget, ConfirmKind, FM_PRESETS, FmMode, HOME_STOP_CARPLAY, HOME_STOP_MAPS,
+    KodoAction, KodoEngine, LiveRdsOverlay, REVERSE_ENTRY_TRANSITION_SECS, ReverseExitPhase,
+    RowText, Screen, SettingKind, SettingRowId, SettingsZone, StackStr, StandbyMode, UsbDriveState,
+    UsbTrack, WAKE_REVEAL_D, WAKE_REVEAL_K, WAKE_REVEAL_SECS, WAKE_SLEEP_D, WAKE_SLEEP_K,
+    freq_to_x, preset_center_x,
 };
 
 impl KodoEngine {
@@ -144,7 +145,12 @@ impl KodoEngine {
             self.pending_sleep_after_reverse = false;
             self.deep_sleep_requested = false;
             self.maybe_present_usb_os_bundle_prompt();
+            if !was_awake && self.boot_veil_armed_for_wake {
+                self.boot_veil_armed_for_wake = false;
+                let _ = self.try_arm_boot_veil();
+            }
         } else {
+            self.cancel_boot_veil_immediate();
             if matches!(
                 self.confirm,
                 Some(ConfirmKind::UsbKeyPrompt { .. } | ConfirmKind::UsbOsBundlePrompt { .. })
@@ -237,6 +243,14 @@ impl KodoEngine {
             self.cp_exit_to = None;
             self.cp_exit_elapsed_s = 0.0;
             if prev_screen != Screen::Reverse {
+                let from_boot_veil = self.boot_veil_phase == BootVeilPhase::Active;
+                if from_boot_veil {
+                    self.boot_veil_armed_for_wake = false;
+                    self.boot_veil_phase = BootVeilPhase::ExitingToCarPlay;
+                    self.boot_veil_exit_elapsed_s = 0.0;
+                    self.boot_auto_launch_armed = false;
+                }
+                self.cp_enter_from_boot_veil = from_boot_veil;
                 let return_screen = if prev_screen == Screen::CarPlayStandby {
                     Screen::Home
                 } else {
@@ -247,7 +261,11 @@ impl KodoEngine {
                     home_idx: self.home_idx,
                 };
                 self.cp_enter_from = Some(prev_screen);
-                let raw_bg_vis = self.springs.cp_bg_vis.v.clamp(0.0, 1.0);
+                let raw_bg_vis = if from_boot_veil {
+                    0.0
+                } else {
+                    self.springs.cp_bg_vis.v.clamp(0.0, 1.0)
+                };
                 self.cp_enter_start_bg_vis = if raw_bg_vis < 0.005 {
                     0.0
                 } else if raw_bg_vis > 0.995 {
@@ -258,7 +276,11 @@ impl KodoEngine {
                 self.cp_enter_wait_s = 0.0;
                 // Mid-flight reversal continuity: if re-entering CarPlay mid-exit while video is
                 // already ready, invert `easeOutCubic` from current `cp_w` for zero visual jump!
-                if self.carplay_video_ready && prev_cp_w > 0.01 && prev_cp_w < 0.99 {
+                if !from_boot_veil
+                    && self.carplay_video_ready
+                    && prev_cp_w > 0.01
+                    && prev_cp_w < 0.99
+                {
                     let inv_u = (1.0 - (1.0 - prev_cp_w).cbrt()).clamp(0.0, 1.0);
                     self.cp_unblur_elapsed_s = inv_u * CARPLAY_UNBLUR_SECS;
                     self.springs.cp_w.snap(prev_cp_w);
@@ -268,6 +290,7 @@ impl KodoEngine {
                 }
             } else {
                 self.cp_enter_from = None;
+                self.cp_enter_from_boot_veil = false;
                 self.cp_enter_start_bg_vis = 0.0;
                 self.cp_enter_wait_s = 0.0;
                 self.cp_unblur_elapsed_s = 0.0;
@@ -281,6 +304,8 @@ impl KodoEngine {
             // `cp_w: 1.0 -> 0.0` (with continuous mid-flight reversal if interrupted mid-entry).
             let prev_cp_w = self.springs.cp_w.v.clamp(0.0, 1.0);
             self.cp_enter_from = None;
+            self.cp_enter_from_boot_veil = false;
+            self.cancel_boot_veil_immediate();
             self.cp_enter_start_bg_vis = 0.0;
             self.cp_enter_wait_s = 0.0;
             self.cp_unblur_elapsed_s = 0.0;
@@ -322,11 +347,15 @@ impl KodoEngine {
             }
         } else if scr != Screen::CarPlay {
             self.cp_enter_from = None;
+            self.cp_enter_from_boot_veil = false;
             self.cp_enter_start_bg_vis = 0.0;
             self.cp_enter_wait_s = 0.0;
             if scr != prev_screen {
                 self.cp_exit_to = None;
                 self.cp_exit_elapsed_s = 0.0;
+                if scr != Screen::Home && scr != Screen::Reverse {
+                    self.dismiss_boot_veil_to_home(false);
+                }
             }
         }
         if was_standby && scr != Screen::CarPlayStandby && scr != Screen::Reverse {
@@ -432,7 +461,22 @@ impl KodoEngine {
         } else {
             self.hw_reverse_engaged = false;
             if self.screen == Screen::Reverse {
-                let target = self.prev_screen;
+                // If CarPlay connected while in Reverse during an active Boot Veil, go straight
+                // from Reverse -> CarPlay without flashing Veil or Home (unless sleep is pending!).
+                let jump_to_carplay = self.carplay_live
+                    && !self.pending_sleep_after_reverse
+                    && self.prev_screen == Screen::Home
+                    && self.boot_auto_launch_armed
+                    && self.boot_veil_phase == BootVeilPhase::Active
+                    && self.confirm.is_none()
+                    && !self.is_lifecycle_op_blocking_input();
+                let target = if jump_to_carplay {
+                    self.boot_auto_launch_armed = false;
+                    self.cancel_boot_veil_immediate();
+                    Screen::CarPlay
+                } else {
+                    self.prev_screen
+                };
                 self.exit_reverse_to(target);
             }
             if self.pending_sleep_after_reverse {
@@ -526,6 +570,15 @@ impl KodoEngine {
         } else if self.cold_reverse_boot && self.camera_signal_live {
             self.reverse_fade_elapsed_s = REVERSE_ENTRY_TRANSITION_SECS;
         }
+        if matches!(
+            self.boot_veil_phase,
+            BootVeilPhase::ExitingToCarPlay | BootVeilPhase::ExitingToHome
+        ) {
+            self.boot_veil_phase = BootVeilPhase::Inactive;
+            self.boot_veil_exit_elapsed_s = 0.0;
+        }
+        self.cp_enter_from_boot_veil = false;
+        self.boot_veil_swallow_touch = false;
         self.reverse_exit_phase = ReverseExitPhase::Idle;
         self.reverse_exit_elapsed_s = 0.0;
         self.screen = Screen::Reverse;
@@ -551,6 +604,18 @@ impl KodoEngine {
     pub(crate) fn exit_reverse_to(&mut self, target: Screen) {
         let had_live_camera = self.camera_signal_live;
         self.cold_reverse_boot = false;
+        // Keep Boot Veil armed ONLY if returning to Home while still armed, paired, and within 8 s.
+        let keep_boot_veil = target == Screen::Home
+            && self.boot_veil_phase == BootVeilPhase::Active
+            && self.boot_auto_launch_armed
+            && !self.paired_devices.is_empty()
+            && !self.carplay_live
+            && self.boot_veil_elapsed_s < BOOT_VEIL_TIMEOUT_SECS
+            && self.confirm.is_none()
+            && !self.is_lifecycle_op_blocking_input();
+        if !keep_boot_veil {
+            self.cancel_boot_veil_immediate();
+        }
         self.screen = target;
         self.reverse_warmup_elapsed_s = 0.0;
         self.reverse_fade_elapsed_s = 0.0;

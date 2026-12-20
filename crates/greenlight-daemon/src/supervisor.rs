@@ -977,6 +977,181 @@ fn drain_subsys_directives(
 /// Returns `true` when post-Frame-1 background subsystems (`gl-oem-icons`, `MapRuntime`,
 /// `UsbAudioPlayer`, `gl-usb-scan`, DMABUF/Continuity/UDP sockets) may initialize without stealing
 /// CPU or eMMC bandwidth from the 520 ms 4-stage First Breath cold-boot reveal animation.
+/// Wave 22B + 22C hardware TN-LVDS PWM backlight choreography (`CmdSetBacklightScale = 0x0119`).
+///
+/// Tracks the last transient multiplier sent to `mzdd` so we emit strictly on state edges (zero
+/// 60 Hz socket spam) while guaranteeing:
+/// - Cold Boot Veil (`!init_rev && !stealth_prewake`): `28%` Day / `65%` Night over `380 ms`
+///   strictly BEFORE `CmdGuestReady` (starts LEDs smoothly from `0` with zero full-Day flash!).
+/// - Cold Boot 0-Phone Home: `100%` over `280 ms` strictly BEFORE `CmdGuestReady`.
+/// - Veil -> CarPlay / Home / modal / timeout / `bt_ready` empty: `100%` over `320 ms` phase-locked
+///   with CarPlay unblur / Home bloom.
+/// - Live Day <-> Night flip while in Veil: gentle `28 <-> 65%` over `250 ms`.
+/// - FMVSS 111 Reverse preempt: instant `100%` (`0 ms`), cleanly re-dimming over `240 ms` if
+///   Reverse exits back into an active Boot Veil.
+#[derive(Debug, Default)]
+struct BacklightScaleSync {
+    last_sent_scale_pct: Option<u8>,
+}
+
+impl BacklightScaleSync {
+    const VEIL_DAY_SCALE_PCT: u8 = 28;
+    const VEIL_NIGHT_SCALE_PCT: u8 = 65;
+    const FULL_SCALE_PCT: u8 = 100;
+
+    const VEIL_REVEAL_RAMP_MS: u16 = 380;
+    const HOME_REVEAL_RAMP_MS: u16 = 280;
+    const VEIL_EXIT_RAMP_MS: u16 = 320;
+    const VEIL_NIGHT_TOGGLE_RAMP_MS: u16 = 250;
+    const REVERSE_TO_VEIL_RAMP_MS: u16 = 240;
+
+    const fn new() -> Self {
+        Self {
+            last_sent_scale_pct: None,
+        }
+    }
+
+    const fn veil_scale_pct(night_mode: bool) -> u8 {
+        if night_mode {
+            Self::VEIL_NIGHT_SCALE_PCT
+        } else {
+            Self::VEIL_DAY_SCALE_PCT
+        }
+    }
+
+    /// Compute the initial pre-`CmdGuestReady` backlight ramp command (strictly before Layer 1
+    /// lifts the LVDS backlight so physical LEDs ramp smoothly from `0` with zero flash!).
+    fn initial_cold_boot_cmd(
+        &mut self,
+        boot_veil_active: bool,
+        init_rev: bool,
+        stealth_prewake_boot: bool,
+        night_mode: bool,
+    ) -> Option<HalCommand> {
+        if init_rev {
+            self.last_sent_scale_pct = Some(Self::FULL_SCALE_PCT);
+            return None;
+        }
+        if stealth_prewake_boot {
+            // Keep `None` while dark so ACC-ON wake triggers the smooth reveal ramp.
+            self.last_sent_scale_pct = None;
+            return None;
+        }
+        if boot_veil_active {
+            let scale_pct = Self::veil_scale_pct(night_mode);
+            self.last_sent_scale_pct = Some(scale_pct);
+            Some(HalCommand::SetBacklightScale {
+                scale_pct,
+                ramp_ms: Self::VEIL_REVEAL_RAMP_MS,
+            })
+        } else {
+            self.last_sent_scale_pct = Some(Self::FULL_SCALE_PCT);
+            Some(HalCommand::SetBacklightScale {
+                scale_pct: Self::FULL_SCALE_PCT,
+                ramp_ms: Self::HOME_REVEAL_RAMP_MS,
+            })
+        }
+    }
+
+    /// Edge-triggered 60 Hz sync emitting `SetBacklightScale` strictly when desired scale changes.
+    fn sync_for_frame(
+        &mut self,
+        ef: &KodoFrameState,
+        rev_hw: bool,
+        night_mode: bool,
+    ) -> Option<HalCommand> {
+        let in_rev = rev_hw || ef.screen == Screen::Reverse;
+        if !in_rev && !ef.awake && self.last_sent_scale_pct.is_none() {
+            // Still asleep in Door-Open Stealth Pre-Wake before ACC ON.
+            return None;
+        }
+        let in_active_veil = !in_rev
+            && ef.awake
+            && ef.boot_veil_phase == greenlight_kodo::state::BootVeilPhase::Active
+            && ef.confirm_active.is_none()
+            && matches!(ef.lifecycle_op_visible, LifecycleOpState::Idle);
+        let desired = if in_active_veil {
+            Self::veil_scale_pct(night_mode)
+        } else {
+            Self::FULL_SCALE_PCT
+        };
+        if self.last_sent_scale_pct == Some(desired) {
+            return None;
+        }
+        let ramp_ms = if in_rev {
+            0
+        } else {
+            match self.last_sent_scale_pct {
+                None => {
+                    if desired < Self::FULL_SCALE_PCT {
+                        Self::VEIL_REVEAL_RAMP_MS
+                    } else {
+                        Self::HOME_REVEAL_RAMP_MS
+                    }
+                }
+                Some(prev) if prev < Self::FULL_SCALE_PCT && desired < Self::FULL_SCALE_PCT => {
+                    Self::VEIL_NIGHT_TOGGLE_RAMP_MS
+                }
+                Some(prev) if prev < Self::FULL_SCALE_PCT && desired == Self::FULL_SCALE_PCT => {
+                    Self::VEIL_EXIT_RAMP_MS
+                }
+                Some(_) => Self::REVERSE_TO_VEIL_RAMP_MS,
+            }
+        };
+        self.last_sent_scale_pct = Some(desired);
+        Some(HalCommand::SetBacklightScale {
+            scale_pct: desired,
+            ramp_ms,
+        })
+    }
+
+    /// Re-sync backlight scale after an `mzdd` reconnect (`HalFrame::Hello`) before re-signaling
+    /// `CmdGuestReady` (uses `ramp_ms: 0` so a mid-drive `mzdd` watchdog restart never dips brightness).
+    fn on_hal_reconnect(
+        &mut self,
+        ef: &KodoFrameState,
+        rev_hw: bool,
+        night_mode: bool,
+    ) -> Option<HalCommand> {
+        let in_rev = rev_hw || ef.screen == Screen::Reverse;
+        if !in_rev && !ef.awake {
+            self.last_sent_scale_pct = None;
+            return None;
+        }
+        let in_active_veil = !in_rev
+            && ef.awake
+            && ef.boot_veil_phase == greenlight_kodo::state::BootVeilPhase::Active
+            && ef.confirm_active.is_none()
+            && matches!(ef.lifecycle_op_visible, LifecycleOpState::Idle);
+        let desired = if in_active_veil {
+            Self::veil_scale_pct(night_mode)
+        } else {
+            Self::FULL_SCALE_PCT
+        };
+        self.last_sent_scale_pct = Some(desired);
+        Some(HalCommand::SetBacklightScale {
+            scale_pct: desired,
+            ramp_ms: 0,
+        })
+    }
+
+    /// Reset transient scale cleanly on shutdown if currently dimmed.
+    fn on_shutdown_reset(&mut self) -> Option<HalCommand> {
+        if self
+            .last_sent_scale_pct
+            .is_some_and(|p| p < Self::FULL_SCALE_PCT)
+        {
+            self.last_sent_scale_pct = Some(Self::FULL_SCALE_PCT);
+            Some(HalCommand::SetBacklightScale {
+                scale_pct: Self::FULL_SCALE_PCT,
+                ramp_ms: 0,
+            })
+        } else {
+            None
+        }
+    }
+}
+
 fn should_start_deferred_boot_subsystems(
     wake: f32,
     awake: bool,
@@ -984,6 +1159,18 @@ fn should_start_deferred_boot_subsystems(
     reveal_elapsed: Duration,
 ) -> bool {
     rev_hw || !awake || wake >= 0.995 || reveal_elapsed >= Duration::from_millis(650)
+}
+
+fn should_start_deferred_boot_subsystems_for_frame(
+    ef: &KodoFrameState,
+    rev_hw: bool,
+    reveal_elapsed: Duration,
+) -> bool {
+    if ef.boot_veil_phase == greenlight_kodo::state::BootVeilPhase::Active && ef.awake && !rev_hw {
+        return ef.boot_veil_elapsed_s >= greenlight_kodo::state::BOOT_VEIL_REVEAL_FADE_SECS
+            || reveal_elapsed >= Duration::from_millis(280);
+    }
+    should_start_deferred_boot_subsystems(ef.wake, ef.awake, rev_hw, reveal_elapsed)
 }
 
 fn enter_boot_menu_ack_error_notice(status: AckStatus, detail: &str) -> Option<&str> {
@@ -1386,11 +1573,14 @@ fn apply_gnss_maps_action(
 }
 
 /// Configure `KodoEngine` initial boot state strictly before `DisplayBackend::open()`:
-/// - `init_rev`: FMVSS 111 `< 20 ms` cold Reverse fast path (`paint_home_frame1 = false`).
+/// - `init_rev`: FMVSS 111 `< 20 ms` cold Reverse fast path (`paint_frame1 = false`).
 /// - `initial_should_sleep`: snap `awake = false, wake = 0.0` immediately (`enter_cold_stealth_sleep`)
-///   so Door-Open Stealth Pre-Wake paints pure `#000000` Frame 0 with 0 shaders / 0 draw calls.
-/// - Normal Home boot: call `arm_cold_boot_reveal()` so `DisplayBackend::open()` paints Frame 0
-///   black modeset -> Frame 1 pre-warmed mist/horizon with the cohesive 520 ms 4-stage First Breath reveal!
+///   so Door-Open Stealth Pre-Wake paints pure `#000000` Frame 0 with 0 shaders / 0 draw calls,
+///   and arm Boot Veil for ACC-ON wake when paired phones exist.
+/// - Cold boot with paired phone(s): arm the Wave 22B Sculpted Mazda Crest Boot Veil (`try_arm_boot_veil`)
+///   so Frame 1 swaps the Veil strictly before `backlight_revealed` (zero Home flash!).
+/// - Cold boot with 0 paired phones: call `arm_cold_boot_reveal()` so `DisplayBackend::open()` paints
+///   Frame 0 black modeset -> Frame 1 pre-warmed mist/horizon with the 520 ms First Breath reveal!
 fn prepare_cold_boot_engine(
     engine: &mut KodoEngine,
     init_rev: bool,
@@ -1403,7 +1593,10 @@ fn prepare_cold_boot_engine(
         false
     } else if initial_should_sleep {
         engine.enter_cold_stealth_sleep();
+        engine.arm_boot_veil_for_wake();
         false
+    } else if engine.try_arm_boot_veil() {
+        true
     } else {
         engine.arm_cold_boot_reveal();
         true
@@ -1434,6 +1627,14 @@ impl DisplayBackend {
                 if init_rev {
                     host.warm_reverse_path();
                     let _ = host.render_and_swap_with_camera(engine, true, None, None, None);
+                } else if paint_home_frame1 && engine.is_boot_veil_active() {
+                    // Wave 22B: Pre-warm ONLY the 3 Boot Veil shaders (`crest_veil`, `ribbon`,
+                    // `msdf`) + `384x308` normal map + MSDF atlas and present Frame 1 = Sculpted
+                    // Mazda Crest Boot Veil + paired device whisper directly on `drmModeSetCrtc`
+                    // BEFORE `backlight_revealed` (zero Home flash, 0 wasted VSyncs!).
+                    host.warm_boot_veil_fast_path();
+                    engine.step(1.0 / 60.0, 0.016);
+                    let _ = host.render_and_swap_with_camera(engine, false, None, None, None);
                 } else if paint_home_frame1 {
                     // Frame 0: clean 0-shader black `drmModeSetCrtc` LVDS modeset.
                     let _ = host.render_and_swap_with_camera(engine, false, None, None, None);
@@ -1887,7 +2088,12 @@ fn frame_in_transition(ef: &KodoFrameState, prev_set_scroll: (f32, f32, f32)) ->
     let cp_or_rev = (ef.cp_w > 0.001 && ef.cp_w < 0.999)
         || (ef.cp_unblur > 0.001 && ef.cp_unblur < 0.999)
         || ef.cp_enter_from.is_some()
-        || ef.reverse_exit_phase != ReverseExitPhase::Idle;
+        || ef.reverse_exit_phase != ReverseExitPhase::Idle
+        || matches!(
+            ef.boot_veil_phase,
+            greenlight_kodo::state::BootVeilPhase::ExitingToCarPlay
+                | greenlight_kodo::state::BootVeilPhase::ExitingToHome
+        );
     let native_screen = ef.cam_vel.abs() > 0.01
         || ef.screen_w.iter().any(|&w| w > 0.005 && w < 0.995)
         || (ef.maps_w > 0.005 && ef.maps_w < 0.995)
@@ -1939,6 +2145,7 @@ fn is_demand_carplay_eligible(
         && ef.cp_w >= 0.999
         && ef.cp_unblur >= 0.999
         && ef.cp_enter_from.is_none()
+        && !ef.boot_veil_visible()
         && ef.reverse_exit_phase == ReverseExitPhase::Idle
         && ef.rev_w <= 0.001
         && !vol_visible
@@ -2617,6 +2824,20 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
         None
     };
 
+    // Wave 22C: Arm hardware 100 Hz LVDS PWM backlight choreography strictly BEFORE
+    // `CmdGuestReady` lifts the backlight so physical LEDs start smoothly from 0 (28% Day /
+    // 65% Night over 380 ms on Boot Veil; 100% over 280 ms on 0-phone Home; 100% instant on Reverse).
+    let stealth_prewake_boot = power_sync.initial_should_sleep() && !init_rev;
+    let mut backlight_scale = BacklightScaleSync::new();
+    if let Some(cmd) = backlight_scale.initial_cold_boot_cmd(
+        engine.is_boot_veil_active(),
+        init_rev,
+        stealth_prewake_boot,
+        init_snap.is_night_mode(),
+    ) {
+        let _ = mzd.send_cmd(cmd);
+    }
+
     // Signal Layer 1 (`CmdGuestReady { caps }`) immediately once real Frame 1 is on glass!
     // Declare `GUEST_CAP_REVERSE_RENDER | GUEST_CAP_BOOT_UI` (explicit zero-interference opt-out
     // from `mzdd` Reverse DRM takeover AND hosted `mzd-boot usb-prompt` overlays) whenever we own
@@ -2628,7 +2849,6 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
         .read_state()
         .backlight_pct
         .max(storage.settings().day_brightness_pct);
-    let stealth_prewake_boot = power_sync.initial_should_sleep() && !init_rev;
     let mut acc_on_reveal_emitted = !stealth_prewake_boot;
     if stealth_prewake_boot {
         waterfall.emit_custom("stealth_prewake_ready", Some(&frame_detail));
@@ -2759,9 +2979,8 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
         //       settles (`wake >= 0.995` or `>= 450 ms` / Reverse / sleep) so Frame 1 -> Frame 18
         //       run with zero competing thread/socket spawns inside `greenlightd`.
         if !deferred_boot_started
-            && should_start_deferred_boot_subsystems(
-                engine.frame().wake,
-                engine.frame().awake,
+            && should_start_deferred_boot_subsystems_for_frame(
+                engine.frame(),
                 rev_hw,
                 reveal_started_at.elapsed(),
             )
@@ -3002,6 +3221,11 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                     }
                     // Always re-signal CmdGuestReady on Hello (mzd_adapter resets `guest_ready_sent`
                     // on reconnect, so an `mzdd` restart receives accurate DRM capability flags).
+                    if let Some(cmd) =
+                        backlight_scale.on_hal_reconnect(engine.frame(), rev_hw, last_night)
+                    {
+                        let _ = mzd.send_cmd(cmd);
+                    }
                     let caps = backend.as_ref().map_or(0, DisplayBackend::guest_ready_caps);
                     let _ = mzd.signal_guest_ready(caps);
                     push_display_prefs_to_mzdd(storage.settings(), &mut mzd);
@@ -3096,6 +3320,9 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                             "MZD_SHUTDOWN_REQUESTED: reason={reason:?} deadline_ms={deadline_ms} -> disconnecting CarPlay & flushing $MZD_GUEST_DIR"
                         );
                         engine.handle_input(KodoInput::WakeSleep { awake: false }, elapsed_s);
+                        if let Some(cmd) = backlight_scale.on_shutdown_reset() {
+                            let _ = mzd.send_cmd(cmd);
+                        }
                         if send_shutdown_carplay_disconnect(continuity_bridge.as_mut(), now_ms) {
                             subsys.on_continuity_disconnected(now_ms, &mut engine, elapsed_s);
                         }
@@ -4497,6 +4724,13 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
             let _ = mzd.send_cmd(HalCommand::SetVolumeHudHold { active: hud_hold });
         }
         subsys.sync_nav_hud_hold(nav_hud_hold, now_ms);
+
+        // Wave 22C: Edge-triggered hardware LVDS PWM scale sync (`28%/65%` Boot Veil -> `100%`
+        // over `320 ms` on CarPlay/Home/modal exit; `28<->65%` over `250 ms` on live night flip;
+        // `100%` instant `0 ms` on Reverse; `0` messages emitted in steady state).
+        if let Some(cmd) = backlight_scale.sync_for_frame(engine.frame(), rev_hw, last_night) {
+            let _ = mzd.send_cmd(cmd);
+        }
 
         if let Some(ref mut cb) = continuity_bridge {
             while let Some(cmd) = subsys.outbox_continuity.pop_front() {
@@ -7806,5 +8040,210 @@ mod tests {
             Duration::from_secs(1),
             false,
         ));
+    }
+
+    #[test]
+    fn wave22b_prepare_cold_boot_engine_deferred_timing_and_demand_cp_gate() {
+        // 1. Cold boot with 0 paired phones skips Boot Veil and arms normal Home First Breath reveal.
+        let mut eng_empty = KodoEngine::new_live();
+        assert!(prepare_cold_boot_engine(
+            &mut eng_empty,
+            false,
+            false,
+            false,
+            false
+        ));
+        assert!(!eng_empty.is_boot_veil_active());
+        assert!(eng_empty.is_cold_boot_reveal_armed());
+
+        // 2. Cold boot with cached paired phone arms Boot Veil directly on Frame 1!
+        let mut eng = KodoEngine::new_live();
+        eng.set_paired_devices(&[PairedDeviceUi::new("Alexander’s iPhone", false, true)]);
+        assert!(prepare_cold_boot_engine(
+            &mut eng, false, false, false, false
+        ));
+        assert!(eng.is_boot_veil_active());
+        assert!(!eng.is_cold_boot_reveal_armed());
+
+        // Deferred boot subsystems hold strictly during 250 ms revealFade, then start promptly!
+        eng.step(0.016, 0.016);
+        assert!(!should_start_deferred_boot_subsystems_for_frame(
+            eng.frame(),
+            false,
+            Duration::from_millis(16),
+        ));
+        for i in 0..16 {
+            eng.step(1.0 / 60.0, 0.032 + f64::from(i) / 60.0);
+        }
+        assert!(should_start_deferred_boot_subsystems_for_frame(
+            eng.frame(),
+            false,
+            Duration::from_millis(260),
+        ));
+
+        // 3. Door-Open Stealth Pre-Wake with cached phone stays pure dark then wakes into Boot Veil.
+        let mut eng_pw = KodoEngine::new_live();
+        eng_pw.set_paired_devices(&[PairedDeviceUi::new("Alexander’s iPhone", false, true)]);
+        assert!(!prepare_cold_boot_engine(
+            &mut eng_pw,
+            false,
+            false,
+            false,
+            true
+        ));
+        assert!(!eng_pw.frame().awake);
+        assert!(!eng_pw.is_boot_veil_active());
+        eng_pw.handle_input(KodoInput::WakeSleep { awake: true }, 1.5);
+        assert!(eng_pw.is_boot_veil_active());
+
+        // 4. `is_demand_carplay_eligible` MUST stay false while Boot Veil is dissolving over CarPlay,
+        //    then flip true immediately once Veil + unblur settle (preserving 100% DP-FG NV12!).
+        eng.handle_input(KodoInput::CarPlayConnected(true), 2.0);
+        eng.handle_input(KodoInput::CarPlayVideoReady(true), 2.1);
+        eng.step(0.05, 2.15);
+        assert!(eng.frame().boot_veil_visible());
+        assert!(!is_demand_carplay_eligible(
+            true,
+            false,
+            true,
+            true,
+            true,
+            false,
+            eng.frame(),
+        ));
+        for i in 0..25 {
+            eng.step(1.0 / 60.0, 2.20 + f64::from(i) / 60.0);
+        }
+        assert!(!eng.frame().boot_veil_visible());
+        assert!(is_demand_carplay_eligible(
+            true,
+            false,
+            true,
+            true,
+            true,
+            false,
+            eng.frame(),
+        ));
+    }
+
+    #[test]
+    fn wave22c_backlight_scale_choreography_cold_boot_veil_exit_night_reverse_and_prewake() {
+        // 1. Cold boot with Sculpted Crest Boot Veil (Day -> 28% / 380 ms; Night -> 65% / 380 ms).
+        let mut bl_day = BacklightScaleSync::new();
+        assert_eq!(
+            bl_day.initial_cold_boot_cmd(true, false, false, false),
+            Some(HalCommand::SetBacklightScale {
+                scale_pct: 28,
+                ramp_ms: 380,
+            })
+        );
+        let mut eng = KodoEngine::new_live();
+        eng.set_paired_devices(&[PairedDeviceUi::new("Alexander’s iPhone", false, true)]);
+        assert!(eng.try_arm_boot_veil());
+        // Steady Veil frame emits zero duplicate commands.
+        assert_eq!(bl_day.sync_for_frame(eng.frame(), false, false), None);
+
+        // 2. Volume HUD over Veil MUST keep 28% untouched (zero brightness jump!).
+        eng.handle_input(
+            KodoInput::VolumeUiSync {
+                display_stream: KodoAudioStream::Music,
+                latched_stream: KodoAudioStream::Music,
+                level: 28,
+                music_muted: false,
+                show_overlay: true,
+                is_user_mute: false,
+            },
+            0.5,
+        );
+        assert_eq!(bl_day.sync_for_frame(eng.frame(), false, false), None);
+
+        // 3. Live Day -> Night toggle while in Veil smoothly shifts 28% -> 65% over 250 ms!
+        assert_eq!(
+            bl_day.sync_for_frame(eng.frame(), false, true),
+            Some(HalCommand::SetBacklightScale {
+                scale_pct: 65,
+                ramp_ms: 250,
+            })
+        );
+        assert_eq!(bl_day.sync_for_frame(eng.frame(), false, true), None);
+
+        // 4. Reverse preempt snaps to 100% in 0 ms, then resumes 65% over 240 ms on exit!
+        eng.handle_input(KodoInput::ReverseChanged { engaged: true }, 1.0);
+        assert_eq!(
+            bl_day.sync_for_frame(eng.frame(), true, true),
+            Some(HalCommand::SetBacklightScale {
+                scale_pct: 100,
+                ramp_ms: 0,
+            })
+        );
+        eng.handle_input(KodoInput::ReverseChanged { engaged: false }, 2.0);
+        assert_eq!(
+            bl_day.sync_for_frame(eng.frame(), false, true),
+            Some(HalCommand::SetBacklightScale {
+                scale_pct: 65,
+                ramp_ms: 240,
+            })
+        );
+
+        // 5. Exiting Veil -> CarPlay (or Home) ramps cleanly 65% -> 100% over 320 ms!
+        eng.handle_input(KodoInput::CarPlayConnected(true), 2.5);
+        eng.handle_input(KodoInput::CarPlayVideoReady(true), 2.6);
+        assert_eq!(
+            bl_day.sync_for_frame(eng.frame(), false, true),
+            Some(HalCommand::SetBacklightScale {
+                scale_pct: 100,
+                ramp_ms: 320,
+            })
+        );
+        assert_eq!(bl_day.sync_for_frame(eng.frame(), false, true), None);
+
+        // 6. 0-Phone Cold Boot ramps 0 -> 100% over 280 ms strictly before CmdGuestReady.
+        let mut bl_home = BacklightScaleSync::new();
+        assert_eq!(
+            bl_home.initial_cold_boot_cmd(false, false, false, false),
+            Some(HalCommand::SetBacklightScale {
+                scale_pct: 100,
+                ramp_ms: 280,
+            })
+        );
+
+        // 7. Cold Reverse skips dim completely (FMVSS 111 instant 100%).
+        let mut bl_rev = BacklightScaleSync::new();
+        assert_eq!(
+            bl_rev.initial_cold_boot_cmd(false, true, false, false),
+            None
+        );
+
+        // 8. Door-Open Stealth Pre-Wake stays silent while dark, then ramps 0 -> 28% / 380 ms on ACC ON!
+        let mut bl_pw = BacklightScaleSync::new();
+        let mut eng_pw = KodoEngine::new_live();
+        eng_pw.set_paired_devices(&[PairedDeviceUi::new("Alexander’s iPhone", false, true)]);
+        assert!(!prepare_cold_boot_engine(
+            &mut eng_pw,
+            false,
+            false,
+            false,
+            true
+        ));
+        assert_eq!(bl_pw.initial_cold_boot_cmd(false, false, true, false), None);
+        assert_eq!(bl_pw.sync_for_frame(eng_pw.frame(), false, false), None);
+        eng_pw.handle_input(KodoInput::WakeSleep { awake: true }, 2.0);
+        assert_eq!(
+            bl_pw.sync_for_frame(eng_pw.frame(), false, false),
+            Some(HalCommand::SetBacklightScale {
+                scale_pct: 28,
+                ramp_ms: 380,
+            })
+        );
+
+        // 9. Shutdown while dimmed resets cleanly to 100% (0 ms).
+        assert_eq!(
+            bl_pw.on_shutdown_reset(),
+            Some(HalCommand::SetBacklightScale {
+                scale_pct: 100,
+                ramp_ms: 0,
+            })
+        );
+        assert_eq!(bl_pw.on_shutdown_reset(), None);
     }
 }

@@ -10,6 +10,7 @@
 
 mod audio;
 mod backdrop;
+mod boot_veil;
 #[cfg(any(test, feature = "preview"))]
 mod demo_textures;
 pub mod geometry;
@@ -25,6 +26,7 @@ mod standby;
 #[cfg(test)]
 mod tests;
 
+pub use boot_veil::{CrestLightState, compute_crest_light_state};
 #[cfg(any(test, feature = "preview"))]
 pub use demo_textures::{fill_demo_carplay_rgba, fill_demo_reverse_rgba};
 
@@ -396,6 +398,15 @@ struct MsdfProgram {
     u_feather_bot: GLint,
 }
 
+#[derive(Clone, Copy)]
+struct CrestVeilProgram {
+    prog: GLuint,
+    u_quad_rect: GLint,
+    u_normal_map: GLint,
+    u_light_pos: GLint,
+    u_veil_params: GLint,
+}
+
 /// Visual rendering mode for the FMVSS 111 Reverse screen (Drive #3, zero new shaders).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) enum ReverseVisualMode {
@@ -432,6 +443,7 @@ pub(super) fn reverse_visual_mode(f: &KodoFrameState) -> ReverseVisualMode {
 #[inline]
 pub(super) fn is_pure_black_frame(f: &KodoFrameState) -> bool {
     f.screen != Screen::Reverse
+        && !f.boot_veil_visible()
         && f.rev_w <= 0.001
         && f.reverse_exit_phase == crate::state::ReverseExitPhase::Idle
         && f.wake <= 0.001
@@ -497,6 +509,12 @@ pub struct FrameDrawStats {
     /// Scale zoom factor passed on Reverse exit (`Some(1.0)` = zero scale zoom-out!).
     #[cfg(test)]
     pub reverse_exit_zoom: Option<f32>,
+    /// True when the Wave 22B Sculpted Mazda Crest Boot Veil drew this frame (test observability).
+    #[cfg(test)]
+    pub boot_veil_drawn: bool,
+    /// Opacity passed to `draw_boot_veil_layer` this frame (test observability).
+    #[cfg(test)]
+    pub boot_veil_alpha_drawn: f32,
 }
 
 pub struct KodoRenderer {
@@ -520,12 +538,14 @@ pub struct KodoRenderer {
     mercury: LazySlot<MercuryProgram>,
     vol_veil: LazySlot<VolVeilProgram>,
     msdf_prog: LazySlot<MsdfProgram>,
+    crest_veil: LazySlot<CrestVeilProgram>,
 
     fbo_mist: LazySlot<FboTarget>,
     fbo_backdrop: LazySlot<FboTarget>,
     fbo_blur_abc: LazySlot<(FboTarget, FboTarget, FboTarget)>,
 
     tex_msdf: LazySlot<GLuint>,
+    tex_crest_normal: LazySlot<GLuint>,
     tex_carplay: GLuint,
     tex_carplay_storage: TextureStorage,
     /// Double-buffered ping-pong Reverse camera textures so `glTexSubImage2D` ALWAYS uploads into
@@ -568,6 +588,7 @@ pub struct KodoRenderer {
     mist_frame_skip: u8,
     last_mist_day_w: f32,
     last_mist_screen: Option<Screen>,
+    last_mist_veil_exiting: bool,
     /// Previous-frame `(home_scroll, set_scroll_y, cat_x, row_screen_y, dev_pos_s, slider_norm)`
     /// sample for active-scroll & micro-animation detection (zero allocations, gates `run_mist_pass`
     /// and `warm_next_deferred`).
@@ -679,10 +700,12 @@ impl KodoRenderer {
             mercury: LazySlot::Uninit,
             vol_veil: LazySlot::Uninit,
             msdf_prog: LazySlot::Uninit,
+            crest_veil: LazySlot::Uninit,
             fbo_mist: LazySlot::Uninit,
             fbo_backdrop: LazySlot::Uninit,
             fbo_blur_abc: LazySlot::Uninit,
             tex_msdf: LazySlot::Uninit,
+            tex_crest_normal: LazySlot::Uninit,
             tex_carplay,
             tex_carplay_storage: TextureStorage::Black1x1,
             tex_reverse,
@@ -708,6 +731,7 @@ impl KodoRenderer {
             mist_frame_skip: 0,
             last_mist_day_w: -1.0,
             last_mist_screen: None,
+            last_mist_veil_exiting: false,
             prev_scroll_sample: None,
             reverse_entry_blur_captured: false,
             reverse_exit_blur_captured: false,
@@ -1373,6 +1397,7 @@ impl KodoRenderer {
             && !vol_visible_now
             && !modal_animating;
         let settled_home_for_warm = f.screen == Screen::Home
+            && !f.boot_veil_visible()
             && f.screen_w[0] >= 0.99
             && f.cp_w <= 0.005
             && f.dive_s.abs() <= 0.005
@@ -1384,8 +1409,14 @@ impl KodoRenderer {
             && f.cp_w >= 0.995
             && f.cp_unblur >= 0.999
             && !modal_animating;
-        let calm_settled_frame =
-            !in_rev_now && !vol_visible_now && (settled_home_for_warm || settled_cp_for_warm);
+        let settled_boot_veil_for_warm = f.boot_veil_phase == crate::state::BootVeilPhase::Active
+            && f.boot_veil_elapsed_s >= crate::state::BOOT_VEIL_REVEAL_FADE_SECS
+            && !in_rev_now
+            && !vol_visible_now
+            && !modal_animating;
+        let calm_settled_frame = !in_rev_now
+            && !vol_visible_now
+            && (settled_home_for_warm || settled_cp_for_warm || settled_boot_veil_for_warm);
         if any_motion_for_warm && !settled_cp_for_warm {
             self.scroll_settle_hold_frames = SCROLL_SETTLE_HOLD_FRAMES;
         }
@@ -1428,7 +1459,19 @@ impl KodoRenderer {
         // `composite` before Frame 1 paints so the real atmospheric halo and mercury beads bloom
         // from Frame 1 with zero delayed 18-frame `mist_fade` pop-in!
         // Frame 0 (`is_pure_black_frame`) still returns above with 0 shaders / 0 draw calls (#43).
-        if f.screen == Screen::Home
+        if f.boot_veil_phase == crate::state::BootVeilPhase::Active && !in_rev_now {
+            if self.tex_crest_normal.is_uninit()
+                || self.crest_veil.is_uninit()
+                || self.ribbon_prog.is_uninit()
+                || self.tex_msdf.is_uninit()
+                || self.msdf_prog.is_uninit()
+            {
+                self.warm_boot_veil_fast_path();
+            }
+            if self.is_mist_composite_ready() {
+                self.mist_fade = 1.0;
+            }
+        } else if f.screen == Screen::Home
             && !in_rev_now
             && (self.ribbon_prog.is_uninit()
                 || self.tex_msdf.is_uninit()
@@ -1703,6 +1746,62 @@ impl KodoRenderer {
         }
 
         // ------------------------------------------------------------------
+        // PASS 8d: WAVE 22B SCULPTED MAZDA CREST BOOT VEIL (`Obsidian Ghost`)
+        // Pure #000000 backdrop + 1 tight 303x243 normal-map quad + bottom-right Kodo spinner
+        // & device whisper (`< 0.35 ms` on Vivante GC2000; zero mist/Home draw calls!).
+        // Also holds cleanly during Reverse->BootVeil 240 ms dissolve and non-cold Reverse warmup.
+        // ------------------------------------------------------------------
+        let boot_veil_active_frame = f.boot_veil_phase == crate::state::BootVeilPhase::Active
+            && f.confirm_active.is_none()
+            && f.confirm_visual.is_none()
+            && (!in_reverse_screen
+                || (matches!(rev_mode, Some(ReverseVisualMode::WarmingUpBlack))
+                    && !f.cold_reverse_boot));
+        if boot_veil_active_frame {
+            let rev_dissolve_to_veil = !in_reverse_screen
+                && f.reverse_exit_phase == crate::state::ReverseExitPhase::DissolvingToNative;
+            let veil_a = if rev_dissolve_to_veil {
+                let rev_d = (1.0 - f.reverse_exit_progress.clamp(0.0, 1.0)).clamp(0.0, 1.0);
+                #[cfg(test)]
+                {
+                    self.last_stats.reverse_exit_zoom = Some(1.0);
+                }
+                self.draw_reverse_single_pass(target_fbo, 1.0, 1.0, 1.0 - rev_d);
+                (1.0 - rev_d).clamp(0.0, 1.0)
+            } else {
+                let gl = &self.gl;
+                unsafe {
+                    (gl.bind_framebuffer)(GL_FRAMEBUFFER, target_fbo);
+                    (gl.viewport)(0, 0, SCREEN_W as GLsizei, SCREEN_H as GLsizei);
+                    (gl.disable)(GL_BLEND);
+                    (gl.clear_color)(0.0, 0.0, 0.0, 1.0);
+                    (gl.clear)(GL_COLOR_BUFFER_BIT);
+                }
+                1.0
+            };
+            self.draw_boot_veil_layer(engine, f, veil_a, 1.0);
+            if f.vol_phase != crate::state::VolHudPhase::Hidden || f.vol_alpha > 0.015 {
+                self.draw_volume_layer(f, false);
+            }
+            if !in_reverse_screen && f.night_scrim_alpha > 0.002 && f.rev_w <= 0.001 {
+                let a = f.night_scrim_alpha.clamp(0.0, 1.0);
+                self.ribbons.clear();
+                self.ribbons.push_gradient_rect(
+                    0.0,
+                    0.0,
+                    SCREEN_W as f32,
+                    SCREEN_H as f32,
+                    [0.0, 0.0, 0.0, a],
+                    [0.0, 0.0, 0.0, a],
+                );
+                self.flush_ribbons(&ORTHO_800X480, false);
+                self.last_stats.fullscreen_passes += 1;
+                self.last_stats.fullscreen_blended_passes += 1;
+            }
+            return;
+        }
+
+        // ------------------------------------------------------------------
         // PASS 1 & 2: Quarter-res Mist + 1-Shot Dual-Kawase Blur over Live CarPlay
         // ------------------------------------------------------------------
         let reverse_unblur_cp = !in_reverse_screen
@@ -1860,6 +1959,13 @@ impl KodoRenderer {
             && !settled_opaque_maps
             && !pure_black_backdrop
             && !reverse_unblur_cp;
+        let veil_exiting_home = f.boot_veil_phase == crate::state::BootVeilPhase::ExitingToHome
+            && f.boot_veil_alpha > 0.002;
+        let veil_home_reveal = if veil_exiting_home {
+            (1.0 - f.boot_veil_alpha).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
         if mist_eligible {
             if self.mist_fade < 1.0 {
                 self.mist_fade = (self.mist_fade + (1.0 / 18.0)).min(1.0);
@@ -1869,8 +1975,13 @@ impl KodoRenderer {
                 && !cp_bokeh_covers_home
                 && self.last_mist_screen != Some(f.screen);
             let mist_fading_in = self.mist_fade < 0.999;
-            let mist_force_now =
-                !self.mist_valid || f.wake < 0.999 || day_w_changed || mist_screen_changed;
+            let mist_force_now = !self.mist_valid
+                || f.wake < 0.999
+                || day_w_changed
+                || mist_screen_changed
+                || veil_exiting_home
+                || self.last_mist_veil_exiting;
+            self.last_mist_veil_exiting = veil_exiting_home;
             // Keep `160x96` `MIST_FRAG` (`~0.35 ms` GPU) LIVE during Home/Settings scroll and
             // native transitions, refresh immediately on the first non-K1/K2 frame when returning
             // from CarPlay to a different native screen (e.g. `Home -> CarPlay -> Settings`), and
@@ -1991,7 +2102,10 @@ impl KodoRenderer {
             // Single seamless 240 ms easeOutCubic cross-dissolve: Reverse (1.00x) -> crisp CarPlay (1.00x).
             [0.0, 1.0, 0.0, 0.0]
         } else if direct_cp_unblur {
-            if self.blur_valid && !self.blur_holds_reverse {
+            if f.cp_enter_from_boot_veil {
+                // Wave 22B Boot Veil -> CarPlay: smooth 1.12x -> 1.00x lift from pure #000000 obsidian!
+                [0.0, 1.12, 1.0, 0.0]
+            } else if self.blur_valid && !self.blur_holds_reverse {
                 // Optical 1.18x -> 1.00x rack-focus un-blur from retained CarPlay bokeh
                 [0.0, 1.18, 0.48, 0.0]
             } else {
@@ -2069,6 +2183,9 @@ impl KodoRenderer {
             || kawase_capture_fast_blit
             || (direct_cp_unblur && !entering_cp_dissolve)
         {
+            if f.boot_veil_visible() {
+                self.draw_boot_veil_layer(engine, f, f.boot_veil_alpha, f.boot_veil_scale);
+            }
             if vol_visible && f.wake_text > 0.015 {
                 self.draw_volume_layer(f, false);
             }
@@ -2107,14 +2224,22 @@ impl KodoRenderer {
         let plane_gate = if self.last_stats.sampled_ext_carplay_composite && !entering_cp_dissolve {
             0.0
         } else {
-            mist_vis * cp_att * confirm_att
+            mist_vis * cp_att * confirm_att * veil_home_reveal
         };
-        let ui_gate = confirm_att * native_reveal * cp_att;
+        let ui_gate = confirm_att * native_reveal * cp_att * veil_home_reveal;
         let ui_vis = f.wake_text * ui_gate;
         let top_bar_vis = if entering_cp_dissolve {
-            f.wake_text * confirm_att * native_reveal * f.cp_enter_plane_alpha.clamp(0.0, 1.0)
+            f.wake_text
+                * confirm_att
+                * native_reveal
+                * f.cp_enter_plane_alpha.clamp(0.0, 1.0)
+                * veil_home_reveal
         } else {
-            f.wake_text * confirm_att * native_reveal * (1.0 - f.cp_unblur.clamp(0.0, 1.0))
+            f.wake_text
+                * confirm_att
+                * native_reveal
+                * (1.0 - f.cp_unblur.clamp(0.0, 1.0))
+                * veil_home_reveal
         };
         let day_boost = 1.0 + 0.25 * f.day_w;
 
@@ -2214,6 +2339,11 @@ impl KodoRenderer {
                 [0.980, 0.860, 0.560, 0.94 * f.wake_text],
             );
             self.flush_text(&ORTHO_800X480, false);
+        }
+
+        // Dissolving Wave 22B Boot Veil (`ExitingToHome` or fallback `ExitingToCarPlay` over 140 ms).
+        if !in_reverse_screen && f.boot_veil_visible() {
+            self.draw_boot_veil_layer(engine, f, f.boot_veil_alpha, f.boot_veil_scale);
         }
 
         // Volume overlay renders on top of active view (Concept #7 Sculpted Right Crescent)
@@ -2435,7 +2565,7 @@ impl Drop for KodoRenderer {
         unsafe {
             let mut fbos = [0u32; 5];
             let mut fbo_n = 0usize;
-            let mut texs = [0u32; 9];
+            let mut texs = [0u32; 10];
             let mut tex_n = 0usize;
             if let Some(m) = self.fbo_mist.get() {
                 fbos[fbo_n] = m.fbo;
@@ -2458,6 +2588,10 @@ impl Drop for KodoRenderer {
                 }
             }
             if let Some(t) = self.tex_msdf.get() {
+                texs[tex_n] = t;
+                tex_n += 1;
+            }
+            if let Some(t) = self.tex_crest_normal.get() {
                 texs[tex_n] = t;
                 tex_n += 1;
             }
@@ -2507,6 +2641,9 @@ impl Drop for KodoRenderer {
                 (gl.delete_program)(p.prog);
             }
             if let Some(p) = self.msdf_prog.get() {
+                (gl.delete_program)(p.prog);
+            }
+            if let Some(p) = self.crest_veil.get() {
                 (gl.delete_program)(p.prog);
             }
             if let Some(vs) = self.vs_fullscreen.get() {

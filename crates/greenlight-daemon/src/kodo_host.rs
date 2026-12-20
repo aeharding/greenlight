@@ -731,6 +731,14 @@ pub mod linux_gles {
             self.renderer.warm_home_fast_path();
         }
 
+        /// Pre-compile ONLY the Wave 22B Sculpted Mazda Crest Boot Veil shaders (`crest_veil`,
+        /// `ribbon`, `msdf`) + `384x308` normal map + `RGBA8` MSDF atlas so cold-boot Frame 1
+        /// paints pure `#000000` obsidian + traveling point-light Mazda crest + bottom-right
+        /// paired device whisper strictly BEFORE `backlight_revealed`!
+        pub fn warm_boot_veil_fast_path(&mut self) {
+            self.renderer.warm_boot_veil_fast_path();
+        }
+
         /// Destroy any deferred CarPlay DMABUF `EGLImageKHR` handles strictly BEFORE closing their
         /// `OwnedFd`s. Safe to call repeatedly; no-op when empty.
         fn flush_deferred_dmabuf_evicts(&mut self) {

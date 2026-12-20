@@ -5095,8 +5095,8 @@ fn wave11_stealth_prewake_dark_warms_all_shaders_fbos_vbos_while_staying_dark() 
     );
     assert_eq!(
         renderer.compiled_shader_count(),
-        11,
-        "all 11 GC2000 shaders (including ribbon + msdf!) must be warmed before ACC-ON"
+        12,
+        "all 12 GC2000 shaders (including crest_veil + ribbon + msdf!) must be warmed before ACC-ON"
     );
 
     // 3. Pre-warm external-OES NV12 variants against a registered CODA960 slot BEFORE any CarPlay
@@ -5941,4 +5941,141 @@ fn wave20c_single_phase_reverse_exit_zero_zoom_out_and_frame0_paired_home() {
     );
     assert_eq!(engine.frame().reverse_exit_phase, ReverseExitPhase::Idle);
     assert!(!renderer.blur_holds_reverse);
+}
+
+#[test]
+fn wave22b_boot_veil_renderer_fast_path_transitions_volume_and_zero_fullscreen_blend() {
+    use crate::state::KodoInput;
+
+    let _guard = mock_gl::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut renderer = KodoRenderer::new(
+        mock_gl::make_gl(mock_gl::MODE_GLES2_GC2000),
+        MsdfAtlas::builtin(),
+    )
+    .expect("GLES2 GC2000 renderer");
+
+    let mut engine = KodoEngine::new_live();
+    engine.set_paired_devices(&[crate::state::PairedDeviceUi::new(
+        "Alexander’s iPhone",
+        false,
+        true,
+    )]);
+    assert!(engine.try_arm_boot_veil());
+
+    // 1. Frame 1 Boot Veil fast path compiles ONLY 3 shaders (crest_veil, ribbon, msdf) —
+    //    half of Home's 6 — with 3 draw calls, 0 UI planes, and 0 fullscreen blended passes!
+    let dt = 1.0 / 60.0;
+    let mut now = 0.0f64;
+    renderer.warm_boot_veil_fast_path();
+    assert_eq!(
+        renderer.compiled_shader_count(),
+        3,
+        "Boot Veil fast path must compile strictly 3 shaders (crest_veil, ribbon, msdf)"
+    );
+    now += dt as f64;
+    engine.step(dt, now);
+    renderer.render_frame(&engine, 0);
+    let st0 = renderer.last_stats();
+    assert!(st0.boot_veil_drawn);
+    assert!((st0.boot_veil_alpha_drawn - 1.0).abs() < 1e-4);
+    assert_eq!(st0.draw_calls, 3);
+    assert_eq!(st0.active_ui_planes, 0);
+    assert_eq!(st0.fullscreen_blended_passes, 0);
+    assert!(
+        !renderer.warm_next_deferred(),
+        "deferred warmup must stay gated during 250 ms revealFade"
+    );
+
+    // 2. After 250 ms revealFade, calm Boot Veil silently warms all 12 shaders + FBOs + VBOs!
+    for _ in 0..20 {
+        now += dt as f64;
+        engine.step(dt, now);
+        renderer.render_frame(&engine, 0);
+    }
+    while renderer.warm_next_deferred() {}
+    assert!(renderer.is_all_warmed());
+    assert_eq!(renderer.compiled_shader_count(), 12);
+
+    // 3. Volume HUD renders cleanly over Boot Veil with 0 fullscreen blended passes.
+    engine.handle_input(
+        KodoInput::VolumeUiSync {
+            display_stream: crate::state::AudioStream::Music,
+            latched_stream: crate::state::AudioStream::Music,
+            level: 28,
+            music_muted: false,
+            show_overlay: true,
+            is_user_mute: false,
+        },
+        now,
+    );
+    for _ in 0..10 {
+        now += dt as f64;
+        engine.step(dt, now);
+        renderer.render_frame(&engine, 0);
+    }
+    let st_vol = renderer.last_stats();
+    assert!(st_vol.boot_veil_drawn);
+    assert_eq!(st_vol.active_ui_planes, 0);
+    assert_eq!(st_vol.fullscreen_blended_passes, 0);
+
+    // 4. Veil -> CarPlay (`ExitingToCarPlay`): 0 Home UI planes, 0 fullscreen blended passes,
+    //    `UNBLUR_EXT_FRAG` lifts from dark (`fade_from_dark = 1.0`), Veil dissolves over 140 ms.
+    renderer.set_external_carplay_texture(Some((77, true)));
+    engine.handle_input(KodoInput::CarPlayConnected(true), now);
+    engine.handle_input(KodoInput::CarPlayVideoReady(true), now);
+    let mut saw_veil_on_cp = false;
+    let mut saw_unblur_after_veil = false;
+    for _ in 0..24 {
+        now += dt as f64;
+        engine.step(dt, now);
+        renderer.render_frame(&engine, 0);
+        let st = renderer.last_stats();
+        assert_eq!(
+            st.active_ui_planes, 0,
+            "Home plane must never render during Veil -> CarPlay!"
+        );
+        assert_eq!(st.fullscreen_blended_passes, 0);
+        if st.boot_veil_drawn {
+            saw_veil_on_cp = true;
+            assert!(
+                (st.unblur_fade_from_dark - 1.0).abs() < 1e-4,
+                "Veil -> CarPlay unblur must lift from pure #000000 obsidian"
+            );
+        } else if engine.frame().cp_unblur < 0.999 {
+            saw_unblur_after_veil = true;
+        }
+    }
+    assert!(saw_veil_on_cp);
+    assert!(saw_unblur_after_veil);
+
+    // 5. Veil -> Home (`ExitingToHome`): 0 fullscreen blended passes while Home blooms behind!
+    let mut eng_h = KodoEngine::new_live();
+    eng_h.set_paired_devices(&[crate::state::PairedDeviceUi::new(
+        "Alexander’s iPhone",
+        false,
+        true,
+    )]);
+    assert!(eng_h.try_arm_boot_veil());
+    for _ in 0..20 {
+        now += dt as f64;
+        eng_h.step(dt, now);
+        renderer.render_frame(&eng_h, 0);
+    }
+    eng_h.handle_input(KodoInput::CommanderRotate(1), now);
+    let mut saw_veil_exit_home = false;
+    for _ in 0..12 {
+        now += dt as f64;
+        eng_h.step(dt, now);
+        renderer.render_frame(&eng_h, 0);
+        let st = renderer.last_stats();
+        assert_eq!(
+            st.fullscreen_blended_passes, 0,
+            "Veil -> Home dissolve must keep fullscreen_blended_passes == 0 on GC2000"
+        );
+        if st.boot_veil_drawn {
+            saw_veil_exit_home = true;
+        }
+    }
+    assert!(saw_veil_exit_home);
+    assert!(!renderer.last_stats().boot_veil_drawn);
 }

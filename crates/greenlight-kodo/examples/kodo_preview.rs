@@ -2071,6 +2071,117 @@ mod macos_preview {
         step_settled(&mut b3_try, 40, &mut b3_t);
         shot("96-b3-confirm-return-mazda-connect", &b3_try, &mut renderer)?;
 
+        // ------------------------------------------------------------------
+        // Wave 22B: Sculpted Low-Profile Mazda Crest Boot Veil (`Obsidian Ghost`)
+        // ------------------------------------------------------------------
+        let mut bv_t = 800.0f64;
+        let mut bv = KodoEngine::new_live();
+        bv.handle_input(
+            KodoInput::ClockSync {
+                hour_24: 9,
+                minute: 41,
+                date_label: StackStr::from_str_trunc("SAT · DEC 19"),
+                clock_valid: true,
+                outside_temp_f: Some(68),
+            },
+            bv_t,
+        );
+        bv.set_paired_devices(&[PairedDeviceUi::new("Alexander’s iPhone", false, true)]);
+        assert!(
+            bv.try_arm_boot_veil(),
+            "Boot Veil must arm with paired phone"
+        );
+
+        // 97. Boot Veil at t = 0.30 s (left rim catching light + bottom-right Alexander’s iPhone + spinner)
+        for _ in 0..18 {
+            bv_t += 1.0 / 60.0;
+            bv.step(1.0 / 60.0, bv_t);
+            renderer.render_frame(&bv, target_fbo);
+        }
+        shot("97-boot-veil-t03", &bv, &mut renderer)?;
+
+        // 98. Boot Veil at t = 2.00 s (gull-wing V catching light!)
+        for _ in 0..102 {
+            bv_t += 1.0 / 60.0;
+            bv.step(1.0 / 60.0, bv_t);
+            renderer.render_frame(&bv, target_fbo);
+        }
+        shot("98-boot-veil-t20", &bv, &mut renderer)?;
+
+        // 99. Volume HUD rendered directly over Boot Veil without disarming auto-launch
+        let mut bv_vol = KodoEngine::new_live();
+        bv_vol.set_paired_devices(&[PairedDeviceUi::new("Alexander’s iPhone", false, true)]);
+        assert!(bv_vol.try_arm_boot_veil());
+        for _ in 0..120 {
+            bv_t += 1.0 / 60.0;
+            bv_vol.step(1.0 / 60.0, bv_t);
+            renderer.render_frame(&bv_vol, target_fbo);
+        }
+        bv_vol.handle_input(
+            KodoInput::VolumeUiSync {
+                display_stream: AudioStream::Music,
+                latched_stream: AudioStream::Music,
+                level: 28,
+                music_muted: false,
+                show_overlay: true,
+                is_user_mute: false,
+            },
+            bv_t,
+        );
+        for _ in 0..24 {
+            bv_t += 1.0 / 60.0;
+            bv_vol.step(1.0 / 60.0, bv_t);
+            renderer.render_frame(&bv_vol, target_fbo);
+        }
+        shot("99-boot-veil-volume", &bv_vol, &mut renderer)?;
+
+        // 100. Boot Veil -> CarPlay mid-transition (~70 ms: crest receding & dissolving over 1.12->1.00 CarPlay)
+        let mut bv_cp = KodoEngine::new_live();
+        bv_cp.set_paired_devices(&[PairedDeviceUi::new("Alexander’s iPhone", false, true)]);
+        assert!(bv_cp.try_arm_boot_veil());
+        for _ in 0..120 {
+            bv_t += 1.0 / 60.0;
+            bv_cp.step(1.0 / 60.0, bv_t);
+            renderer.render_frame(&bv_cp, target_fbo);
+        }
+        renderer.upload_carplay_rgba(&day_maps_rgba);
+        bv_cp.handle_input(KodoInput::CarPlayConnected(true), bv_t);
+        bv_cp.handle_input(KodoInput::CarPlayVideoReady(true), bv_t);
+        for _ in 0..3 {
+            bv_t += 1.0 / 60.0;
+            bv_cp.step(1.0 / 60.0, bv_t);
+            renderer.render_frame(&bv_cp, target_fbo);
+        }
+        shot("100-boot-veil-to-carplay", &bv_cp, &mut renderer)?;
+
+        // 101. Boot Veil -> Home mid-bloom (~70 ms: crest receding & dissolving as Home blooms behind)
+        let mut bv_home = KodoEngine::new_live();
+        bv_home.handle_input(
+            KodoInput::ClockSync {
+                hour_24: 9,
+                minute: 41,
+                date_label: StackStr::from_str_trunc("SAT · DEC 19"),
+                clock_valid: true,
+                outside_temp_f: Some(68),
+            },
+            bv_t,
+        );
+        bv_home.set_paired_devices(&[PairedDeviceUi::new("Alexander’s iPhone", false, true)]);
+        assert!(bv_home.try_arm_boot_veil());
+        renderer.reset_carplay_to_black();
+        for _ in 0..120 {
+            bv_t += 1.0 / 60.0;
+            bv_home.step(1.0 / 60.0, bv_t);
+            renderer.render_frame(&bv_home, target_fbo);
+        }
+        bv_home.handle_input(KodoInput::CommanderRotate(1), bv_t);
+        for _ in 0..3 {
+            bv_t += 1.0 / 60.0;
+            bv_home.step(1.0 / 60.0, bv_t);
+            renderer.render_frame(&bv_home, target_fbo);
+        }
+        shot("101-boot-veil-to-home", &bv_home, &mut renderer)?;
+
         // Benchmark 120 frames of Home + Kawase + Ribbons + MSDF for frame-time report
         let b0 = Instant::now();
         for _ in 0..120 {

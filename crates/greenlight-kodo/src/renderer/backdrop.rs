@@ -24,8 +24,15 @@ impl KodoRenderer {
         // map `easeOutCubic(u / 0.50)` directly onto `MIST_FRAG`'s `smoothstep(0.18, 0.96, uWake)`
         // so the real `fbo_mist` halo blooms smoothly from Frame 1 without altering `MIST_FRAG` GLSL
         // (preserving Mesa 24.0.9 on-disk shader cache hits!).
+        let veil_home_reveal = if f.boot_veil_phase == crate::state::BootVeilPhase::ExitingToHome
+            && f.boot_veil_alpha > 0.002
+        {
+            (1.0 - f.boot_veil_alpha).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
         let stage1_wake = if f.awake {
-            let s1 = crate::state::ease_out_cubic_01(f.wake_reveal_u / 0.50);
+            let s1 = crate::state::ease_out_cubic_01(f.wake_reveal_u / 0.50) * veil_home_reveal;
             if s1 <= 0.001 { 0.0 } else { 0.18 + 0.82 * s1 }
         } else {
             f.wake

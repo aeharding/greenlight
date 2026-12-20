@@ -1259,6 +1259,18 @@ impl GuestSubsystems {
                     self.set_local_mode_screen_owner(Entity::Accessory);
                     self.reassert_accessory_screen_if_due(now_ms);
                 }
+            } else if self.modes.carplay_connected()
+                && matches!(self.carplay_focus, CarPlayFocus::Foreground { .. })
+            {
+                // CarPlay attached while hardware Reverse was already active (so Reverse did not
+                // previously send a Borrow): arm post-Reverse focus grace and request an IDR
+                // keyframe so exiting Reverse enters crisp CarPlay cleanly!
+                self.carplay_focus = CarPlayFocus::Foreground {
+                    entering_until_ms: now_ms.saturating_add(CARPLAY_FOCUS_GRACE_MS),
+                };
+                self.set_local_mode_screen_owner(Entity::Controller);
+                self.push_continuity(ContinuityCommand::RequestKeyframe);
+                self.push_directive(DaemonDirective::StopNativeUsbAudio);
             }
             engine.handle_input(KodoInput::ReverseChanged { engaged: false }, now_s);
         }
@@ -2315,6 +2327,7 @@ impl GuestSubsystems {
                         && f.home_idx == HOME_STOP_CARPLAY
                         && !f.device_horizon_open
                         && !f.pairing_active
+                        && !engine.is_boot_veil_active()
                         && f.confirm_active.is_none(),
                 )
             };
@@ -5527,6 +5540,72 @@ mod tests {
             eng.frame().screen,
             Screen::CarPlay,
             "delayed Borrow(Accessory) ModesChanged right after Reverse exit must not hijack CarPlay -> Home"
+        );
+    }
+
+    #[test]
+    fn wave22b_boot_veil_commander_push_during_pending_idr_and_reverse_exit_carplay() {
+        // 1. CommanderPush on active Boot Veil while `pending_carplay_foreground` is waiting for
+        //    first IDR MUST disarm pending CarPlay foreground and dissolve Veil straight to Home!
+        let mut subsys = GuestSubsystems::new(ButtonRouterConfig::default(), None);
+        let mut eng = KodoEngine::new_live();
+        eng.set_paired_devices(&[greenlight_kodo::state::PairedDeviceUi::new(
+            "Alexander’s iPhone",
+            false,
+            true,
+        )]);
+        assert!(eng.try_arm_boot_veil());
+        subsys.on_continuity_event(
+            ContinuityEvent::SessionState {
+                connected: true,
+                device_name: Some("Alexander’s iPhone".into()),
+                wireless: true,
+            },
+            1_000,
+            &mut eng,
+            1.0,
+        );
+        assert!(subsys.is_pending_carplay_foreground());
+        assert!(eng.is_boot_veil_active());
+
+        subsys.handle_button(CarKey::CommanderPush, true, 1_100, &mut eng, 1.1);
+        assert!(
+            !subsys.is_pending_carplay_foreground(),
+            "CommanderPush on Boot Veil must disarm pending CarPlay foreground"
+        );
+        assert!(!eng.is_pending_carplay_foreground());
+
+        // 2. CarPlay connects while in hardware Reverse during Boot Veil -> exiting Reverse must
+        //    request a keyframe and enter CarPlay directly!
+        let mut subsys2 = GuestSubsystems::new(ButtonRouterConfig::default(), None);
+        let mut eng2 = KodoEngine::new_live();
+        eng2.set_paired_devices(&[greenlight_kodo::state::PairedDeviceUi::new(
+            "Alexander’s iPhone",
+            false,
+            true,
+        )]);
+        assert!(eng2.try_arm_boot_veil());
+        subsys2.on_reverse_changed(true, 1_000, &mut eng2, 1.0);
+        subsys2.on_continuity_event(
+            ContinuityEvent::SessionState {
+                connected: true,
+                device_name: Some("Alexander’s iPhone".into()),
+                wireless: true,
+            },
+            1_500,
+            &mut eng2,
+            1.5,
+        );
+        eng2.handle_input(KodoInput::CarPlayVideoReady(true), 1.6);
+        subsys2.outbox_continuity.clear();
+        subsys2.on_reverse_changed(false, 2_000, &mut eng2, 2.0);
+        assert_eq!(eng2.frame().screen, Screen::CarPlay);
+        assert!(
+            subsys2
+                .outbox_continuity
+                .iter()
+                .any(|c| matches!(c, ContinuityCommand::RequestKeyframe)),
+            "exiting Reverse into freshly connected CarPlay must request an IDR keyframe"
         );
     }
 }

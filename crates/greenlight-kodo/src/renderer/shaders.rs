@@ -669,3 +669,97 @@ void main() {
     gl_FragColor = vec4(outPrem, outA);
 }
 "#;
+
+/// Pass 9 (Wave 22B): Sculpted Low-Profile Mazda Crest Boot Veil (`Obsidian Ghost`).
+/// Renders a single geometry-tight textured quad (`~303x243 px` centered at `(400, 230.4)`)
+/// using the pre-baked `384x308` analytical 3D normal & chamfer texture (`GL_RGBA`) with
+/// exact Cartesian `+Y` up metric alignment (`vMetric`).
+pub const CREST_VEIL_VERT: &str = r#"
+attribute vec2 aPos;
+uniform vec4 uQuadRect;
+varying vec2 vUv;
+varying vec2 vMetric;
+
+void main() {
+    float px = uQuadRect.x + aPos.x * uQuadRect.z;
+    float py = uQuadRect.y - aPos.y * uQuadRect.w;
+    vUv = vec2(aPos.x * 0.5 + 0.5, 0.5 - aPos.y * 0.5);
+    vMetric = vec2((px - 400.0) / 480.0, (240.0 - py) / 480.0);
+    gl_Position = vec4((px / 400.0) - 1.0, 1.0 - (py / 240.0), 0.0, 1.0);
+}
+"#;
+
+/// Pass 9 fragment shader (Wave 22B): Perpendicular-edge traveling point-light normal-map shader.
+/// Locked `Obsidian Ghost` preset constants (`0.8%` TN-safe obsidian base, `focus = 68%` ->
+/// `perpPower = 2.76`, `shininess = 51.6`, `specGain = 1.18`, `bodyReflect = 0.055`,
+/// `falloff = 4.2`, `lightZ = 0.17`). Strict GLSL ES 1.00 (`< 0.35 ms` on Vivante GC2000).
+pub const CREST_VEIL_FRAG: &str = r#"
+#ifdef GL_ES
+#ifdef GL_FRAGMENT_PRECISION_HIGH
+precision highp float;
+#else
+precision mediump float;
+#endif
+#endif
+
+varying vec2 vUv;
+varying vec2 vMetric;
+
+uniform sampler2D uNormalMap;
+uniform vec3 uLightPos;
+uniform vec4 uVeilParams;
+
+void main() {
+    vec4 tex = texture2D(uNormalMap, vUv);
+    float alpha = tex.a;
+    if (alpha <= 0.002) {
+        gl_FragColor = vec4(0.0, 0.0, 0.0, 0.0);
+        return;
+    }
+
+    vec2 nxy = tex.rg * 2.0 - 1.0;
+    float nxyLen = length(nxy);
+    float nz = sqrt(max(1.0 - dot(nxy, nxy), 0.02));
+    vec3 N = normalize(vec3(nxy, nz));
+    vec2 N2 = nxy / max(nxyLen, 0.001);
+    float bevel = tex.b;
+
+    vec2 toLight2 = uLightPos.xy - vMetric;
+    float r2 = dot(toLight2, toLight2);
+    float r = sqrt(r2 + 1e-6);
+    vec2 L2 = toLight2 / r;
+    vec3 toLight3 = uLightPos - vec3(vMetric, 0.0);
+    vec3 L3 = normalize(toLight3);
+    vec3 V = vec3(0.0, 0.0, 1.0);
+    vec3 H = normalize(L3 + V);
+
+    float align = dot(N2, L2);
+    float slopeMask = smoothstep(0.06, 0.42, nxyLen);
+    float posAlign = max(align, 1e-5);
+    float perpFace = pow(posAlign, 2.76) * slopeMask;
+
+    float z2 = uLightPos.z * uLightPos.z;
+    float atten3 = (z2 + 0.065) / (r2 + z2 + 0.065);
+    float attenLocal = 1.0 / (1.0 + 4.2 * r2);
+    float atten = atten3 * attenLocal * uVeilParams.x;
+
+    float ndh = max(dot(N, H), 1e-5);
+    float ndl = max(dot(N, L3), 1e-5);
+    float chamferCatch = pow(ndl, 1.85);
+    float specShoulder = pow(ndh, 28.38);
+    float specBroad = pow(ndh, 12.384);
+
+    vec3 baseCol = vec3(0.88, 0.91, 0.96) * (0.008 * (0.58 + 0.42 * nz));
+    float edgeReflect = 1.18 * bevel * (0.82 * chamferCatch + 0.78 * specShoulder) * perpFace;
+    float bodySheen = 0.055 * (1.0 - 0.50 * bevel) * (0.28 * ndl + 0.72 * specBroad)
+        * (0.12 + 0.88 * pow(posAlign, 1.4));
+
+    float hotPeak = clamp(edgeReflect * atten * 0.85, 0.0, 0.70);
+    vec3 glintTint = mix(vec3(0.95, 0.97, 1.00), vec3(1.0), hotPeak);
+    vec3 crestCol = baseCol + glintTint * ((edgeReflect + bodySheen) * atten);
+    crestCol = crestCol / (1.0 + 0.22 * crestCol);
+
+    float outA = alpha * uVeilParams.y;
+    gl_FragColor = vec4(crestCol * outA, outA * uVeilParams.z);
+}
+"#;

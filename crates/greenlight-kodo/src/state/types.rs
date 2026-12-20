@@ -42,6 +42,18 @@ pub const CARPLAY_ENTER_DISSOLVE_END: f32 = 0.55;
 pub const CARPLAY_ENTER_HOLD_TIMEOUT_SECS: f32 = 4.0;
 /// Cohesive 4-stage First Breath cold-boot & ACC-ON reveal duration (`520 ms`, per-stage `easeOutCubic`).
 pub const WAKE_REVEAL_SECS: f32 = 0.520;
+/// Sculpted Mazda Crest Boot Veil phone-absent fallback timeout (`8.0 s` after reveal).
+pub const BOOT_VEIL_TIMEOUT_SECS: f32 = 8.0;
+/// Sculpted Mazda Crest Boot Veil exit dissolve duration (`140 ms` scale `1.00 -> 0.96`, alpha `1 -> 0`).
+pub const BOOT_VEIL_EXIT_SECS: f32 = 0.140;
+/// Sculpted Mazda Crest Boot Veil final recede scale on exit (`1.00 -> 0.96`).
+pub const BOOT_VEIL_EXIT_SCALE_END: f32 = 0.96;
+/// Sculpted Mazda Crest Boot Veil traveling point-light architectural sweep period (`7.2 s`).
+pub const BOOT_VEIL_SWEEP_PERIOD_SECS: f32 = 7.2;
+/// Sculpted Mazda Crest Boot Veil initial sweep phase (`u = 0.16`, grazing left rim on LCD reveal).
+pub const BOOT_VEIL_SWEEP_START_U: f32 = 0.16;
+/// Sculpted Mazda Crest Boot Veil gentle cold-boot point-light fade-in (`250 ms`).
+pub const BOOT_VEIL_REVEAL_FADE_SECS: f32 = 0.250;
 /// Maximum warm-up grace window (`1.5 s`) suppressing "Camera Signal Unavailable" while ADV7182 locks.
 pub const REVERSE_WARMUP_TIMEOUT_SECS: f32 = 1.50;
 /// Issue #58 ACC-OFF Horizon Exhale duration (`220 ms` cubic ease-in-out; fits `<= 250 ms` quiesce).
@@ -136,6 +148,23 @@ pub enum VolHudPhase {
     Shown,
     /// `320 ms` Kodo Eclipse Retract folding symmetrically back into the live-volume anchor ember.
     Exiting,
+}
+
+/// Wave 22B: Sculpted Low-Profile Mazda Crest Boot Veil lifecycle phase.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BootVeilPhase {
+    /// Normal Greenlight Kodo UI / live CarPlay (Boot Veil inactive).
+    #[default]
+    Inactive,
+    /// Pure `#000000` obsidian + traveling point-light Mazda Crest + bottom-right paired device
+    /// whisper & spinner while cold-boot auto-connecting CarPlay (zero Home flash!).
+    Active,
+    /// `140 ms` gentle dissolve (`scale 1.00 -> 0.96`, `alpha 1.0 -> 0.0`) directly over the
+    /// emerging `320 ms easeOutCubic` (`1.12 -> 1.00`) CarPlay video.
+    ExitingToCarPlay,
+    /// `140 ms` gentle dissolve (`scale 1.00 -> 0.96`, `alpha 1.0 -> 0.0`) straight into
+    /// Greenlight Kodo Home (or FM/Maps on Music/Nav hard key).
+    ExitingToHome,
 }
 
 /// Cubic ease-out (`1 - (1 - t)^3`) for `elapsed_s / duration_s`.
@@ -1243,6 +1272,17 @@ pub struct KodoFrameState {
 
     // Zero-CRUD Spatial Device Horizon, Boot Auto-Launch Latch & Inline Settings Expansion (Drive #8)
     pub boot_auto_launch_armed: bool,
+    /// Wave 22B Sculpted Mazda Crest Boot Veil phase (`Inactive` once dismissed/completed).
+    pub boot_veil_phase: BootVeilPhase,
+    /// Elapsed reveal seconds driving the `7.2 s` traveling point-light sweep & `1.25 s/rev` spinner.
+    pub boot_veil_elapsed_s: f32,
+    /// Instantaneous Boot Veil opacity (`1.0` when Active, `1.0 -> 0.0` over `140 ms` exit, `0.0` Inactive).
+    pub boot_veil_alpha: f32,
+    /// Instantaneous Boot Veil crest scale (`1.00` when Active, `1.00 -> 0.96` over `140 ms` exit).
+    pub boot_veil_scale: f32,
+    /// True throughout the `320 ms` `Veil -> CarPlay` unblur (`1.12 -> 1.00`, `fade_from_dark = 1.0`)
+    /// so Greenlight Home never peeks behind CarPlay after the `140 ms` crest dissolve finishes.
+    pub cp_enter_from_boot_veil: bool,
     pub device_horizon_open: bool,
     pub pairing_horizon_open: bool,
     pub dive_s: f32,
@@ -1411,6 +1451,11 @@ impl Default for KodoFrameState {
             pairing_expired: false,
             bt_adapter_name: StackStr::from_str_trunc("Mazda Greenlight"),
             boot_auto_launch_armed: true,
+            boot_veil_phase: BootVeilPhase::Inactive,
+            boot_veil_elapsed_s: 0.0,
+            boot_veil_alpha: 0.0,
+            boot_veil_scale: 1.0,
+            cp_enter_from_boot_veil: false,
             device_horizon_open: false,
             pairing_horizon_open: false,
             dive_s: 0.0,
@@ -1486,5 +1531,13 @@ impl Default for KodoFrameState {
             is_24h: false,
             outside_temp_f: Some(71),
         }
+    }
+}
+
+impl KodoFrameState {
+    /// True whenever the Sculpted Mazda Crest Boot Veil is visible (`Active` or `140 ms` dissolve).
+    #[inline]
+    pub const fn boot_veil_visible(&self) -> bool {
+        !matches!(self.boot_veil_phase, BootVeilPhase::Inactive) && self.boot_veil_alpha > 0.002
     }
 }

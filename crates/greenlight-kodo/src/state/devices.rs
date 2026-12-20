@@ -1,8 +1,8 @@
 //! Paired phones, Spatial Device Horizon, In-Place Bluetooth Pairing, and CarPlay auto-launch latch (#28, Drive #8).
 
 use super::{
-    CARPLAY_PAIRED_START, CONNECT_HANDOFF_HOLD_SECS, ConfirmKind, HOME_STOP_CARPLAY, KodoAction,
-    KodoEngine, MAX_PAIRED_DEVICES_UI, PAIRING_WINDOW_SECS, PairedDeviceUi,
+    BootVeilPhase, CARPLAY_PAIRED_START, CONNECT_HANDOFF_HOLD_SECS, ConfirmKind, HOME_STOP_CARPLAY,
+    KodoAction, KodoEngine, MAX_PAIRED_DEVICES_UI, PAIRING_WINDOW_SECS, PairedDeviceUi,
     STANDBY_RECONNECT_HINT_SECS, Screen, SettingCategoryId, SettingsZone, StackStr, StandbyMode,
 };
 
@@ -71,6 +71,15 @@ impl KodoEngine {
             }
         }
         self.rebuild_carplay_settings_rows();
+        if self.paired_devices.is_empty() {
+            self.boot_veil_armed_for_wake = false;
+            if !self.carplay_live
+                && !self.pending_carplay_foreground
+                && self.boot_veil_phase == BootVeilPhase::Active
+            {
+                self.dismiss_boot_veil_to_home(false);
+            }
+        }
         if let Some(new_idx) = expanded_reordered_idx
             && self
                 .settings_cats()
@@ -238,6 +247,10 @@ impl KodoEngine {
     /// or input off untouched Home Stop 0 so background auto-connect never hijacks the driver).
     pub fn disarm_boot_auto_launch(&mut self) {
         self.boot_auto_launch_armed = false;
+        self.boot_veil_armed_for_wake = false;
+        if self.boot_veil_phase == BootVeilPhase::Active && !self.pending_carplay_foreground {
+            self.dismiss_boot_veil_to_home(false);
+        }
     }
 
     /// Disarm pending explicit CarPlay auto-launch (e.g. when a previously-disconnected phone

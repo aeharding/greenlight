@@ -115,6 +115,21 @@ pub struct KodoEngine {
     /// Set `true` when live CarPlay should foreground cleanly upon first bound video IDR frame
     /// (`CarPlayVideoReady(true)`), keeping Settings/Home crisp at `1.0` alpha with zero blank/dim pause.
     pub(crate) pending_carplay_foreground: bool,
+    /// Wave 22B: Sculpted Low-Profile Mazda Crest Boot Veil phase.
+    pub(crate) boot_veil_phase: BootVeilPhase,
+    /// Door-Open Pre-Wake arming: activates Boot Veil with `elapsed = 0.0` at the exact instant
+    /// stealth-dark sleep transitions to `awake = true` (if still eligible).
+    pub(crate) boot_veil_armed_for_wake: bool,
+    /// Elapsed visible seconds on Boot Veil (paused during sleep/Reverse; drives `7.2 s` sweep,
+    /// `250 ms` reveal fade-in, `1.25 s/rev` spinner, and `8.0 s` phone-absent fallback).
+    pub(crate) boot_veil_elapsed_s: f32,
+    /// Elapsed seconds within the `140 ms` Boot Veil dissolve (`ExitingToCarPlay` / `ExitingToHome`).
+    pub(crate) boot_veil_exit_elapsed_s: f32,
+    /// True across the full `320 ms` `Veil -> CarPlay` unblur (`1.12 -> 1.00`, `fade_from_dark = 1.0`).
+    pub(crate) cp_enter_from_boot_veil: bool,
+    /// Swallows `Move`/`Up` of a `TouchEventKind::Down` that dismissed the Boot Veil so a dismiss
+    /// tap never accidentally clicks an unseen Home tile.
+    pub(crate) boot_veil_swallow_touch: bool,
 
     // Home, Spatial Device Horizon & In-Place Pairing (Drive #8)
     pub(crate) home_idx: usize,
@@ -311,6 +326,12 @@ impl KodoEngine {
             boot_auto_launch_armed: true,
             explicit_launch_pending: false,
             pending_carplay_foreground: false,
+            boot_veil_phase: BootVeilPhase::Inactive,
+            boot_veil_armed_for_wake: false,
+            boot_veil_elapsed_s: 0.0,
+            boot_veil_exit_elapsed_s: 0.0,
+            cp_enter_from_boot_veil: false,
+            boot_veil_swallow_touch: false,
             home_idx: 0,
             home_dragging: false,
             dive_dragging: false,
@@ -519,6 +540,100 @@ impl KodoEngine {
 
     pub fn is_cold_boot_reveal_armed(&self) -> bool {
         self.cold_boot_reveal_armed
+    }
+
+    /// Arm the Wave 22B Sculpted Mazda Crest Boot Veil strictly on cold boot when at least one
+    /// paired phone is known, `boot_auto_launch_armed == true`, and no higher-priority Reverse,
+    /// pairing, or blocking confirmation/lifecycle overlay is active.
+    ///
+    /// Returns `true` if the Boot Veil is now `Active` (Frame 1 renders the Veil with zero Home
+    /// flash!), or `false` if normal Kodo Home First Breath reveal should run instead.
+    pub fn try_arm_boot_veil(&mut self) -> bool {
+        if self.hw_reverse_engaged
+            || self.screen != Screen::Home
+            || !self.boot_auto_launch_armed
+            || self.paired_devices.is_empty()
+            || self.carplay_live
+            || self.pairing_active
+            || self.confirm.is_some()
+            || self.is_lifecycle_op_blocking_input()
+        {
+            return false;
+        }
+        self.boot_veil_armed_for_wake = false;
+        self.boot_veil_phase = BootVeilPhase::Active;
+        self.boot_veil_elapsed_s = 0.0;
+        self.boot_veil_exit_elapsed_s = 0.0;
+        self.cp_enter_from_boot_veil = false;
+        self.cold_boot_reveal_armed = false;
+        self.cold_boot_reveal_step_clamps = 0;
+        self.awake = true;
+        self.wake_reveal_elapsed_s = WAKE_REVEAL_SECS;
+        self.springs.wake.snap(1.0);
+        self.springs.home_w.snap(1.0);
+        self.sync_frame_immediate();
+        true
+    }
+
+    /// Arm Door-Open Stealth Pre-Wake so transitioning `awake: false -> true` opens directly onto
+    /// the Sculpted Mazda Crest Boot Veil with `t_veil = 0.0` (if still eligible at ACC ON).
+    pub fn arm_boot_veil_for_wake(&mut self) {
+        if !self.paired_devices.is_empty() && self.boot_auto_launch_armed && !self.carplay_live {
+            self.boot_veil_armed_for_wake = true;
+        }
+    }
+
+    pub fn is_boot_veil_active(&self) -> bool {
+        self.boot_veil_phase == BootVeilPhase::Active
+    }
+
+    pub fn boot_veil_phase(&self) -> BootVeilPhase {
+        self.boot_veil_phase
+    }
+
+    /// Bottom-right Boot Veil paired target device name (falls back to `"Connecting…"` strictly
+    /// when no paired device name is known).
+    pub fn boot_veil_device_label(&self) -> &str {
+        let cp_name = self.carplay_device_name.as_str().trim();
+        if !cp_name.is_empty() {
+            return cp_name;
+        }
+        if let Some(idx) = self.primary_display_device_index()
+            && let Some(dev) = self.paired_devices.get(idx)
+        {
+            let name = dev.name.as_str().trim();
+            if !name.is_empty() {
+                return name;
+            }
+        }
+        "Connecting…"
+    }
+
+    /// Begin the smooth `140 ms` (`scale 1.00 -> 0.96`, `alpha 1.0 -> 0.0`) Boot Veil dissolve
+    /// straight into Greenlight Kodo Home (or FM/Maps if invoked ahead of a Music/Nav jump).
+    pub(crate) fn dismiss_boot_veil_to_home(&mut self, disarm_auto_launch: bool) {
+        self.boot_veil_armed_for_wake = false;
+        if disarm_auto_launch {
+            self.boot_auto_launch_armed = false;
+            self.pending_carplay_foreground = false;
+        }
+        if self.boot_veil_phase == BootVeilPhase::Active {
+            self.boot_veil_phase = BootVeilPhase::ExitingToHome;
+            self.boot_veil_exit_elapsed_s = 0.0;
+            self.cp_enter_from_boot_veil = false;
+            self.wake_reveal_elapsed_s = WAKE_REVEAL_SECS;
+            self.springs.wake.snap(1.0);
+        }
+    }
+
+    /// Immediately clear the Boot Veil (`Inactive`, `alpha = 0.0`) for blocking modals,
+    /// Step-3 lifecycle overlays, sleep, or Reverse -> CarPlay handoff.
+    pub(crate) fn cancel_boot_veil_immediate(&mut self) {
+        self.boot_veil_armed_for_wake = false;
+        self.boot_veil_phase = BootVeilPhase::Inactive;
+        self.boot_veil_exit_elapsed_s = 0.0;
+        self.cp_enter_from_boot_veil = false;
+        self.boot_veil_swallow_touch = false;
     }
 
     /// Queue seamless foreground CarPlay entry strictly once the first real video IDR binds

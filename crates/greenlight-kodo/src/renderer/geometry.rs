@@ -1396,6 +1396,68 @@ impl RibbonBatcher {
         );
     }
 
+    /// Smooth-rotating `24x24 px` Kodo mint-to-white (`#a7f3d0 -> #f8fafc`) luminous arc spinner
+    /// with subtle `rgba(226, 232, 240, 0.12)` track (`1.25 s/rev`) for the Sculpted Crest Boot Veil.
+    pub fn push_kodo_spinner(&mut self, cx: f32, cy: f32, radius: f32, elapsed_s: f32, alpha: f32) {
+        let a = alpha.clamp(0.0, 1.0);
+        if a <= 0.005 || radius <= 1.0 {
+            return;
+        }
+        let tau = 2.0 * PI;
+        let track_steps = 32usize;
+        let track_w = (radius * (2.2 / 10.5)).max(1.2);
+        let aa_px = 0.75_f32;
+        let track_hw = (track_w * 0.5 + aa_px * 0.5).max(0.8);
+        let track_aa = -(aa_px / (2.0 * track_hw)).clamp(0.04, 0.28);
+        let track_col = [226.0 / 255.0, 232.0 / 255.0, 240.0 / 255.0, 0.12 * a];
+        self.pts_scratch.clear();
+        for i in 0..track_steps {
+            let ang = (i as f32 / track_steps as f32) * tau;
+            let (sa, ca) = ang.sin_cos();
+            self.pts_scratch
+                .push((cx + ca * radius, cy + sa * radius, track_col));
+        }
+        self.extrude_scratch(track_hw, track_aa, true);
+
+        // 1.25 s/rev clockwise rotation; 255.7 deg (4.463 rad) sweeping mint-to-white arc.
+        let spin_phase = (elapsed_s / 1.25).rem_euclid(1.0);
+        let arc_span = 4.463_f32;
+        let a_start = spin_phase * tau - 0.5 * PI;
+        let a_end = a_start + arc_span;
+
+        let mint_r = 167.0 / 255.0;
+        let mint_g = 243.0 / 255.0;
+        let mint_b = 208.0 / 255.0;
+        let white_r = 248.0 / 255.0;
+        let white_g = 250.0 / 255.0;
+        let white_b = 252.0 / 255.0;
+
+        // Subtle soft mint ambient halo behind the leading arc (matches SVG drop-shadow).
+        let glow_w = (radius * (4.6 / 10.5)).max(2.6);
+        self.push_arc_stroke_grad(cx, cy, radius, a_start, a_end, glow_w, 28, |ang, _, _| {
+            let u = ((ang - a_start) / arc_span).clamp(0.0, 1.0);
+            [mint_r, mint_g, mint_b, (u * u) * 0.14 * a]
+        });
+
+        // Crisp 2.06 px mint-to-white gradient arc (#a7f3d0 0% -> 55% -> #f8fafc 100%).
+        let arc_w = (radius * (2.4 / 10.5)).max(1.4);
+        self.push_arc_stroke_grad(cx, cy, radius, a_start, a_end, arc_w, 32, |ang, _, _| {
+            let u = ((ang - a_start) / arc_span).clamp(0.0, 1.0);
+            if u <= 0.55 {
+                let k = u / 0.55;
+                [mint_r, mint_g, mint_b, (0.52 * k) * a]
+            } else {
+                let k = (u - 0.55) / 0.45;
+                [
+                    mint_r + (white_r - mint_r) * k,
+                    mint_g + (white_g - mint_g) * k,
+                    mint_b + (white_b - mint_b) * k,
+                    (0.52 + (0.96 - 0.52) * k) * a,
+                ]
+            }
+        });
+    }
+
     /// Lightweight zero-texture curved obsidian cushion for Volume HUD v2 on native dark Kodo
     /// screens (Home, Settings, FM, Maps, Standby). Replaces the 130,560-px `VOL_VEIL_FRAG` pass
     /// with ~38k silhouette-hugging ribbon pixels batched into the exact same ribbon draw call

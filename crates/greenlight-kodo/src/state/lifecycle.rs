@@ -210,6 +210,9 @@ impl KodoEngine {
         }
         self.last_usb_key_present = usb_now_present;
         self.lifecycle = next;
+        if !matches!(self.lifecycle.op_state, LifecycleOpState::Idle) {
+            self.cancel_boot_veil_immediate();
+        }
 
         // Keep Settings -> System -> Storage row synced honestly with live storage mode.
         let storage_changed = self.system_storage_text.as_str() != next.storage_mode.label();
@@ -351,6 +354,9 @@ impl KodoEngine {
         if self.hw_reverse_engaged && !matches!(kind, ConfirmKind::SspPasskey { .. }) {
             return;
         }
+        // Any blocking confirmation modal (USB OS bundle, SSP passkey, USB key) immediately yields
+        // the Boot Veil so the modal renders cleanly over Home.
+        self.cancel_boot_veil_immediate();
         let default_idx = kind.default_focus_idx();
         // Cancel any in-flight Home/Map finger drag cleanly so async modals never pin scroll springs.
         self.home_dragging = false;

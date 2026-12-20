@@ -2,10 +2,10 @@
 
 use super::touch::DragMode;
 use super::{
-    ACC_OFF_EXHALE_SECS, AudioSource, AudioStream, CARPLAY_ENTER_DISSOLVE_END,
-    CARPLAY_ENTER_HOLD_TIMEOUT_SECS, CARPLAY_EXIT_SECS, CARPLAY_UNBLUR_SECS, FmMode,
-    HOME_STOP_CARPLAY, KodoAction, KodoEngine, KodoFrameState, MapOrientation,
-    REVERSE_ENTRY_TRANSITION_SECS, REVERSE_EXIT_CARPLAY_UNBLUR_SECS,
+    ACC_OFF_EXHALE_SECS, AudioSource, AudioStream, BOOT_VEIL_EXIT_SECS, BOOT_VEIL_TIMEOUT_SECS,
+    BootVeilPhase, CARPLAY_ENTER_DISSOLVE_END, CARPLAY_ENTER_HOLD_TIMEOUT_SECS, CARPLAY_EXIT_SECS,
+    CARPLAY_UNBLUR_SECS, FmMode, HOME_STOP_CARPLAY, KodoAction, KodoEngine, KodoFrameState,
+    MapOrientation, REVERSE_ENTRY_TRANSITION_SECS, REVERSE_EXIT_CARPLAY_UNBLUR_SECS,
     REVERSE_EXIT_HOLD_TIMEOUT_SECS, REVERSE_EXIT_NATIVE_DISSOLVE_SECS, REVERSE_WARMUP_TIMEOUT_SECS,
     ReverseExitPhase, SET_ROW_PITCH, SET_ROW_TOP, SET_VISIBLE_ROWS, STANDBY_ROW_PITCH,
     STANDBY_ROW_TOP, Screen, SettingsZone, StandbyMode, VOL_ENTER_SECS, VOL_EXIT_SECS,
@@ -153,6 +153,31 @@ impl KodoEngine {
             }
         }
 
+        // Wave 22B: Sculpted Low-Profile Mazda Crest Boot Veil timeline & 8.0 s fallback.
+        match self.boot_veil_phase {
+            BootVeilPhase::Inactive => {}
+            BootVeilPhase::Active => {
+                if self.awake && self.screen != Screen::Reverse {
+                    self.boot_veil_elapsed_s += dt;
+                    if self.boot_veil_elapsed_s >= BOOT_VEIL_TIMEOUT_SECS
+                        && !self.pending_carplay_foreground
+                        && self.screen == Screen::Home
+                    {
+                        self.dismiss_boot_veil_to_home(false);
+                    }
+                }
+            }
+            BootVeilPhase::ExitingToCarPlay | BootVeilPhase::ExitingToHome => {
+                self.boot_veil_elapsed_s += dt;
+                self.boot_veil_exit_elapsed_s =
+                    (self.boot_veil_exit_elapsed_s + dt).min(BOOT_VEIL_EXIT_SECS);
+                if self.boot_veil_exit_elapsed_s >= BOOT_VEIL_EXIT_SECS {
+                    self.boot_veil_phase = BootVeilPhase::Inactive;
+                    self.boot_veil_exit_elapsed_s = 0.0;
+                }
+            }
+        }
+
         // Unified Greenlight -> CarPlay rack-focus entry (`320 ms easeOutCubic`, exact 1:1 mirror of exit):
         // - Cold IDR wait (`!carplay_video_ready` on explicit FocusCarPlay): hold `p = 0.0` with
         //   outgoing plane completely crisp at `1.0` alpha (zero mid-animation dim-and-pause!),
@@ -163,6 +188,9 @@ impl KodoEngine {
         if self.screen == Screen::CarPlay && self.reverse_exit_phase == ReverseExitPhase::Idle {
             if self.carplay_video_ready {
                 self.cp_unblur_elapsed_s = (self.cp_unblur_elapsed_s + dt).min(CARPLAY_UNBLUR_SECS);
+                if self.cp_unblur_elapsed_s >= CARPLAY_UNBLUR_SECS {
+                    self.cp_enter_from_boot_veil = false;
+                }
             } else {
                 self.cp_unblur_elapsed_s = 0.0;
                 if let Some(from_screen) = self.cp_enter_from {
@@ -180,6 +208,7 @@ impl KodoEngine {
             }
         } else if self.screen != Screen::Reverse {
             self.cp_enter_from = None;
+            self.cp_enter_from_boot_veil = false;
             self.cp_enter_start_bg_vis = 0.0;
             self.cp_enter_wait_s = 0.0;
             self.cp_unblur_elapsed_s = 0.0;
@@ -209,7 +238,10 @@ impl KodoEngine {
         } else {
             0.0
         };
-        let keep_outgoing = if unified_cp_entry && unified_cp_p < CARPLAY_ENTER_DISSOLVE_END {
+        let keep_outgoing = if unified_cp_entry
+            && !self.cp_enter_from_boot_veil
+            && unified_cp_p < CARPLAY_ENTER_DISSOLVE_END
+        {
             self.cp_enter_from
         } else {
             None

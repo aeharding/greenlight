@@ -17,10 +17,10 @@ use super::data::{
 use super::settings::settings_row_screen_y;
 use super::springs::rubber_band;
 use super::{
-    AudioSource, AudioStream, FmMode, KodoAction, KodoEngine, LifecycleOpState, SET_ROW_PITCH,
-    SET_ROW_TOP, SET_VISIBLE_ROWS, STANDBY_ROW_PITCH, STANDBY_ROW_TOP, Screen, SettingKind,
-    SettingsRowAction, SettingsZone, StandbyMode, TouchEventKind, VOL_TOUCH_Y_BOT, VOL_TOUCH_Y_TOP,
-    VolHudPhase, ease_out_cubic_01, inverse_perceptual_volume_taper,
+    AudioSource, AudioStream, BootVeilPhase, FmMode, KodoAction, KodoEngine, LifecycleOpState,
+    SET_ROW_PITCH, SET_ROW_TOP, SET_VISIBLE_ROWS, STANDBY_ROW_PITCH, STANDBY_ROW_TOP, Screen,
+    SettingKind, SettingsRowAction, SettingsZone, StandbyMode, TouchEventKind, VOL_TOUCH_Y_BOT,
+    VOL_TOUCH_Y_TOP, VolHudPhase, ease_out_cubic_01, inverse_perceptual_volume_taper,
 };
 use crate::layout::{
     AUDIO_BOTTOM_SHELF_TOP_Y, DEV_HORIZON_LEFT_MAX_X, DEV_HORIZON_RIGHT_MIN_X, FM_FREQ_MIN,
@@ -177,6 +177,18 @@ impl TouchDrag {
 
 impl KodoEngine {
     pub(crate) fn handle_touch(&mut self, kind: TouchEventKind, x: f32, y: f32, now_s: f64) {
+        if self.boot_veil_swallow_touch {
+            match kind {
+                TouchEventKind::Move => return,
+                TouchEventKind::Up | TouchEventKind::Cancel => {
+                    self.boot_veil_swallow_touch = false;
+                    return;
+                }
+                TouchEventKind::Down => {
+                    self.boot_veil_swallow_touch = false;
+                }
+            }
+        }
         match kind {
             TouchEventKind::Down => self.touch_down(x, y, now_s),
             TouchEventKind::Move => self.touch_move(x, y, now_s),
@@ -259,6 +271,19 @@ impl KodoEngine {
             drag.moved = true;
             self.drag = Some(drag);
             self.apply_vol_touch_y(y);
+            return;
+        }
+
+        // Priority 1b (Wave 22B): Any touch outside an active Volume crescent while on Boot Veil
+        // immediately disarms boot auto-launch and dissolves Veil (`140 ms`) straight to Home
+        // without blindly activating an unseen Home tile!
+        if self.boot_veil_phase == BootVeilPhase::Active
+            && self.screen == Screen::Home
+            && self.confirm.is_none()
+            && !self.is_lifecycle_op_blocking_input()
+        {
+            self.dismiss_boot_veil_to_home(true);
+            self.boot_veil_swallow_touch = true;
             return;
         }
 

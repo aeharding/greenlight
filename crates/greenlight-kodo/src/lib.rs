@@ -11,6 +11,7 @@
 pub const SCREEN_W: u32 = 800;
 pub const SCREEN_H: u32 = 480;
 
+pub mod crest_normal;
 pub mod layout;
 pub mod msdf;
 pub mod renderer;

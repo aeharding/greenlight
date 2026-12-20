@@ -1,10 +1,10 @@
 //! Zero-alloc hardware Commander, Touch, Audio, Maps, and Vehicle HAL input dispatch.
 
 use super::{
-    AudioStream, CARPLAY_UNBLUR_SECS, ConfirmKind, GeoCoord, HOME_STOP_CARPLAY, KodoAction,
-    KodoEngine, KodoInput, MAP_ZOOM_DEFAULT_DRIVING, MAP_ZOOM_DEFAULT_OVERVIEW, MAP_ZOOM_MAX,
-    MAP_ZOOM_MIN, MapOrientation, ReverseExitPhase, Screen, SettingsZone, StackStr, StandbyMode,
-    VolHudDisplaySnapshot, VolHudPhase,
+    AudioStream, BootVeilPhase, CARPLAY_UNBLUR_SECS, ConfirmKind, GeoCoord, HOME_STOP_CARPLAY,
+    KodoAction, KodoEngine, KodoInput, MAP_ZOOM_DEFAULT_DRIVING, MAP_ZOOM_DEFAULT_OVERVIEW,
+    MAP_ZOOM_MAX, MAP_ZOOM_MIN, MapOrientation, ReverseExitPhase, Screen, SettingsZone, StackStr,
+    StandbyMode, VolHudDisplaySnapshot, VolHudPhase,
 };
 
 impl KodoEngine {
@@ -70,6 +70,9 @@ impl KodoEngine {
                         d.connecting = false;
                     }
                     self.rebuild_carplay_settings_rows();
+                    if self.boot_veil_phase == BootVeilPhase::Active {
+                        self.dismiss_boot_veil_to_home(false);
+                    }
                     if self.pairing_horizon_open {
                         // Fail loudly: never strand the driver on a blank Pairing Horizon still
                         // instructing "On phone: Settings › Bluetooth" with zero CTA and zero error!
