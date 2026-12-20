@@ -115,6 +115,9 @@ impl KodoEngine {
                     } else if !self.carplay_live
                         || self.reverse_exit_elapsed_s >= REVERSE_EXIT_HOLD_TIMEOUT_SECS
                     {
+                        if self.carplay_live {
+                            self.push_action(KodoAction::ReturnFromCarPlay);
+                        }
                         self.screen = Screen::Home;
                         self.home_idx = HOME_STOP_CARPLAY;
                         self.snap_native_plane_weights(Screen::Home);
@@ -186,7 +189,13 @@ impl KodoEngine {
         //   (`p: 0.0 -> 1.0`) unblurring CarPlay `1.18x -> 1.00x` while simultaneously receding
         //   (`tz: 0 -> -130`, `rx: +0.14 rad`) and dissolving the outgoing plane over `p: 0..0.55`.
         if self.screen == Screen::CarPlay && self.reverse_exit_phase == ReverseExitPhase::Idle {
-            if self.carplay_video_ready {
+            if self.boot_veil_phase == BootVeilPhase::ExitingToCarPlay {
+                // Wave 25 Stage A (`140 ms`): finish fading the Mazda Crest cleanly to pure
+                // `#000000` obsidian BEFORE Stage B lifts live CarPlay (masks iOS's blank first
+                // IDR and prevents additive crest flare over emerging CarPlay).
+                self.cp_unblur_elapsed_s = 0.0;
+                self.cp_enter_wait_s = 0.0;
+            } else if self.carplay_video_ready {
                 self.cp_unblur_elapsed_s = (self.cp_unblur_elapsed_s + dt).min(CARPLAY_UNBLUR_SECS);
                 if self.cp_unblur_elapsed_s >= CARPLAY_UNBLUR_SECS {
                     self.cp_enter_from_boot_veil = false;
@@ -440,7 +449,9 @@ impl KodoEngine {
             self.springs.confirm_w.snap(0.0);
             self.springs.confirm_danger.snap(0.0);
             self.confirm_visual = None;
-            let rev_active_visual = self.camera_signal_live
+            let rev_active_visual = self.cold_reverse_boot
+                || self.reverse_had_lock_this_session
+                || self.camera_signal_live
                 || !(self.camera_warming_up
                     && self.reverse_warmup_elapsed_s <= REVERSE_WARMUP_TIMEOUT_SECS);
             self.springs

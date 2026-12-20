@@ -900,8 +900,9 @@ impl KodoRenderer {
         }
         if (self.predraw_warmed_mask & 0b0001) == 0 {
             self.predraw_warmed_mask |= 0b0001;
-            // Skip if `fbo_blur_a` already holds live CarPlay blur, in-flight K1->K2, or Volume frost.
+            // Skip if `fbo_blur_a` already holds live CarPlay blur, Reverse blur, in-flight K1->K2, or Volume frost.
             if !self.blur_valid
+                && !self.blur_holds_reverse
                 && !self.vol_frost_valid
                 && matches!(self.blur_stage, super::CarPlayBlurStage::Empty)
                 && let (Some((fbo_a, _, _)), Some(kawase)) =
@@ -933,6 +934,7 @@ impl KodoRenderer {
             self.predraw_warmed_mask |= 0b0010;
             // Skip if `fbo_blur_b` already holds a live CarPlay/Reverse blur snapshot.
             if !self.blur_valid
+                && !self.blur_holds_reverse
                 && let (Some((fbo_a, fbo_b, _)), Some(kawase)) =
                     (self.fbo_blur_abc.get(), self.kawase.get())
             {

@@ -8,8 +8,8 @@
 use greenlight_compositor::ui::{ActiveView, HomeTile, SettingsTab};
 use greenlight_kodo::state::{
     AudioSource, CAT_CARPLAY, CAT_DISPLAY, CAT_SYSTEM, HOME_STOP_CARPLAY, HOME_STOP_FM,
-    HOME_STOP_MAPS, HOME_STOP_SETTINGS, KodoEngine, KodoInput, Screen, SettingCategoryId,
-    SettingsZone,
+    HOME_STOP_MAPS, HOME_STOP_SETTINGS, KodoEngine, KodoInput, ReverseExitPhase, Screen,
+    SettingCategoryId, SettingsZone,
 };
 use mzd_dmabuf_egl::{DmabufIpcClient, DmabufIpcEvent};
 use std::os::unix::io::RawFd;
@@ -594,11 +594,13 @@ pub mod linux_gles {
         }
 
         /// True when the host GL/DRM/DMABUF layer is fully warmed, live, and clean for
-        /// demand-driven non-blocking CarPlay presentation (no pending warmups or deferred evicts).
+        /// demand-driven non-blocking CarPlay presentation (no pending warmups, deferred evicts,
+        /// or uncleared `fbo_blur_b` Reverse-exit VRAM).
         pub fn is_demand_carplay_host_ready(&self) -> bool {
             self.is_drm_kms()
                 && self.is_post_warm_ready()
                 && self.renderer.are_external_nv12_variants_warmed()
+                && !self.renderer.has_stale_reverse_blur()
                 && self.deferred_dmabuf_evicts.is_empty()
                 && self.frames_swapped >= 4
                 && self.dmabuf_stream_live()
@@ -1399,9 +1401,25 @@ pub mod linux_gles {
                 && frame.cp_unblur >= 0.999
                 && self.dmabuf_ring.has_bound_frame()
                 && self.frames_swapped >= 4;
-            if !rev_hw && self.frames_swapped >= 2 {
+            // Wave 25: Unblock `GREENLIGHT_KODO_WARMED` during steady cold-boot Reverse once
+            // live camera (or SignalUnavailable) has been steady on screen for >= 0.5 s (`30`
+            // swaps), paced to every 2nd frame (`% 2 == 0`) so FMVSS 111 Frame-1 (< 20 ms) and
+            // 60 Hz Reverse camera smoothness stay completely untouched!
+            let settled_reverse_idle = rev_hw
+                && frame.screen == Screen::Reverse
+                && frame.awake
+                && frame.wake >= 0.999
+                && frame.reverse_exit_phase == ReverseExitPhase::Idle
+                && ((frame.camera_signal_live && frame.reverse_video_alpha >= 0.999)
+                    || frame.reverse_signal_unavailable)
+                && self.frames_swapped >= 30
+                && self.frames_swapped.is_multiple_of(2);
+            if (!rev_hw && self.frames_swapped >= 2) || settled_reverse_idle {
                 if !self.renderer.is_all_warmed()
-                    && (settled_home_idle || settled_direct_cp || settled_stealth_dark)
+                    && (settled_home_idle
+                        || settled_direct_cp
+                        || settled_stealth_dark
+                        || settled_reverse_idle)
                 {
                     self.renderer.warm_next_deferred();
                 } else if !self.renderer.are_external_nv12_variants_warmed()
@@ -1413,7 +1431,7 @@ pub mod linux_gles {
                         {
                             self.renderer.warm_next_external_nv12_variant();
                         }
-                    } else if (settled_home_idle || settled_stealth_dark)
+                    } else if (settled_home_idle || settled_stealth_dark || settled_reverse_idle)
                         && !self.dmabuf_ring.has_bound_frame()
                         && let Some((pool_gen, frame_desc)) = self.prewarm_nv12_slot0
                         && self.dmabuf_ring.is_live()

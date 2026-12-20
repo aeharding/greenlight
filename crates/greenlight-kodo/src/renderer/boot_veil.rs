@@ -114,7 +114,13 @@ impl KodoRenderer {
             let half_w = CREST_QUAD_W_PX * 0.5 * sc;
             let half_h = CREST_QUAD_H_PX * 0.5 * sc;
             let gl = &self.gl;
-            let opaque_mask = if a >= 0.999 { 1.0 } else { 0.0 };
+            let opaque_mask = if a >= 0.999
+                || f.boot_veil_phase == crate::state::BootVeilPhase::ExitingToCarPlay
+            {
+                1.0
+            } else {
+                0.0
+            };
             unsafe {
                 (gl.enable)(GL_BLEND);
                 (gl.blend_func)(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);

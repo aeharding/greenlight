@@ -580,6 +580,8 @@ impl KodoEngine {
             self.carplay_video_ready = false;
         }
         if connected {
+            self.boot_veil_consumed = true;
+            self.boot_veil_armed_for_wake = false;
             self.carplay_fault = None;
             self.connecting_hold = None;
             self.just_paired_hint = false;

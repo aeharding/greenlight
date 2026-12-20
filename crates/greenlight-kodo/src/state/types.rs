@@ -159,8 +159,9 @@ pub enum BootVeilPhase {
     /// Pure `#000000` obsidian + traveling point-light Mazda Crest + bottom-right paired device
     /// whisper & spinner while cold-boot auto-connecting CarPlay (zero Home flash!).
     Active,
-    /// `140 ms` gentle dissolve (`scale 1.00 -> 0.96`, `alpha 1.0 -> 0.0`) directly over the
-    /// emerging `320 ms easeOutCubic` (`1.12 -> 1.00`) CarPlay video.
+    /// `140 ms` pure-obsidian fade-out (`scale 1.00 -> 0.96`, `alpha 1.0 -> 0.0`, `opaque_mask = 1.0`,
+    /// `0` CarPlay pixels drawn) cleanly masking any blank all-black first IDR before Stage B lifts
+    /// live painted CarPlay out of `#000000` over `320 ms easeOutCubic`.
     ExitingToCarPlay,
     /// `140 ms` gentle dissolve (`scale 1.00 -> 0.96`, `alpha 1.0 -> 0.0`) straight into
     /// Greenlight Kodo Home (or FM/Maps on Music/Nav hard key).
@@ -1213,6 +1214,10 @@ pub struct KodoFrameState {
     /// True during a cold boot or watchdog respawn directly into hardware Reverse so the renderer
     /// skips Home/mist/Kawase shader compilation until Reverse exits.
     pub cold_reverse_boot: bool,
+    /// True while on Reverse during warmup when the renderer must hold pure `#000000` obsidian
+    /// (cold-boot Reverse OR mid-Reverse camera signal re-lock after already having live video)
+    /// instead of flashing an unseen or outgoing CarPlay/Home frame.
+    pub reverse_hold_black_during_warmup: bool,
     /// True once a sharp live CarPlay video frame (DMABUF/SHM) is currently bound on GPU.
     pub carplay_video_ready: bool,
     /// Outgoing native screen simultaneously receding & dissolving during unified `Greenlight -> CarPlay` entry.
@@ -1410,6 +1415,7 @@ impl Default for KodoFrameState {
             reverse_exit_progress: 0.0,
             reverse_signal_unavailable: false,
             cold_reverse_boot: false,
+            reverse_hold_black_during_warmup: false,
             carplay_video_ready: true,
             cp_enter_from: None,
             cp_exit_to: None,

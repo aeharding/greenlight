@@ -6018,14 +6018,17 @@ fn wave22b_boot_veil_renderer_fast_path_transitions_volume_and_zero_fullscreen_b
     assert_eq!(st_vol.active_ui_planes, 0);
     assert_eq!(st_vol.fullscreen_blended_passes, 0);
 
-    // 4. Veil -> CarPlay (`ExitingToCarPlay`): 0 Home UI planes, 0 fullscreen blended passes,
-    //    `UNBLUR_EXT_FRAG` lifts from dark (`fade_from_dark = 1.0`), Veil dissolves over 140 ms.
+    // 4. Wave 25 2-stage Veil -> CarPlay:
+    //    - Stage A (`ExitingToCarPlay`, `140 ms`): crest fades cleanly down to pure `#000000`
+    //      with `0` CarPlay pixels drawn (`composite_unblur_branch == false`, zero additive flare!).
+    //    - Stage B (`Inactive`, `320 ms`): `UNBLUR_EXT_FRAG` lifts live CarPlay from pure `#000000`
+    //      (`unblur_fade_from_dark == 1.0`, `boot_veil_drawn == false`, `0` Home UI planes!).
     renderer.set_external_carplay_texture(Some((77, true)));
     engine.handle_input(KodoInput::CarPlayConnected(true), now);
     engine.handle_input(KodoInput::CarPlayVideoReady(true), now);
-    let mut saw_veil_on_cp = false;
-    let mut saw_unblur_after_veil = false;
-    for _ in 0..24 {
+    let mut saw_stage_a_crest_only = false;
+    let mut saw_stage_b_unblur_only = false;
+    for _ in 0..32 {
         now += dt as f64;
         engine.step(dt, now);
         renderer.render_frame(&engine, 0);
@@ -6035,18 +6038,32 @@ fn wave22b_boot_veil_renderer_fast_path_transitions_volume_and_zero_fullscreen_b
             "Home plane must never render during Veil -> CarPlay!"
         );
         assert_eq!(st.fullscreen_blended_passes, 0);
-        if st.boot_veil_drawn {
-            saw_veil_on_cp = true;
+        if engine.frame().boot_veil_phase == crate::state::BootVeilPhase::ExitingToCarPlay {
+            if st.boot_veil_drawn {
+                saw_stage_a_crest_only = true;
+            }
             assert!(
-                (st.unblur_fade_from_dark - 1.0).abs() < 1e-4,
-                "Veil -> CarPlay unblur must lift from pure #000000 obsidian"
+                !st.composite_unblur_branch,
+                "Stage A crest fade MUST NOT overlap CarPlay unblur (zero additive flare!)"
             );
         } else if engine.frame().cp_unblur < 0.999 {
-            saw_unblur_after_veil = true;
+            saw_stage_b_unblur_only = true;
+            assert!(
+                !st.boot_veil_drawn,
+                "Stage B CarPlay lift MUST NOT draw the Mazda crest"
+            );
+            assert!(
+                st.composite_unblur_branch,
+                "Stage B CarPlay lift must render through UNBLUR_EXT_FRAG"
+            );
+            assert!(
+                (st.unblur_fade_from_dark - 1.0).abs() < 1e-4,
+                "Stage B CarPlay lift must emerge cleanly from pure #000000 obsidian"
+            );
         }
     }
-    assert!(saw_veil_on_cp);
-    assert!(saw_unblur_after_veil);
+    assert!(saw_stage_a_crest_only);
+    assert!(saw_stage_b_unblur_only);
 
     // 5. Veil -> Home (`ExitingToHome`): 0 fullscreen blended passes while Home blooms behind!
     let mut eng_h = KodoEngine::new_live();
@@ -6147,4 +6164,114 @@ fn wave23b_prewake_direct_carplay_renders_zero_home_frames_and_lifts_from_obsidi
     assert!(saw_obsidian_unblur);
     assert!(engine.frame().cp_unblur >= 0.999);
     assert!(engine.frame().cp_w >= 0.999);
+}
+
+#[test]
+fn wave25_cold_reverse_warms_when_settled_stale_blur_gates_dpfg_and_dark_idr_zero_topbar() {
+    use crate::state::{KodoInput, ReverseExitPhase, Screen};
+
+    let _guard = mock_gl::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut renderer = KodoRenderer::new(
+        mock_gl::make_gl(mock_gl::MODE_GLES2_GC2000),
+        MsdfAtlas::builtin(),
+    )
+    .expect("GLES2 GC2000 renderer");
+    let dt = 1.0 / 60.0;
+    let mut now = 0.0f64;
+
+    // 1. Steady cold-boot Reverse unblocks `deferred_warm_allowed` & `warm_next_deferred()`
+    //    so `GREENLIGHT_KODO_WARMED` never stalls 24-28 s while backing out of a garage!
+    let mut eng = KodoEngine::new_live();
+    eng.enter_cold_reverse_boot(true, false);
+    renderer.warm_reverse_path();
+    assert_eq!(renderer.compiled_shader_count(), 1);
+    for _ in 0..20 {
+        now += dt as f64;
+        eng.step(dt, now);
+        renderer.render_frame(&eng, 0);
+    }
+    assert!(
+        renderer.is_deferred_warm_allowed(),
+        "steady live cold-Reverse must allow paced deferred warmup"
+    );
+    while renderer.warm_next_deferred() {}
+    assert!(renderer.is_all_warmed());
+
+    // 2. `Reverse -> CarPlay` exit keeps `has_stale_reverse_blur() == true` through `UnblurringCarPlay`
+    //    and clears it on the first `Idle` GLES2 frame (prevents DP-FG from bypassing VRAM clear!).
+    renderer.set_external_carplay_texture(Some((77, true)));
+    eng.handle_input(KodoInput::CarPlayConnected(true), now);
+    eng.handle_input(KodoInput::CarPlayVideoReady(true), now);
+    eng.handle_input(KodoInput::ReverseChanged { engaged: false }, now);
+    assert_eq!(eng.frame().screen, Screen::CarPlay);
+    assert_eq!(
+        eng.frame().reverse_exit_phase,
+        ReverseExitPhase::UnblurringCarPlay
+    );
+    now += dt as f64;
+    eng.step(dt, now);
+    renderer.render_frame(&eng, 0);
+    assert!(renderer.has_captured_reverse_exit_blur());
+    assert!(renderer.has_stale_reverse_blur());
+    // Finish 240 ms UnblurringCarPlay -> Idle, WITHOUT rendering the post-Idle GLES2 frame yet:
+    for _ in 0..18 {
+        now += dt as f64;
+        eng.step(dt, now);
+    }
+    assert_eq!(eng.frame().reverse_exit_phase, ReverseExitPhase::Idle);
+    assert!(
+        renderer.has_stale_reverse_blur(),
+        "stale Reverse blur flag MUST stay true until 1 GLES2 Idle frame clears fbo_blur_b!"
+    );
+    renderer.render_frame(&eng, 0);
+    assert!(
+        !renderer.has_stale_reverse_blur(),
+        "first GLES2 Idle frame must clear fbo_blur_b and release DP-FG gate"
+    );
+
+    // 3. Mid-Reverse camera lock loss holds pure #000000 (0 draw calls, 0 CarPlay/Home flash!).
+    eng.handle_input(KodoInput::ReverseChanged { engaged: true }, now);
+    eng.handle_input(
+        KodoInput::ReverseCameraSignal {
+            locked: true,
+            warming_up: false,
+        },
+        now,
+    );
+    for _ in 0..15 {
+        now += dt as f64;
+        eng.step(dt, now);
+        renderer.render_frame(&eng, 0);
+    }
+    eng.handle_input(
+        KodoInput::ReverseCameraSignal {
+            locked: false,
+            warming_up: true,
+        },
+        now,
+    );
+    now += dt as f64;
+    eng.step(dt, now);
+    renderer.render_frame(&eng, 0);
+    assert_eq!(renderer.last_stats().draw_calls, 0);
+    assert_eq!(renderer.last_stats().active_ui_planes, 0);
+
+    // 4. Pre-wake direct CarPlay waiting for first IDR (`waiting_dark_cp_idr`): pure #000000,
+    //    0 draw calls, 0 Top Bar, 0 Home planes, 0 Boot Veil replay!
+    let mut eng_wait = KodoEngine::new_live();
+    eng_wait.set_paired_devices(&[crate::state::PairedDeviceUi::new(
+        "Alexander’s iPhone",
+        false,
+        true,
+    )]);
+    eng_wait.enter_cold_stealth_sleep();
+    eng_wait.arm_boot_veil_for_wake();
+    eng_wait.handle_input(KodoInput::CarPlayConnected(true), 5.0);
+    eng_wait.handle_input(KodoInput::WakeSleep { awake: true }, 6.0);
+    eng_wait.step(dt, 6.016);
+    renderer.render_frame(&eng_wait, 0);
+    assert_eq!(eng_wait.frame().screen, Screen::CarPlay);
+    assert_eq!(renderer.last_stats().draw_calls, 0);
+    assert_eq!(renderer.last_stats().active_ui_planes, 0);
+    assert!(!renderer.last_stats().boot_veil_drawn);
 }

@@ -105,6 +105,10 @@ pub struct KodoEngine {
     /// (FMVSS 111): bypasses Home/mist/Kawase crossfade compilation so Frame 1 swaps live camera
     /// on the single-pass Reverse shader in `< 20 ms`. Cleared cleanly on Reverse exit.
     pub(crate) cold_reverse_boot: bool,
+    /// True once the current Reverse session has received at least one locked camera frame.
+    /// Ensures a mid-Reverse camera signal dropout holds calm `#000000` obsidian during the
+    /// `1.5 s` re-lock grace instead of flashing outgoing CarPlay/Home while backing up.
+    pub(crate) reverse_had_lock_this_session: bool,
     /// Boot Auto-Launch Latch (Drive #8): armed `true` on boot while untouched on Home Stop 0;
     /// permanently disarms to `false` on ANY user navigation/input off Home Stop 0 so background
     /// auto-connect completes silently without ever hijacking the driver's screen!
@@ -117,6 +121,9 @@ pub struct KodoEngine {
     pub(crate) pending_carplay_foreground: bool,
     /// Wave 22B: Sculpted Low-Profile Mazda Crest Boot Veil phase.
     pub(crate) boot_veil_phase: BootVeilPhase,
+    /// Strict one-shot latch: once Boot Veil has activated/exited, OR normal cold-boot Home/Reverse/
+    /// CarPlay/ACC-ON wake has occurred, Boot Veil can NEVER activate or replay a second time!
+    pub(crate) boot_veil_consumed: bool,
     /// Door-Open Pre-Wake arming: activates Boot Veil with `elapsed = 0.0` at the exact instant
     /// stealth-dark sleep transitions to `awake = true` (if still eligible).
     pub(crate) boot_veil_armed_for_wake: bool,
@@ -323,10 +330,12 @@ impl KodoEngine {
             prev_screen: Screen::Home,
             hw_reverse_engaged: false,
             cold_reverse_boot: false,
+            reverse_had_lock_this_session: false,
             boot_auto_launch_armed: true,
             explicit_launch_pending: false,
             pending_carplay_foreground: false,
             boot_veil_phase: BootVeilPhase::Inactive,
+            boot_veil_consumed: false,
             boot_veil_armed_for_wake: false,
             boot_veil_elapsed_s: 0.0,
             boot_veil_exit_elapsed_s: 0.0,
@@ -531,6 +540,8 @@ impl KodoEngine {
             self.wake_reveal_elapsed_s = 0.0;
         }
         self.cold_boot_reveal_armed = false;
+        self.boot_veil_consumed = true;
+        self.boot_veil_armed_for_wake = false;
         self.awake = true;
         self.springs.wake.k = WAKE_REVEAL_K;
         self.springs.wake.d = WAKE_REVEAL_D;
@@ -543,9 +554,13 @@ impl KodoEngine {
     }
 
     /// Internal: enter `BootVeilPhase::Active` immediately (`wake = 1.0`, `t_veil = 0.0`, zero Home
-    /// flash), shared by cold-boot [`Self::try_arm_boot_veil`] and Door-Open Stealth Pre-Wake when
-    /// `CarPlayConnected(true)` arrived right before ACC ON without a bound IDR yet.
+    /// flash), strictly guarded by one-shot `boot_veil_consumed` so Boot Veil can NEVER replay
+    /// after initial cold boot, CarPlay connect, Reverse, or ACC crank bounce.
     pub(crate) fn activate_boot_veil_now(&mut self) {
+        if self.boot_veil_consumed {
+            return;
+        }
+        self.boot_veil_consumed = true;
         self.boot_veil_armed_for_wake = false;
         self.boot_veil_phase = BootVeilPhase::Active;
         self.boot_veil_elapsed_s = 0.0;
@@ -560,14 +575,15 @@ impl KodoEngine {
         self.sync_frame_immediate();
     }
 
-    /// Arm the Wave 22B Sculpted Mazda Crest Boot Veil strictly on cold boot when at least one
+    /// Arm the Wave 22B Sculpted Mazda Crest Boot Veil strictly ONCE on cold boot when at least one
     /// paired phone is known, `boot_auto_launch_armed == true`, and no higher-priority Reverse,
     /// pairing, or blocking confirmation/lifecycle overlay is active.
     ///
     /// Returns `true` if the Boot Veil is now `Active` (Frame 1 renders the Veil with zero Home
     /// flash!), or `false` if normal Kodo Home First Breath reveal should run instead.
     pub fn try_arm_boot_veil(&mut self) -> bool {
-        if self.hw_reverse_engaged
+        if self.boot_veil_consumed
+            || self.hw_reverse_engaged
             || self.screen != Screen::Home
             || !self.boot_auto_launch_armed
             || self.paired_devices.is_empty()
@@ -594,7 +610,11 @@ impl KodoEngine {
     /// Arm Door-Open Stealth Pre-Wake so transitioning `awake: false -> true` opens directly onto
     /// the Sculpted Mazda Crest Boot Veil with `t_veil = 0.0` (if still eligible at ACC ON).
     pub fn arm_boot_veil_for_wake(&mut self) {
-        if !self.paired_devices.is_empty() && self.boot_auto_launch_armed && !self.carplay_live {
+        if !self.boot_veil_consumed
+            && !self.paired_devices.is_empty()
+            && self.boot_auto_launch_armed
+            && !self.carplay_live
+        {
             self.boot_veil_armed_for_wake = true;
         }
     }
@@ -628,6 +648,7 @@ impl KodoEngine {
     /// Begin the smooth `140 ms` (`scale 1.00 -> 0.96`, `alpha 1.0 -> 0.0`) Boot Veil dissolve
     /// straight into Greenlight Kodo Home (or FM/Maps if invoked ahead of a Music/Nav jump).
     pub(crate) fn dismiss_boot_veil_to_home(&mut self, disarm_auto_launch: bool) {
+        self.boot_veil_consumed = true;
         self.boot_veil_armed_for_wake = false;
         if disarm_auto_launch {
             self.boot_auto_launch_armed = false;
@@ -645,6 +666,7 @@ impl KodoEngine {
     /// Immediately clear the Boot Veil (`Inactive`, `alpha = 0.0`) for blocking modals,
     /// Step-3 lifecycle overlays, sleep, or Reverse -> CarPlay handoff.
     pub(crate) fn cancel_boot_veil_immediate(&mut self) {
+        self.boot_veil_consumed = true;
         self.boot_veil_armed_for_wake = false;
         self.boot_veil_phase = BootVeilPhase::Inactive;
         self.boot_veil_exit_elapsed_s = 0.0;
@@ -722,6 +744,10 @@ impl KodoEngine {
 
     pub fn hw_reverse_engaged(&self) -> bool {
         self.hw_reverse_engaged
+    }
+
+    pub fn is_in_reverse(&self) -> bool {
+        self.screen == Screen::Reverse || self.hw_reverse_engaged
     }
 
     pub fn live_rds(&self) -> Option<&LiveRdsOverlay> {

@@ -977,21 +977,24 @@ fn drain_subsys_directives(
 /// Returns `true` when post-Frame-1 background subsystems (`gl-oem-icons`, `MapRuntime`,
 /// `UsbAudioPlayer`, `gl-usb-scan`, DMABUF/Continuity/UDP sockets) may initialize without stealing
 /// CPU or eMMC bandwidth from the 520 ms 4-stage First Breath cold-boot reveal animation.
-/// Wave 22B + 22C hardware TN-LVDS PWM backlight choreography (`CmdSetBacklightScale = 0x0119`).
+/// Wave 22B + 22C + Wave 25 hardware TN-LVDS PWM backlight choreography (`CmdSetBacklightScale = 0x0119`).
 ///
 /// Tracks the last transient multiplier sent to `mzdd` so we emit strictly on state edges (zero
 /// 60 Hz socket spam) while guaranteeing:
-/// - Cold Boot Veil (`!init_rev && !stealth_prewake`): `28%` Day / `65%` Night over `380 ms`
-///   strictly BEFORE `CmdGuestReady` (starts LEDs smoothly from `0` with zero full-Day flash!).
+/// - Cold Boot Veil (`!init_rev && !stealth_prewake`): unified `50%` Day & Night over `380 ms`
+///   strictly BEFORE `CmdGuestReady` (starts LEDs smoothly from `0` with zero full-Day flash AND
+///   zero `boot-002` CAN `night -> day` PWM rollercoaster, keeping the crest visible at low dim!).
 /// - Cold Boot 0-Phone Home: `100%` over `280 ms` strictly BEFORE `CmdGuestReady`.
 /// - Door-Open Stealth Pre-Wake (`!init_rev && stealth_prewake`): pins `0%` (`ramp_ms: 0`)
 ///   strictly BEFORE `CmdGuestReady` so `set_stealth_dark(false)` on ACC ON never flashes full-Day
-///   PWM, then smoothly ramps UP (`0 -> 28%/65%` over `380 ms` for Veil, `0 -> 100%` over `320 ms`
-///   when waking straight into pre-connected CarPlay, or `0 -> 100%` over `280 ms` for 0-phone
-///   Home / modal).
-/// - Veil -> CarPlay / Home / modal / timeout / `bt_ready` empty: `100%` over `320 ms` phase-locked
-///   with CarPlay unblur / Home bloom.
-/// - Live Day <-> Night flip while in Veil: gentle `28 <-> 65%` over `250 ms`.
+///   PWM, holds `0%` across dark pre-IDR CarPlay wait, and ramps smoothly UP (`0 -> 50%` over
+///   `380 ms` for Veil, `0 -> 100%` over `320 ms` when waking straight into live painted CarPlay,
+///   or `0 -> 100%` over `280 ms` for 0-phone Home / modal).
+/// - Veil -> CarPlay 2-stage choreography: holds unified `50%` through Stage A (`ExitingToCarPlay`,
+///   `140 ms` crest fade to pure `#000000`), then ramps `50% -> 100%` over `320 ms` phase-locked
+///   1:1 with Stage B lifting live painted CarPlay out of obsidian!
+/// - Veil -> Home / modal / timeout / `bt_ready` empty: `100%` over `320 ms` phase-locked with
+///   Home bloom.
 /// - FMVSS 111 Reverse preempt: instant `100%` (`0 ms`), cleanly re-dimming over `240 ms` if
 ///   Reverse exits back into an active Boot Veil.
 #[derive(Debug, Default)]
@@ -1000,14 +1003,12 @@ struct BacklightScaleSync {
 }
 
 impl BacklightScaleSync {
-    const VEIL_DAY_SCALE_PCT: u8 = 28;
-    const VEIL_NIGHT_SCALE_PCT: u8 = 65;
+    const VEIL_SCALE_PCT: u8 = 50;
     const FULL_SCALE_PCT: u8 = 100;
 
     const VEIL_REVEAL_RAMP_MS: u16 = 380;
     const HOME_REVEAL_RAMP_MS: u16 = 280;
     const VEIL_EXIT_RAMP_MS: u16 = 320;
-    const VEIL_NIGHT_TOGGLE_RAMP_MS: u16 = 250;
     const REVERSE_TO_VEIL_RAMP_MS: u16 = 240;
 
     const fn new() -> Self {
@@ -1016,12 +1017,30 @@ impl BacklightScaleSync {
         }
     }
 
-    const fn veil_scale_pct(night_mode: bool) -> u8 {
-        if night_mode {
-            Self::VEIL_NIGHT_SCALE_PCT
-        } else {
-            Self::VEIL_DAY_SCALE_PCT
-        }
+    const fn veil_scale_pct(_night_mode: bool) -> u8 {
+        Self::VEIL_SCALE_PCT
+    }
+
+    const fn is_in_veil_dim(ef: &KodoFrameState, in_rev: bool) -> bool {
+        !in_rev
+            && ef.awake
+            && matches!(
+                ef.boot_veil_phase,
+                greenlight_kodo::state::BootVeilPhase::Active
+                    | greenlight_kodo::state::BootVeilPhase::ExitingToCarPlay
+            )
+            && ef.confirm_active.is_none()
+            && matches!(ef.lifecycle_op_visible, LifecycleOpState::Idle)
+    }
+
+    const fn is_holding_dark_cp_idr(ef: &KodoFrameState, in_rev: bool) -> bool {
+        !in_rev
+            && ef.awake
+            && matches!(ef.screen, Screen::CarPlay)
+            && ef.cp_enter_from_boot_veil
+            && !ef.carplay_video_ready
+            && ef.confirm_active.is_none()
+            && matches!(ef.lifecycle_op_visible, LifecycleOpState::Idle)
     }
 
     /// Compute the initial pre-`CmdGuestReady` backlight ramp command (strictly before Layer 1
@@ -1040,10 +1059,11 @@ impl BacklightScaleSync {
         if stealth_prewake_boot {
             // Pin `mzdd`'s transient scale to `0%` strictly BEFORE `CmdGuestReady` so when ACC
             // turns ON (`set_stealth_dark(false)` -> `snap_awake()`), physical PWM remains 0
-            // (zero full-Day flash!) until `sync_for_frame` ramps smoothly UP (`0 -> 28%/65%`
-            // over `380 ms` for Boot Veil or `0 -> 100%` over `280 ms` for 0-phone Home /
-            // pre-connected CarPlay). FMVSS 111 Reverse bypasses `scale_pct == 0` in 0 ms inside
-            // `mzdd`, and `on_shutdown_reset()` resets `Some(0) -> 100%` on pre-wake timeout.
+            // (zero full-Day flash!) until `sync_for_frame` ramps smoothly UP (`0 -> 50%`
+            // over `380 ms` for Boot Veil, `0 -> 100%` over `320 ms` for pre-connected CarPlay
+            // once IDR is ready, or `0 -> 100%` over `280 ms` for 0-phone Home). FMVSS 111
+            // Reverse bypasses `scale_pct == 0` in 0 ms inside `mzdd`, and `on_shutdown_reset()`
+            // resets `Some(0) -> 100%` on pre-wake timeout.
             self.last_sent_scale_pct = Some(0);
             return Some(HalCommand::SetBacklightScale {
                 scale_pct: 0,
@@ -1078,12 +1098,12 @@ impl BacklightScaleSync {
             // Still asleep in Door-Open Stealth Pre-Wake before ACC ON (pinned at 0% PWM).
             return None;
         }
-        let in_active_veil = !in_rev
-            && ef.awake
-            && ef.boot_veil_phase == greenlight_kodo::state::BootVeilPhase::Active
-            && ef.confirm_active.is_none()
-            && matches!(ef.lifecycle_op_visible, LifecycleOpState::Idle);
-        let desired = if in_active_veil {
+        if self.last_sent_scale_pct == Some(0) && Self::is_holding_dark_cp_idr(ef, in_rev) {
+            // Door-Open Pre-Wake woke straight into CarPlay while first IDR is still arriving:
+            // keep physical PWM cleanly at 0% until `carplay_video_ready` lifts live CarPlay!
+            return None;
+        }
+        let desired = if Self::is_in_veil_dim(ef, in_rev) {
             Self::veil_scale_pct(night_mode)
         } else {
             Self::FULL_SCALE_PCT
@@ -1103,9 +1123,6 @@ impl BacklightScaleSync {
                     } else {
                         Self::HOME_REVEAL_RAMP_MS
                     }
-                }
-                Some(prev) if prev < Self::FULL_SCALE_PCT && desired < Self::FULL_SCALE_PCT => {
-                    Self::VEIL_NIGHT_TOGGLE_RAMP_MS
                 }
                 Some(prev) if prev < Self::FULL_SCALE_PCT && desired == Self::FULL_SCALE_PCT => {
                     Self::VEIL_EXIT_RAMP_MS
@@ -1140,12 +1157,13 @@ impl BacklightScaleSync {
             self.last_sent_scale_pct = None;
             return None;
         }
-        let in_active_veil = !in_rev
-            && ef.awake
-            && ef.boot_veil_phase == greenlight_kodo::state::BootVeilPhase::Active
-            && ef.confirm_active.is_none()
-            && matches!(ef.lifecycle_op_visible, LifecycleOpState::Idle);
-        let desired = if in_active_veil {
+        if self.last_sent_scale_pct == Some(0) && Self::is_holding_dark_cp_idr(ef, in_rev) {
+            return Some(HalCommand::SetBacklightScale {
+                scale_pct: 0,
+                ramp_ms: 0,
+            });
+        }
+        let desired = if Self::is_in_veil_dim(ef, in_rev) {
             Self::veil_scale_pct(night_mode)
         } else {
             Self::FULL_SCALE_PCT
@@ -1876,11 +1894,17 @@ fn volume_action_to_hal_cmds(
 
 /// Resolve Reverse camera `(locked, warming_up)` signal state for `KodoEngine`.
 ///
+/// Wire protocol (`mzd-protocol` `camera_sig_state` / `mzd-cam` `CameraSignalState`):
+/// - `0 = CAM_SIGNAL_LEGACY` (unknown / legacy daemon)
+/// - `1 = CAM_SIGNAL_WARMING` (`ADV7182 IN_LOCK == 0`: unlocked and warming up — NEVER an instant
+///   fault! `KodoEngine` strictly owns the single `REVERSE_WARMUP_TIMEOUT_SECS = 1.5 s` fail-safe
+///   timer before showing `"Camera Signal Unavailable"`!)
+/// - `2 = CAM_SIGNAL_LOCKED` (`ADV7182 IN_LOCK == 1`: real locked video)
+///
 /// When zero-copy DMABUF camera IPC (`/run/mzd/camera.sock`) is active (`cam_ipc_connected`),
 /// require an actually bound `RG16` camera frame (`cam_dmabuf_live == true`) before reporting
 /// `locked = true` so Reverse entry NEVER blends a 1-frame solid-black `tex_reverse` while
-/// waiting <= 16.67 ms for the first camera DMABUF to bind. Hardware fault (`sig == 1`) still
-/// reports `(false, false)` immediately for FMVSS 111 `SignalUnavailable`.
+/// waiting <= 16.67 ms for the first camera DMABUF to bind.
 const fn resolve_reverse_camera_signal(
     last_cam_ipc_sig: Option<u8>,
     snap_camera_sig_state: u8,
@@ -1894,7 +1918,7 @@ const fn resolve_reverse_camera_signal(
         None => None,
     };
     if matches!(explicit_sig, Some(1)) {
-        return (false, false);
+        return (false, true);
     }
     let locked = if cam_ipc_connected {
         cam_dmabuf_live && matches!(explicit_sig, Some(2) | None)
@@ -2917,7 +2941,7 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
         );
     }
     let init_cam_locked = init_snap.camera_sig_state == 2;
-    let init_cam_warming = !init_cam_locked && init_snap.camera_sig_state != 1;
+    let init_cam_warming = !init_cam_locked;
     let mut power_sync = DisplayPowerSync::from_initial_snapshot(&init_snap);
     let paint_home_frame1 = prepare_cold_boot_engine(
         &mut engine,
@@ -2926,6 +2950,9 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
         init_cam_warming,
         power_sync.initial_should_sleep(),
     );
+    // Wave 25: Keep `subsys` & `ModeArbitrator` strictly level-synchronized with `init_rev` from
+    // Tick 0 (kills the `boot-004`/`boot-005` 17-18 s cold-boot Reverse latch & backgrounded CarPlay!).
+    subsys.sync_reverse_state(init_rev, mono_now_ms(), &mut engine, 0.0);
     if init_snap.scrim_alpha != 0 {
         engine.handle_input(
             KodoInput::SetNightScrim(f32::from(init_snap.scrim_alpha) / 255.0),
@@ -3264,10 +3291,12 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                 let locked_now = post_snap.camera_sig_state == 2
                     || last_cam_ipc_sig == Some(2)
                     || last_cam_signal.is_some_and(|(l, _)| l);
-                let warming_now = !locked_now && post_snap.camera_sig_state != 1;
+                let warming_now = !locked_now;
                 engine.enter_cold_reverse_boot(locked_now, warming_now);
                 last_cam_signal = Some((locked_now, warming_now));
             }
+            subsys.sync_reverse_state(rev_after, now_ms, &mut engine, elapsed_s);
+            rev_hw = rev_after;
             let reclaimed_in_place = backend.as_mut().is_some_and(|b| b.reclaim_master().is_ok());
             if !reclaimed_in_place {
                 let reopened = DisplayBackend::open(&mut engine, rev_after, false);
@@ -3284,12 +3313,28 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
             );
         }
         let eff_rev = snap.is_reverse() || rev_override;
-        if eff_rev != rev_hw {
+        let rev_edge = eff_rev != rev_hw;
+        let rev_desync = if eff_rev {
+            !subsys.is_reverse_active()
+                || !engine.hw_reverse_engaged()
+                || engine.frame().screen != Screen::Reverse
+        } else {
+            subsys.is_reverse_active() || engine.hw_reverse_engaged()
+        };
+        if rev_edge || rev_desync {
+            if rev_desync && !rev_edge {
+                gl_warn!(
+                    "REVERSE_STATE_RESYNC: hw={eff_rev} subsys={} eng_hw={} screen={}",
+                    subsys.is_reverse_active(),
+                    engine.hw_reverse_engaged(),
+                    screen_label(engine.frame().screen),
+                );
+            }
             rev_hw = eff_rev;
             if let Some(ref mut rt) = map_rt {
                 rt.set_reverse_engaged(rev_hw);
             }
-            subsys.on_reverse_changed(rev_hw, now_ms, &mut engine, elapsed_s);
+            subsys.sync_reverse_state(rev_hw, now_ms, &mut engine, elapsed_s);
             if rev_hw {
                 sync_carplay_hid_live(
                     false,
@@ -3914,10 +3959,19 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                         }
                     }
                     DmabufIpcEvent::Present(present) => {
-                        if let Some(st) = present.camera_signal_state() {
-                            last_cam_ipc_sig = Some(st as u8);
+                        let cam_sig = present.camera_signal_state().map(|st| st as u8);
+                        if let Some(st) = cam_sig {
+                            last_cam_ipc_sig = Some(st);
                         }
-                        if let Some(DisplayBackend::KodoGles(ref mut host)) = backend {
+                        if cam_sig == Some(1) {
+                            // `CAM_SIGNAL_WARMING` (`ADV7182 IN_LOCK == 0`): return unlocked
+                            // free-run buffer immediately without binding into EGL while
+                            // `KodoEngine`'s 1.5 s warmup grace runs cleanly!
+                            cipc.send_release(present.buf_idx);
+                            if let Some(DisplayBackend::KodoGles(ref mut host)) = backend {
+                                host.release_active_camera_dmabufs(Some(cipc));
+                            }
+                        } else if let Some(DisplayBackend::KodoGles(ref mut host)) = backend {
                             host.enqueue_camera_dmabuf_present(present, Some(cipc));
                         } else {
                             cipc.send_release(present.buf_idx);
@@ -8010,14 +8064,16 @@ mod tests {
             (true, false)
         );
 
-        // Hardware camera fault (`sig == 1`) ALWAYS fails closed to `(false, false)` (FMVSS 111).
+        // Wave 25: `sig == 1` is `CAM_SIGNAL_WARMING` (`ADV7182 IN_LOCK == 0`) — MUST report
+        // `(false, true)` so `KodoEngine`'s single `1.5 s` monotonic warmup grace prevents instant
+        // `"Camera Signal Unavailable"` flashes (`boot-005 @ 1890.164 s`)!
         assert_eq!(
             resolve_reverse_camera_signal(Some(1), 2, true, true, true),
-            (false, false)
+            (false, true)
         );
         assert_eq!(
             resolve_reverse_camera_signal(None, 1, true, true, true),
-            (false, false)
+            (false, true)
         );
 
         // Legacy SHM / `mzd-vm` (`cam_ipc_connected == false`) preserves existing lock detection.
@@ -8319,7 +8375,7 @@ mod tests {
             false,
             eng.frame(),
         ));
-        for i in 0..25 {
+        for i in 0..32 {
             eng.step(1.0 / 60.0, 2.20 + f64::from(i) / 60.0);
         }
         assert!(!eng.frame().boot_veil_visible());
@@ -8336,12 +8392,12 @@ mod tests {
 
     #[test]
     fn wave22c_backlight_scale_choreography_cold_boot_veil_exit_night_reverse_and_prewake() {
-        // 1. Cold boot with Sculpted Crest Boot Veil (Day -> 28% / 380 ms; Night -> 65% / 380 ms).
+        // 1. Wave 25: Cold boot with Sculpted Crest Boot Veil uses unified 50% Day & Night over 380 ms.
         let mut bl_day = BacklightScaleSync::new();
         assert_eq!(
             bl_day.initial_cold_boot_cmd(true, false, false, false),
             Some(HalCommand::SetBacklightScale {
-                scale_pct: 28,
+                scale_pct: 50,
                 ramp_ms: 380,
             })
         );
@@ -8351,7 +8407,7 @@ mod tests {
         // Steady Veil frame emits zero duplicate commands.
         assert_eq!(bl_day.sync_for_frame(eng.frame(), false, false), None);
 
-        // 2. Volume HUD over Veil MUST keep 28% untouched (zero brightness jump!).
+        // 2. Volume HUD over Veil MUST keep 50% untouched (zero brightness jump!).
         eng.handle_input(
             KodoInput::VolumeUiSync {
                 display_stream: KodoAudioStream::Music,
@@ -8365,17 +8421,13 @@ mod tests {
         );
         assert_eq!(bl_day.sync_for_frame(eng.frame(), false, false), None);
 
-        // 3. Live Day -> Night toggle while in Veil smoothly shifts 28% -> 65% over 250 ms!
-        assert_eq!(
-            bl_day.sync_for_frame(eng.frame(), false, true),
-            Some(HalCommand::SetBacklightScale {
-                scale_pct: 65,
-                ramp_ms: 250,
-            })
-        );
+        // 3. Wave 25: Live Day <-> Night flip while in Veil stays unified 50% (kills `boot-002`
+        //    `33 -> 3250 -> 1400 -> 5000` CAN `night -> day` PWM rollercoaster!).
+        assert_eq!(bl_day.sync_for_frame(eng.frame(), false, true), None);
+        assert_eq!(bl_day.sync_for_frame(eng.frame(), false, false), None);
         assert_eq!(bl_day.sync_for_frame(eng.frame(), false, true), None);
 
-        // 4. Reverse preempt snaps to 100% in 0 ms, then resumes 65% over 240 ms on exit!
+        // 4. Reverse preempt snaps to 100% in 0 ms, then resumes 50% over 240 ms on exit!
         eng.handle_input(KodoInput::ReverseChanged { engaged: true }, 1.0);
         assert_eq!(
             bl_day.sync_for_frame(eng.frame(), true, true),
@@ -8388,14 +8440,32 @@ mod tests {
         assert_eq!(
             bl_day.sync_for_frame(eng.frame(), false, true),
             Some(HalCommand::SetBacklightScale {
-                scale_pct: 65,
+                scale_pct: 50,
                 ramp_ms: 240,
             })
         );
 
-        // 5. Exiting Veil -> CarPlay (or Home) ramps cleanly 65% -> 100% over 320 ms!
+        // 5. Wave 25 2-stage Veil -> CarPlay: Stage A (`ExitingToCarPlay`, 140 ms crest fade on
+        //    pure black) holds 50% steady (zero premature bright flash!), then Stage B (`Inactive`)
+        //    ramps 50% -> 100% over 320 ms phase-locked with CarPlay lifting out of obsidian!
         eng.handle_input(KodoInput::CarPlayConnected(true), 2.5);
         eng.handle_input(KodoInput::CarPlayVideoReady(true), 2.6);
+        assert_eq!(
+            eng.boot_veil_phase(),
+            greenlight_kodo::state::BootVeilPhase::ExitingToCarPlay
+        );
+        assert_eq!(
+            bl_day.sync_for_frame(eng.frame(), false, true),
+            None,
+            "Stage A ExitingToCarPlay must hold 50% steady until crest finishes fading to black"
+        );
+        for i in 0..10 {
+            eng.step(1.0 / 60.0, 2.6 + f64::from(i + 1) / 60.0);
+        }
+        assert_eq!(
+            eng.boot_veil_phase(),
+            greenlight_kodo::state::BootVeilPhase::Inactive
+        );
         assert_eq!(
             bl_day.sync_for_frame(eng.frame(), false, true),
             Some(HalCommand::SetBacklightScale {
@@ -8424,7 +8494,7 @@ mod tests {
 
         // 8. Door-Open Stealth Pre-Wake pins `0%` before `CmdGuestReady` (zero full-Day flash on
         //    ACC ON!), stays silent while dark, preserves `0%` across a late/reconnect Hello, and
-        //    ramps smoothly UP `0 -> 28% / 380 ms` on ACC ON!
+        //    ramps smoothly UP `0 -> 50% / 380 ms` on ACC ON!
         let mut bl_pw = BacklightScaleSync::new();
         let mut eng_pw = KodoEngine::new_live();
         eng_pw.set_paired_devices(&[PairedDeviceUi::new("Alexander’s iPhone", false, true)]);
@@ -8454,7 +8524,7 @@ mod tests {
         assert_eq!(
             bl_pw.sync_for_frame(eng_pw.frame(), false, false),
             Some(HalCommand::SetBacklightScale {
-                scale_pct: 28,
+                scale_pct: 50,
                 ramp_ms: 380,
             })
         );
@@ -8628,7 +8698,7 @@ mod tests {
             cold_cmds,
             vec![
                 HalCommand::SetBacklightScale {
-                    scale_pct: 28,
+                    scale_pct: 50,
                     ramp_ms: 380,
                 },
                 HalCommand::GuestReady {
@@ -8685,7 +8755,7 @@ mod tests {
             reconnect_cmds,
             vec![
                 HalCommand::SetBacklightScale {
-                    scale_pct: 28,
+                    scale_pct: 50,
                     ramp_ms: 0,
                 },
                 HalCommand::GuestReady {
@@ -8751,26 +8821,31 @@ mod tests {
         assert!(matches!(srv_pw.try_recv(), Ok(None)));
         assert_eq!(bl_pw.sync_for_frame(eng_pw.frame(), false, false), None);
 
-        // ACC ON wakes into Sculpted Crest Boot Veil -> ramps smoothly UP `0 -> 28% / 380 ms`!
+        // ACC ON wakes into Sculpted Crest Boot Veil -> ramps smoothly UP `0 -> 50% / 380 ms`!
         eng_pw.handle_input(KodoInput::WakeSleep { awake: true }, 2.0);
         let wake_cmd = bl_pw
             .sync_for_frame(eng_pw.frame(), false, false)
-            .expect("ACC ON from stealth pre-wake ramps UP to 28%");
+            .expect("ACC ON from stealth pre-wake ramps UP to 50%");
         assert!(mzd_pw.send_cmd(wake_cmd).is_some());
         assert_eq!(
             drain_server_cmds(&mut srv_pw),
             vec![HalCommand::SetBacklightScale {
-                scale_pct: 28,
+                scale_pct: 50,
                 ramp_ms: 380,
             }]
         );
 
-        // CarPlay IDR arrives -> dissolves Veil and ramps `28% -> 100% / 320 ms`!
+        // CarPlay IDR arrives -> Stage A (`140 ms` ExitingToCarPlay) holds 50%, then Stage B
+        // (`Inactive`) ramps `50% -> 100% / 320 ms` phase-locked with CarPlay lifting!
         eng_pw.handle_input(KodoInput::CarPlayConnected(true), 4.0);
         eng_pw.handle_input(KodoInput::CarPlayVideoReady(true), 4.1);
+        assert_eq!(bl_pw.sync_for_frame(eng_pw.frame(), false, false), None);
+        for i in 0..10 {
+            eng_pw.step(1.0 / 60.0, 4.1 + f64::from(i + 1) / 60.0);
+        }
         let exit_cmd = bl_pw
             .sync_for_frame(eng_pw.frame(), false, false)
-            .expect("CarPlay IDR ramps Veil exit to 100%");
+            .expect("Stage B CarPlay lift ramps Veil exit to 100%");
         assert!(mzd_pw.send_cmd(exit_cmd).is_some());
         assert_eq!(
             drain_server_cmds(&mut srv_pw),
@@ -8861,8 +8936,9 @@ mod tests {
             eng.frame(),
         ));
 
-        // 2. Pre-wake + CarPlay live WITHOUT IDR yet -> `mode=boot_veil` (`0 -> 28% / 380 ms`) ->
-        //    first IDR dissolves straight into CarPlay (`28% -> 100% / 320 ms`)!
+        // 2. Wave 25: Pre-wake + CarPlay live WITHOUT IDR yet -> `mode=prewake_direct_carplay`
+        //    (NEVER replays Boot Veil!), holds `0%` PWM until first IDR binds, then ramps cleanly
+        //    `0% -> 100% / 320 ms` phase-locked with live CarPlay lift!
         let mut eng_wait = KodoEngine::new_live();
         eng_wait.set_paired_devices(&[PairedDeviceUi::new("Alexander’s iPhone", false, true)]);
         assert!(!prepare_cold_boot_engine(
@@ -8901,13 +8977,18 @@ mod tests {
         );
         assert_eq!(
             classify_boot_reveal_mode(eng_wait.frame(), false),
-            BootRevealMode::BootVeil
+            BootRevealMode::PrewakeDirectCarPlay
         );
         assert_eq!(
             bl_wait.sync_for_frame(eng_wait.frame(), false, false),
+            None,
+            "Pre-wake direct CarPlay must hold 0% PWM while first IDR is still arriving"
+        );
+        assert_eq!(
+            bl_wait.on_hal_reconnect(eng_wait.frame(), false, false),
             Some(HalCommand::SetBacklightScale {
-                scale_pct: 28,
-                ramp_ms: 380,
+                scale_pct: 0,
+                ramp_ms: 0,
             })
         );
         eng_wait.handle_input(KodoInput::CarPlayVideoReady(true), 6.1);
@@ -8969,5 +9050,58 @@ mod tests {
         df.note_present_rx(31_000);
         df.on_video_reset();
         assert_eq!(df.take_present_rx(), None);
+    }
+
+    #[test]
+    fn wave25_cam_sig1_warmup_and_prewake_dark_idr_timeout_ramps_to_100pct() {
+        // 1. `CAM_SIGNAL_WARMING` (`1`) across IPC and SHM NEVER flashes instant fault `(false, false)`.
+        assert_eq!(
+            resolve_reverse_camera_signal(Some(1), 1, true, false, false),
+            (false, true)
+        );
+        assert_eq!(
+            resolve_reverse_camera_signal(Some(1), 1, false, false, false),
+            (false, true)
+        );
+        assert_eq!(
+            resolve_reverse_camera_signal(Some(2), 2, true, true, false),
+            (true, false)
+        );
+
+        // 2. Pre-wake dark IDR stall fallback: if `4.0 s` elapses without IDR, `engine` exits
+        //    dark `Screen::CarPlay` -> `Screen::Home` and `BacklightScaleSync` ramps `0% -> 100% / 280 ms`
+        //    so the driver is NEVER left on a dark screen!
+        let mut eng = KodoEngine::new_live();
+        eng.set_paired_devices(&[PairedDeviceUi::new("Alexander’s iPhone", false, true)]);
+        assert!(!prepare_cold_boot_engine(
+            &mut eng, false, false, false, true
+        ));
+        let mut bl = BacklightScaleSync::new();
+        assert_eq!(
+            bl.initial_cold_boot_cmd(false, false, true, false),
+            Some(HalCommand::SetBacklightScale {
+                scale_pct: 0,
+                ramp_ms: 0,
+            })
+        );
+        eng.handle_input(KodoInput::CarPlayConnected(true), 5.0);
+        eng.handle_input(KodoInput::WakeSleep { awake: true }, 6.0);
+        assert_eq!(eng.frame().screen, Screen::CarPlay);
+        assert_eq!(bl.sync_for_frame(eng.frame(), false, false), None);
+
+        // Step past 4.0 s fallback timeout -> falls back to Home -> ramps 0 -> 100% / 280 ms!
+        let mut t = 6.0;
+        for _ in 0..250 {
+            t += 1.0 / 60.0;
+            eng.step(1.0 / 60.0, t);
+        }
+        assert_eq!(eng.frame().screen, Screen::Home);
+        assert_eq!(
+            bl.sync_for_frame(eng.frame(), false, false),
+            Some(HalCommand::SetBacklightScale {
+                scale_pct: 100,
+                ramp_ms: 280,
+            })
+        );
     }
 }

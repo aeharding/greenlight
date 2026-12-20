@@ -6853,10 +6853,14 @@ fn wave22b_boot_veil_lifecycle_carplay_user_inputs_timeout_modals_and_reverse() 
         0.0,
         "Home plane must never flash during Veil -> CarPlay!"
     );
-    t_cp = step_frames(&mut eng_cp, 10, dt, t_cp + 0.2); // 167 ms: Veil done, unblur still running
+    // Stage A (`140 ms`): ExitingToCarPlay fades crest to pure black while holding cp_unblur == 0.0.
+    t_cp = step_frames(&mut eng_cp, 5, dt, t_cp + 0.2); // 83 ms
+    assert_eq!(eng_cp.boot_veil_phase(), BootVeilPhase::ExitingToCarPlay);
+    assert_eq!(eng_cp.frame().cp_unblur, 0.0);
+    t_cp = step_frames(&mut eng_cp, 5, dt, t_cp); // 167 ms: Stage A done, Stage B lift just started
     assert_eq!(eng_cp.boot_veil_phase(), BootVeilPhase::Inactive);
     assert!(eng_cp.frame().cp_enter_from_boot_veil);
-    let _ = step_frames(&mut eng_cp, 15, dt, t_cp); // >= 320 ms: fully settled CarPlay
+    let _ = step_frames(&mut eng_cp, 22, dt, t_cp); // >= 320 ms Stage B: fully settled CarPlay
     assert!(!eng_cp.frame().cp_enter_from_boot_veil);
     assert!(eng_cp.frame().cp_unblur >= 0.999);
 
@@ -6943,9 +6947,9 @@ fn wave23b_stealth_prewake_acc_on_direct_carplay_pending_idr_veil_modal_and_reve
     assert_eq!(eng.carplay_return_target.screen, Screen::Home);
     assert_eq!(eng.carplay_return_target.home_idx, HOME_STOP_CARPLAY);
 
-    // 2. Pre-wake + CarPlay live WITHOUT first IDR yet -> ACC ON holds Sculpted Mazda Crest Boot
-    //    Veil with `pending_carplay_foreground = true` (zero Home flash!), then enters CarPlay on
-    //    `CarPlayVideoReady(true)`!
+    // 2. Wave 25: Pre-wake + CarPlay live WITHOUT first IDR yet -> ACC ON opens directly into
+    //    dark `Screen::CarPlay` (NEVER replays Boot Veil!) with `cp_enter_from_boot_veil = true`
+    //    and `cp_unblur = 0.0`, then lifts smoothly over `320 ms` once `CarPlayVideoReady(true)` binds!
     let mut eng_no_idr = KodoEngine::new_live();
     eng_no_idr.set_paired_devices(&[PairedDeviceUi::new("Alexander’s iPhone", false, true)]);
     eng_no_idr.enter_cold_stealth_sleep();
@@ -6955,19 +6959,20 @@ fn wave23b_stealth_prewake_acc_on_direct_carplay_pending_idr_veil_modal_and_reve
 
     eng_no_idr.handle_input(KodoInput::WakeSleep { awake: true }, 6.0);
     assert!(eng_no_idr.frame().awake);
-    assert_eq!(eng_no_idr.boot_veil_phase(), BootVeilPhase::Active);
-    assert!(eng_no_idr.is_pending_carplay_foreground());
-    assert_eq!(eng_no_idr.frame().screen, Screen::Home);
+    assert_eq!(eng_no_idr.boot_veil_phase(), BootVeilPhase::Inactive);
+    assert!(!eng_no_idr.is_pending_carplay_foreground());
+    assert_eq!(eng_no_idr.frame().screen, Screen::CarPlay);
+    assert!(eng_no_idr.frame().cp_enter_from_boot_veil);
+    assert_eq!(eng_no_idr.frame().cp_unblur, 0.0);
     assert!(!eng_no_idr.frame().boot_auto_launch_armed);
 
     eng_no_idr.handle_input(KodoInput::CarPlayVideoReady(true), 6.1);
     assert_eq!(eng_no_idr.frame().screen, Screen::CarPlay);
-    assert_eq!(
-        eng_no_idr.boot_veil_phase(),
-        BootVeilPhase::ExitingToCarPlay
-    );
+    assert_eq!(eng_no_idr.boot_veil_phase(), BootVeilPhase::Inactive);
     assert!(eng_no_idr.frame().cp_enter_from_boot_veil);
-    assert!(!eng_no_idr.is_pending_carplay_foreground());
+    let _ = step_frames(&mut eng_no_idr, 24, dt, 6.1);
+    assert!(eng_no_idr.frame().cp_unblur >= 0.999);
+    assert!(!eng_no_idr.frame().cp_enter_from_boot_veil);
 
     // 3. Pre-wake + CarPlay live + Reverse engaged -> FMVSS 111 Reverse wins (0 ms)!
     let mut eng_rev = KodoEngine::new_live();
@@ -7006,4 +7011,141 @@ fn wave23b_stealth_prewake_acc_on_direct_carplay_pending_idr_veil_modal_and_reve
         eng_modal.frame().confirm_active,
         Some(ConfirmKind::UsbOsBundlePrompt { .. })
     ));
+}
+
+#[test]
+fn wave25_cold_reverse_exit_to_carplay_mid_reverse_lock_loss_oneshot_veil_and_stray_rotary() {
+    let dt = 1.0 / 60.0;
+
+    // 1. Cold-boot Reverse (`boot-004`/`boot-005`): `sig=1` (`locked: false, warming_up: true`)
+    //    holds pure obsidian with ZERO `"Camera Signal Unavailable"` for `0..1.5 s`, then fires
+    //    cleanly after `1.5 s` if camera never locks.
+    let mut eng_cold = KodoEngine::new_live();
+    eng_cold.set_paired_devices(&[PairedDeviceUi::new("Alexander’s iPhone", false, true)]);
+    eng_cold.enter_cold_reverse_boot(false, true);
+    assert_eq!(eng_cold.frame().screen, Screen::Reverse);
+    assert!(eng_cold.is_in_reverse());
+    assert!(eng_cold.frame().cold_reverse_boot);
+    assert!(eng_cold.frame().reverse_hold_black_during_warmup);
+    assert!(!eng_cold.frame().reverse_signal_unavailable);
+
+    let mut t = step_frames(&mut eng_cold, 60, dt, 0.0); // 1.0 s < 1.5 s
+    assert!(!eng_cold.frame().reverse_signal_unavailable);
+    assert!(eng_cold.frame().camera_warming_up);
+    t = step_frames(&mut eng_cold, 40, dt, t); // 1.67 s > 1.5 s
+    assert!(eng_cold.frame().reverse_signal_unavailable);
+
+    // Camera locks -> live video snaps immediately on cold boot!
+    eng_cold.handle_input(
+        KodoInput::ReverseCameraSignal {
+            locked: true,
+            warming_up: false,
+        },
+        t,
+    );
+    t = step_frames(&mut eng_cold, 2, dt, t);
+    assert!(eng_cold.frame().camera_signal_live);
+    assert!(!eng_cold.frame().reverse_signal_unavailable);
+    assert_eq!(eng_cold.frame().reverse_video_alpha, 1.0);
+
+    // CarPlay connects during cold Reverse -> exiting Reverse jumps STRAIGHT to Screen::CarPlay
+    // (NOT Home!) with `ReverseExitPhase::UnblurringCarPlay`!
+    eng_cold.handle_input(KodoInput::CarPlayConnected(true), t);
+    eng_cold.handle_input(KodoInput::CarPlayVideoReady(true), t + 0.05);
+    assert_eq!(eng_cold.frame().screen, Screen::Reverse);
+    eng_cold.handle_input(KodoInput::ReverseChanged { engaged: false }, t + 0.1);
+    assert_eq!(eng_cold.frame().screen, Screen::CarPlay);
+    assert_eq!(
+        eng_cold.frame().reverse_exit_phase,
+        ReverseExitPhase::UnblurringCarPlay
+    );
+    assert!(!eng_cold.frame().cold_reverse_boot);
+    assert_eq!(eng_cold.frame().screen_w[0], 0.0);
+    t = step_frames(&mut eng_cold, 20, dt, t + 0.1);
+    assert_eq!(eng_cold.frame().reverse_exit_phase, ReverseExitPhase::Idle);
+    assert!(eng_cold.frame().cp_unblur >= 0.999);
+
+    // 2. Mid-Reverse camera lock loss (`CarPlay -> Reverse locked -> unlocked`): holds pure
+    //    `#000000` obsidian (`reverse_hold_black_during_warmup == true`, `rev_w == 1.0`) for
+    //    `1.5 s` without flashing CarPlay, then shows `reverse_signal_unavailable` after `1.5 s`.
+    eng_cold.handle_input(KodoInput::ReverseChanged { engaged: true }, t);
+    eng_cold.handle_input(
+        KodoInput::ReverseCameraSignal {
+            locked: true,
+            warming_up: false,
+        },
+        t + 0.05,
+    );
+    t = step_frames(&mut eng_cold, 15, dt, t + 0.05);
+    assert_eq!(eng_cold.frame().screen, Screen::Reverse);
+    assert!(eng_cold.frame().camera_signal_live);
+
+    // Sudden signal drop mid-Reverse (`sig = 1` warming):
+    eng_cold.handle_input(
+        KodoInput::ReverseCameraSignal {
+            locked: false,
+            warming_up: true,
+        },
+        t,
+    );
+    t = step_frames(&mut eng_cold, 30, dt, t); // 0.5 s
+    assert!(eng_cold.frame().reverse_hold_black_during_warmup);
+    assert_eq!(eng_cold.frame().rev_w, 1.0);
+    assert!(!eng_cold.frame().reverse_signal_unavailable);
+    t = step_frames(&mut eng_cold, 70, dt, t); // 1.67 s > 1.5 s
+    assert!(eng_cold.frame().reverse_signal_unavailable);
+
+    // Rapid `R -> D -> R -> D` stress cycles stay clean and return to CarPlay!
+    for _ in 0..4 {
+        eng_cold.handle_input(KodoInput::ReverseChanged { engaged: false }, t);
+        t = step_frames(&mut eng_cold, 4, dt, t);
+        assert_eq!(eng_cold.frame().screen, Screen::CarPlay);
+        eng_cold.handle_input(KodoInput::ReverseChanged { engaged: true }, t);
+        eng_cold.handle_input(
+            KodoInput::ReverseCameraSignal {
+                locked: true,
+                warming_up: false,
+            },
+            t,
+        );
+        t = step_frames(&mut eng_cold, 4, dt, t);
+        assert_eq!(eng_cold.frame().screen, Screen::Reverse);
+    }
+    eng_cold.handle_input(KodoInput::ReverseChanged { engaged: false }, t);
+    let _ = step_frames(&mut eng_cold, 20, dt, t);
+    assert_eq!(eng_cold.frame().screen, Screen::CarPlay);
+    assert_eq!(eng_cold.frame().reverse_exit_phase, ReverseExitPhase::Idle);
+
+    // 3. Strict one-shot BootVeil invariant: NEVER replays after ACC crank dip (`true->false->true`)
+    //    or after CarPlay disconnect!
+    let mut eng_once = KodoEngine::new_live();
+    eng_once.set_paired_devices(&[PairedDeviceUi::new("Alexander’s iPhone", false, true)]);
+    assert!(eng_once.try_arm_boot_veil());
+    assert!(!eng_once.try_arm_boot_veil(), "second arm must fail");
+    eng_once.handle_input(KodoInput::WakeSleep { awake: false }, 1.0);
+    eng_once.arm_boot_veil_for_wake(); // MUST no-op because boot_veil_consumed == true!
+    eng_once.handle_input(KodoInput::WakeSleep { awake: true }, 1.2);
+    assert_eq!(eng_once.boot_veil_phase(), BootVeilPhase::Inactive);
+    assert!(!eng_once.try_arm_boot_veil());
+
+    // 4. `boot-003` stray single-detent CommanderRotate(±1) during active CarPlay handshake on
+    //    BootVeil is ignored; deliberate spin (`delta >= 2`) and `CommanderPush` still dismiss!
+    let mut eng_rot = KodoEngine::new_live();
+    eng_rot.set_paired_devices(&[PairedDeviceUi::new("Alexander’s iPhone", false, true)]);
+    assert!(eng_rot.try_arm_boot_veil());
+    eng_rot.handle_input(KodoInput::CarPlayConnected(true), 1.0);
+    assert!(eng_rot.is_pending_carplay_foreground());
+    assert_eq!(eng_rot.boot_veil_phase(), BootVeilPhase::Active);
+    eng_rot.handle_input(KodoInput::CommanderRotate(1), 1.05);
+    eng_rot.handle_input(KodoInput::CommanderRotate(-1), 1.10);
+    assert_eq!(
+        eng_rot.boot_veil_phase(),
+        BootVeilPhase::Active,
+        "stray +-1 rotary detent during active CarPlay handshake must NOT dismiss Boot Veil"
+    );
+    assert!(eng_rot.is_pending_carplay_foreground());
+    // Deliberate 2-detent spin DOES dismiss immediately!
+    eng_rot.handle_input(KodoInput::CommanderRotate(2), 1.20);
+    assert_eq!(eng_rot.boot_veil_phase(), BootVeilPhase::ExitingToHome);
+    assert!(!eng_rot.is_pending_carplay_foreground());
 }

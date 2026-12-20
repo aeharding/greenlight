@@ -39,8 +39,14 @@ impl KodoEngine {
             return;
         }
 
-        // Wave 22B: Any Commander turn immediately disarms boot auto-launch & dissolves Boot Veil to Home.
+        // Wave 22B + Wave 25: Commander turn dissolves Boot Veil to Home, EXCEPT ignore a stray
+        // 1-detent bump (`boot-003`) while CarPlay is already actively handshaking in the dark
+        // (`carplay_live || pending_carplay_foreground`); deliberate spins (`delta.abs() >= 2`),
+        // CommanderPush, hard keys, and touch still dismiss immediately!
         if self.boot_veil_phase == BootVeilPhase::Active && self.screen == Screen::Home {
+            if (self.carplay_live || self.pending_carplay_foreground) && delta.abs() <= 1 {
+                return;
+            }
             self.dismiss_boot_veil_to_home(true);
             return;
         }

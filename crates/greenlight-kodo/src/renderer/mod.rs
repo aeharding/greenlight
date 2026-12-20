@@ -862,6 +862,14 @@ impl KodoRenderer {
         self.reverse_exit_blur_captured
     }
 
+    /// True while `fbo_blur_b` still contains a Reverse-exit backup-camera snapshot that has not
+    /// yet been cleared back to black (gates `DP-FG` direct overlay handoff so 1 GLES2 frame runs
+    /// `clear_blur_b_to_black()` cleanly after `Reverse -> CarPlay` finishes).
+    #[inline]
+    pub fn has_stale_reverse_blur(&self) -> bool {
+        self.blur_holds_reverse
+    }
+
     /// Upload a new 800x480 RGBA8 CarPlay frame (desktop simulator / CPU fallback path).
     pub fn upload_carplay_rgba(&mut self, rgba: &[u8]) {
         if rgba.len() < (SCREEN_W * SCREEN_H * 4) as usize {
@@ -1414,10 +1422,22 @@ impl KodoRenderer {
             && !in_rev_now
             && !vol_visible_now
             && !modal_animating;
-        let calm_settled_frame = !in_rev_now
+        // Wave 25: Unblock deferred shader/FBO/NV12 warming during steady cold/live Reverse
+        // (strictly after Reverse entry fade settles or SignalUnavailable, with zero Volume HUD
+        // or modal motion; host further paces calls to every 2nd frame after 30 frames swapped).
+        let settled_reverse_for_warm = f.screen == Screen::Reverse
+            && f.awake
+            && f.wake >= 0.999
+            && f.reverse_exit_phase == crate::state::ReverseExitPhase::Idle
             && !vol_visible_now
-            && (settled_home_for_warm || settled_cp_for_warm || settled_boot_veil_for_warm);
-        if any_motion_for_warm && !settled_cp_for_warm {
+            && !modal_animating
+            && ((f.camera_signal_live && f.reverse_video_alpha >= 0.999)
+                || f.reverse_signal_unavailable);
+        let calm_settled_frame = !vol_visible_now
+            && ((!in_rev_now
+                && (settled_home_for_warm || settled_cp_for_warm || settled_boot_veil_for_warm))
+                || settled_reverse_for_warm);
+        if any_motion_for_warm && !settled_cp_for_warm && !settled_reverse_for_warm {
             self.scroll_settle_hold_frames = SCROLL_SETTLE_HOLD_FRAMES;
         }
         if settled_stealth_dark {
@@ -1552,6 +1572,10 @@ impl KodoRenderer {
                                         0.0,
                                     );
                                     self.last_stats.kawase_ran = true;
+                                } else if f.boot_veil_phase == crate::state::BootVeilPhase::Active {
+                                    // Entering Reverse from pure-black Boot Veil: clear `fbo_blur_b`
+                                    // to black so zero unseen blue mist flashes during the 200 ms fade!
+                                    self.clear_blur_b_to_black(target_fbo);
                                 } else if self.is_mist_composite_ready() {
                                     // Reuse already-valid `fbo_mist` to avoid a redundant `MIST_FRAG`
                                     // pass on Frame 0 (kills the 26.2 ms `Home -> Reverse` hitch!).
@@ -1655,10 +1679,10 @@ impl KodoRenderer {
                     return;
                 }
                 ReverseVisualMode::WarmingUpBlack => {
-                    if f.cold_reverse_boot {
-                        // Cold boot / watchdog respawn directly into hardware Reverse: no outgoing
-                        // Home scene exists yet. Clear pure #000000 without compiling Home/mist/
-                        // Kawase/MSDF shaders so Frame 1 swaps live camera in < 20 ms!
+                    if f.cold_reverse_boot || f.reverse_hold_black_during_warmup {
+                        // Cold boot / watchdog respawn directly into hardware Reverse, OR mid-Reverse
+                        // camera re-lock after already displaying live video: hold pure #000000
+                        // obsidian without compiling Home/mist shaders or flashing CarPlay/Home!
                         let gl = &self.gl;
                         unsafe {
                             (gl.bind_framebuffer)(GL_FRAMEBUFFER, target_fbo);
@@ -1666,6 +1690,9 @@ impl KodoRenderer {
                             (gl.disable)(GL_BLEND);
                             (gl.clear_color)(0.0, 0.0, 0.0, 1.0);
                             (gl.clear)(GL_COLOR_BUFFER_BIT);
+                        }
+                        if f.vol_phase != crate::state::VolHudPhase::Hidden || f.vol_alpha > 0.015 {
+                            self.draw_volume_layer(f, false);
                         }
                         return;
                     }
@@ -1746,28 +1773,34 @@ impl KodoRenderer {
         }
 
         // ------------------------------------------------------------------
-        // PASS 8d: WAVE 22B SCULPTED MAZDA CREST BOOT VEIL (`Obsidian Ghost`)
+        // PASS 8d: WAVE 22B + WAVE 25 SCULPTED MAZDA CREST BOOT VEIL (`Obsidian Ghost`)
         // Pure #000000 backdrop + 1 tight 303x243 normal-map quad + bottom-right Kodo spinner
         // & device whisper (`< 0.35 ms` on Vivante GC2000; zero mist/Home draw calls!).
-        // Also holds cleanly during Reverse->BootVeil 240 ms dissolve and non-cold Reverse warmup.
+        // Also owns Stage A (`ExitingToCarPlay`, `140 ms`): fades crest cleanly down to pure
+        // `#000000` with `0` CarPlay pixels drawn (zero additive flare, masks blank first IDR!)
+        // before Stage B lifts live painted CarPlay out of obsidian!
         // ------------------------------------------------------------------
-        let boot_veil_active_frame = f.boot_veil_phase == crate::state::BootVeilPhase::Active
-            && f.confirm_active.is_none()
+        let boot_veil_obsidian_frame = matches!(
+            f.boot_veil_phase,
+            crate::state::BootVeilPhase::Active | crate::state::BootVeilPhase::ExitingToCarPlay
+        ) && f.confirm_active.is_none()
             && f.confirm_visual.is_none()
             && (!in_reverse_screen
                 || (matches!(rev_mode, Some(ReverseVisualMode::WarmingUpBlack))
-                    && !f.cold_reverse_boot));
-        if boot_veil_active_frame {
+                    && !f.cold_reverse_boot
+                    && !f.reverse_hold_black_during_warmup));
+        if boot_veil_obsidian_frame {
             let rev_dissolve_to_veil = !in_reverse_screen
+                && f.boot_veil_phase == crate::state::BootVeilPhase::Active
                 && f.reverse_exit_phase == crate::state::ReverseExitPhase::DissolvingToNative;
-            let veil_a = if rev_dissolve_to_veil {
+            let (veil_a, veil_sc) = if rev_dissolve_to_veil {
                 let rev_d = (1.0 - f.reverse_exit_progress.clamp(0.0, 1.0)).clamp(0.0, 1.0);
                 #[cfg(test)]
                 {
                     self.last_stats.reverse_exit_zoom = Some(1.0);
                 }
                 self.draw_reverse_single_pass(target_fbo, 1.0, 1.0, 1.0 - rev_d);
-                (1.0 - rev_d).clamp(0.0, 1.0)
+                ((1.0 - rev_d).clamp(0.0, 1.0), 1.0)
             } else {
                 let gl = &self.gl;
                 unsafe {
@@ -1777,9 +1810,9 @@ impl KodoRenderer {
                     (gl.clear_color)(0.0, 0.0, 0.0, 1.0);
                     (gl.clear)(GL_COLOR_BUFFER_BIT);
                 }
-                1.0
+                (f.boot_veil_alpha, f.boot_veil_scale)
             };
-            self.draw_boot_veil_layer(engine, f, veil_a, 1.0);
+            self.draw_boot_veil_layer(engine, f, veil_a, veil_sc);
             if f.vol_phase != crate::state::VolHudPhase::Hidden || f.vol_alpha > 0.015 {
                 self.draw_volume_layer(f, false);
             }
@@ -1797,6 +1830,31 @@ impl KodoRenderer {
                 self.flush_ribbons(&ORTHO_800X480, false);
                 self.last_stats.fullscreen_passes += 1;
                 self.last_stats.fullscreen_blended_passes += 1;
+            }
+            return;
+        }
+
+        // Wave 25: Holding pure `#000000` obsidian while waiting for first live CarPlay IDR on
+        // Door-Open Pre-Wake direct CarPlay entry or no-camera Reverse -> CarPlay lift (zero Home
+        // flash, zero Top Bar flash, zero Boot Veil replay; Volume HUD still renders cleanly!).
+        let waiting_dark_cp_idr = !in_reverse_screen
+            && f.screen == Screen::CarPlay
+            && f.cp_enter_from_boot_veil
+            && !f.carplay_video_ready
+            && f.confirm_active.is_none()
+            && f.confirm_visual.is_none()
+            && f.reverse_exit_phase == crate::state::ReverseExitPhase::Idle;
+        if waiting_dark_cp_idr {
+            let gl = &self.gl;
+            unsafe {
+                (gl.bind_framebuffer)(GL_FRAMEBUFFER, target_fbo);
+                (gl.viewport)(0, 0, SCREEN_W as GLsizei, SCREEN_H as GLsizei);
+                (gl.disable)(GL_BLEND);
+                (gl.clear_color)(0.0, 0.0, 0.0, 1.0);
+                (gl.clear)(GL_COLOR_BUFFER_BIT);
+            }
+            if f.vol_phase != crate::state::VolHudPhase::Hidden || f.vol_alpha > 0.015 {
+                self.draw_volume_layer(f, false);
             }
             return;
         }
