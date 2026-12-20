@@ -101,9 +101,10 @@ const DRM_RECOVERY_SETTLE_GRACE: Duration = Duration::from_millis(250);
 /// Bounded grace while `mzdd` enables BlueZ `Powered -> Pairable -> Discoverable` (up to <= 3 s
 /// retries before `mzdd` emits `discoverable=true` or `fault=Some(...)`), plus post-cancel grace.
 const PAIRING_ACK_GRACE: Duration = Duration::from_secs(4);
-/// Bounded cold-boot grace during which `mzdd`'s pre-`bluetoothd` initial empty `HalEvent::Bluetooth`
-/// replay (`t ~ 1.8 s`, ~2.6 s before `bt_ready` at `t ~ 4.4 s`) MUST NOT erase persisted
-/// `cached_paired_devices` from Home Frame 1 (eliminates the `"Pair Phone"` boot flash).
+/// Legacy cold-boot grace fallback for older `mzdd` builds that do not signal `bt_ready=true`
+/// (`MZD_BT_FLAG_READY`), preventing pre-`bluetoothd` empty `HalEvent::Bluetooth` replays
+/// (`t ~ 1.8 s`) from flashing `"Pair Phone"` before BlueZ finishes loading. On Wave 21A+ `mzdd`,
+/// `bt_ready=true && fault=None` reconciles deterministically at `T+0 ms` with zero wait.
 const BOOT_BT_CACHE_GRACE: Duration = Duration::from_secs(8);
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -111,65 +112,130 @@ struct BootBtCacheState {
     /// `true` while cold-boot UI is displaying persisted `cached_paired_devices` awaiting
     /// authoritative BlueZ startup (or user forget/clear/pairing action).
     active: bool,
-    /// `true` if `mzdd` emitted an initial empty `HalEvent::Bluetooth` before `bt_ready`.
+    /// `true` once Layer-1 `mzdd` has ever signaled `bt_ready=true` (`MZD_BT_FLAG_READY`,
+    /// `fault=None`), distinguishing deterministic Wave 21A+ `mzdd` from legacy daemons.
+    saw_bt_ready: bool,
+    /// `true` if a non-ready empty `HalEvent::Bluetooth` (`bt_ready=false, fault=None`) arrived
+    /// while `active`, arming the bounded 8 s legacy fallback for pre-Wave-21A `mzdd`.
     observed_empty_hal_bt: bool,
+    /// `true` if an authoritative empty `HalEvent::Bluetooth` (`bt_ready=true, fault=None`)
+    /// arrived while CarPlay was already live, deferring empty-list reconciliation until CarPlay
+    /// disconnects (no 8 s delay).
+    observed_ready_empty_hal_bt: bool,
 }
 
 impl BootBtCacheState {
     const fn new(has_cached_devices: bool) -> Self {
         Self {
             active: has_cached_devices,
+            saw_bt_ready: false,
             observed_empty_hal_bt: false,
+            observed_ready_empty_hal_bt: false,
         }
+    }
+
+    fn arm_cached_devices(&mut self) {
+        self.active = true;
+        self.observed_empty_hal_bt = false;
+        self.observed_ready_empty_hal_bt = false;
     }
 
     fn on_user_mutation(&mut self) {
         self.active = false;
+        self.observed_empty_hal_bt = false;
+        self.observed_ready_empty_hal_bt = false;
     }
 
-    /// Returns `true` when an early empty `HalEvent::Bluetooth` should preserve the hydrated
-    /// paired-phone cache instead of flashing `"Pair Phone"` before `bluetoothd` finishes loading.
+    /// Returns `true` when an early/non-ready/faulted empty `HalEvent::Bluetooth` should preserve
+    /// the hydrated paired-phone cache instead of flashing `"Pair Phone"` before BlueZ is ready.
+    ///
+    /// - When `bt_ready == true && fault.is_none()`: reconciles deterministically at `T+0 ms`
+    ///   (immediately promotes live devices or clears an offline-wiped empty DB when `!carplay_live`).
+    /// - When `!bt_ready || fault.is_some()`: preserves cached paired phones cleanly; retains the
+    ///   bounded 8 s fallback strictly for legacy `mzdd` (`!bt_ready && fault.is_none()`).
     fn should_preserve_cached_on_bt_event(
         &mut self,
         devices: &[BluetoothDevice],
         discoverable: bool,
+        bt_ready: bool,
         fault: Option<&str>,
         boot_elapsed: Duration,
+        carplay_live: bool,
     ) -> bool {
+        if bt_ready && fault.is_none() {
+            self.saw_bt_ready = true;
+        }
         if !self.active {
             return false;
         }
         if !devices.is_empty() || discoverable {
             self.active = false;
+            self.observed_empty_hal_bt = false;
+            self.observed_ready_empty_hal_bt = false;
             return false;
         }
         if fault.is_some() {
             self.observed_empty_hal_bt = false;
+            self.observed_ready_empty_hal_bt = false;
             return true;
         }
+        if bt_ready {
+            if carplay_live {
+                self.observed_empty_hal_bt = false;
+                self.observed_ready_empty_hal_bt = true;
+                return true;
+            }
+            self.active = false;
+            self.observed_empty_hal_bt = false;
+            self.observed_ready_empty_hal_bt = false;
+            return false;
+        }
+        self.observed_ready_empty_hal_bt = false;
         self.observed_empty_hal_bt = true;
-        if boot_elapsed < BOOT_BT_CACHE_GRACE {
+        if boot_elapsed < BOOT_BT_CACHE_GRACE || carplay_live {
             true
         } else {
             self.active = false;
+            self.observed_empty_hal_bt = false;
             false
         }
     }
 
-    /// Reconcile back to empty `[]` ONLY if a healthy empty `HalEvent::Bluetooth` (`fault=None`)
-    /// was actually observed, `BOOT_BT_CACHE_GRACE` has elapsed, and CarPlay is not live
-    /// (never wipes persisted cache during Bluetooth init faults or delayed `adopt_hello_storage`).
+    /// Reconcile back to empty `[]` on the 1 Hz tick when `!carplay_live` and EITHER:
+    /// - `mzdd` already sent an authoritative `bt_ready=true, fault=None, devices=[]` snapshot
+    ///   while CarPlay was live (`T+0 ms` reconciliation upon disconnect), OR
+    /// - a legacy pre-Wave-21A `mzdd` sent `bt_ready=false, fault=None, devices=[]` and the
+    ///   bounded `BOOT_BT_CACHE_GRACE` (8 s) fallback elapsed.
+    ///
+    /// Never wipes persisted cache during Bluetooth faults or delayed `adopt_hello_storage`.
     fn should_expire_grace(&mut self, boot_elapsed: Duration, carplay_live: bool) -> bool {
-        if self.active
-            && self.observed_empty_hal_bt
-            && !carplay_live
-            && boot_elapsed >= BOOT_BT_CACHE_GRACE
+        if !self.active || carplay_live {
+            return false;
+        }
+        if self.observed_ready_empty_hal_bt
+            || (self.observed_empty_hal_bt && boot_elapsed >= BOOT_BT_CACHE_GRACE)
         {
             self.active = false;
+            self.observed_empty_hal_bt = false;
+            self.observed_ready_empty_hal_bt = false;
             true
         } else {
             false
         }
+    }
+
+    /// Returns `true` when an accepted `HalEvent::Bluetooth` snapshot is authoritative enough to
+    /// update persisted `cached_paired_devices` in `$MZD_GUEST_DIR/settings.json`.
+    ///
+    /// Never overwrites disk cache during a BT fault, or when a `bt_ready`-capable `mzdd` drops
+    /// `bt_ready=false` with an empty list (e.g., BlueZ daemon restart / D-Bus disconnect).
+    const fn should_sync_disk_cache(
+        &self,
+        bt_ready: bool,
+        fault: Option<&str>,
+        devices: &[BluetoothDevice],
+    ) -> bool {
+        fault.is_none() && (bt_ready || !devices.is_empty() || !self.saw_bt_ready)
     }
 }
 
@@ -2920,7 +2986,7 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                             bt_devices = cached_paired_devices_to_bt(
                                 &storage.settings().cached_paired_devices,
                             );
-                            boot_bt_cache = BootBtCacheState::new(true);
+                            boot_bt_cache.arm_cached_devices();
                         }
                         last_1hz_sec = u64::MAX;
                     }
@@ -3113,6 +3179,7 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                         adapter_name,
                         discoverable,
                         remaining_s,
+                        bt_ready,
                         devices,
                         fault,
                         ..
@@ -3120,8 +3187,10 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                         if boot_bt_cache.should_preserve_cached_on_bt_event(
                             &devices,
                             discoverable,
+                            bt_ready,
                             fault.as_deref(),
                             boot_t.elapsed(),
+                            subsys.modes.carplay_connected(),
                         ) {
                             engine.set_pairing_state(
                                 discoverable,
@@ -3158,7 +3227,11 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                                 );
                             }
                             bt_devices = devices;
-                            if fault.is_none() {
+                            if boot_bt_cache.should_sync_disk_cache(
+                                bt_ready,
+                                fault.as_deref(),
+                                &bt_devices,
+                            ) {
                                 let prev_primary = storage
                                     .settings()
                                     .cached_paired_devices
@@ -3432,25 +3505,23 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
             && !host.is_flip_pending()
         {
             let ef_pre = engine.frame();
-            let defer_bind_for_direct_overlay = !rev_hw
-                && last_carplay_live
-                && telemetry.guest_warmed_emitted
-                && host.is_direct_overlay_carplay_ready()
-                && ef_pre.screen == Screen::CarPlay
-                && ef_pre.awake
-                && ef_pre.wake >= 0.999
-                && ef_pre.cp_w >= 0.999
-                && ef_pre.cp_unblur >= 0.999
-                && ef_pre.cp_enter_from.is_none()
-                && ef_pre.reverse_exit_phase == ReverseExitPhase::Idle
-                && ef_pre.rev_w <= 0.001
-                && ef_pre.night_scrim_alpha <= 0.001
-                && ef_pre.vol_phase == VolHudPhase::Hidden
-                && ef_pre.vol_alpha <= 0.015
-                && ef_pre.confirm_active.is_none()
-                && ef_pre.confirm_visual.is_none()
-                && ef_pre.confirm_w <= 0.005
-                && matches!(ef_pre.lifecycle_op_visible, LifecycleOpState::Idle);
+            let demand_pre = is_demand_carplay_eligible(
+                host.is_demand_carplay_host_ready(),
+                rev_hw,
+                last_carplay_live,
+                video_ipc
+                    .as_ref()
+                    .and_then(PacedDmabufClient::raw_fd)
+                    .is_some(),
+                telemetry.guest_warmed_emitted,
+                frame_in_transition(ef_pre, prev_set_scroll_sample),
+                ef_pre,
+            );
+            let defer_bind_for_direct_overlay = is_direct_overlay_carplay_eligible(
+                demand_pre,
+                host.is_direct_overlay_carplay_ready(),
+                ef_pre,
+            );
             if !defer_bind_for_direct_overlay {
                 bound_dmabuf_idx = host.bind_pending_dmabuf(video_ipc.as_ref());
                 if bound_dmabuf_idx.is_some() {
@@ -7580,24 +7651,37 @@ mod tests {
         );
         assert_eq!(engine.frame().carplay_status, CarPlayLinkStatus::Connecting);
 
-        // 2. Early pre-BlueZ empty `HalEvent::Bluetooth` replay (`t < 8 s`) preserves cache!
+        // 2. Early pre-BlueZ empty `HalEvent::Bluetooth` (`bt_ready=false`) preserves cache!
         let mut cache_state = BootBtCacheState::new(true);
         assert!(cache_state.should_preserve_cached_on_bt_event(
             &[],
             false,
+            false,
             None,
             Duration::from_millis(1_850),
+            false,
         ));
         assert!(cache_state.should_preserve_cached_on_bt_event(
             &[],
             false,
+            false,
             Some("Bluetooth initializing"),
             Duration::from_secs(10),
+            false,
+        ));
+        // Defensive: even a malformed `bt_ready=true` + `fault=Some(...)` preserves cache!
+        assert!(cache_state.should_preserve_cached_on_bt_event(
+            &[],
+            false,
+            true,
+            Some("BlueZ adapter fault"),
+            Duration::from_secs(10),
+            false,
         ));
         assert!(!cache_state.should_expire_grace(Duration::from_secs(4), false));
 
-        // 3. Authoritative live BlueZ snapshot (`t = 4.4 s`) promotes immediately & prioritizes
-        //    last connected CarPlay phone at index 0.
+        // 3. Authoritative live BlueZ snapshot (`bt_ready=true`, `t = 4.4 s`) promotes immediately
+        //    & prioritizes last connected CarPlay phone at index 0.
         let live_devs = vec![
             BluetoothDevice {
                 address: "02:00:00:00:00:BB".into(),
@@ -7615,24 +7699,60 @@ mod tests {
         assert!(!cache_state.should_preserve_cached_on_bt_event(
             &live_devs,
             false,
+            true,
             None,
             Duration::from_millis(4_420),
+            false,
         ));
+        assert!(cache_state.should_sync_disk_cache(true, None, &live_devs));
         let cached_out = bt_devices_to_cached(&live_devs, None, None);
         assert_eq!(cached_out.len(), 2);
         assert_eq!(cached_out[0].name, "Alexander's iPhone");
         assert_eq!(cached_out[0].address, "02:00:00:00:00:AA");
 
-        // 4. Subsequent empty snapshot (after BlueZ became authoritative, e.g. user cleared
-        //    pairings) is NOT suppressed so `"Pair Phone"` shows honestly.
+        // 4. Post-boot BlueZ owner-loss (`bt_ready=false, devices=[]`) on Wave 21A `mzdd` NEVER
+        //    wipes persisted disk cache, whereas authoritative `bt_ready=true, devices=[]` does!
         assert!(!cache_state.should_preserve_cached_on_bt_event(
             &[],
             false,
+            false,
             None,
             Duration::from_secs(5),
+            false,
         ));
+        assert!(!cache_state.should_sync_disk_cache(false, None, &[]));
+        assert!(cache_state.should_sync_disk_cache(true, None, &[]));
+        assert!(!cache_state.should_sync_disk_cache(true, Some("fault"), &[]));
 
-        // 5. Offline Bluetooth DB wipe vs fault/uninitialized protection (`P1-1`):
+        // 5. Wave 21C deterministic `bt_ready=true` offline DB wipe reconciliation at `T+0 ms`!
+        //    (a) `!carplay_live`: reconciles immediately at `T+0 ms` (zero 8 s wait!).
+        let mut instant_wipe = BootBtCacheState::new(true);
+        assert!(!instant_wipe.should_preserve_cached_on_bt_event(
+            &[],
+            false,
+            true,
+            None,
+            Duration::ZERO,
+            false,
+        ));
+        assert!(instant_wipe.should_sync_disk_cache(true, None, &[]));
+
+        //    (b) `carplay_live`: preserves cache while CarPlay is live, then reconciles on the
+        //        next 1 Hz tick once CarPlay disconnects (even at `t < 8 s`, zero 8 s wait!).
+        let mut deferred_wipe = BootBtCacheState::new(true);
+        assert!(deferred_wipe.should_preserve_cached_on_bt_event(
+            &[],
+            false,
+            true,
+            None,
+            Duration::from_millis(500),
+            true,
+        ));
+        assert!(!deferred_wipe.should_expire_grace(Duration::from_secs(2), true));
+        assert!(deferred_wipe.should_expire_grace(Duration::from_secs(2), false));
+        assert!(!deferred_wipe.should_expire_grace(Duration::from_secs(3), false));
+
+        // 6. Legacy pre-Wave-21A `mzdd` (`bt_ready=false`) fallback & fault/uninit protection:
         //    (a) Before any healthy empty `HalEvent::Bluetooth` arrives (e.g. delayed
         //        `adopt_hello_storage`), grace MUST NEVER expire or wipe disk cache at >= 8 s!
         let mut uninit = BootBtCacheState::new(true);
@@ -7644,35 +7764,47 @@ mod tests {
         assert!(faulted.should_preserve_cached_on_bt_event(
             &[],
             false,
+            false,
             None,
             Duration::from_secs(2),
+            false,
         ));
         assert!(faulted.should_preserve_cached_on_bt_event(
             &[],
             false,
+            false,
             Some("Bluetooth initializing"),
             Duration::from_secs(3),
+            false,
         ));
         assert!(!faulted.should_expire_grace(Duration::from_secs(10), false));
 
-        //    (c) Healthy empty `HalEvent::Bluetooth` (`fault: None`, `devices: []`) followed by
-        //        `>= 8 s` expires cleanly when `!carplay_live` (while live CarPlay stays protected).
+        //    (c) Legacy `bt_ready=false, fault=None, devices=[]` preserves during `t < 8 s`,
+        //        protects active CarPlay, and expires cleanly at `>= 8 s` when `!carplay_live`.
         let mut wiped = BootBtCacheState::new(true);
-        assert!(
-            wiped.should_preserve_cached_on_bt_event(&[], false, None, Duration::from_secs(2),)
-        );
+        assert!(wiped.should_preserve_cached_on_bt_event(
+            &[],
+            false,
+            false,
+            None,
+            Duration::from_secs(2),
+            false,
+        ));
         assert!(!wiped.should_expire_grace(Duration::from_secs(9), true));
         assert!(wiped.should_expire_grace(Duration::from_secs(8), false));
         assert!(!wiped.should_expire_grace(Duration::from_secs(9), false));
+        assert!(wiped.should_sync_disk_cache(false, None, &[]));
 
-        // 6. User forget/clear/pair immediately disables cache grace.
+        // 7. User forget/clear/pair immediately disables cache grace.
         let mut mutated = BootBtCacheState::new(true);
         mutated.on_user_mutation();
         assert!(!mutated.should_preserve_cached_on_bt_event(
             &[],
             false,
+            false,
             None,
             Duration::from_secs(1),
+            false,
         ));
     }
 }

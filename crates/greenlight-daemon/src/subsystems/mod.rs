@@ -596,6 +596,10 @@ pub struct GuestSubsystems {
 
     continuity_session_active: bool,
     continuity_hid_peer: bool,
+    /// `true` once `on_continuity_connected()` has synced initial state (`SetNightMode`,
+    /// `SetNavGain`, `SetNavSplit`, `SetOemIcons`) on the active `/run/cprxd/control.sock`
+    /// connection so the follow-up `ContinuityEvent::Hello` 1 ms later does not duplicate them.
+    continuity_boot_synced: bool,
     bt_pairing_active: bool,
     /// True when `cprxd` emitted `RadioPriority { wifi_priority: true }` while `bt_pairing_active`
     /// was latched. Kept suppressed during pairing (`PAIR_COEX_1`) and flushed to `mzdd` when an
@@ -678,6 +682,7 @@ impl GuestSubsystems {
             oem_icons,
             continuity_session_active: false,
             continuity_hid_peer: false,
+            continuity_boot_synced: false,
             bt_pairing_active: false,
             deferred_wifi_priority_during_pairing: false,
             pairing_handoff: None,
@@ -1093,6 +1098,9 @@ impl GuestSubsystems {
     }
 
     fn emit_nav_gain_if_changed(&mut self, target_db: f32) {
+        if !self.continuity_hid_peer {
+            return;
+        }
         let changed = self
             .last_sent_nav_gain_db
             .is_none_or(|prev| (prev - target_db).abs() > 0.01);
@@ -1103,6 +1111,9 @@ impl GuestSubsystems {
     }
 
     fn emit_nav_split_if_changed(&mut self, enabled: bool, hold: bool) {
+        if !self.continuity_hid_peer {
+            return;
+        }
         let pair = (enabled, enabled && hold);
         if self.last_sent_nav_split != Some(pair) && (pair.0 || self.last_sent_nav_split.is_some())
         {
@@ -1438,6 +1449,7 @@ impl GuestSubsystems {
     /// state BEFORE the first CarPlay RTSP `/info` exchange.
     pub fn on_continuity_connected(&mut self) {
         self.continuity_hid_peer = true;
+        self.continuity_boot_synced = true;
         self.last_sent_nav_gain_db = None;
         self.last_sent_nav_split = None;
         self.push_continuity(ContinuityCommand::SetNightMode {
@@ -1465,6 +1477,7 @@ impl GuestSubsystems {
     /// CarPlay session state and immediately restore balanced Wi-Fi/BT radio coexistence in `mzdd`.
     pub fn on_continuity_disconnected(&mut self, now_ms: u64, engine: &mut KodoEngine, now_s: f64) {
         self.continuity_hid_peer = false;
+        self.continuity_boot_synced = false;
         self.last_sent_nav_gain_db = None;
         self.last_sent_nav_split = None;
         self.continuity_session_active = false;
@@ -1695,7 +1708,9 @@ impl GuestSubsystems {
     ) {
         match ev {
             ContinuityEvent::Hello { .. } => {
-                self.on_continuity_connected();
+                if !self.continuity_boot_synced {
+                    self.on_continuity_connected();
+                }
             }
             ContinuityEvent::SessionState {
                 connected,
@@ -5304,6 +5319,139 @@ mod tests {
             enabled: true,
             hold: false,
         }));
+    }
+
+    #[test]
+    fn wave21c_boot_emits_exactly_one_set_nav_split_across_pre_connect_and_hello() {
+        let mut eng = KodoEngine::new_live();
+        let mut subsys = GuestSubsystems::new(ButtonRouterConfig::default(), None);
+
+        // 1. Pre-connect HAL events (`HalFrame::Hello` + `HalEvent::Audio` + `VolumeUi` + HUD sync)
+        //    record local state without pre-queueing stale `SetNavSplit` / `SetNavGain` commands!
+        subsys.on_bose_amp_changed(true, 100);
+        subsys.on_bose_amp_changed(true, 150);
+        subsys.on_nav_volume_ui(40, 63);
+        subsys.sync_nav_hud_hold(false, 200);
+        assert!(
+            subsys.outbox_continuity.is_empty(),
+            "pre-connect Bose/Nav state updates must not queue duplicate commands before connect: {:?}",
+            subsys.outbox_continuity
+        );
+
+        // 2. `/run/cprxd/control.sock` connects -> emits strictly 1 `SetNavSplit` + 1 `SetNavGain`.
+        subsys.on_continuity_connected();
+        // 3. Follow-up `ContinuityEvent::Hello` 1 ms later on the same connection MUST NOT
+        //    re-clear dedup latches or duplicate `SetNavSplit` / `SetNavGain` / `SetNightMode`!
+        subsys.on_continuity_event(
+            ContinuityEvent::Hello {
+                rx_version: "cprxd-0.1.0".into(),
+                capabilities: vec!["pairing_control".into()],
+            },
+            300,
+            &mut eng,
+            0.3,
+        );
+        let boot_cmds: Vec<_> = subsys.outbox_continuity.drain(..).collect();
+        let split_count = boot_cmds
+            .iter()
+            .filter(|c| {
+                matches!(
+                    c,
+                    ContinuityCommand::SetNavSplit {
+                        enabled: true,
+                        hold: false
+                    }
+                )
+            })
+            .count();
+        let gain_count = boot_cmds
+            .iter()
+            .filter(
+                |c| matches!(c, ContinuityCommand::SetNavGain { gain_db } if gain_db.abs() < 0.01),
+            )
+            .count();
+        assert_eq!(
+            split_count, 1,
+            "boot must emit strictly 1 SetNavSplit (never 3x): {boot_cmds:?}"
+        );
+        assert_eq!(
+            gain_count, 1,
+            "boot must emit strictly 1 SetNavGain(0.0): {boot_cmds:?}"
+        );
+
+        // 4. Subsequent disconnect + reconnect + follow-up Hello re-syncs cleanly once again!
+        subsys.on_continuity_disconnected(1_000, &mut eng, 1.0);
+        subsys.on_bose_amp_changed(true, 1_100);
+        assert!(
+            subsys.outbox_continuity.is_empty(),
+            "disconnected Bose update must wait for reconnect sync: {:?}",
+            subsys.outbox_continuity
+        );
+        subsys.on_continuity_connected();
+        subsys.on_continuity_event(
+            ContinuityEvent::Hello {
+                rx_version: "cprxd-0.1.0".into(),
+                capabilities: vec![],
+            },
+            1_200,
+            &mut eng,
+            1.2,
+        );
+        let reconn_cmds: Vec<_> = subsys.outbox_continuity.drain(..).collect();
+        let reconn_split_count = reconn_cmds
+            .iter()
+            .filter(|c| {
+                matches!(
+                    c,
+                    ContinuityCommand::SetNavSplit {
+                        enabled: true,
+                        hold: false
+                    }
+                )
+            })
+            .count();
+        assert_eq!(
+            reconn_split_count, 1,
+            "reconnect + Hello must emit strictly 1 SetNavSplit: {reconn_cmds:?}"
+        );
+
+        // 5. Direct `ContinuityEvent::Hello` without prior `on_continuity_connected()` still syncs
+        //    once, while a repeated `Hello` on the same connection stays a no-op.
+        let mut direct_hello = GuestSubsystems::new(ButtonRouterConfig::default(), None);
+        direct_hello.on_bose_amp_changed(true, 100);
+        assert!(direct_hello.outbox_continuity.is_empty());
+        direct_hello.on_continuity_event(
+            ContinuityEvent::Hello {
+                rx_version: "cprxd-0.1.0".into(),
+                capabilities: vec![],
+            },
+            200,
+            &mut eng,
+            0.2,
+        );
+        direct_hello.on_continuity_event(
+            ContinuityEvent::Hello {
+                rx_version: "cprxd-0.1.0".into(),
+                capabilities: vec![],
+            },
+            210,
+            &mut eng,
+            0.21,
+        );
+        let direct_split_count = direct_hello
+            .outbox_continuity
+            .drain(..)
+            .filter(|c| {
+                matches!(
+                    c,
+                    ContinuityCommand::SetNavSplit {
+                        enabled: true,
+                        hold: false
+                    }
+                )
+            })
+            .count();
+        assert_eq!(direct_split_count, 1);
     }
 
     #[test]
