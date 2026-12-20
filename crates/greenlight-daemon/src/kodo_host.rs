@@ -229,7 +229,8 @@ pub mod linux_gles {
         SwapTelemetry,
     };
     use mzd_dmabuf_egl::{
-        DmabufFrameDesc, DmabufGeometry, DmabufSlotRing, EglDmabufImporter, TextureTarget,
+        DmabufFrameDesc, DmabufGeometry, DmabufSlotRing, EglDmabufImporter, MAX_PENDING_DMABUFS,
+        TextureTarget,
     };
     use mzd_protocol::{DmabufPresent, DmabufRegV2};
     use std::os::fd::{AsRawFd, OwnedFd, RawFd};
@@ -244,6 +245,21 @@ pub mod linux_gles {
     /// while awake on Home/CarPlay so Home's animated radio waves never see back-to-back GPU bursts
     /// (zero cooldown during Door-Open Stealth Pre-Wake while LVDS is dark!).
     const NV12_WARM_AWAKE_COOLDOWN_FRAMES: u8 = 4;
+    /// Bounded elastic FIFO depth for CarPlay CODA960 DMABUF frames (Wave 23E): absorbs 2-frame
+    /// `< 4 ms` Wi-Fi decode bursts with 0 drops while capping added buffering to <= 1 VSync
+    /// (`16.7 ms`) and holding at most 4 of CODA960's 8 CMA slots.
+    pub(crate) const CARPLAY_DMABUF_MAX_PENDING: usize = MAX_PENDING_DMABUFS;
+
+    /// Construct CarPlay's CODA960 DMABUF slot ring (bounded depth-2 elastic FIFO).
+    pub(crate) fn new_carplay_dmabuf_ring() -> DmabufSlotRing {
+        DmabufSlotRing::with_max_pending(CARPLAY_DMABUF_MAX_PENDING)
+    }
+
+    /// Construct the FMVSS 111 Reverse camera IPU2 IC DMABUF slot ring (strict depth-1
+    /// latest-frame-wins, minimum latency).
+    pub(crate) fn new_camera_dmabuf_ring() -> DmabufSlotRing {
+        DmabufSlotRing::new()
+    }
 
     /// Pure geometry gate for zero-GPU `DP-FG` atomic `NV12` direct scanout:
     /// requires exact `800x480` (matching display surface) linear `DRM_FORMAT_NV12` with full-frame
@@ -533,8 +549,8 @@ pub mod linux_gles {
                 display,
                 tex_carplay_ext,
                 tex_reverse_ext,
-                dmabuf_ring: DmabufSlotRing::new(),
-                camera_dmabuf_ring: DmabufSlotRing::new(),
+                dmabuf_ring: new_carplay_dmabuf_ring(),
+                camera_dmabuf_ring: new_camera_dmabuf_ring(),
                 carplay_slot_raw_fds: Vec::new(),
                 direct_overlay_pool_ready: false,
                 direct_overlay_needs_gles_resync: false,
@@ -901,8 +917,9 @@ pub mod linux_gles {
             drop(tr.old_fds);
         }
 
-        /// Enqueue a decoded CarPlay DMABUF frame (latest-frame-wins), returning `true` when an
-        /// older unpresented frame was superseded and released back to `mzd-vpu`.
+        /// Enqueue a decoded CarPlay DMABUF frame into the bounded depth-2 elastic FIFO, returning
+        /// `true` strictly when a 3rd arrival before presentation supersedes and releases the
+        /// oldest unpresented frame back to `mzd-vpu`.
         pub fn enqueue_dmabuf_present(
             &mut self,
             present: DmabufPresent,
@@ -1863,5 +1880,90 @@ mod tests {
         assert!(!is_direct_overlay_geometry_supported(nv12_scaled, 800, 480));
         let rg16 = DmabufGeometry::rgb565(800, 480, 1600);
         assert!(!is_direct_overlay_geometry_supported(rg16, 800, 480));
+    }
+
+    #[test]
+    fn wave23e_carplay_ring_uses_depth2_fifo_while_camera_stays_depth1() {
+        use linux_gles::{
+            CARPLAY_DMABUF_MAX_PENDING, new_camera_dmabuf_ring, new_carplay_dmabuf_ring,
+        };
+        use mzd_dmabuf_egl::{DmabufGeometry, MAX_PENDING_DMABUFS};
+        use mzd_protocol::DmabufPresent;
+        use mzd_protocol::dmabuf::DMABUF_CMD_PRESENT;
+        use std::fs::File;
+        use std::os::fd::OwnedFd;
+
+        let mk = |idx: u32, seq: u32| DmabufPresent {
+            cmd: DMABUF_CMD_PRESENT,
+            buf_idx: idx,
+            seq,
+            fps_x10: 600,
+            meta_word: 0,
+        };
+
+        // 1. CarPlay ring: bounded depth-2 elastic FIFO (`max_pending() == 2`).
+        let mut cp_ring = new_carplay_dmabuf_ring();
+        assert_eq!(CARPLAY_DMABUF_MAX_PENDING, 2);
+        assert_eq!(CARPLAY_DMABUF_MAX_PENDING, MAX_PENDING_DMABUFS);
+        assert_eq!(cp_ring.max_pending(), 2);
+
+        let cp_fds: Vec<OwnedFd> = (0..8)
+            .map(|_| File::open("/dev/null").unwrap().into())
+            .collect();
+        let nv12 = DmabufGeometry::nv12(800, 480, 800, 800 * 480, 800);
+        let _ = cp_ring.register(nv12, cp_fds);
+        assert_eq!(cp_ring.max_pending(), 2);
+
+        // Initial IDR (slot 0) binds and displays.
+        assert_eq!(cp_ring.enqueue_present(mk(0, 1)), None);
+        cp_ring.commit_bound(0);
+        let (_, n0) = cp_ring.on_post_vsync_swap();
+        assert_eq!(n0, 0);
+
+        // 2-frame `< 4 ms` Wi-Fi burst (slot 1, slot 2) arrives during one VSync window:
+        // ZERO drops! Both queue in FIFO order `[1, 2]`.
+        assert_eq!(cp_ring.enqueue_present(mk(1, 2)), None);
+        assert_eq!(cp_ring.enqueue_present(mk(2, 3)), None);
+        assert_eq!(cp_ring.pending_len(), 2);
+        assert_eq!(cp_ring.peek_pending().map(|p| p.slot_index), Some(1));
+
+        // 3rd arrival (slot 3) before presentation drops strictly the oldest pending slot (1)
+        // and preserves FIFO `[2, 3]` (never dropping displayed slot 0!).
+        assert_eq!(cp_ring.enqueue_present(mk(3, 4)), Some(1));
+        assert_eq!(cp_ring.pending_len(), 2);
+        assert_eq!(cp_ring.peek_pending().map(|p| p.slot_index), Some(2));
+
+        // Consecutive VSync presentations drain FIFO `[2 -> 3]` with clean post-VSync retirement:
+        cp_ring.commit_bound(2);
+        assert_eq!(cp_ring.pending_len(), 1);
+        assert_eq!(cp_ring.peek_pending().map(|p| p.slot_index), Some(3));
+        let (ret1, n1) = cp_ring.on_post_vsync_swap();
+        assert_eq!(&ret1[..n1], &[0]);
+
+        cp_ring.commit_bound(3);
+        assert_eq!(cp_ring.pending_len(), 0);
+        assert!(cp_ring.peek_pending().is_none());
+        let (ret2, n2) = cp_ring.on_post_vsync_swap();
+        assert_eq!(&ret2[..n2], &[2]);
+
+        // 2. FMVSS 111 Reverse camera ring: strictly depth-1 latest-frame-wins (`max_pending() == 1`).
+        let mut cam_ring = new_camera_dmabuf_ring();
+        assert_eq!(cam_ring.max_pending(), 1);
+        let cam_fds: Vec<OwnedFd> = (0..4)
+            .map(|_| File::open("/dev/null").unwrap().into())
+            .collect();
+        let rg16 = DmabufGeometry::rgb565(800, 480, 1600);
+        let _ = cam_ring.register(rg16, cam_fds);
+        assert_eq!(cam_ring.max_pending(), 1);
+
+        assert_eq!(cam_ring.enqueue_present(mk(0, 1)), None);
+        cam_ring.commit_bound(0);
+        let _ = cam_ring.on_post_vsync_swap();
+
+        // 2nd frame immediately supersedes and releases 1st pending frame (minimum latency!).
+        assert_eq!(cam_ring.enqueue_present(mk(1, 2)), None);
+        assert_eq!(cam_ring.enqueue_present(mk(2, 3)), Some(1));
+        assert_eq!(cam_ring.pending_len(), 1);
+        assert_eq!(cam_ring.peek_pending().map(|p| p.slot_index), Some(2));
     }
 }

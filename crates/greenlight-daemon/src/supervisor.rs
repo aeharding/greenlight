@@ -2400,7 +2400,11 @@ struct DemandFlipState {
     settled_rendered: bool,
     parked_since_last_flip: bool,
     last_rendered_night_scrim_alpha: f32,
-    pending_present_rx_us: Option<u64>,
+    /// Zero-alloc bounded 2-slot FIFO of `video.sock` `PRESENT` RX timestamps (`us`), matching
+    /// CarPlay's `DmabufSlotRing::with_max_pending(2)` 1:1 so 2-frame decode bursts keep accurate
+    /// per-frame `cp_present_to_flip_us` / `cp_present_to_vsync_ms` telemetry across both VSyncs.
+    pending_present_rx_us: [u64; mzd_dmabuf_egl::MAX_PENDING_DMABUFS],
+    pending_present_rx_len: usize,
 }
 
 impl DemandFlipState {
@@ -2410,7 +2414,8 @@ impl DemandFlipState {
             settled_rendered: false,
             parked_since_last_flip: false,
             last_rendered_night_scrim_alpha: initial_night_scrim_alpha,
-            pending_present_rx_us: None,
+            pending_present_rx_us: [0; mzd_dmabuf_egl::MAX_PENDING_DMABUFS],
+            pending_present_rx_len: 0,
         }
     }
 
@@ -2431,12 +2436,33 @@ impl DemandFlipState {
 
     #[inline]
     fn note_present_rx(&mut self, rx_us: u64) {
-        self.pending_present_rx_us = Some(rx_us);
+        let cap = self.pending_present_rx_us.len();
+        if self.pending_present_rx_len < cap {
+            self.pending_present_rx_us[self.pending_present_rx_len] = rx_us;
+            self.pending_present_rx_len += 1;
+        } else {
+            // Overflow (3rd arrival before oldest consumed): drop oldest timestamp to match
+            // `DmabufSlotRing::with_max_pending(2)` dropping `pending[0]`!
+            for i in 0..cap - 1 {
+                self.pending_present_rx_us[i] = self.pending_present_rx_us[i + 1];
+            }
+            self.pending_present_rx_us[cap - 1] = rx_us;
+        }
     }
 
     #[inline]
     fn take_present_rx(&mut self) -> Option<u64> {
-        self.pending_present_rx_us.take()
+        if self.pending_present_rx_len == 0 {
+            return None;
+        }
+        let rx = self.pending_present_rx_us[0];
+        let last = self.pending_present_rx_len - 1;
+        for i in 0..last {
+            self.pending_present_rx_us[i] = self.pending_present_rx_us[i + 1];
+        }
+        self.pending_present_rx_us[last] = 0;
+        self.pending_present_rx_len = last;
+        Some(rx)
     }
 
     #[inline]
@@ -2501,7 +2527,8 @@ impl DemandFlipState {
     #[inline]
     fn on_video_reset(&mut self) {
         self.settled_rendered = false;
-        self.pending_present_rx_us = None;
+        self.pending_present_rx_us = [0; mzd_dmabuf_egl::MAX_PENDING_DMABUFS];
+        self.pending_present_rx_len = 0;
     }
 
     /// DRM master yielded to `mzdd` / `mzd-vm`; reset settled/parked tracking.
@@ -3831,13 +3858,17 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                         // Non-GLES backends drop `Vec<OwnedFd>` automatically (zero FD leaks).
                     }
                     DmabufIpcEvent::Present(present) => {
-                        demand_flip.note_present_rx(mono_now_us());
                         if let Some(y) = present.right_edge_luma() {
                             last_carplay_edge_luma = Some(y);
                         }
                         let dropped = if let Some(DisplayBackend::KodoGles(ref mut host)) = backend
                         {
-                            host.enqueue_dmabuf_present(present, Some(vipc))
+                            let rx_us = mono_now_us();
+                            let d = host.enqueue_dmabuf_present(present, Some(vipc));
+                            if host.has_pending_dmabuf() {
+                                demand_flip.note_present_rx(rx_us);
+                            }
+                            d
                         } else {
                             vipc.send_release(present.buf_idx);
                             false
@@ -8911,5 +8942,32 @@ mod tests {
             classify_boot_reveal_mode(eng_modal.frame(), false),
             BootRevealMode::Modal
         );
+    }
+
+    #[test]
+    fn wave23e_demand_flip_state_2slot_present_rx_fifo_and_overflow() {
+        let mut df = DemandFlipState::new(0.0);
+        assert_eq!(df.take_present_rx(), None);
+
+        // 2-frame burst: both RX timestamps preserved in FIFO order!
+        df.note_present_rx(10_000);
+        df.note_present_rx(12_500);
+        assert_eq!(df.take_present_rx(), Some(10_000));
+        assert_eq!(df.take_present_rx(), Some(12_500));
+        assert_eq!(df.take_present_rx(), None);
+
+        // 3rd arrival before oldest consumed drops oldest (`20_000`) and preserves `[22_000, 24_000]`.
+        df.note_present_rx(20_000);
+        df.note_present_rx(22_000);
+        df.note_present_rx(24_000);
+        assert_eq!(df.take_present_rx(), Some(22_000));
+        assert_eq!(df.take_present_rx(), Some(24_000));
+        assert_eq!(df.take_present_rx(), None);
+
+        // Video reset clears queued timestamps cleanly.
+        df.note_present_rx(30_000);
+        df.note_present_rx(31_000);
+        df.on_video_reset();
+        assert_eq!(df.take_present_rx(), None);
     }
 }
