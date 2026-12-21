@@ -10,6 +10,7 @@ pub mod glyph;
 mod input;
 mod lifecycle;
 mod maps;
+pub mod nav;
 mod navigation;
 pub mod pose;
 mod settings;
@@ -56,6 +57,7 @@ pub use mzd_protocol::{
     IgnitionState, MaintenanceAction, MaintenanceEvent, PowertrainTelemetry, UsbUpdateMode,
     VehicleGear, VehicleSettingDescriptor, VehicleSettingKey, VehicleSettingValue,
 };
+pub use nav::{NAV_STACK_CAP, NavRoute, NavStack};
 pub use pose::{
     ComputedPoses, PERSPECTIVE_PX, PIVOT_X, PIVOT_Y, compute_3d_poses, compute_3d_poses_with_entry,
     compute_3d_poses_with_recede, compute_3d_poses_with_transitions, hinge_pose_x,
@@ -83,6 +85,7 @@ pub(crate) struct VolHudDisplaySnapshot {
     pub muted: bool,
 }
 
+#[derive(Clone)]
 pub struct KodoEngine {
     frame: KodoFrameState,
     actions: Vec<KodoAction>,
@@ -107,6 +110,7 @@ pub struct KodoEngine {
     pub(crate) pending_sleep_after_reverse: bool,
     pub(crate) screen: Screen,
     pub(crate) prev_screen: Screen,
+    pub(crate) nav_stack: NavStack,
     pub(crate) hw_reverse_engaged: bool,
     /// True when the daemon cold-booted or watchdog-respawned directly into hardware Reverse
     /// (FMVSS 111): bypasses Home/mist/Kawase crossfade compilation so Frame 1 swaps live camera
@@ -347,6 +351,7 @@ impl KodoEngine {
             pending_sleep_after_reverse: false,
             screen: Screen::Home,
             prev_screen: Screen::Home,
+            nav_stack: NavStack::new(),
             hw_reverse_engaged: false,
             cold_reverse_boot: false,
             reverse_had_lock_this_session: false,
@@ -743,6 +748,18 @@ impl KodoEngine {
         &self.frame
     }
 
+    /// Zero-allocation typed navigation stack (Wave 32 hierarchical SSOT).
+    #[inline]
+    pub fn nav_stack(&self) -> &NavStack {
+        &self.nav_stack
+    }
+
+    /// Active hierarchical route at the top of [`NavStack`].
+    #[inline]
+    pub fn nav_route(&self) -> NavRoute {
+        self.nav_stack.top()
+    }
+
     pub fn drain_actions(&mut self) -> impl Iterator<Item = KodoAction> + '_ {
         self.actions.drain(..)
     }
@@ -805,6 +822,14 @@ impl KodoEngine {
             self.vehicle_action_idx = 0;
             self.vehicle_maint_editing = false;
             self.vehicle_maint_adjusting = false;
+            if self.screen == Screen::Vehicle
+                || matches!(
+                    self.nav_stack.top(),
+                    NavRoute::Vehicle(_) | NavRoute::VehicleMaintDetail(_)
+                )
+            {
+                self.nav_stack.reset_to(NavRoute::Vehicle(self.vehicle_tab));
+            }
         }
         let target_x = crate::layout::vehicle_tab_x_for(self.vehicle_tab.index(), has_ieloop);
         if snap_spring {

@@ -117,6 +117,23 @@ pub const HIT_TOP_BACK_MAPS: HitRect = HitRect::from_bounds(0.0, 0.0, 72.0, 68.0
 /// FM/USB top-left Back hit-rect (abuts [`HIT_FM_TAB`] cleanly at `x = 64`).
 pub const HIT_TOP_BACK_FM: HitRect = HitRect::from_bounds(0.0, 0.0, 64.0, 64.0);
 
+/// Single source of truth for the top-left `<` back chevron hit target on every screen that displays one.
+///
+/// Screens without a top-left `<` chevron (`Home`, `CarPlay`, `Reverse`) return `None`.
+#[inline]
+pub const fn top_back_hit_rect(screen: crate::state::Screen) -> Option<HitRect> {
+    match screen {
+        crate::state::Screen::Fm => Some(HIT_TOP_BACK_FM),
+        crate::state::Screen::Maps => Some(HIT_TOP_BACK_MAPS),
+        crate::state::Screen::Vehicle
+        | crate::state::Screen::Settings
+        | crate::state::Screen::CarPlayStandby => Some(HIT_TOP_BACK),
+        crate::state::Screen::Home
+        | crate::state::Screen::CarPlay
+        | crate::state::Screen::Reverse => None,
+    }
+}
+
 /// Home top-left live CarPlay indicator dot & Wi-Fi glyph X centers (at `y = TOP_BAR_Y`).
 pub const HOME_STATUS_DOT_X: f32 = 38.0;
 pub const HOME_WIFI_X: f32 = 68.0;
@@ -553,8 +570,6 @@ pub const VEHICLE_MAINT_ROW_TOP: f32 = 166.0;
 pub const VEHICLE_MAINT_ROW_PITCH: f32 = 104.0;
 pub const VEHICLE_MAINT_ROW_X0: f32 = 360.0;
 pub const VEHICLE_MAINT_ROW_X1: f32 = 762.0;
-/// Inline drill-down header (`‹ Oil Change` back action at `y = 142`).
-pub const HIT_VEHICLE_MAINT_EDIT_BACK: HitRect = HitRect::from_bounds(352.0, 114.0, 600.0, 170.0);
 /// Inline drill-down Distance/Time slider track X endpoints (`124 px` wide, exact `v3.0` match).
 pub const VEHICLE_MAINT_SLIDER_X0: f32 = 516.0;
 pub const VEHICLE_MAINT_SLIDER_X1: f32 = 640.0;
@@ -656,7 +671,7 @@ mod tests {
     fn all_hit_rects_fit_800x480_and_meet_automotive_min_target_size() {
         // Every interactive touch hit-rect on the 7" 133-PPI LVDS dash must fit inside 800x480
         // and satisfy ISO 15008 comfortable finger-target dimensions (>= 48 px in both axes).
-        let rects: [(&str, HitRect); 29] = [
+        let rects: [(&str, HitRect); 28] = [
             ("HIT_TOP_BACK", HIT_TOP_BACK),
             ("HIT_TOP_BACK_MAPS", HIT_TOP_BACK_MAPS),
             ("HIT_TOP_BACK_FM", HIT_TOP_BACK_FM),
@@ -684,7 +699,6 @@ mod tests {
             ("HIT_VEHICLE_TABS", HIT_VEHICLE_TABS),
             ("HIT_VEHICLE_ECO_RESET", HIT_VEHICLE_ECO_RESET),
             ("HIT_VEHICLE_ECO_CHART_TOGGLE", HIT_VEHICLE_ECO_CHART_TOGGLE),
-            ("HIT_VEHICLE_MAINT_EDIT_BACK", HIT_VEHICLE_MAINT_EDIT_BACK),
             ("HIT_VEHICLE_MAINT_CHASSIS", HIT_VEHICLE_MAINT_CHASSIS),
         ];
 

@@ -650,6 +650,7 @@ impl KodoEngine {
             } else if self.screen == Screen::Reverse && self.prev_screen == Screen::CarPlay {
                 self.prev_screen = Screen::Home;
                 self.home_idx = 0;
+                self.nav_stack.reset_to(super::NavRoute::Home);
             }
         }
         self.rebuild_carplay_settings_rows();

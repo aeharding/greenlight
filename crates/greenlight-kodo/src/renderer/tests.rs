@@ -6786,7 +6786,7 @@ fn wave30_vehicle_v3_all_4_ieloop_states_skyline_recent_drives_and_drilldown_zer
     eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), now);
     eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), now);
     check_frames(&mut eng, &mut now, "W30/Economy RecentDrives", 12);
-    eng.handle_input(KodoInput::KeyPress(HardKey::Back), now);
+    eng.handle_input(KodoInput::KeyPress(HardKey::Up), now); // Actions -> Tabs on Economy
 
     // Maintenance Concept C summary + Fixed Oil drill-down + Tire Rotation drill-down
     eng.handle_input(
@@ -6808,8 +6808,8 @@ fn wave30_vehicle_v3_all_4_ieloop_states_skyline_recent_drives_and_drilldown_zer
     check_frames(&mut eng, &mut now, "W30/Maint Summary Tires", 8);
     eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), now);
     check_frames(&mut eng, &mut now, "W30/Maint DrillDown Tires", 10);
-    eng.handle_input(KodoInput::KeyPress(HardKey::Back), now);
-    eng.handle_input(KodoInput::KeyPress(HardKey::Back), now);
+    eng.handle_input(KodoInput::KeyPress(HardKey::Back), now); // Pop Tire detail -> Maintenance summary
+    eng.handle_input(KodoInput::KeyPress(HardKey::Up), now); // Actions -> Tabs on Maintenance
 
     // 2-tab non-i-ELOOP trim redirect renders cleanly with 0 VBO grows
     eng.handle_input(

@@ -10,6 +10,7 @@ use super::data::{
     KodoVehicleState, SETTINGS_CATS, SettingCategoryId, SettingRowId, SliderFormat, StackStr,
     settings_cat_x,
 };
+use super::nav::NavRoute;
 use super::pose::{pose_to_mvp_800x480, project_plane_point_800x480};
 use super::vehicle::{
     EconomyChartView, FuelEconomyUnit, KodoMaintenanceSchedules, KodoVehicleTelemetry,
@@ -1443,6 +1444,10 @@ pub struct KodoFrameState {
     /// Active Step-3 pure-obsidian lifecycle overlay (`Idle` whenever Reverse is active!).
     pub lifecycle_op_visible: LifecycleOpState,
 
+    // Navigation stack snapshot (Wave 32)
+    pub nav_route: NavRoute,
+    pub nav_depth: u8,
+
     // Settings
     pub set_zone: SettingsZone,
     pub set_cat_idx: usize,
@@ -1627,6 +1632,8 @@ impl Default for KodoFrameState {
             first_boot_notice_visible: false,
             lifecycle: SystemLifecycleUiState::default(),
             lifecycle_op_visible: LifecycleOpState::Idle,
+            nav_route: NavRoute::Home,
+            nav_depth: 1,
             set_zone: SettingsZone::Rail,
             set_cat_idx: 0,
             set_row_idx: 0,

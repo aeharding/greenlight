@@ -55,6 +55,15 @@ impl KodoEngine {
         self.settings.iter().position(|c| c.id == id)
     }
 
+    /// Semantic [`SettingCategoryId`] of the currently selected Settings tab.
+    #[inline]
+    pub(crate) fn current_settings_cat_id(&self) -> SettingCategoryId {
+        self.settings
+            .get(self.set_cat_idx)
+            .map(|c| c.id)
+            .unwrap_or(SettingCategoryId::Audio)
+    }
+
     /// Look up any Settings row by its stable [`SettingRowId`].
     pub fn find_setting_row(&self, id: SettingRowId) -> Option<&SettingRow> {
         self.settings
@@ -200,6 +209,14 @@ impl KodoEngine {
             self.set_row_idx = 0;
             self.set_scroll_idx = 0;
             self.set_zone = SettingsZone::Rail;
+            if matches!(
+                self.nav_stack.top(),
+                super::NavRoute::Settings(SettingCategoryId::Vehicle)
+                    | super::NavRoute::SettingsGroup(_)
+            ) {
+                self.nav_stack
+                    .reset_to(super::NavRoute::Settings(self.current_settings_cat_id()));
+            }
         }
 
         let snap_scroll = self.screen != Screen::Settings;

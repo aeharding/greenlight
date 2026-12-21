@@ -119,6 +119,7 @@ impl KodoEngine {
                             self.push_action(KodoAction::ReturnFromCarPlay);
                         }
                         self.screen = Screen::Home;
+                        self.sync_nav_stack_for_screen(Screen::Home);
                         self.home_idx = HOME_STOP_CARPLAY;
                         self.snap_native_plane_weights(Screen::Home);
                         self.reverse_exit_phase = ReverseExitPhase::DissolvingToNative;

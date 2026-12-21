@@ -277,6 +277,9 @@ impl KodoEngine {
             );
         }
 
+        self.frame.nav_route = self.nav_stack.top();
+        self.frame.nav_depth = self.nav_stack.depth();
+
         self.frame.set_zone = self.set_zone;
         self.frame.set_cat_idx = self.set_cat_idx;
         self.frame.set_row_idx = self.set_row_idx;

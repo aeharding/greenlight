@@ -1,5 +1,6 @@
 //! Commander rotary knob, hard-key routing, and audio stream volume controls.
 
+use super::nav::NavRoute;
 use super::{
     AudioSource, AudioStream, BootVeilPhase, EconomyChartView, FM_PRESETS, FmMode, HOME_ITEMS,
     HOME_STOP_CARPLAY, HOME_STOP_FM, HOME_STOP_MAPS, HOME_STOP_SETTINGS, HOME_STOP_VEHICLE,
@@ -172,6 +173,8 @@ impl KodoEngine {
                             self.set_row_idx = 0;
                             self.set_scroll_idx = 0;
                             self.sync_settings_scroll(true);
+                            self.nav_stack
+                                .reset_to(NavRoute::Settings(self.current_settings_cat_id()));
                         }
                     }
                     SettingsZone::Pane => {
@@ -413,9 +416,9 @@ impl KodoEngine {
                         }
                         VehicleTab::Maintenance => {
                             if !self.vehicle_maint_editing {
-                                self.vehicle_maint_editing = true;
-                                self.vehicle_maint_edit_row = 0;
-                                self.vehicle_maint_adjusting = false;
+                                let svc =
+                                    MaintenanceServiceId::from_index(self.vehicle_maint_focus_row);
+                                self.open_vehicle_maint_detail(svc);
                             } else if self.vehicle_maint_adjusting {
                                 self.vehicle_maint_adjusting = false;
                             } else {
@@ -553,7 +556,9 @@ impl KodoEngine {
         }
     }
 
-    pub(super) fn cmd_back(&mut self) {
+    /// Single hierarchical Back router shared by BOTH `HardKey::Back` AND every top-left `<`
+    /// touch chevron (`HIT_TOP_BACK*`), making physical Back and touch Back impossible to diverge.
+    pub(crate) fn navigate_back(&mut self) {
         if !self.awake {
             return;
         }
@@ -576,9 +581,8 @@ impl KodoEngine {
             self.dismiss_boot_veil_to_home(true);
             return;
         }
-        match self.screen {
-            Screen::Reverse => {}
-            Screen::CarPlayStandby => {
+        match self.nav_stack.top() {
+            NavRoute::CarPlayStandby => {
                 if self.standby_mode == StandbyMode::Pairing {
                     self.exit_pairing_screen();
                     return;
@@ -587,54 +591,68 @@ impl KodoEngine {
                     return;
                 }
                 self.stop_pairing_if_active();
-                self.go_screen(Screen::Home);
+                let _ = self.nav_stack.pop();
+                match self.nav_stack.top() {
+                    NavRoute::Settings(cat_id) => {
+                        if let Some(idx) = self.category_index(cat_id) {
+                            self.set_cat_idx = idx;
+                        }
+                        self.go_screen(Screen::Settings);
+                    }
+                    _ => self.go_screen(Screen::Home),
+                }
             }
-            Screen::Settings => {
+            NavRoute::SettingsGroup(_) => {
+                self.set_scroll_inertia_vy = 0.0;
+                if self.set_zone == SettingsZone::Adjust {
+                    self.set_zone = SettingsZone::Pane;
+                } else {
+                    let _ = self.nav_stack.pop();
+                }
+            }
+            NavRoute::Settings(_) => {
                 self.set_scroll_inertia_vy = 0.0;
                 if self.expanded_phone_idx.is_some() {
                     self.collapse_expanded_phone(false);
                     return;
                 }
-                match self.set_zone {
-                    SettingsZone::Adjust => self.set_zone = SettingsZone::Pane,
-                    SettingsZone::Pane => self.set_zone = SettingsZone::Rail,
-                    SettingsZone::Rail => self.go_screen(Screen::Home),
+                if self.set_zone == SettingsZone::Adjust {
+                    self.set_zone = SettingsZone::Pane;
+                    return;
                 }
+                let _ = self.nav_stack.pop();
+                self.go_screen(Screen::Home);
             }
-            Screen::Maps => {
+            NavRoute::Maps => {
                 if self.map_pack_loaded && self.map_panned {
                     self.recenter_map();
                 } else {
                     self.home_idx = HOME_STOP_MAPS;
+                    let _ = self.nav_stack.pop();
                     self.go_screen(Screen::Home);
                 }
             }
-            Screen::Vehicle => match self.vehicle_zone {
-                VehicleZone::Actions => {
-                    if self.vehicle_tab == VehicleTab::Maintenance && self.vehicle_maint_adjusting {
-                        self.vehicle_maint_adjusting = false;
-                    } else if self.vehicle_tab == VehicleTab::Maintenance
-                        && self.vehicle_maint_editing
-                    {
-                        self.vehicle_maint_editing = false;
-                        self.vehicle_maint_adjusting = false;
-                    } else {
-                        self.vehicle_zone = VehicleZone::Tabs;
-                    }
+            NavRoute::VehicleMaintDetail(_) => {
+                if self.vehicle_maint_adjusting {
+                    self.vehicle_maint_adjusting = false;
+                } else {
+                    self.close_vehicle_maint_detail();
                 }
-                VehicleZone::Tabs => {
-                    self.home_idx = HOME_STOP_VEHICLE;
-                    self.go_screen(Screen::Home);
-                }
-            },
-            Screen::Fm => {
+            }
+            NavRoute::Vehicle(_) => {
+                self.home_idx = HOME_STOP_VEHICLE;
+                let _ = self.nav_stack.pop();
+                self.go_screen(Screen::Home);
+            }
+            NavRoute::Fm => {
                 if self.audio_source == AudioSource::Fm && self.fm_mode == FmMode::FineTune {
                     self.fm_mode = FmMode::Presets;
                 } else {
+                    let _ = self.nav_stack.pop();
                     self.go_screen(Screen::Home);
                 }
             }
-            Screen::Home => {
+            NavRoute::Home => {
                 if self.pairing_horizon_open {
                     self.exit_pairing_horizon();
                 } else if self.device_horizon_open {
@@ -646,8 +664,46 @@ impl KodoEngine {
                     self.springs.cam_z.vel -= 1.2;
                 }
             }
-            Screen::CarPlay => {}
+            NavRoute::CarPlay => {}
         }
+    }
+
+    pub(super) fn cmd_back(&mut self) {
+        self.navigate_back();
+    }
+
+    /// Push `NavRoute::VehicleMaintDetail(svc)` onto `NavStack` and enter the inline drill-down editor.
+    pub(crate) fn open_vehicle_maint_detail(&mut self, svc: MaintenanceServiceId) {
+        self.vehicle_tab = VehicleTab::Maintenance;
+        self.vehicle_zone = VehicleZone::Actions;
+        self.vehicle_maint_focus_row = svc.index();
+        self.vehicle_action_idx = svc.index();
+        self.vehicle_maint_editing = true;
+        self.vehicle_maint_edit_row = 0;
+        self.vehicle_maint_adjusting = false;
+        self.nav_stack.reset_two_under_home(
+            NavRoute::Vehicle(VehicleTab::Maintenance),
+            NavRoute::VehicleMaintDetail(svc),
+        );
+    }
+
+    /// Pop `NavRoute::VehicleMaintDetail` back to `NavRoute::Vehicle(VehicleTab::Maintenance)`.
+    pub(crate) fn close_vehicle_maint_detail(&mut self) {
+        self.vehicle_maint_editing = false;
+        self.vehicle_maint_adjusting = false;
+        if matches!(self.nav_stack.top(), NavRoute::VehicleMaintDetail(_)) {
+            let _ = self.nav_stack.pop();
+        }
+    }
+
+    /// Switch active `Screen::Vehicle` tab cleanly, popping any open Maintenance drill-down first.
+    pub(crate) fn select_vehicle_tab(&mut self, tab: VehicleTab) {
+        self.vehicle_tab = tab;
+        self.vehicle_zone = VehicleZone::Tabs;
+        self.vehicle_action_idx = 0;
+        self.vehicle_maint_editing = false;
+        self.vehicle_maint_adjusting = false;
+        self.nav_stack.reset_to(NavRoute::Vehicle(tab));
     }
 
     pub(super) fn handle_key(&mut self, key: HardKey) {
@@ -873,7 +929,7 @@ impl KodoEngine {
                             if self.vehicle_maint_adjusting {
                                 self.vehicle_maint_adjusting = false;
                             } else if self.vehicle_maint_edit_row == 0 {
-                                self.vehicle_maint_editing = false;
+                                self.close_vehicle_maint_detail();
                             } else {
                                 self.vehicle_maint_edit_row -= 1;
                             }
@@ -1145,6 +1201,7 @@ impl KodoEngine {
             if self.vehicle_tab.action_count() == 0 {
                 self.vehicle_zone = VehicleZone::Tabs;
             }
+            self.nav_stack.reset_to(NavRoute::Vehicle(self.vehicle_tab));
         }
     }
 
@@ -1171,6 +1228,8 @@ impl KodoEngine {
                 self.set_zone = SettingsZone::Pane;
             }
             self.sync_settings_scroll(true);
+            self.nav_stack
+                .reset_to(NavRoute::Settings(self.current_settings_cat_id()));
         }
     }
 

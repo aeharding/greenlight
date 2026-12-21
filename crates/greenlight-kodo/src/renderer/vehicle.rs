@@ -3126,10 +3126,8 @@ impl KodoRenderer {
                 &mut status_tag,
             );
 
-            self.str_buf.clear();
-            let _ = write!(self.str_buf, "‹  {}", svc.title());
             self.text.push_text(
-                self.str_buf.as_str(),
+                svc.title(),
                 368.0,
                 142.0,
                 FontWeight::Semibold,

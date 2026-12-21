@@ -288,6 +288,9 @@ impl KodoEngine {
                     self.set_scroll_idx = 0;
                     self.set_zone = SettingsZone::Rail;
                     self.sync_settings_scroll(true);
+                    if self.screen == Screen::Settings {
+                        self.nav_stack.reset_to(super::NavRoute::Settings(cat_id));
+                    }
                 }
             }
             KodoInput::SystemLifecycleUpdated(state) => {

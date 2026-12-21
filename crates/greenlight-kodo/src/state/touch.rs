@@ -11,9 +11,10 @@
 //! - FMVSS 111 safety rule: touch NEVER dismisses Reverse while hardware reverse is engaged.
 
 use super::data::{
-    FM_PRESETS, HOME_ITEMS, HOME_STOP_CARPLAY, HOME_STOP_MAPS, HOME_STOP_VEHICLE, SettingRowId,
-    preset_center_x, settings_cat_index_at_x,
+    FM_PRESETS, HOME_ITEMS, HOME_STOP_CARPLAY, SettingRowId, preset_center_x,
+    settings_cat_index_at_x,
 };
+use super::nav::NavRoute;
 use super::settings::settings_row_screen_y;
 use super::springs::rubber_band;
 use super::{
@@ -30,16 +31,15 @@ use crate::layout::{
     HIT_MAPS_CARPLAY_STATUS, HIT_MAPS_COMPASS, HIT_MAPS_RECENTER, HIT_MAPS_ZOOM_MINUS,
     HIT_MAPS_ZOOM_PLUS, HIT_MID_CALL_TIMER, HIT_OVERLAY_ACTION_BAND, HIT_PAIRING_HORIZON_CTA,
     HIT_SETTINGS_RAIL, HIT_STANDBY_DEVICE_LIST, HIT_STANDBY_FAULT_CTA, HIT_STANDBY_PAIRING_CTA,
-    HIT_SUB_CARPLAY_STATUS, HIT_TOP_BACK, HIT_TOP_BACK_FM, HIT_TOP_BACK_MAPS, HIT_USB_TAB,
-    HIT_VEHICLE_ECO_CHART_TOGGLE, HIT_VEHICLE_ECO_RESET, HIT_VEHICLE_MAINT_EDIT_BACK,
-    HIT_VEHICLE_TABS, HIT_VOL_CRESCENT, HOME_TAP_LEFT_MAX_X, HOME_TAP_RIGHT_MIN_X,
-    PHONE_INLINE_DISMISS_BELOW_DY, SETTINGS_PANE_TOP_Y, SETTINGS_ROW_HALF_HIT_H,
-    SLIDER_REST_HIT_X0, SLIDER_REST_HIT_X1, VEHICLE_MAINT_SLIDER_HIT_X0,
+    HIT_SUB_CARPLAY_STATUS, HIT_TOP_BACK, HIT_USB_TAB, HIT_VEHICLE_ECO_CHART_TOGGLE,
+    HIT_VEHICLE_ECO_RESET, HIT_VEHICLE_TABS, HIT_VOL_CRESCENT, HOME_TAP_LEFT_MAX_X,
+    HOME_TAP_RIGHT_MIN_X, PHONE_INLINE_DISMISS_BELOW_DY, SETTINGS_PANE_TOP_Y,
+    SETTINGS_ROW_HALF_HIT_H, SLIDER_REST_HIT_X0, SLIDER_REST_HIT_X1, VEHICLE_MAINT_SLIDER_HIT_X0,
     VEHICLE_MAINT_SLIDER_HIT_X1, audio_wave_x_to_frac, confirm_touch_action_idx,
     device_dot_index_at, home_bead_index_at_x, phone_inline_action_band, slider_expand_x_to_norm,
-    slider_expanded_hit_rect, slider_rest_x_to_norm, usb_track_index_at_x, vehicle_maint_action_at,
-    vehicle_maint_chassis_service_at, vehicle_maint_edit_row_at, vehicle_maint_slider_x_to_norm,
-    vehicle_tab_index_at_x_for,
+    slider_expanded_hit_rect, slider_rest_x_to_norm, top_back_hit_rect, usb_track_index_at_x,
+    vehicle_maint_action_at, vehicle_maint_chassis_service_at, vehicle_maint_edit_row_at,
+    vehicle_maint_slider_x_to_norm, vehicle_tab_index_at_x_for,
 };
 use crate::tokens::SCREEN_CENTER_X;
 
@@ -727,7 +727,13 @@ impl KodoEngine {
 
         // B3 Spatial-Split Focus Confirmation / USB Overlay touch parity:
         // Right-column 78 px vertical rows with same-row touch-down == touch-up drag-across guard.
+        // Wave 32 invariant: tapping top-left `<` back zone also routes straight into `navigate_back()`.
         if let Some(kind) = self.confirm {
+            let back_rect = top_back_hit_rect(self.screen).unwrap_or(HIT_TOP_BACK);
+            if back_rect.contains_half_open(d.x0, d.y0) && back_rect.contains_half_open(x, y) {
+                self.navigate_back();
+                return;
+            }
             let count = kind.action_count();
             if let (Some(down_idx), Some(up_idx)) = (
                 confirm_touch_action_idx(count, d.x0, d.y0),
@@ -744,6 +750,17 @@ impl KodoEngine {
             return;
         }
 
+        // Wave 32 Hard Invariant (Impossible to Diverge): EVERY top-left `<` back chevron tap on
+        // EVERY screen routes unconditionally into the EXACT SAME `navigate_back()` called by
+        // `HardKey::Back` — zero per-screen ad-hoc jump-to-Home shortcuts anywhere in `touch.rs`!
+        if let Some(back_rect) = top_back_hit_rect(self.screen)
+            && back_rect.contains_half_open(d.x0, d.y0)
+            && back_rect.contains_half_open(x, y)
+        {
+            self.navigate_back();
+            return;
+        }
+
         match self.screen {
             Screen::Reverse => {}
             Screen::CarPlay => {
@@ -753,16 +770,6 @@ impl KodoEngine {
                 }
             }
             Screen::CarPlayStandby => {
-                // Unified top-left Touch Back chevron (<) returns cleanly to origin screen
-                if HIT_TOP_BACK.contains_half_open(x, y) {
-                    if self.standby_mode == StandbyMode::Pairing {
-                        self.exit_pairing_screen();
-                    } else {
-                        self.stop_pairing_if_active();
-                        self.go_screen(Screen::Home);
-                    }
-                    return;
-                }
                 match self.standby_mode {
                     StandbyMode::Pairing => {
                         // Bottom open-space action ("Cancel" / "Pair Again")
@@ -804,12 +811,6 @@ impl KodoEngine {
                 }
             }
             Screen::Maps => {
-                // Unified top-left Touch Back chevron (<) (36,34; 68x64 hit)
-                if HIT_TOP_BACK_MAPS.contains_half_open(x, y) {
-                    self.home_idx = HOME_STOP_MAPS;
-                    self.go_screen(Screen::Home);
-                    return;
-                }
                 // Mid-call top-center timer tap target (140x64 centered at 400,34) jumps straight to CarPlay (P2-1)
                 if self.frame.active_call_secs.is_some()
                     && self.carplay_live
@@ -846,26 +847,17 @@ impl KodoEngine {
                 }
             }
             Screen::Vehicle => {
-                // Unified top-left Touch Back chevron (<) returns cleanly to Home Stop 3 (Vehicle)
-                if HIT_TOP_BACK.contains_half_open(x, y) {
-                    self.home_idx = HOME_STOP_VEHICLE;
-                    self.go_screen(Screen::Home);
-                    return;
-                }
                 // Top-right live CarPlay dot + Wi-Fi jumps straight back into CarPlay
                 if HIT_SUB_CARPLAY_STATUS.contains_x_incl_y_excl(x, y) && self.carplay_live {
                     self.go_screen(Screen::CarPlay);
                     return;
                 }
-                // Single-row top-bar Vehicle tabs (equipment-honest 3-tab or 2-tab layout!)
+                // Single-row top-bar Vehicle tabs (equipment-honest 3-tab or 2-tab layout;
+                // tapping Maintenance while in detail pops cleanly back to the 3 Maintenance rows!)
                 if HIT_VEHICLE_TABS.contains(x, y) {
                     if let Some(tab_idx) = vehicle_tab_index_at_x_for(x, self.vehicle_has_ieloop())
                     {
-                        self.vehicle_tab = VehicleTab::from_index(tab_idx);
-                        self.vehicle_zone = VehicleZone::Tabs;
-                        self.vehicle_action_idx = 0;
-                        self.vehicle_maint_editing = false;
-                        self.vehicle_maint_adjusting = false;
+                        self.select_vehicle_tab(VehicleTab::from_index(tab_idx));
                     }
                     return;
                 }
@@ -890,14 +882,14 @@ impl KodoEngine {
                             self.vehicle_action_idx = svc_idx;
                             self.vehicle_maint_edit_row = 0;
                             self.vehicle_maint_adjusting = false;
+                            if self.vehicle_maint_editing {
+                                self.nav_stack.replace_top(NavRoute::VehicleMaintDetail(
+                                    MaintenanceServiceId::from_index(svc_idx),
+                                ));
+                            }
                             return;
                         }
                         if self.vehicle_maint_editing {
-                            if HIT_VEHICLE_MAINT_EDIT_BACK.contains(x, y) {
-                                self.vehicle_maint_editing = false;
-                                self.vehicle_maint_adjusting = false;
-                                return;
-                            }
                             let svc =
                                 MaintenanceServiceId::from_index(self.vehicle_maint_focus_row);
                             let (_, row_count) = self.vehicle_tel.maint_schedules.edit_rows(svc);
@@ -906,12 +898,7 @@ impl KodoEngine {
                                 self.activate_maint_edit_row(svc, er);
                             }
                         } else if let Some(idx) = vehicle_maint_action_at(x, y) {
-                            self.vehicle_zone = VehicleZone::Actions;
-                            self.vehicle_maint_focus_row = idx;
-                            self.vehicle_action_idx = idx;
-                            self.vehicle_maint_editing = true;
-                            self.vehicle_maint_edit_row = 0;
-                            self.vehicle_maint_adjusting = false;
+                            self.open_vehicle_maint_detail(MaintenanceServiceId::from_index(idx));
                         }
                     }
                 }
@@ -978,18 +965,6 @@ impl KodoEngine {
                 }
             }
             Screen::Settings => {
-                // Unified top-left Touch Back chevron (<): collapses expanded phone row first, else returns to Home
-                if HIT_TOP_BACK.contains_half_open(x, y) {
-                    if self.expanded_phone_idx.is_some() {
-                        self.collapse_expanded_phone(false);
-                        return;
-                    }
-                    if self.set_zone == SettingsZone::Adjust {
-                        self.set_zone = SettingsZone::Pane;
-                    }
-                    self.go_screen(Screen::Home);
-                    return;
-                }
                 // Mid-call top-center timer tap target (140x64 centered at 400,34) jumps straight to CarPlay
                 if self.frame.active_call_secs.is_some()
                     && self.carplay_live
@@ -1062,6 +1037,8 @@ impl KodoEngine {
                         self.set_scroll_idx = 0;
                         self.set_zone = SettingsZone::Rail;
                         self.sync_settings_scroll(true);
+                        self.nav_stack
+                            .reset_to(NavRoute::Settings(self.current_settings_cat_id()));
                     }
                 } else if y >= SETTINGS_PANE_TOP_Y {
                     let i = ((y + self.springs.set_scroll_y.v - SET_ROW_TOP) / SET_ROW_PITCH)
@@ -1115,11 +1092,6 @@ impl KodoEngine {
                 }
             }
             Screen::Fm => {
-                // Unified top-left Touch Back chevron (<) returns cleanly to Home
-                if HIT_TOP_BACK_FM.contains_half_open(x, y) {
-                    self.go_screen(Screen::Home);
-                    return;
-                }
                 // Mid-call top-center timer tap target (140x64 centered at 400,34) jumps straight to CarPlay
                 if self.frame.active_call_secs.is_some()
                     && self.carplay_live

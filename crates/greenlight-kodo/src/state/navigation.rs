@@ -1,11 +1,12 @@
 //! Screen transitions, FMVSS 111 Reverse preemption, wake/sleep exhale, telemetry, and FM/USB hydration.
 
+use super::nav::NavRoute;
 use super::{
     AudioSource, BOOT_VEIL_TIMEOUT_SECS, BootVeilPhase, CARPLAY_EXIT_SECS, CARPLAY_UNBLUR_SECS,
     CarPlayReturnTarget, ConfirmKind, FM_PRESETS, FmMode, HOME_STOP_CARPLAY, HOME_STOP_MAPS,
     HOME_STOP_VEHICLE, KodoAction, KodoEngine, LiveRdsOverlay, REVERSE_ENTRY_TRANSITION_SECS,
     ReverseExitPhase, RowText, Screen, SettingKind, SettingRowId, SettingsZone, StackStr,
-    StandbyMode, UsbDriveState, UsbTrack, VehicleZone, WAKE_REVEAL_D, WAKE_REVEAL_K,
+    StandbyMode, UsbDriveState, UsbTrack, VehicleTab, VehicleZone, WAKE_REVEAL_D, WAKE_REVEAL_K,
     WAKE_REVEAL_SECS, WAKE_SLEEP_D, WAKE_SLEEP_K, freq_to_x, preset_center_x,
 };
 
@@ -450,6 +451,7 @@ impl KodoEngine {
             self.home_idx = HOME_STOP_VEHICLE;
         }
         self.screen = scr;
+        self.sync_nav_stack_for_screen(scr);
 
         // When exiting CarPlay directly onto a native screen (e.g. Long-Press Home -> Settings),
         // snap all atmospheric mist/camera/focus/color springs to the destination's settled values
@@ -465,6 +467,43 @@ impl KodoEngine {
                 });
             } else if was_carplay && scr != Screen::CarPlay && scr != Screen::Reverse {
                 self.push_action(KodoAction::ReturnFromCarPlay);
+            }
+        }
+    }
+
+    /// Synchronize [`NavStack`] cleanly with a screen transition (`Screen::Reverse` is an FMVSS 111
+    /// priority overlay and NEVER mutates or discards the underlying route stack).
+    pub(crate) fn sync_nav_stack_for_screen(&mut self, scr: Screen) {
+        match scr {
+            Screen::Reverse => {}
+            Screen::Home => self.nav_stack.reset_to(NavRoute::Home),
+            Screen::CarPlay => self.nav_stack.reset_to(NavRoute::CarPlay),
+            Screen::Fm => self.nav_stack.reset_to(NavRoute::Fm),
+            Screen::Maps => self.nav_stack.reset_to(NavRoute::Maps),
+            Screen::Vehicle => {
+                if self.vehicle_tab == VehicleTab::Maintenance && self.vehicle_maint_editing {
+                    let svc = super::MaintenanceServiceId::from_index(self.vehicle_maint_focus_row);
+                    self.nav_stack.reset_two_under_home(
+                        NavRoute::Vehicle(VehicleTab::Maintenance),
+                        NavRoute::VehicleMaintDetail(svc),
+                    );
+                } else {
+                    self.nav_stack.reset_to(NavRoute::Vehicle(self.vehicle_tab));
+                }
+            }
+            Screen::Settings => {
+                let cat_id = self.current_settings_cat_id();
+                self.nav_stack.reset_to(NavRoute::Settings(cat_id));
+            }
+            Screen::CarPlayStandby => {
+                if self.pairing_origin_screen == Screen::Settings {
+                    self.nav_stack.reset_two_under_home(
+                        NavRoute::Settings(self.current_settings_cat_id()),
+                        NavRoute::CarPlayStandby,
+                    );
+                } else {
+                    self.nav_stack.reset_to(NavRoute::CarPlayStandby);
+                }
             }
         }
     }
@@ -729,6 +768,7 @@ impl KodoEngine {
         if target == Screen::CarPlay {
             if !self.carplay_live {
                 self.screen = Screen::Home;
+                self.sync_nav_stack_for_screen(Screen::Home);
                 self.home_idx = HOME_STOP_CARPLAY;
                 self.snap_native_plane_weights(Screen::Home);
                 if was_cold_reverse {
@@ -743,6 +783,7 @@ impl KodoEngine {
                 return;
             }
             self.screen = Screen::CarPlay;
+            self.sync_nav_stack_for_screen(Screen::CarPlay);
             if prev_before_rev != Screen::CarPlay {
                 self.carplay_return_target = CarPlayReturnTarget {
                     screen: Screen::Home,
@@ -805,6 +846,9 @@ impl KodoEngine {
             }
         } else {
             self.screen = target;
+            if self.nav_stack.top().screen() != target {
+                self.sync_nav_stack_for_screen(target);
+            }
             self.snap_native_plane_weights(target);
             if was_cold_reverse {
                 self.snap_mist_state_for_screen(target);

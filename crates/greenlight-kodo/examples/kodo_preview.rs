@@ -279,9 +279,12 @@ mod macos_preview {
         let args: Vec<String> = std::env::args().collect();
         let wave29_only = args.get(1).map(String::as_str) == Some("--wave29");
         let wave30_only = args.get(1).map(String::as_str) == Some("--wave30");
-        let out_dir = if wave29_only || wave30_only {
+        let wave32_only = args.get(1).map(String::as_str) == Some("--wave32");
+        let out_dir = if wave29_only || wave30_only || wave32_only {
             args.get(2).map(PathBuf::from).unwrap_or_else(|| {
-                PathBuf::from(if wave30_only {
+                PathBuf::from(if wave32_only {
+                    "/tmp/kodo-preview-wave32"
+                } else if wave30_only {
                     "/tmp/kodo-preview-wave30"
                 } else {
                     "/tmp/kodo-preview-wave29"
@@ -1142,6 +1145,136 @@ mod macos_preview {
             assert!(e8.frame().vehicle_maint_editing);
             shot("08-maintenance-drilldown", &e8, &mut renderer)?;
 
+            return Ok(());
+        }
+
+        if wave32_only {
+            use greenlight_kodo::state::{
+                KodoMaintenanceSchedules, MaintenanceScheduleSlot, MaintenanceServiceId, NavRoute,
+                PowertrainTelemetry,
+            };
+            use mzd_protocol::{
+                EEM_VALID_CLUSTER_AVG, EEM_VALID_FUEL_EQUIP, EEM_VALID_IELOOP_BARS,
+                EEM_VALID_IELOOP_FLOW, EEM_VALID_IELOOP_TOTALS, EEM_VALID_IELOOP_WARN,
+                EEM_VALID_PULSES, EEM_VALID_REGEN_EQUIP, EEM_VALID_UNITS, EnergyEconomyEvent,
+                IgnitionState, MAINT_VALID_MAINT_WRENCH, MAINT_VALID_OIL_DTR_ACTIVE,
+                MAINT_VALID_OIL_DTR_PCT, MAINT_VALID_OIL_LEVEL_MONITOR, MAINT_VALID_OLS_VARIANT,
+                MaintenanceEvent, VehicleGear,
+            };
+
+            let mut wt = 1.0f64;
+            let mut e = KodoEngine::new_live();
+            e.handle_input(KodoInput::WakeSleep { awake: true }, wt);
+            e.handle_input(KodoInput::CarPlayConnected(true), wt);
+            e.handle_input(
+                KodoInput::CarPlayDeviceName(StackStr::from_str_trunc("Alexander's iPhone")),
+                wt,
+            );
+            e.handle_input(
+                KodoInput::ClockSync {
+                    hour_24: 10,
+                    minute: 42,
+                    date_label: StackStr::from_str_trunc("MON · DEC 21"),
+                    clock_valid: true,
+                    outside_temp_f: Some(68),
+                },
+                wt,
+            );
+            e.handle_input(KodoInput::IgnitionStateChanged(IgnitionState::Run), wt);
+            e.handle_input(
+                KodoInput::VehicleMotionUpdated {
+                    speed_kph_x10: 0,
+                    gear: VehicleGear::Park,
+                    parking_brake: true,
+                },
+                wt,
+            );
+            e.handle_input(KodoInput::UtcDayUpdated(Some(20_808)), wt);
+            e.handle_input(
+                KodoInput::PowertrainUpdated(PowertrainTelemetry {
+                    coolant_temp_c: Some(88),
+                    engine_rpm: Some(720),
+                    odometer_km: Some(98_420),
+                    fuel_level_raw: Some(124),
+                    ..PowertrainTelemetry::default()
+                }),
+                wt,
+            );
+            e.handle_input(
+                KodoInput::EnergyEconomyUpdated(EnergyEconomyEvent {
+                    valid_mask: EEM_VALID_CLUSTER_AVG
+                        | EEM_VALID_PULSES
+                        | EEM_VALID_UNITS
+                        | EEM_VALID_REGEN_EQUIP
+                        | EEM_VALID_FUEL_EQUIP
+                        | EEM_VALID_IELOOP_FLOW
+                        | EEM_VALID_IELOOP_TOTALS
+                        | EEM_VALID_IELOOP_WARN
+                        | EEM_VALID_IELOOP_BARS,
+                    cluster_avg_fuel_raw: 749,
+                    dist_unit_cfg: 2,
+                    regen_type: 2,
+                    fuel_type: 10,
+                    ..EnergyEconomyEvent::default()
+                }),
+                wt,
+            );
+            e.handle_input(
+                KodoInput::MaintenanceUpdated(MaintenanceEvent {
+                    valid_mask: MAINT_VALID_OIL_DTR_PCT
+                        | MAINT_VALID_OIL_DTR_ACTIVE
+                        | MAINT_VALID_OIL_LEVEL_MONITOR
+                        | MAINT_VALID_MAINT_WRENCH
+                        | MAINT_VALID_OLS_VARIANT,
+                    oil_deterioration_pct: 70,
+                    oil_deterioration_active: 1,
+                    oil_level_monitor: 4,
+                    maint_wrench_active: 0,
+                    ols_variant: 2,
+                    ..MaintenanceEvent::default()
+                }),
+                wt,
+            );
+            e.handle_input(
+                KodoInput::MaintenanceSchedulesLoaded(KodoMaintenanceSchedules {
+                    oil_flexible: false,
+                    oil: MaintenanceScheduleSlot {
+                        enabled: true,
+                        interval_km: 12_070,
+                        interval_months: 6,
+                        last_reset_odo_km: Some(98_420 - 3_620),
+                        last_reset_utc_day: Some(20_740),
+                    },
+                    tires: MaintenanceScheduleSlot {
+                        enabled: true,
+                        interval_km: 12_070,
+                        interval_months: 0,
+                        last_reset_odo_km: Some(98_420 - (12_070 - 5_504)),
+                        last_reset_utc_day: Some(20_650),
+                    },
+                    scheduled: MaintenanceScheduleSlot {
+                        enabled: false,
+                        interval_km: 24_140,
+                        interval_months: 12,
+                        last_reset_odo_km: Some(90_000),
+                        last_reset_utc_day: Some(20_600),
+                    },
+                }),
+                wt,
+            );
+            e.handle_input(KodoInput::GoScreen(Screen::Vehicle), wt);
+            step_settled(&mut e, 15, &mut wt);
+            e.handle_input(KodoInput::CommanderRotate(2), wt); // Tabs -> Maintenance
+            e.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), wt); // Focus Oil Change
+            e.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), wt); // Enter Detail!
+            e.handle_input(KodoInput::CommanderRotate(2), wt); // Focus Distance slider
+            step_settled(&mut e, 65, &mut wt);
+            assert!(e.frame().vehicle_maint_editing);
+            assert_eq!(
+                e.nav_route(),
+                NavRoute::VehicleMaintDetail(MaintenanceServiceId::Oil)
+            );
+            shot("01-maint-detail-single-back", &e, &mut renderer)?;
             return Ok(());
         }
 
