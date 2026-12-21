@@ -480,14 +480,34 @@ impl KodoEngine {
             | Screen::Reverse => 2.0,
         };
         self.springs.cat_x.target = settings_cat_x(self.set_cat_idx, self.settings.len());
-        self.springs.vehicle_tab_x.target = crate::layout::vehicle_tab_x(self.vehicle_tab.index());
+        self.ensure_valid_vehicle_tab(false);
 
-        // Native 3-Tab Vehicle App live energy integration & wheel/stream animation kinematics
+        // Native Vehicle App v3.0 live energy integration, stability filter, skyline & slow whisper kinematics
         if let Some(regen_w) = self.vehicle_tel.regen_watts()
             && regen_w > 0
         {
             self.vehicle_tel.regen_wh_accum += (f32::from(regen_w) * dt) / 3600.0;
         }
+        let raw_load_w = self.vehicle_tel.elec_load_watts();
+        let raw_cap_pct = self.vehicle_tel.usable_cap_frac().map(|f| f * 100.0);
+        let raw_bus_v = self.vehicle_tel.bus_volts();
+        let raw_cap_v = self.vehicle_tel.cap_volts();
+        let raw_regen_w = self.vehicle_tel.regen_watts();
+        self.vehicle_tel.stability.step(
+            dt,
+            raw_load_w,
+            raw_cap_pct,
+            raw_bus_v,
+            raw_cap_v,
+            raw_regen_w,
+        );
+        let speed_kph_x10_now = self.vehicle_tel.speed_kph_x10;
+        let pt_now = self.vehicle_tel.powertrain;
+        let eco_now = self.vehicle_tel.eco;
+        self.vehicle_tel
+            .skyline
+            .step(dt, speed_kph_x10_now, raw_regen_w, &pt_now, &eco_now);
+
         let speed_mps = f32::from(self.vehicle_tel.speed_kph_x10) / 36.0;
         if speed_mps > 0.05 {
             // Mazda3 205/60R16 / 215/45R18 rolling radius ≈ 0.326 m
@@ -498,25 +518,29 @@ impl KodoEngine {
                 + (speed_mps * 22.0).min(520.0) * dt)
                 .rem_euclid(128.0);
         }
-        let regen_active = self.vehicle_tel.is_regen_active();
-        let supply_active = self.vehicle_tel.is_supply_active();
+        let elec_state = self.vehicle_tel.electrical_state();
+        let regen_active = elec_state == super::IeloopElectricalState::Regenerating;
+        let supply_active = elec_state == super::IeloopElectricalState::CapacitorSupply;
+        // Whisper-subtle v3.0 pulse drift: steady/bypass 24 px/s, regen 28 + 14 * regen_kw px/s
         if regen_active {
-            let regen_rate = 90.0
-                + (f32::from(self.vehicle_tel.regen_watts().unwrap_or(800)) / 3000.0)
-                    .clamp(0.0, 1.0)
-                    * 160.0;
+            let regen_kw = (f32::from(raw_regen_w.unwrap_or(800)) / 1000.0).clamp(0.0, 5.0);
+            let regen_rate = 28.0 + 14.0 * regen_kw;
             self.vehicle_tel.regen_flow_px =
                 (self.vehicle_tel.regen_flow_px + regen_rate * dt).rem_euclid(1000.0);
         }
-        if supply_active {
-            let supply_rate = 68.0
-                + (f32::from(self.vehicle_tel.elec_load_watts().unwrap_or(280)) / 1200.0)
-                    .clamp(0.0, 1.0)
-                    * 110.0;
+        if supply_active || matches!(elec_state, super::IeloopElectricalState::Direct12V(_)) {
             self.vehicle_tel.supply_flow_px =
-                (self.vehicle_tel.supply_flow_px + supply_rate * dt).rem_euclid(1000.0);
+                (self.vehicle_tel.supply_flow_px + 24.0 * dt).rem_euclid(1000.0);
         }
-        self.springs.vehicle_cap_s.target = self.vehicle_tel.cap_charge_frac().unwrap_or(0.0);
+        if self.vehicle_maint_reset_wave > 0.0 {
+            self.vehicle_maint_reset_wave = (self.vehicle_maint_reset_wave - dt * 1.15).max(0.0);
+        }
+        self.springs.vehicle_cap_s.target = self
+            .vehicle_tel
+            .stability
+            .display_cap_frac()
+            .or_else(|| self.vehicle_tel.usable_cap_frac())
+            .unwrap_or(0.0);
         self.springs.vehicle_regen_glow.target = if regen_active { 1.0 } else { 0.0 };
         self.springs.vehicle_supply_glow.target = if supply_active { 1.0 } else { 0.0 };
 
@@ -736,7 +760,7 @@ impl KodoEngine {
                     400.0
                 };
                 self.springs.focus_y.target = if self.vehicle_zone == VehicleZone::Tabs {
-                    98.0
+                    crate::layout::VEHICLE_TAB_BEAM_Y
                 } else {
                     266.0
                 };

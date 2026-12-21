@@ -55,8 +55,9 @@ use greenlight_kodo::state::{
     CAT_DISPLAY, DISPLAY_ROW_AUDIO_BREATH, DISPLAY_ROW_AUTO_SCREEN_OFF, DISPLAY_ROW_ILLUMINATION,
     DISPLAY_ROW_NIGHT_TRIM, DISPLAY_ROW_TIME_FORMAT, DISPLAY_ROW_TIMEZONE,
     DISPLAY_ROW_WAKE_FOR_NAV, KodoAction, KodoEngine, KodoInput, KodoSettingValue,
-    KodoVehicleState, LifecycleOpState, MapOrientation, PairedDeviceUi, ReverseExitPhase, Screen,
-    SettingRowId, TouchEventKind, VolHudPhase,
+    KodoVehicleState, LifecycleOpState, MaintenanceClusterSyncPlan, MapOrientation, PairedDeviceUi,
+    RECENT_DRIVES_MAX, RecentDriveEntry, ReverseExitPhase, Screen, SettingRowId, TouchEventKind,
+    VolHudPhase,
 };
 use greenlight_maps::{GeoCoord, GpsFix};
 use greenlight_recorder::{FlightEmitter, FlightEvent};
@@ -65,9 +66,11 @@ use mzd_protocol::{
     AckStatus, AudioEqParam, AudioStream as MzdAudioStream, BluetoothDevice, CarKey as MzdCarKey,
     DrmYieldReason, GUEST_CAP_BOOT_UI, GUEST_CAP_EXTENDED_TELEMETRY, GUEST_CAP_REVERSE_RENDER,
     HalCommand, HalEvent, HalFrame, INPUT_FLAG_STEALTH_DARK, INPUT_FLAG_WAKE_CONSUMED,
-    IgnitionState, InputKind, InputPhase, MzdFlags, MzdInputEvent, NightModePolicy, RadioBand,
-    RotaryId, StateSnapshot, UsbUpdateMode, VehicleGear, VehicleSettingKey as MzdVehicleSettingKey,
-    VehicleSettingValue,
+    IgnitionState, InputKind, InputPhase, MAINT_ACTION_RESET_OIL_CHANGE,
+    MAINT_ACTION_RESET_OIL_DETERIORATION, MAINT_ACTION_RESET_SCHEDULED_MAINT,
+    MAINT_ACTION_RESET_TIRE_ROTATION, MaintenanceAction, MzdFlags, MzdInputEvent, NightModePolicy,
+    RadioBand, RotaryId, StateSnapshot, UsbUpdateMode, VehicleGear,
+    VehicleSettingKey as MzdVehicleSettingKey, VehicleSettingValue,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::os::unix::io::RawFd;
@@ -2334,6 +2337,78 @@ fn hydrate_kodo_and_subsys_from_settings(
         let ui_devs = cached_paired_devices_to_ui(&settings.cached_paired_devices);
         engine.set_paired_devices(&ui_devs);
     }
+
+    // Wave 30: Hydrate persisted recent prior drives & Concept C Maintenance schedules.
+    if !settings.recent_drives.is_empty() {
+        let mut entries = [RecentDriveEntry::default(); RECENT_DRIVES_MAX];
+        let mut len = 0usize;
+        for d in settings.recent_drives.iter().take(RECENT_DRIVES_MAX) {
+            entries[len] = d.to_kodo();
+            len += 1;
+        }
+        engine.handle_input(KodoInput::RecentDrivesLoaded { entries, len }, 0.0);
+    }
+    engine.handle_input(
+        KodoInput::MaintenanceSchedulesLoaded(settings.maintenance_schedules.to_kodo()),
+        0.0,
+    );
+}
+
+/// Push debounced Stock Mazda cluster maintenance sync frames (`0x0145`/`0x0131`) strictly when
+/// parked + IG-ON + non-Reverse, tracking command IDs silently (`is_user = false`).
+#[allow(clippy::too_many_arguments)]
+fn maybe_sync_maint_cluster_plan(
+    mzd: &mut MzdGuestClient,
+    engine: &KodoEngine,
+    rev_hw: bool,
+    ignition: IgnitionState,
+    speed_kph_x10: u16,
+    gear: VehicleGear,
+    pending_maint_cmds: &mut HashMap<u32, (MaintenanceAction, bool)>,
+    last_synced_maint_plan: &mut Option<MaintenanceClusterSyncPlan>,
+) {
+    let parked_ig_on = !rev_hw
+        && ignition == IgnitionState::Run
+        && speed_kph_x10 == 0
+        && !matches!(
+            gear,
+            VehicleGear::Drive | VehicleGear::Low | VehicleGear::Reverse
+        );
+    if !parked_ig_on || !mzd.is_connected() {
+        return;
+    }
+    let tel = engine.vehicle_telemetry();
+    let plan = tel.maint_schedules.compute_cluster_sync_plan(
+        tel.powertrain.odometer_km,
+        tel.utc_day,
+        &tel.maint,
+    );
+    if *last_synced_maint_plan == Some(plan) {
+        return;
+    }
+    let mut all_sent = true;
+    for action in plan.to_actions() {
+        if let Some(id) = mzd.send_cmd_ack(HalCommand::MaintenanceAction(action)) {
+            if pending_maint_cmds.len() >= 32 {
+                pending_maint_cmds.clear();
+            }
+            pending_maint_cmds.insert(id, (action, false));
+        } else {
+            all_sent = false;
+            break;
+        }
+    }
+    if all_sent {
+        *last_synced_maint_plan = Some(plan);
+        gl_log!(
+            "MZD_MAINT_CLUSTER_SYNC: dist_km={} period={} due=[sched={},tire={},oil={}]",
+            plan.sched_dist_km,
+            plan.sched_period_u8,
+            plan.sched_due,
+            plan.tire_due,
+            plan.oil_due
+        );
+    }
 }
 
 /// Push persisted Guest display preferences to `mzdd` (called on boot and on `mzdd` reconnect).
@@ -3306,6 +3381,14 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
     if init_snap.seq != 0 && init_snap.speed_kph_x10 != 0 {
         engine.handle_input(KodoInput::VehicleSpeedChanged(init_snap.speed_kph_x10), 0.0);
     }
+    let mut last_battery_mv: Option<u16> = if init_snap.seq != 0 {
+        init_snap.battery_mv_opt()
+    } else {
+        None
+    };
+    if last_battery_mv.is_some() {
+        engine.handle_input(KodoInput::BatteryVoltageUpdated(last_battery_mv), 0.0);
+    }
 
     // 3. Open Vivante GC2000 GLES2 (`$MZD_DRM_DEVICE`) or CPU DRM fallback and paint real Frame 1.
     //    - `init_rev == true`: warms ONLY the single-pass Reverse shader (< 20 ms FMVSS 111!).
@@ -3459,7 +3542,10 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
     let mut pending_usb_update_cmd_id: Option<u32> = None;
     let mut pending_boot_menu_cmd_id: Option<u32> = None;
     let mut pending_reboot_stock_cmd_id: Option<u32> = None;
-    let mut pending_maint_cmd_id: Option<u32> = None;
+    let mut pending_maint_cmds: HashMap<u32, (MaintenanceAction, bool)> = HashMap::new();
+    let mut last_synced_maint_plan: Option<MaintenanceClusterSyncPlan> = None;
+    let mut last_utc_day: Option<u32> = None;
+    let mut drive_recorded_this_boot = false;
     let mut last_hud_hold = false;
     let mut native_touch_down = false;
     let mut last_proj_seq: u32 = 0;
@@ -3747,6 +3833,13 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
             last_live_usb_try = live_usb_try_now;
             engine.set_live_usb_try(last_live_usb_try);
         }
+        if snap.seq != 0 {
+            let snap_batt_mv = snap.battery_mv_opt();
+            if snap_batt_mv.is_some() && snap_batt_mv != last_battery_mv {
+                last_battery_mv = snap_batt_mv;
+                engine.handle_input(KodoInput::BatteryVoltageUpdated(last_battery_mv), elapsed_s);
+            }
+        }
 
         // 5c. Drain binary `/run/mzd/hal.sock` events (semantic VolumeUi, capabilities, BT, RDS, shutdown).
         mzd.drain_hal(&mut hal_batch);
@@ -3786,6 +3879,8 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                         // initial connect): drop pre-reconnect optimistic guards so subsequent
                         // hardware Audio/VehicleSetting snapshots hydrate cleanly.
                         vehicle_echo_guard.clear_pending();
+                        pending_maint_cmds.clear();
+                        last_synced_maint_plan = None;
                     }
                     let next_veh = mzd_hello_to_kodo_vehicle_state(&hello, &vehicle_state);
                     subsys.on_bose_amp_changed(next_veh.bose_amp_present, now_ms);
@@ -3903,6 +3998,20 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                         if send_shutdown_carplay_disconnect(continuity_bridge.as_mut(), now_ms) {
                             subsys.on_continuity_disconnected(now_ms, &mut engine, elapsed_s);
                         }
+                        if !drive_recorded_this_boot {
+                            let tel = engine.vehicle_telemetry();
+                            if let (Some(km), Some(l100)) =
+                                (tel.trip_distance_km(), tel.trip_avg_l_per_100km())
+                                && km >= 1.0
+                            {
+                                if storage.record_recent_drive(l100, km, tel.utc_day.unwrap_or(0)) {
+                                    gl_log!(
+                                        "MZD_RECENT_DRIVE_RECORDED: dist_km={km:.2} l_per_100km={l100:.2}"
+                                    );
+                                }
+                                drive_recorded_this_boot = true;
+                            }
+                        }
                         if let Err(e) =
                             flush_guest_storage_barrier(&mut async_storage, &mut storage)
                         {
@@ -3950,12 +4059,30 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                         acc_on,
                         stealth_dark,
                         ignition,
+                        battery_mv,
                         ..
                     } => {
+                        if battery_mv.is_some() && battery_mv != last_battery_mv {
+                            last_battery_mv = battery_mv;
+                            engine.handle_input(
+                                KodoInput::BatteryVoltageUpdated(last_battery_mv),
+                                elapsed_s,
+                            );
+                        }
                         if ignition != last_ignition {
                             last_ignition = ignition;
                             engine
                                 .handle_input(KodoInput::IgnitionStateChanged(ignition), elapsed_s);
+                            maybe_sync_maint_cluster_plan(
+                                &mut mzd,
+                                &engine,
+                                rev_hw,
+                                last_ignition,
+                                last_speed_kph_x10,
+                                last_vehicle_gear,
+                                &mut pending_maint_cmds,
+                                &mut last_synced_maint_plan,
+                            );
                         }
                         let (wake_opt, clear_screen_off) =
                             power_sync.on_power_event(acc_on, stealth_dark, &snap);
@@ -4115,6 +4242,16 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                                 },
                                 elapsed_s,
                             );
+                            maybe_sync_maint_cluster_plan(
+                                &mut mzd,
+                                &engine,
+                                rev_hw,
+                                last_ignition,
+                                last_speed_kph_x10,
+                                last_vehicle_gear,
+                                &mut pending_maint_cmds,
+                                &mut last_synced_maint_plan,
+                            );
                         }
                     }
                     HalEvent::EnergyEconomy(ev) => {
@@ -4122,6 +4259,9 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                     }
                     HalEvent::Maintenance(ev) => {
                         engine.handle_input(KodoInput::MaintenanceUpdated(ev), elapsed_s);
+                    }
+                    HalEvent::Powertrain(pt) => {
+                        engine.handle_input(KodoInput::PowertrainUpdated(pt), elapsed_s);
                     }
                     HalEvent::Lifecycle {
                         storage: backing,
@@ -4183,22 +4323,35 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                             );
                         }
                     }
-                    if pending_maint_cmd_id == Some(id) {
-                        pending_maint_cmd_id = None;
+                    if let Some((act, is_user)) = pending_maint_cmds.remove(&id) {
                         gl_log!(
-                            "MZD_MAINT_ACTION_ACK: id={id} status={:?} detail={}",
+                            "MZD_MAINT_ACTION_ACK: id={id} action={} user={is_user} status={:?} detail={}",
+                            act.action,
                             ack.status,
                             ack.detail
                         );
-                        if ack.status != AckStatus::Ok && !rev_hw {
-                            let msg = if ack.status == AckStatus::BlockedByInterlock {
-                                "Shift to Park to reset"
-                            } else if !ack.detail.is_empty() {
-                                ack.detail.as_str()
-                            } else {
-                                "Vehicle reset unavailable"
-                            };
-                            engine.set_status_notice_for(msg, 3.0);
+                        if is_user {
+                            if ack.status == AckStatus::Ok
+                                && matches!(
+                                    act.action,
+                                    MAINT_ACTION_RESET_OIL_DETERIORATION
+                                        | MAINT_ACTION_RESET_OIL_CHANGE
+                                        | MAINT_ACTION_RESET_TIRE_ROTATION
+                                        | MAINT_ACTION_RESET_SCHEDULED_MAINT
+                                )
+                            {
+                                engine
+                                    .handle_input(KodoInput::MaintenanceResetConfirmed, elapsed_s);
+                            } else if ack.status != AckStatus::Ok && !rev_hw {
+                                let msg = if ack.status == AckStatus::BlockedByInterlock {
+                                    "Shift to Park (IG-ON) to reset"
+                                } else if !ack.detail.is_empty() {
+                                    ack.detail.as_str()
+                                } else {
+                                    "Vehicle action unavailable"
+                                };
+                                engine.set_status_notice_for(msg, 3.0);
+                            }
                         }
                     }
                     if pending_usb_update_cmd_id == Some(id) {
@@ -5412,17 +5565,35 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                     }
                 }
                 KodoAction::MaintenanceAction(action) => {
-                    pending_maint_cmd_id = mzd.send_cmd_ack(HalCommand::MaintenanceAction(action));
+                    let cmd_id = mzd.send_cmd_ack(HalCommand::MaintenanceAction(action));
                     gl_log!(
                         "MZD_MAINT_ACTION_REQ: id={:?} action={} val={} dist={}",
-                        pending_maint_cmd_id,
+                        cmd_id,
                         action.action,
                         action.value_u8,
                         action.distance_u32
                     );
-                    if pending_maint_cmd_id.is_none() && !rev_hw {
+                    if let Some(id) = cmd_id {
+                        if pending_maint_cmds.len() >= 32 {
+                            pending_maint_cmds.clear();
+                        }
+                        pending_maint_cmds.insert(id, (action, true));
+                    } else if !rev_hw {
                         engine.set_status_notice_for("Mazda HAL unavailable", 3.0);
                     }
+                }
+                KodoAction::MaintenanceSchedulesUpdated(sched) => {
+                    let _ = storage.set_maintenance_schedules(sched);
+                    maybe_sync_maint_cluster_plan(
+                        &mut mzd,
+                        &engine,
+                        rev_hw,
+                        last_ignition,
+                        last_speed_kph_x10,
+                        last_vehicle_gear,
+                        &mut pending_maint_cmds,
+                        &mut last_synced_maint_plan,
+                    );
                 }
                 KodoAction::RequestDeepSleep => {
                     if !engine.frame().awake && !rev_hw {
@@ -5640,6 +5811,11 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                 },
                 elapsed_s,
             );
+            let utc_day_now = (clk.valid && unix_s > 0).then_some((unix_s / 86_400) as u32);
+            if utc_day_now != last_utc_day {
+                last_utc_day = utc_day_now;
+                engine.handle_input(KodoInput::UtcDayUpdated(last_utc_day), elapsed_s);
+            }
             if let Some((usb_st, tracks)) = media::cached_usb_kodo_snapshot(&mut last_usb_gen) {
                 engine.set_usb_tracks(usb_st, &tracks);
             }

@@ -2,14 +2,8 @@
 
 use greenlight_compositor::HudManeuver;
 use mzd_protocol::{
-    AudioEqParam, EEM_VALID_CLUSTER_AVG, EEM_VALID_IELOOP_BARS, EEM_VALID_IELOOP_FLOW,
-    EEM_VALID_IELOOP_TOTALS, EEM_VALID_IELOOP_WARN, EEM_VALID_ISTOP_READINESS,
-    EEM_VALID_ISTOP_STATE, EEM_VALID_PULSES, EEM_VALID_UNITS, EnergyEconomyEvent,
-    ISTOP_FLAG_DENY_AC, ISTOP_FLAG_DENY_BATT, ISTOP_FLAG_LAMP_AMBER, ISTOP_FLAG_LAMP_GREEN,
-    ISTOP_FLAG_PT_READY, ISTOP_FLAG_READY, IgnitionState, MAINT_VALID_MAINT_WRENCH,
-    MAINT_VALID_OIL_DTR_ACTIVE, MAINT_VALID_OIL_DTR_PCT, MAINT_VALID_OIL_DTR_WARN,
-    MAINT_VALID_OIL_LEVEL_MONITOR, MAINT_VALID_OIL_LEVEL_SENS_WARN, MaintenanceAction,
-    MaintenanceEvent, UsbUpdateMode, VehicleGear, VehicleSettingKey, VehicleSettingValue,
+    AudioEqParam, EnergyEconomyEvent, IgnitionState, MaintenanceAction, MaintenanceEvent,
+    PowertrainTelemetry, UsbUpdateMode, VehicleGear, VehicleSettingKey, VehicleSettingValue,
 };
 
 use super::data::{
@@ -17,6 +11,10 @@ use super::data::{
     settings_cat_x,
 };
 use super::pose::{pose_to_mvp_800x480, project_plane_point_800x480};
+use super::vehicle::{
+    EconomyChartView, FuelEconomyUnit, KodoMaintenanceSchedules, KodoVehicleTelemetry,
+    MaintenanceServiceId, RecentDriveEntry,
+};
 
 pub const MORPH_N: usize = 48;
 pub use crate::layout::{
@@ -279,13 +277,13 @@ impl VehicleTab {
         }
     }
 
-    /// Number of interactive confirm-gated reset buttons on this tab (`0`, `1`, or `4`).
+    /// Number of interactive items on this tab in summary view (`0`, `2`, or `3`).
     #[inline]
     pub const fn action_count(self) -> usize {
         match self {
             Self::IEloop => 0,
-            Self::Economy => 1,
-            Self::Maintenance => 4,
+            Self::Economy => 2,
+            Self::Maintenance => 3,
         }
     }
 }
@@ -305,302 +303,6 @@ pub enum OilLevelTone {
     Good,
     Warn,
     Fault,
-}
-
-/// Zero-allocation live Vehicle telemetry snapshot (i-ELOOP, Economy, i-stop, Maintenance,
-/// drive-session trip integration, and wheel/flow animation accumulators; Wave 29).
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct KodoVehicleTelemetry {
-    pub eco: EnergyEconomyEvent,
-    pub maint: MaintenanceEvent,
-    pub speed_kph_x10: u16,
-    pub gear: VehicleGear,
-    pub parking_brake: bool,
-    pub ignition: IgnitionState,
-    pub trip_start_odo_pulse: Option<u32>,
-    pub trip_start_fuel_pulse: Option<u32>,
-    pub regen_wh_accum: f32,
-    pub wheel_angle_rad: f32,
-    pub road_scroll_px: f32,
-    pub regen_flow_px: f32,
-    pub supply_flow_px: f32,
-}
-
-impl Default for KodoVehicleTelemetry {
-    fn default() -> Self {
-        let maint = MaintenanceEvent {
-            oil_deterioration_pct: 0xFF,
-            ..MaintenanceEvent::default()
-        };
-        Self {
-            eco: EnergyEconomyEvent::default(),
-            maint,
-            speed_kph_x10: 0,
-            gear: VehicleGear::Unknown,
-            parking_brake: false,
-            ignition: IgnitionState::Run,
-            trip_start_odo_pulse: None,
-            trip_start_fuel_pulse: None,
-            regen_wh_accum: 0.0,
-            wheel_angle_rad: 0.0,
-            road_scroll_px: 0.0,
-            regen_flow_px: 0.0,
-            supply_flow_px: 0.0,
-        }
-    }
-}
-
-impl KodoVehicleTelemetry {
-    /// True when the Vehicle app should display imperial units (`mi`, `mph`, `MPG`),
-    /// honoring live BCM `DistanceUnitMiles` first, then `0x0124` `dist_unit_cfg`, defaulting US imperial.
-    pub fn is_imperial_units(&self, vehicle_state: &KodoVehicleState) -> bool {
-        if let Some(slot) =
-            super::data::vehicle_setting_key_slot(VehicleSettingKey::DistanceUnitMiles)
-            && vehicle_state.bcm_verified[slot]
-        {
-            return vehicle_state.bcm_values[slot] != 0;
-        }
-        if (self.eco.valid_mask & EEM_VALID_UNITS) != 0 && self.eco.dist_unit_cfg != 0 {
-            return self.eco.dist_unit_cfg == 2;
-        }
-        true
-    }
-
-    /// Cluster average fuel economy (`MPG` when `imperial`, else `L/100km`), or `None` when
-    /// unobserved or SNA (`0`, `0xFFFD..=0xFFFF`).
-    pub fn cluster_avg_display(&self, imperial: bool) -> Option<f32> {
-        if (self.eco.valid_mask & EEM_VALID_CLUSTER_AVG) == 0 {
-            return None;
-        }
-        let raw = self.eco.cluster_avg_fuel_raw;
-        if raw == 0 || raw >= 0xFFFD {
-            return None;
-        }
-        let l_per_100km = f32::from(raw) * 0.01;
-        if l_per_100km <= 0.01 {
-            return None;
-        }
-        if imperial {
-            Some(235.214_58 / l_per_100km)
-        } else {
-            Some(l_per_100km)
-        }
-    }
-
-    /// Current-drive accumulated distance in kilometers (`0.20 m` per unwrapped `0x0107` pulse).
-    pub fn trip_distance_km(&self) -> Option<f32> {
-        if (self.eco.valid_mask & EEM_VALID_PULSES) == 0 {
-            return None;
-        }
-        let start = self.trip_start_odo_pulse?;
-        let delta = self.eco.odo_pulse_total.saturating_sub(start);
-        Some(delta as f32 * 0.0002)
-    }
-
-    /// Current-drive accumulated fuel consumed in liters (`0.0002 L` per unwrapped `0x0107` pulse).
-    pub fn trip_fuel_l(&self) -> Option<f32> {
-        if (self.eco.valid_mask & EEM_VALID_PULSES) == 0 {
-            return None;
-        }
-        let start = self.trip_start_fuel_pulse?;
-        let delta = self.eco.fuel_pulse_total.saturating_sub(start);
-        Some(delta as f32 * 0.0002)
-    }
-
-    /// Honest current-drive fuel economy (`MPG` or `L/100km`); returns `None` until `>= 0.2 km`
-    /// driven and `> 0.001 L` consumed so short drives never explode to infinity.
-    pub fn trip_avg_display(&self, imperial: bool) -> Option<f32> {
-        let km = self.trip_distance_km()?;
-        let fuel_l = self.trip_fuel_l()?;
-        if km < 0.2 || fuel_l <= 0.001 {
-            return None;
-        }
-        let l_per_100km = (fuel_l / km) * 100.0;
-        if l_per_100km <= 0.01 {
-            return None;
-        }
-        if imperial {
-            Some(235.214_58 / l_per_100km)
-        } else {
-            Some(l_per_100km)
-        }
-    }
-
-    /// Capacitor charge percentage (`0..=100`) when directly reported via `0x0112`.
-    pub const fn cap_soc_pct(&self) -> Option<u8> {
-        if (self.eco.valid_mask & EEM_VALID_IELOOP_WARN) != 0 && self.eco.cap_soc_pct_warn <= 100 {
-            Some(self.eco.cap_soc_pct_warn)
-        } else {
-            None
-        }
-    }
-
-    /// Capacitor charge bar count (`0..=6`) from `0x0179` (`cap_soc_level`) or `0x0147` (`cap_charge_bar_lvl`).
-    pub const fn cap_charge_bars(&self) -> Option<u8> {
-        if (self.eco.valid_mask & EEM_VALID_IELOOP_FLOW) != 0 && self.eco.cap_soc_level <= 6 {
-            Some(self.eco.cap_soc_level)
-        } else if (self.eco.valid_mask & EEM_VALID_IELOOP_BARS) != 0
-            && self.eco.cap_charge_bar_lvl <= 6
-        {
-            Some(self.eco.cap_charge_bar_lvl)
-        } else {
-            None
-        }
-    }
-
-    /// Normalized capacitor charge fraction (`0.0..=1.0`), or `None` if unobserved.
-    pub fn cap_charge_frac(&self) -> Option<f32> {
-        if let Some(pct) = self.cap_soc_pct() {
-            Some(f32::from(pct) / 100.0)
-        } else {
-            self.cap_charge_bars()
-                .map(|bars| (f32::from(bars) / 6.0).clamp(0.0, 1.0))
-        }
-    }
-
-    /// True while i-ELOOP regenerative charging is actively flowing from wheels/alternator.
-    pub const fn is_regen_active(&self) -> bool {
-        ((self.eco.valid_mask & EEM_VALID_IELOOP_TOTALS) != 0
-            && self.eco.regen_power_iel_raw > 0
-            && self.eco.regen_power_iel_raw != 0xFFFF)
-            || ((self.eco.valid_mask & EEM_VALID_IELOOP_BARS) != 0
-                && self.eco.regen_bar_lvl >= 1
-                && self.eco.regen_bar_lvl <= 10)
-            || ((self.eco.valid_mask & EEM_VALID_IELOOP_FLOW) != 0
-                && (self.eco.energy_flow_state == 1 || self.eco.energy_flow_state == 3))
-    }
-
-    /// True while the EDLC capacitor is actively powering cabin 12 V loads via the DC-DC converter.
-    pub const fn is_supply_active(&self) -> bool {
-        ((self.eco.valid_mask & EEM_VALID_IELOOP_BARS) != 0 && self.eco.cap_to_elec_active != 0)
-            || ((self.eco.valid_mask & EEM_VALID_IELOOP_FLOW) != 0
-                && (self.eco.energy_flow_state == 2 || self.eco.energy_flow_state == 3))
-    }
-
-    pub const fn regen_watts(&self) -> Option<u16> {
-        if (self.eco.valid_mask & EEM_VALID_IELOOP_TOTALS) != 0
-            && self.eco.regen_power_iel_raw != 0xFFFF
-        {
-            Some(self.eco.regen_power_iel_raw)
-        } else {
-            None
-        }
-    }
-
-    pub const fn elec_load_watts(&self) -> Option<u16> {
-        if (self.eco.valid_mask & EEM_VALID_IELOOP_TOTALS) != 0
-            && self.eco.elec_load_iel_raw != 0xFFFF
-        {
-            Some(self.eco.elec_load_iel_raw)
-        } else {
-            None
-        }
-    }
-
-    /// i-stop Engine readiness (`Some(true)` = ready, `Some(false)` = not ready, `None` = unobserved).
-    pub const fn istop_engine_ready(&self) -> Option<bool> {
-        if (self.eco.valid_mask & EEM_VALID_ISTOP_READINESS) != 0 {
-            Some((self.eco.istop_flags & ISTOP_FLAG_PT_READY) != 0)
-        } else {
-            None
-        }
-    }
-
-    /// i-stop Battery readiness (`Some(true)` when not denied by battery).
-    pub const fn istop_battery_ready(&self) -> Option<bool> {
-        if (self.eco.valid_mask & EEM_VALID_ISTOP_READINESS) != 0 {
-            Some((self.eco.istop_flags & ISTOP_FLAG_DENY_BATT) == 0)
-        } else {
-            None
-        }
-    }
-
-    /// i-stop A/C readiness (`Some(true)` when not denied by climate control).
-    pub const fn istop_ac_ready(&self) -> Option<bool> {
-        if (self.eco.valid_mask & EEM_VALID_ISTOP_READINESS) != 0 {
-            Some((self.eco.istop_flags & ISTOP_FLAG_DENY_AC) == 0)
-        } else {
-            None
-        }
-    }
-
-    /// Master i-stop status label and semantic tone.
-    pub const fn istop_master_status(&self) -> (&'static str, OilLevelTone) {
-        let has_state = (self.eco.valid_mask & EEM_VALID_ISTOP_STATE) != 0;
-        let has_ready = (self.eco.valid_mask & EEM_VALID_ISTOP_READINESS) != 0;
-        if !has_state && !has_ready {
-            return ("i-stop  --", OilLevelTone::Muted);
-        }
-        if has_state && (self.eco.istop_flags & ISTOP_FLAG_LAMP_AMBER) != 0 {
-            return ("i-stop  OFF", OilLevelTone::Warn);
-        }
-        if has_state
-            && (self.eco.siss_status == 2 || (self.eco.istop_flags & ISTOP_FLAG_LAMP_GREEN) != 0)
-        {
-            return ("i-stop  ACTIVE", OilLevelTone::Good);
-        }
-        if has_ready && (self.eco.istop_flags & ISTOP_FLAG_READY) != 0 {
-            return ("i-stop  READY", OilLevelTone::Good);
-        }
-        ("i-stop  STANDBY", OilLevelTone::Muted)
-    }
-
-    /// Flexible oil life remaining percentage (`0..=100`), or `None` if fixed-interval / unobserved.
-    pub const fn oil_life_pct(&self) -> Option<u8> {
-        if (self.maint.valid_mask & MAINT_VALID_OIL_DTR_PCT) != 0
-            && self.maint.oil_deterioration_pct <= 100
-        {
-            Some(self.maint.oil_deterioration_pct)
-        } else {
-            None
-        }
-    }
-
-    pub const fn is_oil_life_fixed_mode(&self) -> bool {
-        (self.maint.valid_mask & MAINT_VALID_OIL_DTR_ACTIVE) != 0
-            && self.maint.oil_deterioration_active == 0
-    }
-
-    pub const fn is_oil_life_warn(&self) -> bool {
-        ((self.maint.valid_mask & MAINT_VALID_OIL_DTR_WARN) != 0
-            && self.maint.oil_deterioration_warn != 0)
-            || ((self.maint.valid_mask & MAINT_VALID_OIL_DTR_PCT) != 0
-                && self.maint.oil_deterioration_pct < 20)
-    }
-
-    /// Decoded Mazda engine oil level monitor status & semantic tone (`0x011E`).
-    pub const fn oil_level_status(&self) -> (&'static str, OilLevelTone) {
-        if (self.maint.valid_mask & MAINT_VALID_OIL_LEVEL_SENS_WARN) != 0
-            && self.maint.oil_level_sens_warn != 0
-        {
-            return ("Sensor Fault", OilLevelTone::Fault);
-        }
-        if (self.maint.valid_mask & MAINT_VALID_OIL_LEVEL_MONITOR) == 0 {
-            return ("--", OilLevelTone::Muted);
-        }
-        match self.maint.oil_level_monitor {
-            0 => ("Preparing", OilLevelTone::Muted),
-            1 => ("Measuring", OilLevelTone::Muted),
-            2 => ("Low — Add Oil", OilLevelTone::Warn),
-            3..=6 => ("Level OK", OilLevelTone::Good),
-            7..=10 => ("High", OilLevelTone::Warn),
-            11 => ("Not Equipped", OilLevelTone::Muted),
-            12 => ("Sensor Fault", OilLevelTone::Fault),
-            _ => ("--", OilLevelTone::Muted),
-        }
-    }
-
-    /// Decoded cluster service wrench status & semantic tone (`0x0143`).
-    pub const fn maint_wrench_status(&self) -> (&'static str, OilLevelTone) {
-        if (self.maint.valid_mask & MAINT_VALID_MAINT_WRENCH) == 0 {
-            return ("--", OilLevelTone::Muted);
-        }
-        if self.maint.maint_wrench_active != 0 {
-            ("Service Due", OilLevelTone::Warn)
-        } else {
-            ("All Clear", OilLevelTone::Good)
-        }
-    }
 }
 
 /// Offline Vector Map camera orientation mode (#24).
@@ -1063,10 +765,11 @@ pub enum ConfirmKind {
     /// Actions: `Cancel` (focused default, idx 0) · `Try` (idx 1) [· `Install` (idx 2, if `can_install`)].
     /// Selecting `Install` hands off directly to standalone `mzd-boot`'s confirmation screen.
     UsbOsBundlePrompt { bundle: UsbOsBundleUi },
-    /// Parked-only confirmation for Vehicle Economy / Maintenance resets (`CmdMaintenanceAction`, Wave 29).
+    /// Parked-only confirmation for Vehicle Economy / Maintenance resets (`CmdMaintenanceAction`, Wave 29/30).
     /// Actions: `Cancel` (focused default, idx 0) · `Reset` (idx 1).
     MaintenanceReset {
         action: MaintenanceAction,
+        service: Option<MaintenanceServiceId>,
         title: &'static str,
         detail: &'static str,
     },
@@ -1331,6 +1034,23 @@ pub enum KodoInput {
     },
     /// Wave 29: Live ignition state (`HalEvent::Power`) driving `"Ignition Required"` interlocks.
     IgnitionStateChanged(IgnitionState),
+    /// Wave 30: Normalized powertrain telemetry (`HalEvent::Powertrain`, `0x0016`: RPM, speed,
+    /// coolant temp, odometer, fuel level, CAN 12 V rail, pedal position).
+    PowertrainUpdated(PowertrainTelemetry),
+    /// Wave 30: Calibrated ATOD ADC 12 V rail in millivolts (`StateSnapshot::battery_mv_opt` / `HalEvent::Power`).
+    BatteryVoltageUpdated(Option<u16>),
+    /// Wave 30: Validated UTC epoch day (`unix_s / 86400`) for maintenance calendar tracking.
+    UtcDayUpdated(Option<u32>),
+    /// Wave 30: Hydrate persisted recent prior drives from `$MZD_GUEST_DIR/settings.json`.
+    RecentDrivesLoaded {
+        entries: [RecentDriveEntry; super::vehicle::RECENT_DRIVES_MAX],
+        len: usize,
+    },
+    /// Wave 30: Hydrate persisted Maintenance schedules & baselines from `$MZD_GUEST_DIR/settings.json`.
+    MaintenanceSchedulesLoaded(KodoMaintenanceSchedules),
+    /// Wave 30: Authoritative `AckStatus::Ok` from `mzdd` on a user Maintenance reset, triggering
+    /// the emerald chassis reset-wave sweep animation.
+    MaintenanceResetConfirmed,
 }
 
 /// Zero-allocation `Copy` payload mirroring `mzd_protocol::VehicleSettingValue` for [`KodoAction`].
@@ -1441,8 +1161,11 @@ pub enum KodoAction {
     DismissFirstBootNotice,
     /// Issue #55: Driver dismissed Step-3 fail-closed `Failed` cancel screen (`[Done]`).
     DismissLifecycleFailure,
-    /// Wave 29: Driver confirmed a parked-only Maintenance or Average Fuel reset (`CmdMaintenanceAction`).
+    /// Wave 29/30: Driver confirmed a parked-only Maintenance or Average Fuel reset (`CmdMaintenanceAction`).
     MaintenanceAction(MaintenanceAction),
+    /// Wave 30: Maintenance schedule or baseline changed in Kodo -> persist to `$MZD_GUEST_DIR`
+    /// and sync cluster `0x0145`/`0x0131` reminders when parked + IG-ON.
+    MaintenanceSchedulesUpdated(KodoMaintenanceSchedules),
     RequestDeepSleep,
 }
 
@@ -1772,7 +1495,7 @@ pub struct KodoFrameState {
     // Offline Vector Maps (#24)
     pub map: MapFrameState,
 
-    // Native 3-Tab Kodo Vehicle App (Wave 29: i-ELOOP / Economy / Maintenance)
+    // Native Kodo Vehicle App v3.0 (i-ELOOP / Economy / Maintenance)
     pub vehicle_tab: VehicleTab,
     pub vehicle_zone: VehicleZone,
     pub vehicle_action_idx: usize,
@@ -1780,6 +1503,14 @@ pub struct KodoFrameState {
     pub vehicle_cap_s: f32,
     pub vehicle_regen_glow: f32,
     pub vehicle_supply_glow: f32,
+    pub vehicle_ieloop_equipped: bool,
+    pub vehicle_eco_chart_view: EconomyChartView,
+    pub vehicle_fuel_unit: FuelEconomyUnit,
+    pub vehicle_maint_focus_row: usize,
+    pub vehicle_maint_editing: bool,
+    pub vehicle_maint_edit_row: usize,
+    pub vehicle_maint_adjusting: bool,
+    pub vehicle_maint_reset_wave: f32,
     pub vehicle_tel: KodoVehicleTelemetry,
     pub vehicle_imperial: bool,
 
@@ -1940,10 +1671,18 @@ impl Default for KodoFrameState {
             vehicle_tab: VehicleTab::IEloop,
             vehicle_zone: VehicleZone::Tabs,
             vehicle_action_idx: 0,
-            vehicle_tab_x: 208.0,
+            vehicle_tab_x: 188.0,
             vehicle_cap_s: 0.0,
             vehicle_regen_glow: 0.0,
             vehicle_supply_glow: 0.0,
+            vehicle_ieloop_equipped: false,
+            vehicle_eco_chart_view: EconomyChartView::Skyline15Min,
+            vehicle_fuel_unit: FuelEconomyUnit::MpgUs,
+            vehicle_maint_focus_row: 0,
+            vehicle_maint_editing: false,
+            vehicle_maint_edit_row: 0,
+            vehicle_maint_adjusting: false,
+            vehicle_maint_reset_wave: 0.0,
             vehicle_tel: KodoVehicleTelemetry::default(),
             vehicle_imperial: true,
             clock_hour_24: 9,

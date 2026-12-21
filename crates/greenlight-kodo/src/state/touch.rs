@@ -18,10 +18,10 @@ use super::settings::settings_row_screen_y;
 use super::springs::rubber_band;
 use super::{
     AudioSource, AudioStream, BootVeilPhase, FmMode, KodoAction, KodoEngine, LifecycleOpState,
-    SET_ROW_PITCH, SET_ROW_TOP, SET_VISIBLE_ROWS, STANDBY_ROW_PITCH, STANDBY_ROW_TOP, Screen,
-    SettingKind, SettingsRowAction, SettingsZone, StandbyMode, TouchEventKind, VOL_TOUCH_Y_BOT,
-    VOL_TOUCH_Y_TOP, VehicleTab, VehicleZone, VolHudPhase, ease_out_cubic_01,
-    inverse_perceptual_volume_taper,
+    MaintenanceEditRowKind, MaintenanceServiceId, SET_ROW_PITCH, SET_ROW_TOP, SET_VISIBLE_ROWS,
+    STANDBY_ROW_PITCH, STANDBY_ROW_TOP, Screen, SettingKind, SettingsRowAction, SettingsZone,
+    StandbyMode, TouchEventKind, VOL_TOUCH_Y_BOT, VOL_TOUCH_Y_TOP, VehicleTab, VehicleZone,
+    VolHudPhase, ease_out_cubic_01, inverse_perceptual_volume_taper,
 };
 use crate::layout::{
     AUDIO_BOTTOM_SHELF_TOP_Y, DEV_HORIZON_LEFT_MAX_X, DEV_HORIZON_RIGHT_MIN_X, FM_FREQ_MIN,
@@ -31,12 +31,15 @@ use crate::layout::{
     HIT_MAPS_ZOOM_PLUS, HIT_MID_CALL_TIMER, HIT_OVERLAY_ACTION_BAND, HIT_PAIRING_HORIZON_CTA,
     HIT_SETTINGS_RAIL, HIT_STANDBY_DEVICE_LIST, HIT_STANDBY_FAULT_CTA, HIT_STANDBY_PAIRING_CTA,
     HIT_SUB_CARPLAY_STATUS, HIT_TOP_BACK, HIT_TOP_BACK_FM, HIT_TOP_BACK_MAPS, HIT_USB_TAB,
-    HIT_VEHICLE_ECO_RESET, HIT_VEHICLE_TABS, HIT_VOL_CRESCENT, HOME_TAP_LEFT_MAX_X,
-    HOME_TAP_RIGHT_MIN_X, PHONE_INLINE_DISMISS_BELOW_DY, SETTINGS_PANE_TOP_Y,
-    SETTINGS_ROW_HALF_HIT_H, SLIDER_REST_HIT_X0, SLIDER_REST_HIT_X1, audio_wave_x_to_frac,
-    confirm_touch_action_idx, device_dot_index_at, home_bead_index_at_x, phone_inline_action_band,
-    slider_expand_x_to_norm, slider_expanded_hit_rect, slider_rest_x_to_norm, usb_track_index_at_x,
-    vehicle_maint_action_at, vehicle_tab_index_at_x,
+    HIT_VEHICLE_ECO_CHART_TOGGLE, HIT_VEHICLE_ECO_RESET, HIT_VEHICLE_MAINT_EDIT_BACK,
+    HIT_VEHICLE_TABS, HIT_VOL_CRESCENT, HOME_TAP_LEFT_MAX_X, HOME_TAP_RIGHT_MIN_X,
+    PHONE_INLINE_DISMISS_BELOW_DY, SETTINGS_PANE_TOP_Y, SETTINGS_ROW_HALF_HIT_H,
+    SLIDER_REST_HIT_X0, SLIDER_REST_HIT_X1, VEHICLE_MAINT_SLIDER_HIT_X0,
+    VEHICLE_MAINT_SLIDER_HIT_X1, audio_wave_x_to_frac, confirm_touch_action_idx,
+    device_dot_index_at, home_bead_index_at_x, phone_inline_action_band, slider_expand_x_to_norm,
+    slider_expanded_hit_rect, slider_rest_x_to_norm, usb_track_index_at_x, vehicle_maint_action_at,
+    vehicle_maint_chassis_service_at, vehicle_maint_edit_row_at, vehicle_maint_slider_x_to_norm,
+    vehicle_tab_index_at_x_for,
 };
 use crate::tokens::SCREEN_CENTER_X;
 
@@ -49,6 +52,7 @@ pub(crate) enum DragMode {
     DeviceDive,
     SetScroll,
     SetSlider,
+    VehMaintSlider,
     FmWave,
     MapPan,
 }
@@ -315,6 +319,32 @@ impl KodoEngine {
             }
         }
 
+        // Priority 2b: Direct horizontal drag on Concept C Maintenance Distance/Time slider
+        if self.screen == Screen::Vehicle
+            && self.vehicle_tab == VehicleTab::Maintenance
+            && self.vehicle_maint_editing
+            && (VEHICLE_MAINT_SLIDER_HIT_X0..=VEHICLE_MAINT_SLIDER_HIT_X1).contains(&x)
+        {
+            let svc = MaintenanceServiceId::from_index(self.vehicle_maint_focus_row);
+            let (rows, row_count) = self.vehicle_tel.maint_schedules.edit_rows(svc);
+            if let Some(er) = vehicle_maint_edit_row_at(x, y, row_count)
+                && matches!(
+                    rows[er],
+                    MaintenanceEditRowKind::DistanceSlider | MaintenanceEditRowKind::TimeSlider
+                )
+            {
+                self.vehicle_zone = VehicleZone::Actions;
+                self.vehicle_maint_edit_row = er;
+                self.vehicle_maint_adjusting = true;
+                drag.mode = DragMode::VehMaintSlider;
+                drag.slider_cat_idx = svc.index();
+                drag.slider_row_idx = er;
+                self.drag = Some(drag);
+                self.set_maint_slider_norm(svc, rows[er], vehicle_maint_slider_x_to_norm(x));
+                return;
+            }
+        }
+
         // Priority 3: Direct touch scrub/tune along FM/USB woven silk wave (when USB has tracks or FM active)
         if self.screen == Screen::Fm
             && HIT_AUDIO_WAVE.contains(x, y)
@@ -368,6 +398,20 @@ impl KodoEngine {
             let row_i = drag.slider_row_idx;
             self.drag = Some(drag);
             self.apply_slider_touch_x(cat_i, row_i, x);
+            return;
+        }
+
+        if drag.mode == DragMode::VehMaintSlider {
+            if dx.abs() > 4.0 {
+                drag.moved = true;
+            }
+            let svc = MaintenanceServiceId::from_index(drag.slider_cat_idx);
+            let row_i = drag.slider_row_idx;
+            let (rows, row_count) = self.vehicle_tel.maint_schedules.edit_rows(svc);
+            self.drag = Some(drag);
+            if row_i < row_count {
+                self.set_maint_slider_norm(svc, rows[row_i], vehicle_maint_slider_x_to_norm(x));
+            }
             return;
         }
 
@@ -644,6 +688,10 @@ impl KodoEngine {
                 // Dragged or tapped live on active slider — stay in adjust until outside tap or Push/Back
                 return;
             }
+            DragMode::VehMaintSlider => {
+                self.vehicle_maint_adjusting = false;
+                return;
+            }
             DragMode::FmWave if d.moved => return,
             DragMode::FmWave | DragMode::Tap => {}
         }
@@ -804,42 +852,66 @@ impl KodoEngine {
                     self.go_screen(Screen::Home);
                     return;
                 }
-                // Mid-call top-center timer jumps straight to CarPlay
-                if self.frame.active_call_secs.is_some()
-                    && self.carplay_live
-                    && HIT_MID_CALL_TIMER.contains(x, y)
-                {
-                    self.go_screen(Screen::CarPlay);
-                    return;
-                }
                 // Top-right live CarPlay dot + Wi-Fi jumps straight back into CarPlay
                 if HIT_SUB_CARPLAY_STATUS.contains_x_incl_y_excl(x, y) && self.carplay_live {
                     self.go_screen(Screen::CarPlay);
                     return;
                 }
-                // 3-tab top rail (`i-ELOOP`, `Economy`, `Maintenance`)
+                // Single-row top-bar Vehicle tabs (equipment-honest 3-tab or 2-tab layout!)
                 if HIT_VEHICLE_TABS.contains(x, y) {
-                    if let Some(tab_idx) = vehicle_tab_index_at_x(x) {
+                    if let Some(tab_idx) = vehicle_tab_index_at_x_for(x, self.vehicle_has_ieloop())
+                    {
                         self.vehicle_tab = VehicleTab::from_index(tab_idx);
                         self.vehicle_zone = VehicleZone::Tabs;
                         self.vehicle_action_idx = 0;
+                        self.vehicle_maint_editing = false;
+                        self.vehicle_maint_adjusting = false;
                     }
                     return;
                 }
                 match self.vehicle_tab {
                     VehicleTab::IEloop => {}
                     VehicleTab::Economy => {
-                        if HIT_VEHICLE_ECO_RESET.contains(x, y) {
+                        if HIT_VEHICLE_ECO_CHART_TOGGLE.contains(x, y) {
                             self.vehicle_zone = VehicleZone::Actions;
                             self.vehicle_action_idx = 0;
-                            self.request_vehicle_reset(VehicleTab::Economy, 0);
+                            self.toggle_vehicle_eco_chart_view();
+                        } else if HIT_VEHICLE_ECO_RESET.contains(x, y) {
+                            self.vehicle_zone = VehicleZone::Actions;
+                            self.vehicle_action_idx = 1;
+                            self.request_vehicle_avg_fuel_reset();
                         }
                     }
                     VehicleTab::Maintenance => {
-                        if let Some(idx) = vehicle_maint_action_at(x, y) {
+                        // Left-half top-down Mazda3 chassis tap selects matching service
+                        if let Some(svc_idx) = vehicle_maint_chassis_service_at(x, y) {
                             self.vehicle_zone = VehicleZone::Actions;
+                            self.vehicle_maint_focus_row = svc_idx;
+                            self.vehicle_action_idx = svc_idx;
+                            self.vehicle_maint_edit_row = 0;
+                            self.vehicle_maint_adjusting = false;
+                            return;
+                        }
+                        if self.vehicle_maint_editing {
+                            if HIT_VEHICLE_MAINT_EDIT_BACK.contains(x, y) {
+                                self.vehicle_maint_editing = false;
+                                self.vehicle_maint_adjusting = false;
+                                return;
+                            }
+                            let svc =
+                                MaintenanceServiceId::from_index(self.vehicle_maint_focus_row);
+                            let (_, row_count) = self.vehicle_tel.maint_schedules.edit_rows(svc);
+                            if let Some(er) = vehicle_maint_edit_row_at(x, y, row_count) {
+                                self.vehicle_zone = VehicleZone::Actions;
+                                self.activate_maint_edit_row(svc, er);
+                            }
+                        } else if let Some(idx) = vehicle_maint_action_at(x, y) {
+                            self.vehicle_zone = VehicleZone::Actions;
+                            self.vehicle_maint_focus_row = idx;
                             self.vehicle_action_idx = idx;
-                            self.request_vehicle_reset(VehicleTab::Maintenance, idx);
+                            self.vehicle_maint_editing = true;
+                            self.vehicle_maint_edit_row = 0;
+                            self.vehicle_maint_adjusting = false;
                         }
                     }
                 }

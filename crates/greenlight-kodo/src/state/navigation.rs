@@ -301,6 +301,11 @@ impl KodoEngine {
             if matches!(scr, Screen::Fm | Screen::Maps | Screen::Vehicle) {
                 self.explicit_launch_pending = false;
             }
+            if scr == Screen::Vehicle {
+                self.vehicle_maint_editing = false;
+                self.vehicle_maint_adjusting = false;
+                self.ensure_valid_vehicle_tab(true);
+            }
         }
         if scr == Screen::CarPlay && !was_carplay {
             self.boot_veil_consumed = true;

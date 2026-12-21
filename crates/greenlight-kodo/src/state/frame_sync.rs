@@ -399,7 +399,7 @@ impl KodoEngine {
             destination_name: self.map_destination_name,
         };
 
-        // Native 3-Tab Vehicle App immediate frame snapshot
+        // Native Vehicle App v3.0 immediate frame snapshot
         self.frame.vehicle_tab = self.vehicle_tab;
         self.frame.vehicle_zone = self.vehicle_zone;
         self.frame.vehicle_action_idx = self.vehicle_action_idx;
@@ -407,6 +407,14 @@ impl KodoEngine {
         self.frame.vehicle_cap_s = self.springs.vehicle_cap_s.v;
         self.frame.vehicle_regen_glow = self.springs.vehicle_regen_glow.v;
         self.frame.vehicle_supply_glow = self.springs.vehicle_supply_glow.v;
+        self.frame.vehicle_ieloop_equipped = self.vehicle_tel.ieloop_equipped();
+        self.frame.vehicle_eco_chart_view = self.vehicle_eco_chart_view;
+        self.frame.vehicle_fuel_unit = self.vehicle_tel.fuel_unit(&self.vehicle_state);
+        self.frame.vehicle_maint_focus_row = self.vehicle_maint_focus_row.min(2);
+        self.frame.vehicle_maint_editing = self.vehicle_maint_editing;
+        self.frame.vehicle_maint_edit_row = self.vehicle_maint_edit_row;
+        self.frame.vehicle_maint_adjusting = self.vehicle_maint_adjusting;
+        self.frame.vehicle_maint_reset_wave = self.vehicle_maint_reset_wave;
         self.frame.vehicle_tel = self.vehicle_tel;
         self.frame.vehicle_imperial = self.vehicle_tel.is_imperial_units(&self.vehicle_state);
     }

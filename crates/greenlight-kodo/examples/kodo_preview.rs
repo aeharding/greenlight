@@ -278,10 +278,15 @@ mod macos_preview {
     pub fn run() -> Result<(), String> {
         let args: Vec<String> = std::env::args().collect();
         let wave29_only = args.get(1).map(String::as_str) == Some("--wave29");
-        let out_dir = if wave29_only {
-            args.get(2)
-                .map(PathBuf::from)
-                .unwrap_or_else(|| PathBuf::from("/tmp/kodo-preview-wave29"))
+        let wave30_only = args.get(1).map(String::as_str) == Some("--wave30");
+        let out_dir = if wave29_only || wave30_only {
+            args.get(2).map(PathBuf::from).unwrap_or_else(|| {
+                PathBuf::from(if wave30_only {
+                    "/tmp/kodo-preview-wave30"
+                } else {
+                    "/tmp/kodo-preview-wave29"
+                })
+            })
         } else {
             args.get(1)
                 .map(PathBuf::from)
@@ -381,8 +386,8 @@ mod macos_preview {
             let path = out_dir.join(format!("{name}.png"));
             capture_fbo_png(ren.gl(), target_fbo, &path)?;
             println!(
-                "  [{name:26}] {ms:5.2} ms | draws={:2} | rib_v={:5} | txt_v={:4} | kawase={}",
-                st.draw_calls, st.ribbon_verts, st.text_verts, st.kawase_ran
+                "  [{name:28}] {ms:5.2} ms | draws={:2} | rib_v={:5} | txt_v={:4} | grows={} | kawase={}",
+                st.draw_calls, st.ribbon_verts, st.text_verts, st.vbo_grow_count, st.kawase_ran
             );
             Ok(())
         };
@@ -396,12 +401,13 @@ mod macos_preview {
                 VehicleSettingValue, audio_eq_bounds, vehicle_setting_default_i32,
             };
             use mzd_protocol::{
-                EEM_VALID_CLUSTER_AVG, EEM_VALID_IELOOP_BARS, EEM_VALID_IELOOP_FLOW,
-                EEM_VALID_IELOOP_TOTALS, EEM_VALID_IELOOP_WARN, EEM_VALID_ISTOP_READINESS,
-                EEM_VALID_ISTOP_STATE, EEM_VALID_PULSES, EEM_VALID_UNITS, EnergyEconomyEvent,
-                GuestStorageBacking, GuestStorageInfo, ISTOP_FLAG_DENY_AC, ISTOP_FLAG_PT_READY,
-                IgnitionState, MAINT_VALID_MAINT_WRENCH, MAINT_VALID_OIL_DTR_ACTIVE,
-                MAINT_VALID_OIL_DTR_PCT, MAINT_VALID_OIL_DTR_WARN, MAINT_VALID_OIL_LEVEL_MONITOR,
+                EEM_VALID_CLUSTER_AVG, EEM_VALID_FUEL_EQUIP, EEM_VALID_IELOOP_BARS,
+                EEM_VALID_IELOOP_FLOW, EEM_VALID_IELOOP_TOTALS, EEM_VALID_IELOOP_WARN,
+                EEM_VALID_ISTOP_READINESS, EEM_VALID_ISTOP_STATE, EEM_VALID_PULSES,
+                EEM_VALID_REGEN_EQUIP, EEM_VALID_UNITS, EnergyEconomyEvent, GuestStorageBacking,
+                GuestStorageInfo, ISTOP_FLAG_DENY_AC, ISTOP_FLAG_PT_READY, IgnitionState,
+                MAINT_VALID_MAINT_WRENCH, MAINT_VALID_OIL_DTR_ACTIVE, MAINT_VALID_OIL_DTR_PCT,
+                MAINT_VALID_OIL_DTR_WARN, MAINT_VALID_OIL_LEVEL_MONITOR,
                 MAINT_VALID_OIL_LEVEL_SENS_WARN, MaintenanceEvent, VehicleGear, VehicleRegion,
             };
 
@@ -413,6 +419,8 @@ mod macos_preview {
                 valid_mask: EEM_VALID_CLUSTER_AVG
                     | EEM_VALID_PULSES
                     | EEM_VALID_UNITS
+                    | EEM_VALID_REGEN_EQUIP
+                    | EEM_VALID_FUEL_EQUIP
                     | EEM_VALID_IELOOP_FLOW
                     | EEM_VALID_IELOOP_BARS
                     | EEM_VALID_IELOOP_TOTALS
@@ -424,6 +432,8 @@ mod macos_preview {
                 cluster_avg_fuel_raw: 749, // 7.49 L/100km = 31.4 MPG
                 dist_unit_cfg: 2,          // miles / MPG
                 fuel_unit_cfg: 2,          // MPG (US)
+                regen_type: 2,             // i-ELOOP equipped
+                fuel_type: 10,             // i-stop equipped
                 cap_soc_level: 5,
                 energy_flow_state: 2,
                 cap_to_elec_active: 1,
@@ -759,6 +769,383 @@ mod macos_preview {
             return Ok(());
         }
 
+        if wave30_only {
+            use greenlight_kodo::state::{
+                KodoMaintenanceSchedules, MaintenanceScheduleSlot, PowertrainTelemetry,
+                RecentDriveEntry,
+            };
+            use mzd_protocol::{
+                DCDC_FLAG_CTL_START, DCDC_FLAG_DIR_CNNCT_RLY, EEM_VALID_CLUSTER_AVG,
+                EEM_VALID_DCDC, EEM_VALID_FUEL_EQUIP, EEM_VALID_IELOOP_BARS, EEM_VALID_IELOOP_FLOW,
+                EEM_VALID_IELOOP_TOTALS, EEM_VALID_IELOOP_WARN, EEM_VALID_PULSES,
+                EEM_VALID_REGEN_EQUIP, EEM_VALID_UNITS, EnergyEconomyEvent, IgnitionState,
+                MAINT_VALID_MAINT_WRENCH, MAINT_VALID_OIL_DTR_ACTIVE, MAINT_VALID_OIL_DTR_PCT,
+                MAINT_VALID_OIL_DTR_WARN, MAINT_VALID_OIL_LEVEL_MONITOR,
+                MAINT_VALID_OIL_LEVEL_SENS_WARN, MAINT_VALID_OLS_VARIANT, MaintenanceEvent,
+                VehicleGear,
+            };
+
+            let mut wt = 20.0f64;
+            let base_eco = EnergyEconomyEvent {
+                valid_mask: EEM_VALID_CLUSTER_AVG
+                    | EEM_VALID_PULSES
+                    | EEM_VALID_UNITS
+                    | EEM_VALID_REGEN_EQUIP
+                    | EEM_VALID_FUEL_EQUIP
+                    | EEM_VALID_IELOOP_FLOW
+                    | EEM_VALID_IELOOP_BARS
+                    | EEM_VALID_IELOOP_TOTALS
+                    | EEM_VALID_IELOOP_WARN
+                    | EEM_VALID_DCDC,
+                odo_pulse_total: 100_000,
+                fuel_pulse_total: 10_000,
+                cluster_avg_fuel_raw: 676, // 34.8 MPG
+                dist_unit_cfg: 2,          // miles
+                fuel_unit_cfg: 3,          // MPG (US)
+                regen_type: 2,             // i-ELOOP equipped
+                fuel_type: 2,              // US Skyactiv-G (no i-stop — trim-honest hidden!)
+                cap_soc_level: 5,
+                cap_charge_bar_lvl: 5,
+                cap_soc_pct_warn: 78, // (78 - 36)/58 = 72.4% usable
+                energy_flow_state: 1,
+                cap_to_elec_active: 0,
+                regen_bar_lvl: 5,
+                regen_power_iel_raw: 1800, // +1.8 kW
+                elec_load_iel_raw: 360,    // 360 W
+                dcdc_flags: DCDC_FLAG_CTL_START,
+                dcdc_out_u_rq: 158, // 13.92 V
+                dcdc_soc_chrg_over_u_rq: 31,
+                regen_ctl_stat: 2,
+                ..EnergyEconomyEvent::default()
+            };
+            let base_maint = MaintenanceEvent {
+                valid_mask: MAINT_VALID_OIL_DTR_PCT
+                    | MAINT_VALID_OIL_DTR_ACTIVE
+                    | MAINT_VALID_OIL_DTR_WARN
+                    | MAINT_VALID_OIL_LEVEL_MONITOR
+                    | MAINT_VALID_OIL_LEVEL_SENS_WARN
+                    | MAINT_VALID_OLS_VARIANT
+                    | MAINT_VALID_MAINT_WRENCH,
+                oil_deterioration_pct: 70,
+                oil_deterioration_active: 1,
+                oil_deterioration_warn: 0,
+                oil_level_monitor: 4,
+                oil_level_sens_warn: 0,
+                ols_variant: 0, // US SkyActiv-G 2.5L (no OLS)
+                maint_wrench_active: 0,
+                ..MaintenanceEvent::default()
+            };
+            let base_pt = PowertrainTelemetry {
+                coolant_temp_c: Some(88),
+                engine_rpm: Some(1_850),
+                odometer_km: Some(98_420),
+                fuel_level_raw: Some(124), // 31.0 L -> ~285 mi range at 34.8 MPG
+                accel_pedal_raw: Some(0),
+                can_battery_mv: Some(13_900),
+                ..PowertrainTelemetry::default()
+            };
+
+            let make_w30_engine = |wt_ref: &mut f64| -> KodoEngine {
+                let mut e = KodoEngine::new_live();
+                e.handle_input(
+                    KodoInput::ClockSync {
+                        hour_24: 10,
+                        minute: 14,
+                        date_label: StackStr::from_str_trunc("SAT · DEC 19"),
+                        clock_valid: true,
+                        outside_temp_f: Some(64),
+                    },
+                    *wt_ref,
+                );
+                e.handle_input(
+                    KodoInput::CarPlayDeviceName(StackStr::from_str_trunc("Alexander's iPhone")),
+                    *wt_ref,
+                );
+                e.set_paired_devices(&[PairedDeviceUi::new("Alexander's iPhone", true, false)]);
+                e.handle_input(KodoInput::CarPlayConnected(true), *wt_ref);
+                e.handle_input(KodoInput::IgnitionStateChanged(IgnitionState::Run), *wt_ref);
+                e.handle_input(KodoInput::UtcDayUpdated(Some(20_808)), *wt_ref);
+                e.handle_input(KodoInput::BatteryVoltageUpdated(Some(13_920)), *wt_ref);
+                e.handle_input(KodoInput::PowertrainUpdated(base_pt), *wt_ref);
+                e.handle_input(KodoInput::EnergyEconomyUpdated(base_eco), *wt_ref);
+                e.handle_input(KodoInput::MaintenanceUpdated(base_maint), *wt_ref);
+                e
+            };
+
+            // 01. i-ELOOP — Regenerating (+1.8 kW, 72%, 360 W, 24.8 Wh, 42 mph)
+            let mut e1 = make_w30_engine(&mut wt);
+            e1.handle_input(
+                KodoInput::VehicleMotionUpdated {
+                    speed_kph_x10: 676, // 42.0 mph
+                    gear: VehicleGear::Drive,
+                    parking_brake: false,
+                },
+                wt,
+            );
+            e1.vehicle_telemetry_mut().regen_wh_accum = 24.8;
+            e1.handle_input(KodoInput::GoScreen(Screen::Vehicle), wt);
+            step_settled(&mut e1, 90, &mut wt);
+            shot("01-ieloop-regen", &e1, &mut renderer)?;
+
+            // 02. i-ELOOP — Capacitor Supply (22.9 V no tilde, 84%, 340 W, 19.4 Wh, emerald Cap->Cabin)
+            let mut e2 = make_w30_engine(&mut wt);
+            let eco_cap = EnergyEconomyEvent {
+                cap_soc_pct_warn: 85, // (85-36)/58 = 84.5% -> 22.98 V
+                cap_charge_bar_lvl: 5,
+                energy_flow_state: 2,
+                cap_to_elec_active: 1,
+                regen_bar_lvl: 0,
+                regen_power_iel_raw: 0,
+                elec_load_iel_raw: 340,
+                dcdc_flags: DCDC_FLAG_CTL_START, // bypass open -> CapacitorSupply
+                regen_ctl_stat: 1,
+                ..base_eco
+            };
+            e2.handle_input(KodoInput::EnergyEconomyUpdated(eco_cap), wt);
+            e2.handle_input(
+                KodoInput::VehicleMotionUpdated {
+                    speed_kph_x10: 563, // 35 mph
+                    gear: VehicleGear::Drive,
+                    parking_brake: false,
+                },
+                wt,
+            );
+            e2.vehicle_telemetry_mut().regen_wh_accum = 19.4;
+            e2.handle_input(KodoInput::GoScreen(Screen::Vehicle), wt);
+            step_settled(&mut e2, 90, &mut wt);
+            shot("02-ieloop-capacitor", &e2, &mut renderer)?;
+
+            // 03. i-ELOOP — Direct 12V Normal (13.9 V, 0%, 312 W, 8.2 Wh, silver overhead bypass)
+            let mut e3 = make_w30_engine(&mut wt);
+            let eco_d12 = EnergyEconomyEvent {
+                cap_soc_pct_warn: 36, // 0% usable
+                cap_charge_bar_lvl: 0,
+                energy_flow_state: 0,
+                cap_to_elec_active: 0,
+                regen_bar_lvl: 0,
+                regen_power_iel_raw: 0,
+                elec_load_iel_raw: 312,
+                dcdc_flags: DCDC_FLAG_CTL_START | DCDC_FLAG_DIR_CNNCT_RLY, // bypass closed -> Direct12V(Normal)
+                regen_ctl_stat: 1,
+                ..base_eco
+            };
+            e3.handle_input(KodoInput::EnergyEconomyUpdated(eco_d12), wt);
+            e3.handle_input(
+                KodoInput::VehicleMotionUpdated {
+                    speed_kph_x10: 724, // 45 mph
+                    gear: VehicleGear::Drive,
+                    parking_brake: false,
+                },
+                wt,
+            );
+            e3.vehicle_telemetry_mut().regen_wh_accum = 8.2;
+            e3.handle_input(KodoInput::GoScreen(Screen::Vehicle), wt);
+            step_settled(&mut e3, 90, &mut wt);
+            shot("03-ieloop-direct12v", &e3, &mut renderer)?;
+
+            // 04. i-ELOOP — Cold Standby (DC-DC Standby + coolant 4°C -> frosted 6-arm snowflake)
+            let mut e4 = make_w30_engine(&mut wt);
+            let eco_cold = EnergyEconomyEvent {
+                cap_soc_pct_warn: 36,
+                cap_charge_bar_lvl: 0,
+                energy_flow_state: 0,
+                cap_to_elec_active: 0,
+                regen_bar_lvl: 0,
+                regen_power_iel_raw: 0,
+                elec_load_iel_raw: 280,
+                dcdc_flags: 0, // CTL_START=0 -> DcDcStandby
+                dcdc_out_u_rq: 163,
+                regen_ctl_stat: 0,
+                ..base_eco
+            };
+            e4.handle_input(KodoInput::BatteryVoltageUpdated(Some(14_120)), wt);
+            e4.handle_input(
+                KodoInput::PowertrainUpdated(PowertrainTelemetry {
+                    coolant_temp_c: Some(4),
+                    engine_rpm: Some(1_250),
+                    odometer_km: Some(98_420),
+                    ..base_pt
+                }),
+                wt,
+            );
+            e4.handle_input(KodoInput::EnergyEconomyUpdated(eco_cold), wt);
+            e4.handle_input(
+                KodoInput::VehicleMotionUpdated {
+                    speed_kph_x10: 0,
+                    gear: VehicleGear::Park,
+                    parking_brake: true,
+                },
+                wt,
+            );
+            e4.handle_input(KodoInput::GoScreen(Screen::Vehicle), wt);
+            step_settled(&mut e4, 90, &mut wt);
+            shot("04-ieloop-cold-standby", &e4, &mut renderer)?;
+
+            // 05. Economy — 15-min Skyline (34.8 MPG, Range 284 mi · Trip A 36.2, DFCO ∞, harvest crests)
+            let mut e5 = make_w30_engine(&mut wt);
+            e5.handle_input(
+                KodoInput::VehicleMotionUpdated {
+                    speed_kph_x10: 740, // 46 mph coasting -> DFCO
+                    gear: VehicleGear::Drive,
+                    parking_brake: false,
+                },
+                wt,
+            );
+            // Advance drive trip pulses cleanly to 34.8 MPG over 12.4 mi (19.956 km)
+            let eco_trip = EnergyEconomyEvent {
+                odo_pulse_total: base_eco.odo_pulse_total + 99_779,
+                fuel_pulse_total: base_eco.fuel_pulse_total + 6_748,
+                ..base_eco
+            };
+            e5.handle_input(KodoInput::EnergyEconomyUpdated(eco_trip), wt);
+            // Step 0.6 s coasting at 0 pedal + 0 fuel pulses so DFCO ∞ activates cleanly!
+            e5.handle_input(KodoInput::GoScreen(Screen::Vehicle), wt);
+            e5.handle_input(KodoInput::CommanderRotate(1), wt); // Tabs -> Economy
+            let eco_dfco = EnergyEconomyEvent {
+                odo_pulse_total: eco_trip.odo_pulse_total + 800,
+                fuel_pulse_total: eco_trip.fuel_pulse_total,
+                svd_fuel_rate_raw: 0,
+                ..eco_trip
+            };
+            e5.handle_input(KodoInput::EnergyEconomyUpdated(eco_dfco), wt);
+            step_settled(&mut e5, 65, &mut wt);
+            e5.vehicle_telemetry_mut().skyline.seed_mpg_samples(
+                &[
+                    26.4, 29.8, 34.2, 38.6, 31.5, 28.0, 35.4, 44.2, 39.8, 33.2, 30.4, 37.6, 42.0,
+                    36.2, 38.4,
+                ],
+                &[
+                    false, false, true, true, false, false, true, true, false, false, false, true,
+                    true, false, true,
+                ],
+            );
+            step_settled(&mut e5, 2, &mut wt); // Sync seeded skyline into frame()!
+            assert_eq!(e5.frame().vehicle_tab, VehicleTab::Economy);
+            shot("05-economy-skyline", &e5, &mut renderer)?;
+
+            // 06. Economy — Recent Drives (5 prior drives + emerald Now pillar)
+            let mut e6 = make_w30_engine(&mut wt);
+            e6.handle_input(
+                KodoInput::RecentDrivesLoaded {
+                    entries: [
+                        RecentDriveEntry {
+                            l_per_100km: 7.94, // 29.6 MPG
+                            dist_km: 14.8,
+                            utc_day: 20_803,
+                        },
+                        RecentDriveEntry {
+                            l_per_100km: 6.60, // 35.6 MPG
+                            dist_km: 29.4,
+                            utc_day: 20_804,
+                        },
+                        RecentDriveEntry {
+                            l_per_100km: 7.16, // 32.8 MPG
+                            dist_km: 18.5,
+                            utc_day: 20_805,
+                        },
+                        RecentDriveEntry {
+                            l_per_100km: 6.01, // 39.1 MPG
+                            dist_km: 41.2,
+                            utc_day: 20_806,
+                        },
+                        RecentDriveEntry {
+                            l_per_100km: 7.50, // 31.4 MPG
+                            dist_km: 12.2,
+                            utc_day: 20_807,
+                        },
+                        RecentDriveEntry::default(),
+                    ],
+                    len: 5,
+                },
+                wt,
+            );
+            let eco_trip6 = EnergyEconomyEvent {
+                odo_pulse_total: base_eco.odo_pulse_total + 99_779,
+                fuel_pulse_total: base_eco.fuel_pulse_total + 6_748,
+                ..base_eco
+            };
+            e6.handle_input(KodoInput::EnergyEconomyUpdated(eco_trip6), wt);
+            e6.handle_input(KodoInput::GoScreen(Screen::Vehicle), wt);
+            step_settled(&mut e6, 15, &mut wt);
+            e6.handle_input(KodoInput::CommanderRotate(1), wt); // Tabs -> Economy
+            e6.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), wt); // Enter Economy Actions (idx 0 = chart toggle)
+            e6.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), wt); // Toggle -> RecentDrives!
+            step_settled(&mut e6, 65, &mut wt);
+            shot("06-economy-recent-drives", &e6, &mut renderer)?;
+
+            // Shared Maintenance schedules matching v3.0: Oil 70% Flexible, Tire 3,420 mi left, Scheduled Off
+            let scheds = KodoMaintenanceSchedules {
+                oil_flexible: true,
+                oil: MaintenanceScheduleSlot {
+                    enabled: true,
+                    interval_km: 12_070, // 7,500 mi
+                    interval_months: 6,
+                    last_reset_odo_km: Some(96_000),
+                    last_reset_utc_day: Some(20_740),
+                },
+                tires: MaintenanceScheduleSlot {
+                    enabled: true,
+                    interval_km: 12_070, // 7,500 mi
+                    interval_months: 0,
+                    // remaining_km = 5,504 km = 3,420 mi!
+                    last_reset_odo_km: Some(98_420 - (12_070 - 5_504)),
+                    last_reset_utc_day: Some(20_650),
+                },
+                scheduled: MaintenanceScheduleSlot {
+                    enabled: false,
+                    interval_km: 24_140,
+                    interval_months: 12,
+                    last_reset_odo_km: Some(90_000),
+                    last_reset_utc_day: Some(20_600),
+                },
+            };
+
+            // 07. Maintenance — Concept C Summary (Mazda3 chassis sculpture + 3 silk-bar rows + 10 ticks)
+            let mut e7 = make_w30_engine(&mut wt);
+            e7.handle_input(
+                KodoInput::VehicleMotionUpdated {
+                    speed_kph_x10: 0,
+                    gear: VehicleGear::Park,
+                    parking_brake: true,
+                },
+                wt,
+            );
+            e7.handle_input(KodoInput::MaintenanceSchedulesLoaded(scheds), wt);
+            e7.handle_input(KodoInput::GoScreen(Screen::Vehicle), wt);
+            step_settled(&mut e7, 15, &mut wt);
+            e7.handle_input(KodoInput::CommanderRotate(2), wt); // Tabs -> Maintenance
+            e7.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), wt); // Focus row 0 (Oil Change)
+            step_settled(&mut e7, 65, &mut wt);
+            assert_eq!(e7.frame().vehicle_tab, VehicleTab::Maintenance);
+            shot("07-maintenance-chassis", &e7, &mut renderer)?;
+
+            // 08. Maintenance — Concept C Inline Drill-Down (‹ Oil Change in Fixed mode w/ sliders + Reset, live chassis!)
+            let mut e8 = make_w30_engine(&mut wt);
+            let mut scheds_fixed = scheds;
+            scheds_fixed.oil_flexible = false;
+            scheds_fixed.oil.last_reset_odo_km = Some(98_420 - 3_620); // ~70% remaining
+            e8.handle_input(
+                KodoInput::VehicleMotionUpdated {
+                    speed_kph_x10: 0,
+                    gear: VehicleGear::Park,
+                    parking_brake: true,
+                },
+                wt,
+            );
+            e8.handle_input(KodoInput::MaintenanceSchedulesLoaded(scheds_fixed), wt);
+            e8.handle_input(KodoInput::GoScreen(Screen::Vehicle), wt);
+            step_settled(&mut e8, 15, &mut wt);
+            e8.handle_input(KodoInput::CommanderRotate(2), wt); // Tabs -> Maintenance
+            e8.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), wt); // Focus Oil Change row
+            e8.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), wt); // Enter inline drill-down!
+            e8.handle_input(KodoInput::CommanderRotate(2), wt); // Focus Distance slider row!
+            step_settled(&mut e8, 65, &mut wt);
+            assert!(e8.frame().vehicle_maint_editing);
+            shot("08-maintenance-drilldown", &e8, &mut renderer)?;
+
+            return Ok(());
+        }
+
         let shot_map = |name: &str,
                         eng: &KodoEngine,
                         ren: &mut KodoRenderer,
@@ -772,8 +1159,8 @@ mod macos_preview {
             let path = out_dir.join(format!("{name}.png"));
             capture_fbo_png(ren.gl(), target_fbo, &path)?;
             println!(
-                "  [{name:26}] {ms:5.2} ms | draws={:2} | rib_v={:5} | txt_v={:4} | kawase={}",
-                st.draw_calls, st.ribbon_verts, st.text_verts, st.kawase_ran
+                "  [{name:28}] {ms:5.2} ms | draws={:2} | rib_v={:5} | txt_v={:4} | grows={} | kawase={}",
+                st.draw_calls, st.ribbon_verts, st.text_verts, st.vbo_grow_count, st.kawase_ran
             );
             Ok(())
         };

@@ -316,7 +316,20 @@ impl RibbonBatcher {
         top_col: [f32; 4],
         bot_col: [f32; 4],
     ) {
-        let mk = |x, y, c: [f32; 4]| RibbonVertex {
+        self.push_trapezoid_grad((x0, y0), (x1, y0), (x0, y1), (x1, y1), top_col, bot_col);
+    }
+
+    /// Solid or linearly-interpolated trapezoid quad (`falloff = 0.0`, zero heap allocations).
+    pub fn push_trapezoid_grad(
+        &mut self,
+        tl_xy: (f32, f32),
+        tr_xy: (f32, f32),
+        bl_xy: (f32, f32),
+        br_xy: (f32, f32),
+        top_col: [f32; 4],
+        bot_col: [f32; 4],
+    ) {
+        let mk = |(x, y): (f32, f32), c: [f32; 4]| RibbonVertex {
             x,
             y,
             dx: 0.0,
@@ -328,10 +341,10 @@ impl RibbonBatcher {
             a: c[3],
         };
         self.push_quad(
-            mk(x0, y0, top_col),
-            mk(x1, y0, top_col),
-            mk(x0, y1, bot_col),
-            mk(x1, y1, bot_col),
+            mk(tl_xy, top_col),
+            mk(tr_xy, top_col),
+            mk(bl_xy, bot_col),
+            mk(br_xy, bot_col),
         );
     }
 

@@ -6368,6 +6368,8 @@ fn wave29_vehicle_app_all_tabs_zero_gl_errors_zero_vbo_grow_and_settings_badges(
         valid_mask: EEM_VALID_CLUSTER_AVG
             | EEM_VALID_PULSES
             | EEM_VALID_UNITS
+            | mzd_protocol::EEM_VALID_REGEN_EQUIP
+            | mzd_protocol::EEM_VALID_FUEL_EQUIP
             | EEM_VALID_IELOOP_FLOW
             | EEM_VALID_IELOOP_BARS
             | EEM_VALID_IELOOP_TOTALS
@@ -6378,6 +6380,8 @@ fn wave29_vehicle_app_all_tabs_zero_gl_errors_zero_vbo_grow_and_settings_badges(
         fuel_pulse_total: 1_500,
         cluster_avg_fuel_raw: 749,
         dist_unit_cfg: 2,
+        regen_type: 2,
+        fuel_type: 10,
         cap_soc_level: 4,
         cap_charge_bar_lvl: 4,
         cap_soc_pct_warn: 72,
@@ -6457,7 +6461,11 @@ fn wave29_vehicle_app_all_tabs_zero_gl_errors_zero_vbo_grow_and_settings_badges(
     );
     check_frames(&mut eng, &mut now, "Vehicle/i-ELOOP discharge", 12);
     eng.handle_input(
-        KodoInput::EnergyEconomyUpdated(EnergyEconomyEvent::default()),
+        KodoInput::EnergyEconomyUpdated(EnergyEconomyEvent {
+            valid_mask: mzd_protocol::EEM_VALID_REGEN_EQUIP,
+            regen_type: 2,
+            ..EnergyEconomyEvent::default()
+        }),
         now,
     );
     check_frames(&mut eng, &mut now, "Vehicle/i-ELOOP unobserved", 8);
@@ -6468,7 +6476,7 @@ fn wave29_vehicle_app_all_tabs_zero_gl_errors_zero_vbo_grow_and_settings_badges(
     assert_eq!(eng.frame().vehicle_tab, VehicleTab::Economy);
     check_frames(&mut eng, &mut now, "Vehicle/Economy", 15);
 
-    // 3. Maintenance tab + ConfirmKind::MaintenanceReset overlay while parked
+    // 3. Maintenance tab + Concept C inline drill-down + ConfirmKind::MaintenanceReset overlay while parked
     eng.handle_input(
         KodoInput::VehicleMotionUpdated {
             speed_kph_x10: 0,
@@ -6479,11 +6487,17 @@ fn wave29_vehicle_app_all_tabs_zero_gl_errors_zero_vbo_grow_and_settings_badges(
     );
     eng.handle_input(KodoInput::CommanderRotate(1), now);
     assert_eq!(eng.frame().vehicle_tab, VehicleTab::Maintenance);
-    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), now); // Actions zone
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), now); // Actions zone (row 0 = Oil)
     check_frames(&mut eng, &mut now, "Vehicle/Maintenance", 12);
-    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), now); // Open ConfirmKind::MaintenanceReset
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), now); // Open inline drill-down
+    assert!(eng.frame().vehicle_maint_editing);
+    check_frames(&mut eng, &mut now, "Vehicle/Maintenance DrillDown", 8);
+    // Navigate to Reset row & push to open ConfirmKind::MaintenanceReset
+    eng.handle_input(KodoInput::CommanderRotate(5), now);
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), now);
     assert!(eng.frame().confirm_active.is_some());
     check_frames(&mut eng, &mut now, "Vehicle/Maintenance Confirm", 12);
+    eng.handle_input(KodoInput::KeyPress(HardKey::Back), now);
     eng.handle_input(KodoInput::KeyPress(HardKey::Back), now);
 
     // 4. Home Stop 3 (5-bead liquid mercury via RibbonBatcher!)
@@ -6514,4 +6528,284 @@ fn wave29_vehicle_app_all_tabs_zero_gl_errors_zero_vbo_grow_and_settings_badges(
     check_frames(&mut eng, &mut now, "Settings/Vehicle Park Required", 12);
     eng.handle_input(KodoInput::IgnitionStateChanged(IgnitionState::Acc), now);
     check_frames(&mut eng, &mut now, "Settings/Vehicle Ignition Required", 10);
+}
+
+#[test]
+fn wave30_vehicle_v3_all_4_ieloop_states_skyline_recent_drives_and_drilldown_zero_vbo_grow() {
+    use crate::state::{
+        HardKey, KodoInput, KodoMaintenanceSchedules, MaintenanceScheduleSlot, PowertrainTelemetry,
+        RecentDriveEntry, Screen, VehicleTab,
+    };
+    use mzd_protocol::{
+        DCDC_FLAG_CTL_START, DCDC_FLAG_DIR_CNNCT_RLY, EEM_VALID_CLUSTER_AVG, EEM_VALID_DCDC,
+        EEM_VALID_FUEL_EQUIP, EEM_VALID_IELOOP_BARS, EEM_VALID_IELOOP_FLOW,
+        EEM_VALID_IELOOP_TOTALS, EEM_VALID_IELOOP_WARN, EEM_VALID_PULSES, EEM_VALID_REGEN_EQUIP,
+        EEM_VALID_UNITS, EnergyEconomyEvent, IgnitionState, MAINT_VALID_MAINT_WRENCH,
+        MAINT_VALID_OIL_DTR_ACTIVE, MAINT_VALID_OIL_DTR_PCT, MAINT_VALID_OLS_VARIANT,
+        MaintenanceEvent, VehicleGear,
+    };
+
+    let _guard = mock_gl::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    mock_gl::reset_counters();
+    let mut renderer = KodoRenderer::new(
+        mock_gl::make_gl(mock_gl::MODE_GLES2_GC2000),
+        MsdfAtlas::builtin(),
+    )
+    .expect("GLES2 GC2000 renderer");
+    let mut eng = KodoEngine::new_live();
+    let dt = 1.0 / 60.0;
+    let mut now = 1.0f64;
+
+    eng.handle_input(KodoInput::WakeSleep { awake: true }, now);
+    eng.handle_input(KodoInput::IgnitionStateChanged(IgnitionState::Run), now);
+    eng.handle_input(
+        KodoInput::VehicleMotionUpdated {
+            speed_kph_x10: 676,
+            gear: VehicleGear::Drive,
+            parking_brake: false,
+        },
+        now,
+    );
+    eng.handle_input(KodoInput::UtcDayUpdated(Some(20_808)), now);
+    eng.handle_input(KodoInput::BatteryVoltageUpdated(Some(13_920)), now);
+    eng.handle_input(
+        KodoInput::PowertrainUpdated(PowertrainTelemetry {
+            coolant_temp_c: Some(88),
+            engine_rpm: Some(1_850),
+            odometer_km: Some(98_420),
+            fuel_level_raw: Some(124),
+            accel_pedal_raw: Some(0),
+            ..PowertrainTelemetry::default()
+        }),
+        now,
+    );
+
+    // Settle initial wake & complete paced deferred warmup before asserting vbo_grow_count == 0
+    eng.handle_input(KodoInput::GoScreen(Screen::Home), now);
+    for _ in 0..60 {
+        now += dt as f64;
+        eng.step(dt, now);
+        renderer.render_frame(&eng, 0);
+    }
+    while renderer.warm_next_deferred() {}
+    mock_gl::reset_counters();
+
+    let base_eco = EnergyEconomyEvent {
+        valid_mask: EEM_VALID_CLUSTER_AVG
+            | EEM_VALID_PULSES
+            | EEM_VALID_UNITS
+            | EEM_VALID_REGEN_EQUIP
+            | EEM_VALID_FUEL_EQUIP
+            | EEM_VALID_IELOOP_FLOW
+            | EEM_VALID_IELOOP_BARS
+            | EEM_VALID_IELOOP_TOTALS
+            | EEM_VALID_IELOOP_WARN
+            | EEM_VALID_DCDC,
+        odo_pulse_total: 100_000,
+        fuel_pulse_total: 10_000,
+        cluster_avg_fuel_raw: 676,
+        dist_unit_cfg: 2,
+        fuel_unit_cfg: 3,
+        regen_type: 2,
+        fuel_type: 2,
+        cap_charge_bar_lvl: 5,
+        cap_soc_pct_warn: 78,
+        regen_bar_lvl: 5,
+        regen_power_iel_raw: 1800,
+        elec_load_iel_raw: 360,
+        dcdc_flags: DCDC_FLAG_CTL_START,
+        dcdc_out_u_rq: 158,
+        regen_ctl_stat: 2,
+        ..EnergyEconomyEvent::default()
+    };
+    eng.handle_input(KodoInput::EnergyEconomyUpdated(base_eco), now);
+    eng.handle_input(
+        KodoInput::MaintenanceUpdated(MaintenanceEvent {
+            valid_mask: MAINT_VALID_OIL_DTR_PCT
+                | MAINT_VALID_OIL_DTR_ACTIVE
+                | MAINT_VALID_OLS_VARIANT
+                | MAINT_VALID_MAINT_WRENCH,
+            oil_deterioration_pct: 70,
+            oil_deterioration_active: 1,
+            ols_variant: 0,
+            ..MaintenanceEvent::default()
+        }),
+        now,
+    );
+    eng.handle_input(
+        KodoInput::MaintenanceSchedulesLoaded(KodoMaintenanceSchedules {
+            oil_flexible: false,
+            oil: MaintenanceScheduleSlot {
+                enabled: true,
+                interval_km: 12_070,
+                interval_months: 6,
+                last_reset_odo_km: Some(94_800),
+                last_reset_utc_day: Some(20_740),
+            },
+            tires: MaintenanceScheduleSlot {
+                enabled: true,
+                interval_km: 12_070,
+                interval_months: 0,
+                last_reset_odo_km: Some(92_000),
+                last_reset_utc_day: Some(20_700),
+            },
+            scheduled: MaintenanceScheduleSlot {
+                enabled: false,
+                interval_km: 24_140,
+                interval_months: 12,
+                last_reset_odo_km: None,
+                last_reset_utc_day: None,
+            },
+        }),
+        now,
+    );
+    eng.handle_input(
+        KodoInput::RecentDrivesLoaded {
+            entries: [
+                RecentDriveEntry {
+                    l_per_100km: 7.9,
+                    dist_km: 14.0,
+                    utc_day: 20_803,
+                },
+                RecentDriveEntry {
+                    l_per_100km: 6.6,
+                    dist_km: 29.0,
+                    utc_day: 20_804,
+                },
+                RecentDriveEntry {
+                    l_per_100km: 7.1,
+                    dist_km: 18.0,
+                    utc_day: 20_805,
+                },
+                RecentDriveEntry {
+                    l_per_100km: 6.0,
+                    dist_km: 41.0,
+                    utc_day: 20_806,
+                },
+                RecentDriveEntry {
+                    l_per_100km: 7.5,
+                    dist_km: 12.0,
+                    utc_day: 20_807,
+                },
+                RecentDriveEntry::default(),
+            ],
+            len: 5,
+        },
+        now,
+    );
+    eng.vehicle_telemetry_mut().skyline.seed_mpg_samples(
+        &[
+            26.0, 30.0, 35.0, 42.0, 31.0, 28.0, 36.0, 44.0, 39.0, 33.0, 30.0, 38.0, 41.0, 36.0,
+            38.0,
+        ],
+        &[
+            false, false, true, true, false, false, true, true, false, false, false, true, true,
+            false, true,
+        ],
+    );
+
+    let mut check_frames = |e: &mut KodoEngine, t: &mut f64, tag: &str, count: usize| {
+        for i in 0..count {
+            *t += dt as f64;
+            e.step(dt, *t);
+            renderer.render_frame(e, 0);
+            let st = renderer.last_stats();
+            assert_eq!(st.vbo_grow_count, 0, "{tag} frame {i} grew VBO: {st:?}");
+            assert!(
+                st.draw_calls <= 10,
+                "{tag} frame {i} draws={}",
+                st.draw_calls
+            );
+        }
+    };
+
+    // All 4 i-ELOOP states
+    eng.handle_input(KodoInput::GoScreen(Screen::Vehicle), now);
+    check_frames(&mut eng, &mut now, "W30/i-ELOOP Regen", 16);
+    eng.handle_input(
+        KodoInput::EnergyEconomyUpdated(EnergyEconomyEvent {
+            regen_bar_lvl: 0,
+            regen_power_iel_raw: 0,
+            regen_ctl_stat: 1,
+            cap_soc_pct_warn: 85,
+            dcdc_flags: DCDC_FLAG_CTL_START,
+            ..base_eco
+        }),
+        now,
+    );
+    check_frames(&mut eng, &mut now, "W30/i-ELOOP CapacitorSupply", 12);
+    eng.handle_input(
+        KodoInput::EnergyEconomyUpdated(EnergyEconomyEvent {
+            regen_bar_lvl: 0,
+            regen_power_iel_raw: 0,
+            regen_ctl_stat: 1,
+            cap_soc_pct_warn: 36,
+            dcdc_flags: DCDC_FLAG_CTL_START | DCDC_FLAG_DIR_CNNCT_RLY,
+            ..base_eco
+        }),
+        now,
+    );
+    check_frames(&mut eng, &mut now, "W30/i-ELOOP Direct12V Normal", 12);
+    eng.handle_input(
+        KodoInput::PowertrainUpdated(PowertrainTelemetry {
+            coolant_temp_c: Some(4),
+            engine_rpm: Some(1_250),
+            ..PowertrainTelemetry::default()
+        }),
+        now,
+    );
+    eng.handle_input(
+        KodoInput::EnergyEconomyUpdated(EnergyEconomyEvent {
+            regen_bar_lvl: 0,
+            regen_power_iel_raw: 0,
+            regen_ctl_stat: 0,
+            cap_soc_pct_warn: 36,
+            dcdc_flags: 0,
+            ..base_eco
+        }),
+        now,
+    );
+    check_frames(&mut eng, &mut now, "W30/i-ELOOP Cold DcDcStandby", 12);
+
+    // Economy Skyline + Recent Drives toggle
+    eng.handle_input(KodoInput::CommanderRotate(1), now);
+    assert_eq!(eng.frame().vehicle_tab, VehicleTab::Economy);
+    check_frames(&mut eng, &mut now, "W30/Economy Skyline", 12);
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), now);
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), now);
+    check_frames(&mut eng, &mut now, "W30/Economy RecentDrives", 12);
+    eng.handle_input(KodoInput::KeyPress(HardKey::Back), now);
+
+    // Maintenance Concept C summary + Fixed Oil drill-down + Tire Rotation drill-down
+    eng.handle_input(
+        KodoInput::VehicleMotionUpdated {
+            speed_kph_x10: 0,
+            gear: VehicleGear::Park,
+            parking_brake: true,
+        },
+        now,
+    );
+    eng.handle_input(KodoInput::CommanderRotate(1), now);
+    assert_eq!(eng.frame().vehicle_tab, VehicleTab::Maintenance);
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), now);
+    check_frames(&mut eng, &mut now, "W30/Maint Summary Oil", 8);
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), now);
+    check_frames(&mut eng, &mut now, "W30/Maint DrillDown Oil Fixed", 10);
+    eng.handle_input(KodoInput::KeyPress(HardKey::Back), now);
+    eng.handle_input(KodoInput::CommanderRotate(1), now); // Tire Rotation
+    check_frames(&mut eng, &mut now, "W30/Maint Summary Tires", 8);
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), now);
+    check_frames(&mut eng, &mut now, "W30/Maint DrillDown Tires", 10);
+    eng.handle_input(KodoInput::KeyPress(HardKey::Back), now);
+    eng.handle_input(KodoInput::KeyPress(HardKey::Back), now);
+
+    // 2-tab non-i-ELOOP trim redirect renders cleanly with 0 VBO grows
+    eng.handle_input(
+        KodoInput::EnergyEconomyUpdated(EnergyEconomyEvent {
+            regen_type: 0,
+            ..base_eco
+        }),
+        now,
+    );
+    check_frames(&mut eng, &mut now, "W30/2Tab Non-iELOOP", 10);
 }

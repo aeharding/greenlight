@@ -8,14 +8,16 @@ use super::{KodoRenderer, ORTHO_800X480, day_mix, format_mm_ss};
 use crate::SCREEN_H;
 use crate::layout::{
     FM_TAB_TEXT_X, HOME_STATUS_DOT_X, HOME_WIFI_X, SUB_STATUS_DOT_OFFSET_X, SUB_WIFI_MAX_X,
-    USB_TAB_TEXT_X, VOL_VEIL_SCISSOR_W, VOL_VEIL_SCISSOR_X, confirm_action_y,
+    USB_TAB_TEXT_X, VEHICLE_TAB_BEAM_Y, VEHICLE_TAB_Y, VOL_VEIL_SCISSOR_W, VOL_VEIL_SCISSOR_X,
+    confirm_action_y, vehicle_tab_x_for,
 };
 use crate::msdf::{FontWeight, TextAlign, TextBatcher};
 use crate::renderer::gl::*;
 use crate::state::{
     AudioSource, CarPlayLinkStatus, ConfirmKind, KodoEngine, KodoFrameState, LifecycleOpKind,
     LifecycleOpState, Screen, UsbKeyKind, UsbOsBundleUi, VOL_ARC_CX, VOL_ARC_CY,
-    VOL_ARC_HALF_ANGLE, VOL_ARC_RADIUS, format_ssp_passkey, perceptual_volume_taper,
+    VOL_ARC_HALF_ANGLE, VOL_ARC_RADIUS, VehicleTab, VehicleZone, format_ssp_passkey,
+    perceptual_volume_taper,
 };
 use crate::tokens::{
     CONFIRM_ACTION_Y, CONFIRM_B3_ACTION_MAX_W, CONFIRM_B3_ACTION_TEXT_X, CONFIRM_B3_AURA_CX,
@@ -948,7 +950,10 @@ impl KodoRenderer {
                 .push_wifi_icon(sub_wifi_x, TOP_BAR_Y, 1.10, wifi_col);
 
             // Quiet emerald active-call timer centered at (400, 34) when visiting FM/Settings mid-call
-            if let Some(call_secs) = f.active_call_secs {
+            // (suppressed while Vehicle single-row tabs occupy the center of the top bar).
+            if let Some(call_secs) = f.active_call_secs
+                && vw < 0.02
+            {
                 let breath = 0.5 + 0.5 * (f.time_s * 1.8).sin();
                 format_mm_ss(&mut self.str_buf, call_secs as f32);
                 let txt_w = self.text.measure_width(
@@ -1033,6 +1038,80 @@ impl KodoRenderer {
                     rgba(RGB_TOPBAR_META, day_mix(0.78, 0.92, f.day_w) * a),
                 );
             }
+        }
+
+        // 5. Wave 30 Vehicle App integrated single-row top-bar tabs (`y = 34`, tapered cyan beam `y = 54`)
+        if vw > 0.02 {
+            let a = vis * vw;
+            let day_boost = 1.0 + 0.12 * f.day_w;
+            let has_ieloop = f.vehicle_ieloop_equipped;
+            let in_tabs = f.vehicle_zone == VehicleZone::Tabs;
+            let dim_tab = day_mix(0.62, 0.78, f.day_w);
+            let tabs_all: &[VehicleTab] = if has_ieloop {
+                &[
+                    VehicleTab::IEloop,
+                    VehicleTab::Economy,
+                    VehicleTab::Maintenance,
+                ]
+            } else {
+                &[VehicleTab::Economy, VehicleTab::Maintenance]
+            };
+            for &tab in tabs_all {
+                let tx = vehicle_tab_x_for(tab.index(), has_ieloop);
+                let is_active = f.vehicle_tab == tab;
+                let sz = if is_active { 23.0 } else { 22.0 };
+                let weight = if is_active {
+                    FontWeight::Medium
+                } else {
+                    FontWeight::Regular
+                };
+                let col = if is_active {
+                    rgba(RGB_WHITE, (if in_tabs { 1.0 } else { 0.90 }) * a)
+                } else {
+                    [226.0 / 255.0, 232.0 / 255.0, 240.0 / 255.0, dim_tab * a]
+                };
+                self.text.push_text(
+                    tab.title(),
+                    tx,
+                    VEHICLE_TAB_Y,
+                    weight,
+                    sz,
+                    TextAlign::Center,
+                    col,
+                );
+            }
+            // Tapered sky-cyan focus beam gliding cleanly under the active top-bar tab (`y = 54`, `half_w = 52`)
+            let beam_a = (if in_tabs { 0.92 } else { 0.56 }) * a * day_boost;
+            self.ribbons.push_tapered_h_beam(
+                f.vehicle_tab_x,
+                VEHICLE_TAB_BEAM_Y,
+                52.0,
+                1.45,
+                5.4,
+                0.55,
+                [
+                    56.0 / 255.0,
+                    189.0 / 255.0,
+                    248.0 / 255.0,
+                    (0.34 * beam_a).min(1.0),
+                ],
+                24,
+            );
+            self.ribbons.push_tapered_h_beam(
+                f.vehicle_tab_x,
+                VEHICLE_TAB_BEAM_Y,
+                48.0,
+                1.35,
+                3.2,
+                1.25,
+                [
+                    186.0 / 255.0,
+                    230.0 / 255.0,
+                    253.0 / 255.0,
+                    (0.92 * beam_a).min(1.0),
+                ],
+                24,
+            );
         }
 
         self.flush_ribbons(&ORTHO_800X480, false);
@@ -1132,6 +1211,7 @@ impl KodoRenderer {
         self.ribbons.push_volume_crescent_with_pearl(f, &m, pearl_w);
         self.ribbons
             .push_volume_stream_icon_with_pearl(f, &m, pearl_w);
+
         self.flush_ribbons(&ORTHO_800X480, false);
     }
 }

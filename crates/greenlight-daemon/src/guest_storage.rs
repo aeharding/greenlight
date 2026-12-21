@@ -9,6 +9,9 @@
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
 use greenlight_carplay::{CommanderHomeMapping, FavoritesMapping, NightModeOverride};
+use greenlight_kodo::state::{
+    KodoMaintenanceSchedules, MaintenanceScheduleSlot, RECENT_DRIVES_MAX, RecentDriveEntry,
+};
 use mzd_protocol::{ENV_GUEST_DIR, NightModePolicy};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
@@ -22,6 +25,7 @@ pub const DEFAULT_GUEST_DIR: &str = "/var/lib/mzd/guest/greenlight";
 pub const DEFAULT_TIMEZONE: &str = "America/Chicago";
 pub const MAX_RADIO_PRESETS: usize = 12;
 pub const MAX_CACHED_PAIRED_DEVICES: usize = 6;
+pub const MAX_RECENT_DRIVES: usize = RECENT_DRIVES_MAX;
 const SETTINGS_FILE_NAME: &str = "settings.json";
 const MAX_SETTINGS_BYTES: usize = 64 * 1024;
 
@@ -75,6 +79,134 @@ fn sanitize_cached_paired_devices(raw: &[CachedPairedDevice]) -> Vec<CachedPaire
     out
 }
 
+/// Compact persisted prior-drive fuel economy record stored in `$MZD_GUEST_DIR/settings.json`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PersistedRecentDrive {
+    pub l_per_100km: f32,
+    pub dist_km: f32,
+    #[serde(default)]
+    pub utc_day: u32,
+}
+
+impl PersistedRecentDrive {
+    pub fn to_kodo(&self) -> RecentDriveEntry {
+        RecentDriveEntry {
+            l_per_100km: self.l_per_100km,
+            dist_km: self.dist_km,
+            utc_day: self.utc_day,
+        }
+    }
+}
+
+/// Persisted Mazda3 maintenance interval & reset baseline slot.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct PersistedMaintenanceSlot {
+    pub enabled: bool,
+    pub interval_km: u32,
+    pub interval_months: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_reset_odo_km: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_reset_utc_day: Option<u32>,
+}
+
+impl Default for PersistedMaintenanceSlot {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            interval_km: 8_047,
+            interval_months: 6,
+            last_reset_odo_km: None,
+            last_reset_utc_day: None,
+        }
+    }
+}
+
+impl PersistedMaintenanceSlot {
+    fn to_kodo(&self) -> MaintenanceScheduleSlot {
+        MaintenanceScheduleSlot {
+            enabled: self.enabled,
+            interval_km: self.interval_km,
+            interval_months: self.interval_months,
+            last_reset_odo_km: self.last_reset_odo_km,
+            last_reset_utc_day: self.last_reset_utc_day,
+        }
+    }
+
+    fn from_kodo(slot: MaintenanceScheduleSlot) -> Self {
+        Self {
+            enabled: slot.enabled,
+            interval_km: slot.interval_km,
+            interval_months: slot.interval_months,
+            last_reset_odo_km: slot.last_reset_odo_km,
+            last_reset_utc_day: slot.last_reset_utc_day,
+        }
+    }
+}
+
+/// Persisted Mazda3 Concept C Maintenance schedule set (`Oil`, `Tires`, `Scheduled`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct PersistedMaintenanceSchedules {
+    pub oil_flexible: bool,
+    pub oil: PersistedMaintenanceSlot,
+    pub tires: PersistedMaintenanceSlot,
+    pub scheduled: PersistedMaintenanceSlot,
+}
+
+impl Default for PersistedMaintenanceSchedules {
+    fn default() -> Self {
+        Self::from_kodo(KodoMaintenanceSchedules::default())
+    }
+}
+
+impl PersistedMaintenanceSchedules {
+    pub fn to_kodo(&self) -> KodoMaintenanceSchedules {
+        let mut s = KodoMaintenanceSchedules {
+            oil_flexible: self.oil_flexible,
+            oil: self.oil.to_kodo(),
+            tires: self.tires.to_kodo(),
+            scheduled: self.scheduled.to_kodo(),
+        };
+        s.sanitize();
+        s
+    }
+
+    pub fn from_kodo(mut sched: KodoMaintenanceSchedules) -> Self {
+        sched.sanitize();
+        Self {
+            oil_flexible: sched.oil_flexible,
+            oil: PersistedMaintenanceSlot::from_kodo(sched.oil),
+            tires: PersistedMaintenanceSlot::from_kodo(sched.tires),
+            scheduled: PersistedMaintenanceSlot::from_kodo(sched.scheduled),
+        }
+    }
+
+    pub fn sanitize(&mut self) {
+        *self = Self::from_kodo(self.to_kodo());
+    }
+}
+
+fn sanitize_recent_drives(raw: &[PersistedRecentDrive]) -> Vec<PersistedRecentDrive> {
+    let valid: Vec<PersistedRecentDrive> = raw
+        .iter()
+        .filter(|d| {
+            d.l_per_100km.is_finite()
+                && (0.5..=60.0).contains(&d.l_per_100km)
+                && d.dist_km.is_finite()
+                && d.dist_km >= 1.0
+                && d.dist_km <= 50_000.0
+        })
+        .cloned()
+        .collect();
+    if valid.len() > MAX_RECENT_DRIVES {
+        valid[valid.len() - MAX_RECENT_DRIVES..].to_vec()
+    } else {
+        valid
+    }
+}
+
 fn default_true() -> bool {
     true
 }
@@ -100,6 +232,10 @@ pub struct GuestSettings {
     pub fm_presets: Vec<FmPreset>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cached_paired_devices: Vec<CachedPairedDevice>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recent_drives: Vec<PersistedRecentDrive>,
+    #[serde(default)]
+    pub maintenance_schedules: PersistedMaintenanceSchedules,
 }
 
 impl Default for GuestSettings {
@@ -121,6 +257,8 @@ impl Default for GuestSettings {
             nav_gain_db: 0.0,
             fm_presets: Vec::new(),
             cached_paired_devices: Vec::new(),
+            recent_drives: Vec::new(),
+            maintenance_schedules: PersistedMaintenanceSchedules::default(),
         }
     }
 }
@@ -146,6 +284,8 @@ impl GuestSettings {
         });
         self.fm_presets.truncate(MAX_RADIO_PRESETS);
         self.cached_paired_devices = sanitize_cached_paired_devices(&self.cached_paired_devices);
+        self.recent_drives = sanitize_recent_drives(&self.recent_drives);
+        self.maintenance_schedules.sanitize();
     }
 
     pub fn night_mode_policy(&self) -> NightModePolicy {
@@ -361,6 +501,39 @@ impl GuestStorage {
             return false;
         }
         self.settings.cached_paired_devices = sanitized;
+        self.dirty = true;
+        true
+    }
+
+    /// Record a completed drive's average fuel consumption (`dist_km >= 1.0`, valid `l_per_100km`)
+    /// into the bounded 6-entry `recent_drives` history ring.
+    pub fn record_recent_drive(&mut self, l_per_100km: f32, dist_km: f32, utc_day: u32) -> bool {
+        if !l_per_100km.is_finite()
+            || !(0.5..=60.0).contains(&l_per_100km)
+            || !dist_km.is_finite()
+            || dist_km < 1.0
+            || dist_km > 50_000.0
+        {
+            return false;
+        }
+        let mut next = self.settings.recent_drives.clone();
+        next.push(PersistedRecentDrive {
+            l_per_100km,
+            dist_km,
+            utc_day,
+        });
+        self.settings.recent_drives = sanitize_recent_drives(&next);
+        self.dirty = true;
+        true
+    }
+
+    /// Persist updated Concept C Maintenance schedules ONLY when values actually changed.
+    pub fn set_maintenance_schedules(&mut self, sched: KodoMaintenanceSchedules) -> bool {
+        let next = PersistedMaintenanceSchedules::from_kodo(sched);
+        if self.settings.maintenance_schedules == next {
+            return false;
+        }
+        self.settings.maintenance_schedules = next;
         self.dirty = true;
         true
     }
@@ -1030,6 +1203,61 @@ mod tests {
         assert!(reloaded.flush().unwrap());
         assert!(!reloaded.clear_cached_paired_devices());
         assert!(!reloaded.is_dirty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wave30_recent_drives_and_maintenance_schedules_roundtrip_and_legacy_compat() {
+        let dir = tmp_dir("wave30-vehicle");
+
+        // 1. Legacy Wave 29 JSON without Wave 30 keys loads cleanly with sane defaults
+        let legacy_json = r#"{
+            "schema_version": 1,
+            "volume": 24,
+            "tone": "Neutral",
+            "audio_source": "Fm"
+        }"#;
+        fs::write(dir.join("settings.json"), legacy_json).unwrap();
+        let mut store = GuestStorage::open(dir.clone(), 4 * 1024 * 1024);
+        assert!(store.settings().recent_drives.is_empty());
+        assert!(store.settings().maintenance_schedules.oil_flexible);
+        assert!(store.settings().maintenance_schedules.oil.enabled);
+        assert!(store.settings().maintenance_schedules.tires.enabled);
+        assert!(!store.settings().maintenance_schedules.scheduled.enabled);
+
+        // 2. Record 8 drives (filtering out <1.0 km short hops and out-of-range fuel) -> keeps latest 6!
+        assert!(!store.record_recent_drive(7.5, 0.4, 20_800));
+        assert!(!store.record_recent_drive(f32::NAN, 12.0, 20_800));
+        for i in 0..8u32 {
+            assert!(store.record_recent_drive(
+                6.0 + (i as f32) * 0.25,
+                10.0 + i as f32,
+                20_800 + i
+            ));
+        }
+        assert_eq!(store.settings().recent_drives.len(), 6);
+        assert_eq!(store.settings().recent_drives[0].utc_day, 20_802);
+        assert_eq!(store.settings().recent_drives[5].utc_day, 20_807);
+
+        // 3. Persist updated Maintenance schedules & verify no-op when unchanged (zero eMMC wear!)
+        let mut sched = KodoMaintenanceSchedules {
+            oil_flexible: false,
+            ..KodoMaintenanceSchedules::default()
+        };
+        sched.oil.interval_km = 12_070;
+        sched.oil.last_reset_odo_km = Some(95_000);
+        sched.tires.last_reset_odo_km = Some(92_400);
+        assert!(store.set_maintenance_schedules(sched));
+        assert!(store.flush().unwrap());
+        assert!(!store.set_maintenance_schedules(sched));
+        assert!(!store.is_dirty());
+
+        // 4. Reload from disk and verify bit-exact round-trip
+        let reloaded = GuestStorage::open(dir.clone(), 4 * 1024 * 1024);
+        assert_eq!(reloaded.settings().recent_drives.len(), 6);
+        assert_eq!(reloaded.settings().recent_drives[5].utc_day, 20_807);
+        assert_eq!(reloaded.settings().maintenance_schedules.to_kodo(), sched);
 
         let _ = fs::remove_dir_all(&dir);
     }

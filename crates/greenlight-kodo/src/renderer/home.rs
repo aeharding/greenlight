@@ -615,13 +615,16 @@ impl KodoRenderer {
                     );
                 }
                 HOME_STOP_VEHICLE => {
-                    let avg = f.vehicle_tel.cluster_avg_display(f.vehicle_imperial);
-                    let cap_pct = f.vehicle_tel.cap_soc_pct().or_else(|| {
+                    let avg = f.vehicle_tel.cluster_avg_in_unit(f.vehicle_fuel_unit);
+                    let cap_pct = if f.vehicle_ieloop_equipped {
                         f.vehicle_tel
-                            .cap_charge_bars()
-                            .map(|b| ((u16::from(b) * 100 + 3) / 6).min(100) as u8)
-                    });
-                    let unit = if f.vehicle_imperial { "MPG" } else { "L/100km" };
+                            .stability
+                            .display_cap_pct()
+                            .or_else(|| f.vehicle_tel.cap_soc_pct())
+                    } else {
+                        None
+                    };
+                    let unit = f.vehicle_fuel_unit.label();
                     match (avg, cap_pct) {
                         (Some(a), Some(c)) => {
                             let _ = write!(main_str, "{a:.1} {unit}  ·  i-ELOOP {c}%");

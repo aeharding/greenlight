@@ -1,12 +1,12 @@
 //! Zero-alloc hardware Commander, Touch, Audio, Maps, and Vehicle HAL input dispatch.
 
-use mzd_protocol::{EEM_VALID_PULSES, IgnitionState, VehicleGear};
+use mzd_protocol::{EEM_VALID_PULSES, IgnitionState, MAINT_VALID_OIL_DTR_ACTIVE, VehicleGear};
 
 use super::{
     AudioStream, BootVeilPhase, CARPLAY_UNBLUR_SECS, ConfirmKind, GeoCoord, HOME_STOP_CARPLAY,
     KodoAction, KodoEngine, KodoInput, MAP_ZOOM_DEFAULT_DRIVING, MAP_ZOOM_DEFAULT_OVERVIEW,
-    MAP_ZOOM_MAX, MAP_ZOOM_MIN, MapOrientation, ReverseExitPhase, Screen, SettingsZone, StackStr,
-    StandbyMode, VolHudDisplaySnapshot, VolHudPhase,
+    MAP_ZOOM_MAX, MAP_ZOOM_MIN, MapOrientation, RECENT_DRIVES_MAX, ReverseExitPhase, Screen,
+    SettingsZone, StackStr, StandbyMode, VehicleTab, VolHudDisplaySnapshot, VolHudPhase,
 };
 
 impl KodoEngine {
@@ -338,6 +338,7 @@ impl KodoEngine {
                 self.update_vol_pearl_target();
             }
             KodoInput::EnergyEconomyUpdated(ev) => {
+                let was_ieloop = self.vehicle_tel.ieloop_equipped();
                 if (ev.valid_mask & EEM_VALID_PULSES) != 0 {
                     match self.vehicle_tel.trip_start_odo_pulse {
                         None => self.vehicle_tel.trip_start_odo_pulse = Some(ev.odo_pulse_total),
@@ -354,10 +355,61 @@ impl KodoEngine {
                         _ => {}
                     }
                 }
+                self.vehicle_tel.skyline.ingest_pulses(&ev);
                 self.vehicle_tel.eco = ev;
+                let now_ieloop = self.vehicle_tel.ieloop_equipped();
+                if now_ieloop && !was_ieloop && self.screen != Screen::Vehicle {
+                    self.vehicle_tab = VehicleTab::IEloop;
+                }
+                self.ensure_valid_vehicle_tab(self.screen != Screen::Vehicle);
             }
             KodoInput::MaintenanceUpdated(ev) => {
                 self.vehicle_tel.maint = ev;
+                if (ev.valid_mask & MAINT_VALID_OIL_DTR_ACTIVE) != 0 {
+                    self.vehicle_tel.maint_schedules.oil_flexible =
+                        ev.oil_deterioration_active != 0;
+                }
+            }
+            KodoInput::PowertrainUpdated(pt) => {
+                self.vehicle_tel.powertrain.merge_from(&pt);
+                let odo = self.vehicle_tel.powertrain.odometer_km;
+                let day = self.vehicle_tel.utc_day;
+                if self
+                    .vehicle_tel
+                    .maint_schedules
+                    .auto_seed_baselines(odo, day)
+                {
+                    self.push_action(KodoAction::MaintenanceSchedulesUpdated(
+                        self.vehicle_tel.maint_schedules,
+                    ));
+                }
+            }
+            KodoInput::BatteryVoltageUpdated(mv) => {
+                self.vehicle_tel.battery_mv = mv;
+            }
+            KodoInput::UtcDayUpdated(day) => {
+                self.vehicle_tel.utc_day = day;
+                let odo = self.vehicle_tel.powertrain.odometer_km;
+                if self
+                    .vehicle_tel
+                    .maint_schedules
+                    .auto_seed_baselines(odo, day)
+                {
+                    self.push_action(KodoAction::MaintenanceSchedulesUpdated(
+                        self.vehicle_tel.maint_schedules,
+                    ));
+                }
+            }
+            KodoInput::RecentDrivesLoaded { entries, len } => {
+                let n = len.min(RECENT_DRIVES_MAX);
+                self.vehicle_tel.recent_drives.set_from_slice(&entries[..n]);
+            }
+            KodoInput::MaintenanceSchedulesLoaded(mut sched) => {
+                sched.sanitize();
+                self.vehicle_tel.maint_schedules = sched;
+            }
+            KodoInput::MaintenanceResetConfirmed => {
+                self.vehicle_maint_reset_wave = 1.0;
             }
             KodoInput::VehicleMotionUpdated {
                 speed_kph_x10,
@@ -374,6 +426,7 @@ impl KodoEngine {
                         VehicleGear::Drive | VehicleGear::Low | VehicleGear::Reverse
                     );
                 if self.is_vehicle_unparked_for_interlock() {
+                    self.vehicle_maint_adjusting = false;
                     if matches!(
                         self.confirm,
                         Some(
@@ -403,10 +456,11 @@ impl KodoEngine {
             }
             KodoInput::IgnitionStateChanged(ignition) => {
                 self.vehicle_tel.ignition = ignition;
-                if ignition == IgnitionState::Off
-                    && matches!(self.confirm, Some(ConfirmKind::MaintenanceReset { .. }))
-                {
-                    self.confirm = None;
+                if ignition != IgnitionState::Run {
+                    self.vehicle_maint_adjusting = false;
+                    if matches!(self.confirm, Some(ConfirmKind::MaintenanceReset { .. })) {
+                        self.confirm = None;
+                    }
                 }
                 if ignition != IgnitionState::Run
                     && self.screen == Screen::Settings

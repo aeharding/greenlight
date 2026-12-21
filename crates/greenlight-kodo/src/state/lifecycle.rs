@@ -8,8 +8,8 @@ use mzd_protocol::{
 
 use super::{
     ConfirmKind, InterlockBlockReason, KodoAction, KodoEngine, LifecycleOpKind, LifecycleOpState,
-    Screen, SettingCategoryId, SettingRowId, SettingsZone, SystemLifecycleUiState, UsbKeyKind,
-    UsbOsBundleUi, UsbUpdateMode, VehicleTab,
+    MaintenanceServiceId, Screen, SettingCategoryId, SettingRowId, SettingsZone,
+    SystemLifecycleUiState, UsbKeyKind, UsbOsBundleUi, UsbUpdateMode, VehicleTab,
 };
 
 impl KodoEngine {
@@ -216,11 +216,11 @@ impl KodoEngine {
     }
 
     /// Disabled badge (`"Park Required"` / `"Ignition Required"`) for Vehicle app maintenance and
-    /// average-fuel resets (`CmdMaintenanceAction`, Wave 29).
+    /// average-fuel writes (`CmdMaintenanceAction`, matching Layer-1 `mzdd-core` Parked + IG-ON 1:1).
     pub fn maintenance_action_disabled_badge(&self) -> Option<&'static str> {
         if self.hw_reverse_engaged || self.screen == Screen::Reverse {
             Some("Park Required")
-        } else if self.vehicle_tel.ignition == IgnitionState::Off {
+        } else if self.vehicle_tel.ignition != IgnitionState::Run {
             Some("Ignition Required")
         } else if self.is_vehicle_unparked_for_interlock() {
             Some("Park Required")
@@ -229,7 +229,48 @@ impl KodoEngine {
         }
     }
 
-    /// Canonical confirm-gated Vehicle reset specification `(action, title, detail)` by tab & row index.
+    /// Canonical confirm-gated Maintenance reset specification `(action, title, detail)` by Concept C service.
+    pub const fn vehicle_service_reset_spec(
+        service: MaintenanceServiceId,
+        oil_flexible: bool,
+    ) -> (MaintenanceAction, &'static str, &'static str) {
+        match service {
+            MaintenanceServiceId::Oil if oil_flexible => (
+                MaintenanceAction::reset_oil_deterioration(),
+                "Reset Oil Life?",
+                "Resets flexible engine oil life monitor to 100%.",
+            ),
+            MaintenanceServiceId::Oil => (
+                MaintenanceAction {
+                    action: MAINT_ACTION_RESET_OIL_CHANGE,
+                    value_u8: 0,
+                    distance_u32: 0,
+                },
+                "Reset Oil Change?",
+                "Resets oil change reminder & clears cluster wrench.",
+            ),
+            MaintenanceServiceId::Tires => (
+                MaintenanceAction {
+                    action: MAINT_ACTION_RESET_TIRE_ROTATION,
+                    value_u8: 0,
+                    distance_u32: 0,
+                },
+                "Reset Tire Rotation?",
+                "Resets tire rotation reminder & clears cluster wrench.",
+            ),
+            MaintenanceServiceId::Scheduled => (
+                MaintenanceAction {
+                    action: MAINT_ACTION_RESET_SCHEDULED_MAINT,
+                    value_u8: 0,
+                    distance_u32: 0,
+                },
+                "Reset Scheduled Service?",
+                "Resets scheduled maintenance reminder & clears cluster wrench.",
+            ),
+        }
+    }
+
+    /// Canonical confirm-gated Vehicle reset specification `(action, title, detail)` by tab & index.
     pub const fn vehicle_reset_spec(
         tab: VehicleTab,
         idx: usize,
@@ -244,44 +285,28 @@ impl KodoEngine {
                 "Reset Average Fuel?",
                 "Clears cluster average fuel economy & trip baseline.",
             )),
-            (VehicleTab::Maintenance, 0) => Some((
-                MaintenanceAction::reset_oil_deterioration(),
-                "Reset Oil Life?",
-                "Resets flexible engine oil life monitor to 100%.",
+            (VehicleTab::Maintenance, 0) => Some(Self::vehicle_service_reset_spec(
+                MaintenanceServiceId::Oil,
+                true,
             )),
-            (VehicleTab::Maintenance, 1) => Some((
-                MaintenanceAction {
-                    action: MAINT_ACTION_RESET_OIL_CHANGE,
-                    value_u8: 1,
-                    distance_u32: 0,
-                },
-                "Reset Oil Change?",
-                "Clears the oil change service reminder.",
+            (VehicleTab::Maintenance, 1) => Some(Self::vehicle_service_reset_spec(
+                MaintenanceServiceId::Oil,
+                false,
             )),
-            (VehicleTab::Maintenance, 2) => Some((
-                MaintenanceAction {
-                    action: MAINT_ACTION_RESET_SCHEDULED_MAINT,
-                    value_u8: 1,
-                    distance_u32: 0,
-                },
-                "Reset Scheduled Service?",
-                "Clears the scheduled maintenance reminder.",
+            (VehicleTab::Maintenance, 2) => Some(Self::vehicle_service_reset_spec(
+                MaintenanceServiceId::Scheduled,
+                false,
             )),
-            (VehicleTab::Maintenance, 3) => Some((
-                MaintenanceAction {
-                    action: MAINT_ACTION_RESET_TIRE_ROTATION,
-                    value_u8: 1,
-                    distance_u32: 0,
-                },
-                "Reset Tire Rotation?",
-                "Clears the tire rotation service reminder.",
+            (VehicleTab::Maintenance, 3) => Some(Self::vehicle_service_reset_spec(
+                MaintenanceServiceId::Tires,
+                false,
             )),
             _ => None,
         }
     }
 
-    /// Open a confirm-gated Vehicle reset overlay if parked & ignition active, else show calm notice.
-    pub(crate) fn request_vehicle_reset(&mut self, tab: VehicleTab, idx: usize) {
+    /// Open a confirm-gated Economy Average Fuel reset overlay if parked & IG-ON, else show calm notice.
+    pub(crate) fn request_vehicle_avg_fuel_reset(&mut self) {
         if let Some(badge) = self.maintenance_action_disabled_badge() {
             let msg = match badge {
                 "Ignition Required" => "Switch Ignition to ON to reset",
@@ -290,13 +315,36 @@ impl KodoEngine {
             self.set_status_notice_for(msg, 3.0);
             return;
         }
-        if let Some((action, title, detail)) = Self::vehicle_reset_spec(tab, idx) {
+        if let Some((action, title, detail)) = Self::vehicle_reset_spec(VehicleTab::Economy, 0) {
             self.open_confirm(ConfirmKind::MaintenanceReset {
                 action,
+                service: None,
                 title,
                 detail,
             });
         }
+    }
+
+    /// Open a confirm-gated Concept C Maintenance service reset overlay if parked & IG-ON.
+    pub(crate) fn request_maint_service_reset(&mut self, service: MaintenanceServiceId) {
+        if let Some(badge) = self.maintenance_action_disabled_badge() {
+            let msg = match badge {
+                "Ignition Required" => "Switch Ignition to ON to reset",
+                _ => "Shift to Park to reset",
+            };
+            self.set_status_notice_for(msg, 3.0);
+            return;
+        }
+        let (action, title, detail) = Self::vehicle_service_reset_spec(
+            service,
+            self.vehicle_tel.maint_schedules.oil_flexible,
+        );
+        self.open_confirm(ConfirmKind::MaintenanceReset {
+            action,
+            service: Some(service),
+            title,
+            detail,
+        });
     }
 
     /// Dismiss the sticky first-boot removable-USB notice explicitly (also auto-clears at 0 ms on USB unplug, #55).
@@ -655,7 +703,9 @@ impl KodoEngine {
                     self.usb_os_bundle_dismissed_fp = Some(bundle.fingerprint);
                 }
             },
-            ConfirmKind::MaintenanceReset { action, .. } => {
+            ConfirmKind::MaintenanceReset {
+                action, service, ..
+            } => {
                 if accepted {
                     if let Some(badge) = self.maintenance_action_disabled_badge() {
                         let msg = match badge {
@@ -670,6 +720,17 @@ impl KodoEngine {
                             self.vehicle_tel.trip_start_fuel_pulse =
                                 Some(self.vehicle_tel.eco.fuel_pulse_total);
                             self.vehicle_tel.regen_wh_accum = 0.0;
+                            self.vehicle_tel.skyline.reset();
+                        }
+                        if let Some(svc) = service {
+                            let odo = self.vehicle_tel.powertrain.odometer_km;
+                            let day = self.vehicle_tel.utc_day;
+                            self.vehicle_tel
+                                .maint_schedules
+                                .reset_baseline(svc, odo, day);
+                            self.push_action(KodoAction::MaintenanceSchedulesUpdated(
+                                self.vehicle_tel.maint_schedules,
+                            ));
                         }
                         self.push_action(KodoAction::MaintenanceAction(action));
                         self.set_status_notice_for("Reset sent to vehicle", 2.5);

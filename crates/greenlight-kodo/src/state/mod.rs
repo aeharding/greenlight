@@ -17,6 +17,7 @@ pub mod springs;
 mod step;
 mod touch;
 mod types;
+pub mod vehicle;
 
 #[cfg(test)]
 mod tests;
@@ -52,8 +53,8 @@ pub use greenlight_maps::{
 };
 pub use mzd_protocol::{
     AudioEqDescriptor, AudioEqParam, CapabilitySupport, EnergyEconomyEvent, HalHello,
-    IgnitionState, MaintenanceAction, MaintenanceEvent, UsbUpdateMode, VehicleGear,
-    VehicleSettingDescriptor, VehicleSettingKey, VehicleSettingValue,
+    IgnitionState, MaintenanceAction, MaintenanceEvent, PowertrainTelemetry, UsbUpdateMode,
+    VehicleGear, VehicleSettingDescriptor, VehicleSettingKey, VehicleSettingValue,
 };
 pub use pose::{
     ComputedPoses, PERSPECTIVE_PX, PIVOT_X, PIVOT_Y, compute_3d_poses, compute_3d_poses_with_entry,
@@ -66,6 +67,7 @@ pub use springs::{
     smoothstep, step_spring,
 };
 pub use types::*;
+pub use vehicle::*;
 
 use touch::TouchDrag;
 
@@ -204,10 +206,16 @@ pub struct KodoEngine {
     vehicle_state: KodoVehicleState,
     vehicle_rows_scratch: Vec<SettingRow>,
 
-    // Native 3-Tab Kodo Obsidian Vehicle App (Wave 29: i-ELOOP / Economy / Maintenance)
+    // Native Kodo Obsidian Vehicle App v3.0 (i-ELOOP / Economy / Maintenance)
     pub(crate) vehicle_tab: VehicleTab,
     pub(crate) vehicle_zone: VehicleZone,
     pub(crate) vehicle_action_idx: usize,
+    pub(crate) vehicle_eco_chart_view: EconomyChartView,
+    pub(crate) vehicle_maint_focus_row: usize,
+    pub(crate) vehicle_maint_editing: bool,
+    pub(crate) vehicle_maint_edit_row: usize,
+    pub(crate) vehicle_maint_adjusting: bool,
+    pub(crate) vehicle_maint_reset_wave: f32,
     pub(crate) vehicle_tel: KodoVehicleTelemetry,
 
     // FM / USB Audio
@@ -396,9 +404,15 @@ impl KodoEngine {
             system_vip_text: StackStr::from_str_trunc("Offline"),
             vehicle_state: KodoVehicleState::default(),
             vehicle_rows_scratch: Vec::with_capacity(32),
-            vehicle_tab: VehicleTab::IEloop,
+            vehicle_tab: VehicleTab::Economy,
             vehicle_zone: VehicleZone::Tabs,
             vehicle_action_idx: 0,
+            vehicle_eco_chart_view: EconomyChartView::Skyline15Min,
+            vehicle_maint_focus_row: 0,
+            vehicle_maint_editing: false,
+            vehicle_maint_edit_row: 0,
+            vehicle_maint_adjusting: false,
+            vehicle_maint_reset_wave: 0.0,
             vehicle_tel: KodoVehicleTelemetry::default(),
             audio_source: AudioSource::Fm,
             usb_drive_state: UsbDriveState::Ready,
@@ -771,6 +785,33 @@ impl KodoEngine {
 
     pub fn vehicle_telemetry(&self) -> &KodoVehicleTelemetry {
         &self.vehicle_tel
+    }
+
+    pub fn vehicle_telemetry_mut(&mut self) -> &mut KodoVehicleTelemetry {
+        &mut self.vehicle_tel
+    }
+
+    /// True when the active vehicle is equipped with i-ELOOP (`0x0148 REGEN_Types == 2`).
+    #[inline]
+    pub fn vehicle_has_ieloop(&self) -> bool {
+        self.vehicle_tel.ieloop_equipped()
+    }
+
+    /// Ensure `vehicle_tab` is valid for the vehicle's equipment (never sits on hidden `i-ELOOP`!).
+    pub(crate) fn ensure_valid_vehicle_tab(&mut self, snap_spring: bool) {
+        let has_ieloop = self.vehicle_has_ieloop();
+        if !has_ieloop && self.vehicle_tab == VehicleTab::IEloop {
+            self.vehicle_tab = VehicleTab::Economy;
+            self.vehicle_action_idx = 0;
+            self.vehicle_maint_editing = false;
+            self.vehicle_maint_adjusting = false;
+        }
+        let target_x = crate::layout::vehicle_tab_x_for(self.vehicle_tab.index(), has_ieloop);
+        if snap_spring {
+            self.springs.vehicle_tab_x.snap(target_x);
+        } else {
+            self.springs.vehicle_tab_x.target = target_x;
+        }
     }
 
     /// Zero-alloc action push (bounded by pre-allocated capacity).
