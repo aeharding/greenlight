@@ -1229,11 +1229,20 @@ const VEHICLE_ECHO_GRACE: Duration = Duration::from_millis(600);
 /// the user is already at step `N+1`) from snapping EQ/Vehicle/HUD sliders backwards under the
 /// driver's knob or finger, while immediately confirming matching echoes and accepting hardware's
 /// authoritative value once [`VEHICLE_ECHO_GRACE`] elapses or `mzdd` reconnects.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct InFlightBcmWrite {
+    key: MzdVehicleSettingKey,
+    prev_value: VehicleSettingValue,
+    prev_hud_pct: u8,
+    attempted_value: VehicleSettingValue,
+}
+
 #[derive(Debug, Default)]
 struct VehicleStateEchoGuard {
     pending_eq: HashMap<AudioEqParam, (i8, Instant)>,
     pending_bcm: HashMap<MzdVehicleSettingKey, (VehicleSettingValue, Instant)>,
     pending_hud_brightness: Option<(u8, Instant)>,
+    in_flight_bcm_cmds: HashMap<u32, InFlightBcmWrite>,
 }
 
 /// Convert `0..=100%` ADD HUD brightness onto Mazda's signed `-20..=+20` step range
@@ -1400,12 +1409,147 @@ impl VehicleStateEchoGuard {
         *vehicle_state != prev
     }
 
+    /// Snapshot the current canonical value for `key` from `vehicle_state` before mutating it.
+    fn current_bcm_value(
+        vehicle_state: &KodoVehicleState,
+        key: MzdVehicleSettingKey,
+    ) -> VehicleSettingValue {
+        let raw = vehicle_state.bcm_value(key);
+        if key.is_bool() {
+            VehicleSettingValue::Bool(raw != 0)
+        } else {
+            VehicleSettingValue::Int(raw)
+        }
+    }
+
+    /// Record an ACK-tracked `SetVehicleSetting` write so non-`Ok` ACKs roll back `vehicle_state`
+    /// cleanly (since `mzdd` emits no corrective `HalEvent::VehicleSetting` on `Err` or unchanged
+    /// CAN RX frames) and tighten `DoorLockMode` `bcm_max_values` on AT5/MT `InvalidValue`.
+    fn on_local_bcm_tracked(
+        &mut self,
+        vehicle_state: &mut KodoVehicleState,
+        cmd_id: u32,
+        key: MzdVehicleSettingKey,
+        value: VehicleSettingValue,
+        now: Instant,
+    ) {
+        if key == MzdVehicleSettingKey::Custom {
+            return;
+        }
+        // If another write for the same key is still in flight, inherit its pre-mutation baseline
+        // so chained rejections roll all the way back to the last hardware-confirmed value.
+        let (prev_value, prev_hud_pct) = self
+            .in_flight_bcm_cmds
+            .values()
+            .find(|e| e.key == key)
+            .map(|e| (e.prev_value, e.prev_hud_pct))
+            .unwrap_or_else(|| {
+                (
+                    Self::current_bcm_value(vehicle_state, key),
+                    vehicle_state.hud_brightness_percent,
+                )
+            });
+        self.on_local_bcm(vehicle_state, key, value, now);
+        self.in_flight_bcm_cmds.insert(
+            cmd_id,
+            InFlightBcmWrite {
+                key,
+                prev_value,
+                prev_hud_pct,
+                attempted_value: value,
+            },
+        );
+    }
+
+    /// Reconcile a `HalFrame::Ack` against tracked in-flight `SetVehicleSetting` writes.
+    ///
+    /// Returns `Some((key, status, rolled_back_or_pruned))` when `cmd_id` matched a tracked write.
+    fn on_bcm_ack(
+        &mut self,
+        vehicle_state: &mut KodoVehicleState,
+        cmd_id: u32,
+        status: AckStatus,
+    ) -> Option<(MzdVehicleSettingKey, AckStatus, bool)> {
+        let entry = self.in_flight_bcm_cmds.remove(&cmd_id)?;
+        if status == AckStatus::Ok {
+            // Advance baseline of any newer pipelined writes for the same key to this accepted value.
+            let accepted_hud_pct = if entry.key == MzdVehicleSettingKey::HudBrightness {
+                match entry.attempted_value {
+                    VehicleSettingValue::Int(step) if (-20..=20).contains(&step) => {
+                        hud_step_to_percent(step)
+                    }
+                    VehicleSettingValue::Int(v) => v.clamp(0, 100) as u8,
+                    _ => vehicle_state.hud_brightness_percent,
+                }
+            } else {
+                entry.prev_hud_pct
+            };
+            for pending in self.in_flight_bcm_cmds.values_mut() {
+                if pending.key == entry.key {
+                    pending.prev_value = entry.attempted_value;
+                    pending.prev_hud_pct = accepted_hud_pct;
+                }
+            }
+            return Some((entry.key, status, false));
+        }
+
+        let mut state_changed = false;
+        // Dynamically prune unsupported upper DoorLockMode choices (e.g. AT5 `0..=4` or MT `0..=2`).
+        if entry.key == MzdVehicleSettingKey::DoorLockMode
+            && status == AckStatus::InvalidValue
+            && let VehicleSettingValue::Int(attempted_int) = entry.attempted_value
+            && let Some(slot) =
+                greenlight_kodo::state::vehicle_setting_key_slot(MzdVehicleSettingKey::DoorLockMode)
+        {
+            let cur_max = vehicle_state.bcm_max_values[slot];
+            let tightened = (attempted_int - 1).clamp(0, cur_max);
+            if tightened < cur_max {
+                vehicle_state.bcm_max_values[slot] = tightened;
+                state_changed = true;
+            }
+        }
+
+        // Only revert the displayed value once no newer write for the same key is still in flight.
+        let has_newer_for_key = self
+            .in_flight_bcm_cmds
+            .values()
+            .any(|other| other.key == entry.key);
+        if !has_newer_for_key {
+            self.pending_bcm.remove(&entry.key);
+            if entry.key == MzdVehicleSettingKey::HudBrightness {
+                self.pending_hud_brightness = None;
+                vehicle_state.hud_brightness_percent = entry.prev_hud_pct;
+            }
+            vehicle_state.set_bcm_value(entry.key, &entry.prev_value);
+            state_changed = true;
+        }
+        Some((entry.key, status, state_changed))
+    }
+
     /// Clear in-flight optimistic guards on an authoritative `mzdd` reconnect resync so post-restart
     /// hardware snapshots hydrate cleanly.
     fn clear_pending(&mut self) {
         self.pending_eq.clear();
         self.pending_bcm.clear();
         self.pending_hud_brightness = None;
+        self.in_flight_bcm_cmds.clear();
+    }
+}
+
+/// Concise Kodo Rule 05 status notice for rejected `HalCommand::SetVehicleSetting` ACKs.
+fn vehicle_setting_ack_error_notice(status: AckStatus, detail: &str) -> &'static str {
+    match status {
+        AckStatus::BlockedByInterlock => {
+            if detail.to_ascii_lowercase().contains("ignition") {
+                "Ignition required"
+            } else {
+                "Shift to Park to change"
+            }
+        }
+        AckStatus::InhibitedByReverse => "Unavailable in Reverse",
+        AckStatus::InvalidValue => "Option not supported on this trim",
+        AckStatus::Unsupported | AckStatus::DisabledByPolicy => "Setting not available",
+        _ => "Setting update failed",
     }
 }
 
@@ -3159,6 +3303,9 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
     if last_live_usb_try {
         engine.set_live_usb_try(true);
     }
+    if init_snap.seq != 0 && init_snap.speed_kph_x10 != 0 {
+        engine.handle_input(KodoInput::VehicleSpeedChanged(init_snap.speed_kph_x10), 0.0);
+    }
 
     // 3. Open Vivante GC2000 GLES2 (`$MZD_DRM_DEVICE`) or CPU DRM fallback and paint real Frame 1.
     //    - `init_rev == true`: warms ONLY the single-pass Reverse shader (< 20 ms FMVSS 111!).
@@ -4014,6 +4161,28 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                 },
                 HalFrame::Ack { id, ack } => {
                     drm_yield.on_hal_ack(id, &snap, now);
+                    if let Some((key, status, state_changed)) =
+                        vehicle_echo_guard.on_bcm_ack(&mut vehicle_state, id, ack.status)
+                    {
+                        gl_log!(
+                            "MZD_VEH_SETTING_ACK: id={id} key={} status={:?} detail={}",
+                            key.as_str(),
+                            status,
+                            ack.detail
+                        );
+                        if state_changed {
+                            engine.handle_input(
+                                KodoInput::VehicleCapabilitiesUpdated(vehicle_state),
+                                elapsed_s,
+                            );
+                        }
+                        if status != AckStatus::Ok && !rev_hw {
+                            engine.set_status_notice_for(
+                                vehicle_setting_ack_error_notice(status, &ack.detail),
+                                3.0,
+                            );
+                        }
+                    }
                     if pending_maint_cmd_id == Some(id) {
                         pending_maint_cmd_id = None;
                         gl_log!(
@@ -5184,12 +5353,28 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                         KodoSettingValue::Bool(b) => VehicleSettingValue::Bool(b),
                         KodoSettingValue::Int(i) => VehicleSettingValue::Int(i),
                     };
-                    vehicle_echo_guard.on_local_bcm(&mut vehicle_state, key, v, Instant::now());
-                    let _ = mzd.send_cmd(HalCommand::SetVehicleSetting {
+                    if let Some(cmd_id) = mzd.send_cmd_ack(HalCommand::SetVehicleSetting {
                         key_id: key,
                         key: key.as_str().to_string(),
                         value: v,
-                    });
+                    }) {
+                        vehicle_echo_guard.on_local_bcm_tracked(
+                            &mut vehicle_state,
+                            cmd_id,
+                            key,
+                            v,
+                            Instant::now(),
+                        );
+                    } else {
+                        // HAL disconnected: roll back Kodo's optimistic row immediately.
+                        engine.handle_input(
+                            KodoInput::VehicleCapabilitiesUpdated(vehicle_state),
+                            elapsed_s,
+                        );
+                        if !rev_hw {
+                            engine.set_status_notice_for("Mazda HAL unavailable", 3.0);
+                        }
+                    }
                 }
                 KodoAction::SetHudBrightness { percent } => {
                     vehicle_echo_guard.on_local_hud_brightness(
@@ -9766,5 +9951,137 @@ mod tests {
         );
         assert_eq!(veh.bcm_value(MzdVehicleSettingKey::HudBrightness), -12);
         assert_eq!(veh.hud_brightness_percent, 20);
+    }
+
+    #[test]
+    fn wave29_bcm_ack_rollback_and_door_lock_mode_at5_tightening() {
+        use greenlight_kodo::state::vehicle_setting_key_slot;
+        use mzd_protocol::{
+            AckStatus, VehicleSettingKey as MzdVehicleSettingKey, VehicleSettingValue,
+        };
+
+        let mut veh = KodoVehicleState::default();
+        let dlm_slot = vehicle_setting_key_slot(MzdVehicleSettingKey::DoorLockMode).unwrap();
+        let wal_slot = vehicle_setting_key_slot(MzdVehicleSettingKey::WalkAwayLock).unwrap();
+        veh.bcm_verified[dlm_slot] = true;
+        veh.bcm_verified[wal_slot] = true;
+        veh.set_bcm_value(
+            MzdVehicleSettingKey::DoorLockMode,
+            &VehicleSettingValue::Int(4),
+        );
+        veh.set_bcm_value(
+            MzdVehicleSettingKey::WalkAwayLock,
+            &VehicleSettingValue::Bool(true),
+        );
+        assert_eq!(veh.bcm_max_values[dlm_slot], 5);
+
+        let mut guard = VehicleStateEchoGuard::default();
+        let t0 = Instant::now();
+
+        // 1. AT5 trim rejects DoorLockMode=5 with InvalidValue -> rolls back to 4 AND tightens
+        //    bcm_max_values[DoorLockMode] from 5 -> 4 so option 5 disappears cleanly!
+        guard.on_local_bcm_tracked(
+            &mut veh,
+            42,
+            MzdVehicleSettingKey::DoorLockMode,
+            VehicleSettingValue::Int(5),
+            t0,
+        );
+        assert_eq!(veh.bcm_value(MzdVehicleSettingKey::DoorLockMode), 5);
+        let res = guard.on_bcm_ack(&mut veh, 42, AckStatus::InvalidValue);
+        assert_eq!(
+            res,
+            Some((
+                MzdVehicleSettingKey::DoorLockMode,
+                AckStatus::InvalidValue,
+                true
+            ))
+        );
+        assert_eq!(veh.bcm_value(MzdVehicleSettingKey::DoorLockMode), 4);
+        assert_eq!(veh.bcm_max_values[dlm_slot], 4);
+        // Echo guard was cleared on rejection so immediate hardware echo (e.g. 2) applies right away.
+        assert!(guard.apply_hal_vehicle_setting(
+            &mut veh,
+            MzdVehicleSettingKey::DoorLockMode,
+            &VehicleSettingValue::Int(2),
+            t0 + Duration::from_millis(20),
+        ));
+        assert_eq!(veh.bcm_value(MzdVehicleSettingKey::DoorLockMode), 2);
+
+        // 2. BlockedByInterlock rollback on WalkAwayLock restores `true` immediately.
+        guard.on_local_bcm_tracked(
+            &mut veh,
+            43,
+            MzdVehicleSettingKey::WalkAwayLock,
+            VehicleSettingValue::Bool(false),
+            t0 + Duration::from_millis(50),
+        );
+        assert_eq!(veh.bcm_value(MzdVehicleSettingKey::WalkAwayLock), 0);
+        let res2 = guard.on_bcm_ack(&mut veh, 43, AckStatus::BlockedByInterlock);
+        assert_eq!(
+            res2,
+            Some((
+                MzdVehicleSettingKey::WalkAwayLock,
+                AckStatus::BlockedByInterlock,
+                true
+            ))
+        );
+        assert_eq!(veh.bcm_value(MzdVehicleSettingKey::WalkAwayLock), 1);
+
+        // 3. Pipelined writes: cmd 50 (`2 -> 3` Ok) advances cmd 51 (`3 -> 4`) baseline to `3`,
+        //    so rejecting cmd 51 rolls back to `3` (NOT stale `2`!).
+        guard.on_local_bcm_tracked(
+            &mut veh,
+            50,
+            MzdVehicleSettingKey::DoorLockMode,
+            VehicleSettingValue::Int(3),
+            t0 + Duration::from_millis(100),
+        );
+        guard.on_local_bcm_tracked(
+            &mut veh,
+            51,
+            MzdVehicleSettingKey::DoorLockMode,
+            VehicleSettingValue::Int(4),
+            t0 + Duration::from_millis(110),
+        );
+        assert_eq!(
+            guard.on_bcm_ack(&mut veh, 50, AckStatus::Ok),
+            Some((MzdVehicleSettingKey::DoorLockMode, AckStatus::Ok, false))
+        );
+        assert_eq!(
+            guard.on_bcm_ack(&mut veh, 51, AckStatus::InhibitedByReverse),
+            Some((
+                MzdVehicleSettingKey::DoorLockMode,
+                AckStatus::InhibitedByReverse,
+                true
+            ))
+        );
+        assert_eq!(veh.bcm_value(MzdVehicleSettingKey::DoorLockMode), 3);
+
+        // 4. Reconnect `clear_pending()` drops stale in-flight command IDs cleanly.
+        guard.on_local_bcm_tracked(
+            &mut veh,
+            60,
+            MzdVehicleSettingKey::WalkAwayLock,
+            VehicleSettingValue::Bool(false),
+            t0 + Duration::from_millis(200),
+        );
+        guard.clear_pending();
+        assert_eq!(
+            guard.on_bcm_ack(&mut veh, 60, AckStatus::InvalidValue),
+            None
+        );
+        assert_eq!(
+            vehicle_setting_ack_error_notice(AckStatus::BlockedByInterlock, "ignition required"),
+            "Ignition required"
+        );
+        assert_eq!(
+            vehicle_setting_ack_error_notice(AckStatus::BlockedByInterlock, "not parked"),
+            "Shift to Park to change"
+        );
+        assert_eq!(
+            vehicle_setting_ack_error_notice(AckStatus::InvalidValue, ""),
+            "Option not supported on this trim"
+        );
     }
 }

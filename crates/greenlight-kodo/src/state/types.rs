@@ -460,8 +460,12 @@ impl KodoVehicleTelemetry {
 
     /// True while i-ELOOP regenerative charging is actively flowing from wheels/alternator.
     pub const fn is_regen_active(&self) -> bool {
-        ((self.eco.valid_mask & EEM_VALID_IELOOP_TOTALS) != 0 && self.eco.regen_power_iel_raw > 0)
-            || ((self.eco.valid_mask & EEM_VALID_IELOOP_BARS) != 0 && self.eco.regen_bar_lvl > 0)
+        ((self.eco.valid_mask & EEM_VALID_IELOOP_TOTALS) != 0
+            && self.eco.regen_power_iel_raw > 0
+            && self.eco.regen_power_iel_raw != 0xFFFF)
+            || ((self.eco.valid_mask & EEM_VALID_IELOOP_BARS) != 0
+                && self.eco.regen_bar_lvl >= 1
+                && self.eco.regen_bar_lvl <= 10)
             || ((self.eco.valid_mask & EEM_VALID_IELOOP_FLOW) != 0
                 && (self.eco.energy_flow_state == 1 || self.eco.energy_flow_state == 3))
     }
@@ -474,7 +478,9 @@ impl KodoVehicleTelemetry {
     }
 
     pub const fn regen_watts(&self) -> Option<u16> {
-        if (self.eco.valid_mask & EEM_VALID_IELOOP_TOTALS) != 0 {
+        if (self.eco.valid_mask & EEM_VALID_IELOOP_TOTALS) != 0
+            && self.eco.regen_power_iel_raw != 0xFFFF
+        {
             Some(self.eco.regen_power_iel_raw)
         } else {
             None
@@ -482,7 +488,9 @@ impl KodoVehicleTelemetry {
     }
 
     pub const fn elec_load_watts(&self) -> Option<u16> {
-        if (self.eco.valid_mask & EEM_VALID_IELOOP_TOTALS) != 0 {
+        if (self.eco.valid_mask & EEM_VALID_IELOOP_TOTALS) != 0
+            && self.eco.elec_load_iel_raw != 0xFFFF
+        {
             Some(self.eco.elec_load_iel_raw)
         } else {
             None

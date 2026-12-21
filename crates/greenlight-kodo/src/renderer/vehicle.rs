@@ -1420,9 +1420,10 @@ impl KodoRenderer {
                 } else {
                     let _ = write!(s0_val, "+{w} W");
                 }
-            } else if (tel.eco.valid_mask & EEM_VALID_IELOOP_BARS) != 0 && tel.eco.regen_bar_lvl > 0
+            } else if (tel.eco.valid_mask & EEM_VALID_IELOOP_BARS) != 0
+                && (1..=10).contains(&tel.eco.regen_bar_lvl)
             {
-                let _ = write!(s0_val, "{}/6", tel.eco.regen_bar_lvl.min(6));
+                let _ = write!(s0_val, "{}/10", tel.eco.regen_bar_lvl);
             } else {
                 let _ = write!(s0_val, "Charging");
             }
@@ -1558,7 +1559,7 @@ impl KodoRenderer {
             18,
         );
 
-        // Left: Cluster Average (`0x0109`)
+        // Left: Cluster Average (`0x0124`)
         self.text.push_text(
             "CLUSTER AVERAGE",
             216.0,

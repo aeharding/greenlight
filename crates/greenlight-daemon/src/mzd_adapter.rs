@@ -453,7 +453,7 @@ pub fn mzd_hello_to_kodo_vehicle_state(
             st.eq_verified[audio_eq_param_slot(desc.param)] = true;
         }
     }
-    if hello.verified_eq_mask != 0 {
+    if hello.audio_eq.is_empty() && hello.verified_eq_mask != 0 {
         for &mzd_p in &AUDIO_EQ_UI_ORDER {
             if (hello.verified_eq_mask & mzd_p.mask_bit()) != 0 {
                 st.eq_verified[audio_eq_param_slot(mzd_p)] = true;
@@ -473,7 +473,7 @@ pub fn mzd_hello_to_kodo_vehicle_state(
             }
         }
     }
-    if hello.verified_bcm_mask != 0 {
+    if hello.vehicle_settings.is_empty() && hello.verified_bcm_mask != 0 {
         for &key in &VEHICLE_BCM_UI_ORDER {
             if (hello.verified_bcm_mask & key.mask_bit()) != 0
                 && let Some(slot) = vehicle_setting_key_slot(key)
@@ -937,5 +937,95 @@ mod tests {
             st.bcm_verified[vehicle_setting_key_slot(VehicleSettingKey::HudCalibration).unwrap()]
         );
         assert!(st.bcm_verified[vehicle_setting_key_slot(VehicleSettingKey::AfsEnabled).unwrap()]);
+    }
+
+    #[test]
+    fn wave29_hello_respects_live_tx_false_kill_switches_despite_nonzero_masks() {
+        use greenlight_kodo::state::{
+            AUDIO_EQ_UI_ORDER, KodoVehicleState, VEHICLE_BCM_UI_ORDER, audio_eq_param_slot,
+            vehicle_setting_key_slot,
+        };
+        use mzd_protocol::{
+            AudioEqDescriptor, CapabilitySupport, GuestStorageBacking, GuestStorageInfo,
+            VehicleRegion, VehicleSettingDescriptor,
+        };
+
+        let all_eq_mask = AUDIO_EQ_UI_ORDER
+            .iter()
+            .fold(0u32, |acc, &p| acc | p.mask_bit());
+        let all_bcm_mask = VEHICLE_BCM_UI_ORDER
+            .iter()
+            .fold(0u32, |acc, &k| acc | k.mask_bit());
+
+        // 1. When descriptors are populated with `live_tx: false` (`MZD_EQ_LIVE_TX=0`,
+        //    `MZD_BCM_LIVE_TX=0`, `MZD_HUD_LIVE_TX=0`), non-zero `verified_*_mask` MUST NOT
+        //    re-enable them!
+        let hello_disabled = HalHello {
+            board_id: "mazda-gen1-imx6q".into(),
+            display: [800, 480],
+            has_backup_camera: true,
+            has_carplay: true,
+            has_tuner: true,
+            has_hud: true,
+            hud_support: CapabilitySupport::Verified,
+            hud_live_tx_enabled: false,
+            bose_amp: true,
+            max_volume: 63,
+            region: VehicleRegion::NorthAmerica,
+            boot1_bytes: 0,
+            verified_eq_mask: all_eq_mask,
+            verified_bcm_mask: all_bcm_mask,
+            audio_eq: AUDIO_EQ_UI_ORDER
+                .iter()
+                .map(|&p| AudioEqDescriptor {
+                    param: p,
+                    support: CapabilitySupport::Verified,
+                    min: -6,
+                    max: 6,
+                    default: 0,
+                    live_tx: false,
+                })
+                .collect(),
+            vehicle_settings: VEHICLE_BCM_UI_ORDER
+                .iter()
+                .map(|&k| VehicleSettingDescriptor {
+                    key_id: k,
+                    key: k.as_str().to_string(),
+                    support: CapabilitySupport::Verified,
+                    value_kind: u8::from(!k.is_bool()),
+                    live_tx: false,
+                })
+                .collect(),
+            guest_storage: GuestStorageInfo {
+                path: "/var/lib/mzd/guest/greenlight".into(),
+                backing: GuestStorageBacking::Memory,
+                quota_bytes: 0,
+            },
+        };
+        let st_off = mzd_hello_to_kodo_vehicle_state(&hello_disabled, &KodoVehicleState::default());
+        assert!(!st_off.hud_verified);
+        assert!(
+            st_off.eq_verified.iter().all(|&v| !v),
+            "MZD_EQ_LIVE_TX=0 must keep all eq_verified=false despite non-zero verified_eq_mask"
+        );
+        assert!(
+            st_off.bcm_verified.iter().all(|&v| !v),
+            "MZD_BCM_LIVE_TX=0 must keep all bcm_verified=false despite non-zero verified_bcm_mask"
+        );
+
+        // 2. Legacy mask-only Hello (empty descriptor vectors) still falls back cleanly to masks.
+        let hello_legacy = HalHello {
+            audio_eq: Vec::new(),
+            vehicle_settings: Vec::new(),
+            ..hello_disabled
+        };
+        let st_legacy =
+            mzd_hello_to_kodo_vehicle_state(&hello_legacy, &KodoVehicleState::default());
+        for &p in &AUDIO_EQ_UI_ORDER {
+            assert!(st_legacy.eq_verified[audio_eq_param_slot(p)]);
+        }
+        for &k in &VEHICLE_BCM_UI_ORDER {
+            assert!(st_legacy.bcm_verified[vehicle_setting_key_slot(k).unwrap()]);
+        }
     }
 }

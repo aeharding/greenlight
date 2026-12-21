@@ -122,6 +122,7 @@ impl KodoEngine {
     /// Immediately hides/blocks USB OS prompts whenever `speed_kph_x10 > 0`.
     pub fn set_vehicle_speed_kph_x10(&mut self, speed_kph_x10: u16) {
         self.lifecycle.speed_kph_x10 = speed_kph_x10;
+        self.vehicle_tel.speed_kph_x10 = speed_kph_x10;
         if speed_kph_x10 > 0 {
             if matches!(
                 self.confirm,

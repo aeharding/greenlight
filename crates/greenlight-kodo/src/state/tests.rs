@@ -7803,3 +7803,55 @@ fn wave29_vehicle_app_3_tab_navigation_touch_confirm_resets_and_telemetry_math()
     tap(&mut eng, back_x, back_y, t + 1.30);
     assert_eq!(eng.frame().screen, Screen::Home);
 }
+
+#[test]
+fn wave29_ieloop_sna_0xffff_and_regen_bar_lvl_1_to_10_guards() {
+    use mzd_protocol::{EEM_VALID_IELOOP_BARS, EEM_VALID_IELOOP_TOTALS, EnergyEconomyEvent};
+
+    let mut eng = wake_engine();
+
+    // 1. 0x0149 SNA (`0xFFFF`) for regen_power_iel_raw & elec_load_iel_raw MUST return None,
+    //    never latch `is_regen_active()`, and never integrate bogus +18.2 Wh/s into regen_wh_accum!
+    let eco_sna = EnergyEconomyEvent {
+        valid_mask: EEM_VALID_IELOOP_TOTALS | EEM_VALID_IELOOP_BARS,
+        regen_power_iel_raw: 0xFFFF,
+        elec_load_iel_raw: 0xFFFF,
+        regen_bar_lvl: 0x0F, // reserved/SNA (`11..=15`) MUST NOT latch regen!
+        ..EnergyEconomyEvent::default()
+    };
+    eng.handle_input(KodoInput::EnergyEconomyUpdated(eco_sna), 1.0);
+    assert_eq!(eng.vehicle_telemetry().regen_watts(), None);
+    assert_eq!(eng.vehicle_telemetry().elec_load_watts(), None);
+    assert!(!eng.vehicle_telemetry().is_regen_active());
+
+    let t = step_frames(&mut eng, 60, 1.0 / 60.0, 1.0);
+    assert_eq!(
+        eng.vehicle_telemetry().regen_wh_accum,
+        0.0,
+        "0xFFFF SNA regen_power_iel_raw must never integrate into regen_wh_accum"
+    );
+
+    // 2. 0x0147 `regen_bar_lvl` valid Mazda UI range is `1..=10`; `0` and `11..=15` are inactive/SNA.
+    for lvl in 0..=15u8 {
+        let eco_bar = EnergyEconomyEvent {
+            valid_mask: EEM_VALID_IELOOP_BARS,
+            regen_bar_lvl: lvl,
+            ..EnergyEconomyEvent::default()
+        };
+        eng.handle_input(KodoInput::EnergyEconomyUpdated(eco_bar), t);
+        let expected_active = (1..=10).contains(&lvl);
+        assert_eq!(
+            eng.vehicle_telemetry().is_regen_active(),
+            expected_active,
+            "regen_bar_lvl={lvl} active mismatch"
+        );
+    }
+
+    // 3. Initial/SHM VehicleSpeedChanged syncs both lifecycle & vehicle_tel speed cleanly.
+    eng.handle_input(KodoInput::VehicleSpeedChanged(450), t + 0.1);
+    assert_eq!(eng.vehicle_telemetry().speed_kph_x10, 450);
+    assert_eq!(
+        eng.maintenance_action_disabled_badge(),
+        Some("Park Required")
+    );
+}
