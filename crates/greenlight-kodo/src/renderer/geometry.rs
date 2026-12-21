@@ -515,6 +515,321 @@ impl RibbonBatcher {
         }
     }
 
+    /// Draw a single segment whose alpha/color linearly interpolates from `col0` to `col1`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_segment_grad(
+        &mut self,
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        width: f32,
+        col0: [f32; 4],
+        col1: [f32; 4],
+    ) {
+        if col0[3] <= 0.002 && col1[3] <= 0.002 {
+            return;
+        }
+        let half_w = (width * 0.5 + 0.85).max(1.0);
+        let aa = -(0.85 / half_w).clamp(0.08, 0.35);
+        self.pts_scratch.clear();
+        self.pts_scratch.push((x0, y0, col0));
+        self.pts_scratch.push((x1, y1, col1));
+        self.extrude_scratch(half_w, aa, false);
+    }
+
+    /// Draw an anti-aliased polyline with optional closing & rounded end caps (zero alloc).
+    pub fn push_polyline(
+        &mut self,
+        pts: &[(f32, f32)],
+        width: f32,
+        color: [f32; 4],
+        closed: bool,
+        round_caps: bool,
+    ) {
+        if pts.len() < 2 || color[3] <= 0.002 {
+            return;
+        }
+        let half_w = (width * 0.5 + 0.85).max(1.0);
+        let aa = -(0.85 / half_w).clamp(0.08, 0.35);
+        self.pts_scratch.clear();
+        let cap = self.pts_scratch.capacity();
+        for &(x, y) in pts.iter().take(cap) {
+            self.pts_scratch.push((x, y, color));
+        }
+        self.extrude_scratch(half_w, aa, closed);
+        if round_caps && !closed {
+            let r = width * 0.5;
+            if let (Some(&(x0, y0)), Some(&(x1, y1))) = (pts.first(), pts.last()) {
+                self.push_disc(x0, y0, r, color);
+                self.push_disc(x1, y1, r, color);
+            }
+        }
+    }
+
+    /// Begin a zero-allocation vector path in `pts_scratch` (supports line, quad & cubic Bézier).
+    pub fn begin_path(&mut self, x: f32, y: f32, color: [f32; 4]) {
+        self.pts_scratch.clear();
+        if self.pts_scratch.len() < self.pts_scratch.capacity() {
+            self.pts_scratch.push((x, y, color));
+        }
+    }
+
+    /// Append a straight segment to the active vector path in `pts_scratch` (zero alloc).
+    pub fn path_line_to(&mut self, x: f32, y: f32, color: [f32; 4]) {
+        if self.pts_scratch.len() < self.pts_scratch.capacity() {
+            self.pts_scratch.push((x, y, color));
+        }
+    }
+
+    /// Append a sampled quadratic Bézier curve from the last path point to `(x, y)` (zero alloc).
+    #[allow(clippy::too_many_arguments)]
+    pub fn path_quad_to(
+        &mut self,
+        cx: f32,
+        cy: f32,
+        x: f32,
+        y: f32,
+        steps: usize,
+        color: [f32; 4],
+    ) {
+        let Some(&(x0, y0, _)) = self.pts_scratch.last() else {
+            self.begin_path(x, y, color);
+            return;
+        };
+        let steps = steps.max(1);
+        for i in 1..=steps {
+            if self.pts_scratch.len() >= self.pts_scratch.capacity() {
+                break;
+            }
+            let t = i as f32 / steps as f32;
+            let mt = 1.0 - t;
+            let px = mt * mt * x0 + 2.0 * mt * t * cx + t * t * x;
+            let py = mt * mt * y0 + 2.0 * mt * t * cy + t * t * y;
+            self.pts_scratch.push((px, py, color));
+        }
+    }
+
+    /// Append a sampled cubic Bézier curve from the last path point to `(x, y)` (zero alloc).
+    #[allow(clippy::too_many_arguments)]
+    pub fn path_cubic_to(
+        &mut self,
+        c1x: f32,
+        c1y: f32,
+        c2x: f32,
+        c2y: f32,
+        x: f32,
+        y: f32,
+        steps: usize,
+        color: [f32; 4],
+    ) {
+        let Some(&(x0, y0, _)) = self.pts_scratch.last() else {
+            self.begin_path(x, y, color);
+            return;
+        };
+        let steps = steps.max(1);
+        for i in 1..=steps {
+            if self.pts_scratch.len() >= self.pts_scratch.capacity() {
+                break;
+            }
+            let t = i as f32 / steps as f32;
+            let mt = 1.0 - t;
+            let mt2 = mt * mt;
+            let t2 = t * t;
+            let px = mt2 * mt * x0 + 3.0 * mt2 * t * c1x + 3.0 * mt * t2 * c2x + t2 * t * x;
+            let py = mt2 * mt * y0 + 3.0 * mt2 * t * c1y + 3.0 * mt * t2 * c2y + t2 * t * y;
+            self.pts_scratch.push((px, py, color));
+        }
+    }
+
+    /// Stroke the active `pts_scratch` path with anti-aliased constant width (zero alloc).
+    pub fn stroke_path(&mut self, width: f32, closed: bool, round_caps: bool) {
+        if self.pts_scratch.len() < 2 {
+            return;
+        }
+        let half_w = (width * 0.5 + 0.85).max(1.0);
+        let aa = -(0.85 / half_w).clamp(0.08, 0.35);
+        self.extrude_scratch(half_w, aa, closed);
+        if round_caps && !closed {
+            let r = width * 0.5;
+            if let (Some(&(x0, y0, c0)), Some(&(x1, y1, c1))) =
+                (self.pts_scratch.first(), self.pts_scratch.last())
+            {
+                self.push_disc(x0, y0, r, c0);
+                self.push_disc(x1, y1, r, c1);
+            }
+        }
+    }
+
+    /// Stroke the active `pts_scratch` path as an exponential-falloff luminous ribbon (zero alloc).
+    pub fn stroke_path_glow(&mut self, half_w: f32, falloff_rate: f32, closed: bool) {
+        if self.pts_scratch.len() < 2 {
+            return;
+        }
+        self.extrude_scratch(half_w, falloff_rate, closed);
+    }
+
+    /// Draw an anti-aliased circular arc stroke (`start_ang -> end_ang` radians, zero alloc).
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_arc_stroke(
+        &mut self,
+        cx: f32,
+        cy: f32,
+        radius: f32,
+        start_ang: f32,
+        end_ang: f32,
+        width: f32,
+        color: [f32; 4],
+        steps: usize,
+        round_caps: bool,
+    ) {
+        if radius <= 0.5 || color[3] <= 0.002 || steps < 2 {
+            return;
+        }
+        let closed = (end_ang - start_ang).abs() >= core::f32::consts::TAU - 1e-3;
+        let max_steps = self.pts_scratch.capacity().saturating_sub(1);
+        let n = steps.min(max_steps);
+        let half_w = (width * 0.5 + 0.85).max(1.0);
+        let aa = -(0.85 / half_w).clamp(0.08, 0.35);
+        self.pts_scratch.clear();
+        let count = if closed { n } else { n + 1 };
+        for i in 0..count {
+            let u = i as f32 / n as f32;
+            let ang = start_ang + (end_ang - start_ang) * u;
+            let (s, c) = ang.sin_cos();
+            self.pts_scratch
+                .push((cx + c * radius, cy + s * radius, color));
+        }
+        self.extrude_scratch(half_w, aa, closed);
+        if round_caps && !closed {
+            let r = width * 0.5;
+            let (s0, c0) = start_ang.sin_cos();
+            let (s1, c1) = end_ang.sin_cos();
+            self.push_disc(cx + c0 * radius, cy + s0 * radius, r, color);
+            self.push_disc(cx + c1 * radius, cy + s1 * radius, r, color);
+        }
+    }
+
+    /// Draw a luminous exponential-falloff circular arc glow (zero alloc).
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_arc_glow(
+        &mut self,
+        cx: f32,
+        cy: f32,
+        radius: f32,
+        start_ang: f32,
+        end_ang: f32,
+        half_w: f32,
+        falloff_rate: f32,
+        color: [f32; 4],
+        steps: usize,
+    ) {
+        if radius <= 0.5 || color[3] <= 0.002 || steps < 2 {
+            return;
+        }
+        let closed = (end_ang - start_ang).abs() >= core::f32::consts::TAU - 1e-3;
+        let max_steps = self.pts_scratch.capacity().saturating_sub(1);
+        let n = steps.min(max_steps);
+        self.pts_scratch.clear();
+        let count = if closed { n } else { n + 1 };
+        for i in 0..count {
+            let u = i as f32 / n as f32;
+            let ang = start_ang + (end_ang - start_ang) * u;
+            let (s, c) = ang.sin_cos();
+            self.pts_scratch
+                .push((cx + c * radius, cy + s * radius, color));
+        }
+        self.extrude_scratch(half_w, falloff_rate, closed);
+    }
+
+    /// Draw a flat-filled convex polygon fan (e.g. lightning bolt, simple icons; zero alloc).
+    pub fn push_convex_poly(&mut self, pts: &[(f32, f32)], color: [f32; 4]) {
+        if pts.len() < 3 || color[3] <= 0.002 {
+            return;
+        }
+        let p0 = pts[0];
+        for i in 1..(pts.len() - 1) {
+            self.push_flat_tri(p0, pts[i], pts[i + 1], color);
+        }
+    }
+
+    /// Draw a filled rounded rectangle using flat triangles + 4 corner quarter-fans (zero alloc).
+    pub fn push_rounded_rect_fill(
+        &mut self,
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        radius: f32,
+        color: [f32; 4],
+    ) {
+        if x1 <= x0 || y1 <= y0 || color[3] <= 0.002 {
+            return;
+        }
+        let r = radius.clamp(0.0, ((x1 - x0) * 0.5).min((y1 - y0) * 0.5));
+        if r <= 0.5 {
+            self.push_gradient_rect(x0, y0, x1, y1, color, color);
+            return;
+        }
+        // Center core + left/right strips
+        self.push_gradient_rect(x0 + r, y0, x1 - r, y1, color, color);
+        self.push_gradient_rect(x0, y0 + r, x0 + r, y1 - r, color, color);
+        self.push_gradient_rect(x1 - r, y0 + r, x1, y1 - r, color, color);
+        // 4 corner quarter-fans
+        let corners = [
+            (x1 - r, y0 + r, -PI * 0.5, 0.0),
+            (x1 - r, y1 - r, 0.0, PI * 0.5),
+            (x0 + r, y1 - r, PI * 0.5, PI),
+            (x0 + r, y0 + r, PI, PI * 1.5),
+        ];
+        const SEGS: usize = 6;
+        for (ccx, ccy, a0, a1) in corners {
+            let mut prev = (ccx + a0.cos() * r, ccy + a0.sin() * r);
+            for s in 1..=SEGS {
+                let ang = a0 + (a1 - a0) * (s as f32 / SEGS as f32);
+                let cur = (ccx + ang.cos() * r, ccy + ang.sin() * r);
+                self.push_flat_tri((ccx, ccy), prev, cur, color);
+                prev = cur;
+            }
+        }
+    }
+
+    /// Draw an anti-aliased rounded rectangle outline (zero alloc).
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_rounded_rect_stroke(
+        &mut self,
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        radius: f32,
+        width: f32,
+        color: [f32; 4],
+    ) {
+        if x1 <= x0 || y1 <= y0 || color[3] <= 0.002 {
+            return;
+        }
+        let r = radius.clamp(0.0, ((x1 - x0) * 0.5).min((y1 - y0) * 0.5));
+        let half_w = (width * 0.5 + 0.85).max(1.0);
+        let aa = -(0.85 / half_w).clamp(0.08, 0.35);
+        self.pts_scratch.clear();
+        let corners = [
+            (x1 - r, y0 + r, -PI * 0.5, 0.0),
+            (x1 - r, y1 - r, 0.0, PI * 0.5),
+            (x0 + r, y1 - r, PI * 0.5, PI),
+            (x0 + r, y0 + r, PI, PI * 1.5),
+        ];
+        const SEGS: usize = 6;
+        for (ccx, ccy, a0, a1) in corners {
+            for s in 0..=SEGS {
+                let ang = a0 + (a1 - a0) * (s as f32 / SEGS as f32);
+                self.pts_scratch
+                    .push((ccx + ang.cos() * r, ccy + ang.sin() * r, color));
+            }
+        }
+        self.extrude_scratch(half_w, aa, true);
+    }
+
     /// Draw a luminous tapered horizontal filament (Settings depth hairlines, focus beams, preset beam).
     #[allow(clippy::too_many_arguments)]
     pub fn push_tapered_h_beam(

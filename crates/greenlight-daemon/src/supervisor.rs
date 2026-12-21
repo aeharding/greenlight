@@ -63,10 +63,11 @@ use greenlight_recorder::{FlightEmitter, FlightEvent};
 use mzd_dmabuf_egl::{DmabufIpcEvent, resolve_camera_sock_path, resolve_video_sock_path};
 use mzd_protocol::{
     AckStatus, AudioEqParam, AudioStream as MzdAudioStream, BluetoothDevice, CarKey as MzdCarKey,
-    DrmYieldReason, GUEST_CAP_BOOT_UI, GUEST_CAP_REVERSE_RENDER, HalCommand, HalEvent, HalFrame,
-    INPUT_FLAG_STEALTH_DARK, INPUT_FLAG_WAKE_CONSUMED, InputKind, InputPhase, MzdFlags,
-    MzdInputEvent, NightModePolicy, RadioBand, RotaryId, StateSnapshot, UsbUpdateMode,
-    VehicleSettingKey as MzdVehicleSettingKey, VehicleSettingValue,
+    DrmYieldReason, GUEST_CAP_BOOT_UI, GUEST_CAP_EXTENDED_TELEMETRY, GUEST_CAP_REVERSE_RENDER,
+    HalCommand, HalEvent, HalFrame, INPUT_FLAG_STEALTH_DARK, INPUT_FLAG_WAKE_CONSUMED,
+    IgnitionState, InputKind, InputPhase, MzdFlags, MzdInputEvent, NightModePolicy, RadioBand,
+    RotaryId, StateSnapshot, UsbUpdateMode, VehicleGear, VehicleSettingKey as MzdVehicleSettingKey,
+    VehicleSettingValue,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::os::unix::io::RawFd;
@@ -432,7 +433,7 @@ fn should_skip_l1_input(flags: u8) -> bool {
 
 const fn guest_ready_caps_for_display(has_display: bool) -> u32 {
     if has_display {
-        GUEST_CAP_REVERSE_RENDER | GUEST_CAP_BOOT_UI
+        GUEST_CAP_REVERSE_RENDER | GUEST_CAP_BOOT_UI | GUEST_CAP_EXTENDED_TELEMETRY
     } else {
         0
     }
@@ -1235,6 +1236,27 @@ struct VehicleStateEchoGuard {
     pending_hud_brightness: Option<(u8, Instant)>,
 }
 
+/// Convert `0..=100%` ADD HUD brightness onto Mazda's signed `-20..=+20` step range
+/// (exact 1:1 mirror of `mzdd-core::settings::hud_brightness_pct_to_step`).
+#[inline]
+const fn hud_percent_to_step(percent: u8) -> i32 {
+    let pct = if percent > 100 { 100 } else { percent };
+    (((pct as u16 * 40 + 50) / 100) as i32) - 20
+}
+
+/// Convert Mazda's signed `-20..=+20` ADD HUD brightness step onto `0..=100%`.
+#[inline]
+const fn hud_step_to_percent(step: i32) -> u8 {
+    let s = if step < -20 {
+        -20
+    } else if step > 20 {
+        20
+    } else {
+        step
+    };
+    (((s + 20) * 100 + 20) / 40) as u8
+}
+
 impl VehicleStateEchoGuard {
     fn on_local_eq(
         &mut self,
@@ -1261,8 +1283,12 @@ impl VehicleStateEchoGuard {
         }
         vehicle_state.set_bcm_value(key, &value);
         if key == MzdVehicleSettingKey::HudBrightness {
-            if let VehicleSettingValue::Int(pct) = value {
-                vehicle_state.hud_brightness_percent = pct.clamp(0, 100) as u8;
+            if let VehicleSettingValue::Int(step) = value {
+                vehicle_state.hud_brightness_percent = if (-20..=20).contains(&step) {
+                    hud_step_to_percent(step)
+                } else {
+                    step.clamp(0, 100) as u8
+                };
             }
             // Reconcile `HudBrightness` echoes strictly against the exact BCM value target.
             self.pending_hud_brightness = None;
@@ -1278,10 +1304,11 @@ impl VehicleStateEchoGuard {
         now: Instant,
     ) {
         let clamped = percent.min(100);
+        let expected_step = hud_percent_to_step(clamped);
         vehicle_state.hud_brightness_percent = clamped;
         vehicle_state.set_bcm_value(
             MzdVehicleSettingKey::HudBrightness,
-            &VehicleSettingValue::Int(i32::from(clamped)),
+            &VehicleSettingValue::Int(expected_step),
         );
         self.pending_hud_brightness = Some((clamped, now + VEHICLE_ECHO_GRACE));
         self.pending_bcm
@@ -1339,10 +1366,12 @@ impl VehicleStateEchoGuard {
         if resolved == MzdVehicleSettingKey::HudBrightness
             && let Some((expected_pct, deadline)) = self.pending_hud_brightness
         {
-            let matches = matches!(
-                *value,
-                VehicleSettingValue::Int(pct) if pct.clamp(0, 100) as u8 == expected_pct
-            );
+            let expected_step = hud_percent_to_step(expected_pct);
+            let matches = match *value {
+                VehicleSettingValue::Int(v) if (-20..=20).contains(&v) => v == expected_step,
+                VehicleSettingValue::Int(v) => v.clamp(0, 100) as u8 == expected_pct,
+                _ => false,
+            };
             if matches {
                 self.pending_hud_brightness = None;
             } else if now < deadline {
@@ -1351,11 +1380,22 @@ impl VehicleStateEchoGuard {
                 self.pending_hud_brightness = None;
             }
         }
-        vehicle_state.set_bcm_value(resolved, value);
         if resolved == MzdVehicleSettingKey::HudBrightness
-            && let VehicleSettingValue::Int(pct) = *value
+            && let VehicleSettingValue::Int(v) = *value
         {
-            vehicle_state.hud_brightness_percent = pct.clamp(0, 100) as u8;
+            if (-20..=20).contains(&v) {
+                vehicle_state.set_bcm_value(resolved, value);
+                vehicle_state.hud_brightness_percent = hud_step_to_percent(v);
+            } else {
+                let pct = v.clamp(0, 100) as u8;
+                vehicle_state.hud_brightness_percent = pct;
+                vehicle_state.set_bcm_value(
+                    resolved,
+                    &VehicleSettingValue::Int(hud_percent_to_step(pct)),
+                );
+            }
+        } else {
+            vehicle_state.set_bcm_value(resolved, value);
         }
         *vehicle_state != prev
     }
@@ -1906,6 +1946,7 @@ const fn screen_label(screen: Screen) -> &'static str {
         Screen::Settings => "Settings",
         Screen::Fm => "Fm",
         Screen::Maps => "Maps",
+        Screen::Vehicle => "Vehicle",
         Screen::CarPlayStandby => "CarPlayStandby",
         Screen::CarPlay => "CarPlay",
         Screen::Reverse => "Reverse",
@@ -3265,9 +3306,13 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
     let mut last_scrim: u8 = init_snap.scrim_alpha;
     let mut last_steer_x10: i16 = init_snap.steering_deg_x10;
     let mut last_speed_kph_x10: u16 = init_snap.speed_kph_x10;
+    let mut last_vehicle_gear = VehicleGear::Unknown;
+    let mut last_parking_brake = false;
+    let mut last_ignition = IgnitionState::Run;
     let mut pending_usb_update_cmd_id: Option<u32> = None;
     let mut pending_boot_menu_cmd_id: Option<u32> = None;
     let mut pending_reboot_stock_cmd_id: Option<u32> = None;
+    let mut pending_maint_cmd_id: Option<u32> = None;
     let mut last_hud_hold = false;
     let mut native_touch_down = false;
     let mut last_proj_seq: u32 = 0;
@@ -3564,10 +3609,11 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                     if let Some(ref mut flusher) = async_storage {
                         flusher.wait_idle();
                     }
-                    if storage.adopt_hello_storage(
+                    let adopted_storage = storage.adopt_hello_storage(
                         &hello.guest_storage.path,
                         hello.guest_storage.quota_bytes,
-                    ) {
+                    );
+                    if adopted_storage {
                         hydrate_kodo_and_subsys_from_settings(
                             storage.settings(),
                             &mut engine,
@@ -3587,7 +3633,8 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                         last_1hz_sec = u64::MAX;
                     }
                     last_max_vol = hello.max_volume.max(1);
-                    if !mzd.is_guest_ready_sent() {
+                    let was_not_guest_ready = !mzd.is_guest_ready_sent();
+                    if was_not_guest_ready {
                         // Authoritative full reconnect resync after `mzdd` restart (or late
                         // initial connect): drop pre-reconnect optimistic guards so subsequent
                         // hardware Audio/VehicleSetting snapshots hydrate cleanly.
@@ -3604,7 +3651,8 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                     }
                     // Re-sync backlight scale + signal CmdGuestReady strictly on reconnect or late
                     // initial connect (`!mzd.is_guest_ready_sent()`), so Loop Iteration #1's
-                    // drained initial `HalFrame::Hello` never overrides the cold-boot PWM ramp.
+                    // drained initial `HalFrame::Hello` AND Wave 29 dynamic capability-refresh
+                    // `Hello` frames never override cold-boot PWM ramps or spam display prefs.
                     let caps = backend.as_ref().map_or(0, DisplayBackend::guest_ready_caps);
                     handle_hal_hello_guest_ready(
                         &mut mzd,
@@ -3614,7 +3662,9 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                         last_night,
                         caps,
                     );
-                    push_display_prefs_to_mzdd(storage.settings(), &mut mzd);
+                    if was_not_guest_ready || (adopted_storage && deferred_boot_started) {
+                        push_display_prefs_to_mzdd(storage.settings(), &mut mzd);
+                    }
                 }
                 HalFrame::Event(ev) => match ev {
                     HalEvent::VolumeUi(ui) => {
@@ -3752,8 +3802,14 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                     HalEvent::Power {
                         acc_on,
                         stealth_dark,
+                        ignition,
                         ..
                     } => {
+                        if ignition != last_ignition {
+                            last_ignition = ignition;
+                            engine
+                                .handle_input(KodoInput::IgnitionStateChanged(ignition), elapsed_s);
+                        }
                         let (wake_opt, clear_screen_off) =
                             power_sync.on_power_event(acc_on, stealth_dark, &snap);
                         if let Some(awake) = wake_opt {
@@ -3891,14 +3947,34 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                         pending_ssp_addr = None;
                         clear_bt_ssp_in_kodo(&mut engine, elapsed_s);
                     }
-                    HalEvent::Vehicle { speed_kph_x10, .. } => {
-                        if speed_kph_x10 != last_speed_kph_x10 {
+                    HalEvent::Vehicle {
+                        speed_kph_x10,
+                        gear,
+                        parking_brake,
+                        ..
+                    } => {
+                        if speed_kph_x10 != last_speed_kph_x10
+                            || gear != last_vehicle_gear
+                            || parking_brake != last_parking_brake
+                        {
                             last_speed_kph_x10 = speed_kph_x10;
+                            last_vehicle_gear = gear;
+                            last_parking_brake = parking_brake;
                             engine.handle_input(
-                                KodoInput::VehicleSpeedChanged(last_speed_kph_x10),
+                                KodoInput::VehicleMotionUpdated {
+                                    speed_kph_x10,
+                                    gear,
+                                    parking_brake,
+                                },
                                 elapsed_s,
                             );
                         }
+                    }
+                    HalEvent::EnergyEconomy(ev) => {
+                        engine.handle_input(KodoInput::EnergyEconomyUpdated(ev), elapsed_s);
+                    }
+                    HalEvent::Maintenance(ev) => {
+                        engine.handle_input(KodoInput::MaintenanceUpdated(ev), elapsed_s);
                     }
                     HalEvent::Lifecycle {
                         storage: backing,
@@ -3938,6 +4014,24 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                 },
                 HalFrame::Ack { id, ack } => {
                     drm_yield.on_hal_ack(id, &snap, now);
+                    if pending_maint_cmd_id == Some(id) {
+                        pending_maint_cmd_id = None;
+                        gl_log!(
+                            "MZD_MAINT_ACTION_ACK: id={id} status={:?} detail={}",
+                            ack.status,
+                            ack.detail
+                        );
+                        if ack.status != AckStatus::Ok && !rev_hw {
+                            let msg = if ack.status == AckStatus::BlockedByInterlock {
+                                "Shift to Park to reset"
+                            } else if !ack.detail.is_empty() {
+                                ack.detail.as_str()
+                            } else {
+                                "Vehicle reset unavailable"
+                            };
+                            engine.set_status_notice_for(msg, 3.0);
+                        }
+                    }
                     if pending_usb_update_cmd_id == Some(id) {
                         pending_usb_update_cmd_id = None;
                         gl_log!(
@@ -5132,6 +5226,19 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                         engine.set_status_notice_for("Mazda HAL unavailable", 3.0);
                     }
                 }
+                KodoAction::MaintenanceAction(action) => {
+                    pending_maint_cmd_id = mzd.send_cmd_ack(HalCommand::MaintenanceAction(action));
+                    gl_log!(
+                        "MZD_MAINT_ACTION_REQ: id={:?} action={} val={} dist={}",
+                        pending_maint_cmd_id,
+                        action.action,
+                        action.value_u8,
+                        action.distance_u32
+                    );
+                    if pending_maint_cmd_id.is_none() && !rev_hw {
+                        engine.set_status_notice_for("Mazda HAL unavailable", 3.0);
+                    }
+                }
                 KodoAction::RequestDeepSleep => {
                     if !engine.frame().awake && !rev_hw {
                         let _ = mzd.send_cmd(HalCommand::SetScreenOff { off: true });
@@ -6113,7 +6220,12 @@ mod tests {
                             );
                         }
                         HalCommand::GuestReady { caps } => {
-                            assert_eq!(caps, GUEST_CAP_REVERSE_RENDER | GUEST_CAP_BOOT_UI);
+                            assert_eq!(
+                                caps,
+                                GUEST_CAP_REVERSE_RENDER
+                                    | GUEST_CAP_BOOT_UI
+                                    | GUEST_CAP_EXTENDED_TELEMETRY
+                            );
                             order.push("guest_ready");
                             let _ = c.send_ack(
                                 id,
@@ -6183,7 +6295,7 @@ mod tests {
     fn p1_3_guest_ready_caps_fails_safe_without_display() {
         assert_eq!(
             guest_ready_caps_for_display(true),
-            GUEST_CAP_REVERSE_RENDER | GUEST_CAP_BOOT_UI
+            GUEST_CAP_REVERSE_RENDER | GUEST_CAP_BOOT_UI | GUEST_CAP_EXTENDED_TELEMETRY
         );
         assert_eq!(guest_ready_caps_for_display(false), 0);
     }
@@ -9587,5 +9699,72 @@ mod tests {
             t_neg + Duration::from_millis(100),
         ));
         assert_eq!(veh.bcm_value(MzdVehicleSettingKey::HudBrightness), -5);
+    }
+
+    #[test]
+    fn wave29_extended_telemetry_caps_and_signed_hud_brightness_step_echoes() {
+        use mzd_protocol::{
+            GUEST_CAP_BOOT_UI, GUEST_CAP_EXTENDED_TELEMETRY, GUEST_CAP_REVERSE_RENDER,
+            VehicleSettingKey as MzdVehicleSettingKey, VehicleSettingValue,
+        };
+
+        // 1. Live display clients opt into GUEST_CAP_EXTENDED_TELEMETRY alongside Reverse & Boot UI.
+        assert_eq!(
+            guest_ready_caps_for_display(true),
+            GUEST_CAP_REVERSE_RENDER | GUEST_CAP_BOOT_UI | GUEST_CAP_EXTENDED_TELEMETRY
+        );
+        assert_eq!(guest_ready_caps_for_display(false), 0);
+
+        // 2. Wave 29 signed -20..=+20 HudBrightness echo guard parity with mzdd-core.
+        let mut veh = KodoVehicleState::default();
+        let hud_slot =
+            greenlight_kodo::state::vehicle_setting_key_slot(MzdVehicleSettingKey::HudBrightness)
+                .unwrap();
+        veh.bcm_verified[hud_slot] = true;
+        veh.hud_brightness_percent = 50;
+
+        let mut guard = VehicleStateEchoGuard::default();
+        let t0 = Instant::now();
+
+        // Setting 90% maps to signed wire step +16 (`(90*40+50)/100 - 20 = 16`).
+        guard.on_local_hud_brightness(&mut veh, 90, t0);
+        assert_eq!(veh.hud_brightness_percent, 90);
+        assert_eq!(veh.bcm_value(MzdVehicleSettingKey::HudBrightness), 16);
+
+        // Stale signed echo `+10` (75%) suppressed within 600 ms grace.
+        assert!(!guard.apply_hal_vehicle_setting(
+            &mut veh,
+            MzdVehicleSettingKey::HudBrightness,
+            &VehicleSettingValue::Int(10),
+            t0 + Duration::from_millis(80),
+        ));
+        assert_eq!(veh.hud_brightness_percent, 90);
+        assert_eq!(veh.bcm_value(MzdVehicleSettingKey::HudBrightness), 16);
+
+        // Exact Wave 29 signed confirm `+16` clears guard so immediate external `-20` (0%) applies!
+        assert!(!guard.apply_hal_vehicle_setting(
+            &mut veh,
+            MzdVehicleSettingKey::HudBrightness,
+            &VehicleSettingValue::Int(16),
+            t0 + Duration::from_millis(120),
+        ));
+        assert!(guard.apply_hal_vehicle_setting(
+            &mut veh,
+            MzdVehicleSettingKey::HudBrightness,
+            &VehicleSettingValue::Int(-20),
+            t0 + Duration::from_millis(160),
+        ));
+        assert_eq!(veh.bcm_value(MzdVehicleSettingKey::HudBrightness), -20);
+        assert_eq!(veh.hud_brightness_percent, 0);
+
+        // Direct signed BCM write (-12 => 20%) mirrors hud_brightness_percent cleanly.
+        guard.on_local_bcm(
+            &mut veh,
+            MzdVehicleSettingKey::HudBrightness,
+            VehicleSettingValue::Int(-12),
+            t0 + Duration::from_secs(1),
+        );
+        assert_eq!(veh.bcm_value(MzdVehicleSettingKey::HudBrightness), -12);
+        assert_eq!(veh.hud_brightness_percent, 20);
     }
 }

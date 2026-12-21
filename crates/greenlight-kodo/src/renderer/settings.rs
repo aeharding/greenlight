@@ -320,45 +320,57 @@ impl KodoRenderer {
 
             match row.kind {
                 SettingKind::Toggle { on } => {
-                    let tcol = if on {
-                        rgba(RGB_WHITE, row_alpha)
+                    if let Some(badge) = disabled_badge {
+                        self.text.push_text(
+                            badge,
+                            ROW_VALUE_RIGHT_X,
+                            y,
+                            FontWeight::Regular,
+                            FONT_CAPTION,
+                            TextAlign::Right,
+                            [0.82, 0.88, 0.94, row_alpha],
+                        );
                     } else {
-                        rgba(RGB_SILVER_COOL, day_mix(0.76, 0.88, f.day_w) * row_alpha)
-                    };
-                    self.text.push_text(
-                        if on { "On" } else { "Off" },
-                        660.0,
-                        y,
-                        FontWeight::Medium,
-                        FONT_CAPTION,
-                        TextAlign::Right,
-                        tcol,
-                    );
-                    let track_a = if on {
-                        day_mix(ALPHA_SECONDARY_MIN, 0.78, f.day_w)
-                    } else {
-                        day_mix(0.28, 0.42, f.day_w)
-                    } * row_alpha;
-                    self.ribbons.push_segment(
-                        682.0,
-                        y,
-                        732.0,
-                        y,
-                        STROKE_TOGGLE_TRACK,
-                        rgba(RGB_WHITE, track_a),
-                        true,
-                    );
-                    let knob_col = if on {
-                        rgba(RGB_WHITE, row_alpha)
-                    } else {
-                        rgba(RGB_SILVER_COOL, day_mix(0.74, 0.88, f.day_w) * row_alpha)
-                    };
-                    self.ribbons.push_disc(
-                        if on { 730.0 } else { 684.0 },
-                        y,
-                        RADIUS_TOGGLE_KNOB,
-                        knob_col,
-                    );
+                        let tcol = if on {
+                            rgba(RGB_WHITE, row_alpha)
+                        } else {
+                            rgba(RGB_SILVER_COOL, day_mix(0.76, 0.88, f.day_w) * row_alpha)
+                        };
+                        self.text.push_text(
+                            if on { "On" } else { "Off" },
+                            660.0,
+                            y,
+                            FontWeight::Medium,
+                            FONT_CAPTION,
+                            TextAlign::Right,
+                            tcol,
+                        );
+                        let track_a = if on {
+                            day_mix(ALPHA_SECONDARY_MIN, 0.78, f.day_w)
+                        } else {
+                            day_mix(0.28, 0.42, f.day_w)
+                        } * row_alpha;
+                        self.ribbons.push_segment(
+                            682.0,
+                            y,
+                            732.0,
+                            y,
+                            STROKE_TOGGLE_TRACK,
+                            rgba(RGB_WHITE, track_a),
+                            true,
+                        );
+                        let knob_col = if on {
+                            rgba(RGB_WHITE, row_alpha)
+                        } else {
+                            rgba(RGB_SILVER_COOL, day_mix(0.74, 0.88, f.day_w) * row_alpha)
+                        };
+                        self.ribbons.push_disc(
+                            if on { 730.0 } else { 684.0 },
+                            y,
+                            RADIUS_TOGGLE_KNOB,
+                            knob_col,
+                        );
+                    }
                 }
                 SettingKind::Slider {
                     val,
@@ -368,133 +380,161 @@ impl KodoRenderer {
                     format,
                     ..
                 } => {
-                    let s_expand = if is_foc { inline_s } else { 0.0 };
-                    let norm = if is_foc && s_expand > 0.02 {
-                        f.slider_norm.clamp(0.0, 1.0)
-                    } else {
-                        ((val - min) as f32 / (max - min).max(1) as f32).clamp(0.0, 1.0)
-                    };
-                    let (x0, x1) = slider_track_bounds(s_expand);
-                    let fx = x0 + norm * (x1 - x0);
-                    let is_bipolar = min < 0 && max > 0;
-                    let zx = if is_bipolar {
-                        x0 + ((0 - min) as f32 / (max - min) as f32) * (x1 - x0)
-                    } else {
-                        x0
-                    };
-
-                    if is_bipolar {
-                        // Subtle hairline neutral center tick: 2x10px @ 0.28 resting -> 2x14px @ 0.42 expanded
-                        let half_h = 5.0 + 2.0 * s_expand;
-                        self.ribbons.push_segment(
-                            zx,
-                            y - half_h,
-                            zx,
-                            y + half_h,
-                            STROKE_STANDARD,
-                            rgba(RGB_WHITE, (0.28 + 0.14 * s_expand) * row_alpha),
-                            false,
-                        );
-                    }
-
-                    let rest_a = (1.0 - s_expand * 1.15).max(0.0) * row_alpha;
-                    if rest_a > 0.02 {
-                        self.ribbons.push_segment(
-                            x0,
+                    if let Some(badge) = disabled_badge {
+                        self.text.push_text(
+                            badge,
+                            ROW_VALUE_RIGHT_X,
                             y,
-                            x1,
-                            y,
-                            STROKE_SLIDER_TRACK,
-                            rgba(RGB_WHITE, day_mix(0.18, 0.32, f.day_w) * rest_a),
-                            true,
+                            FontWeight::Regular,
+                            FONT_CAPTION,
+                            TextAlign::Right,
+                            [0.82, 0.88, 0.94, row_alpha],
                         );
+                    } else {
+                        let s_expand = if is_foc { inline_s } else { 0.0 };
+                        let norm = if is_foc && s_expand > 0.02 {
+                            f.slider_norm.clamp(0.0, 1.0)
+                        } else {
+                            ((val - min) as f32 / (max - min).max(1) as f32).clamp(0.0, 1.0)
+                        };
+                        let (x0, x1) = slider_track_bounds(s_expand);
+                        let fx = x0 + norm * (x1 - x0);
+                        let is_bipolar = min < 0 && max > 0;
+                        let zx = if is_bipolar {
+                            x0 + ((0 - min) as f32 / (max - min) as f32) * (x1 - x0)
+                        } else {
+                            x0
+                        };
+
                         if is_bipolar {
-                            // Bipolar sliders fill outward from neutral center (0 -> knob); at 0, only the dot sits on the tick!
-                            if (fx - zx).abs() > 1.5 {
-                                let (fa, fb) = if fx < zx { (fx, zx) } else { (zx, fx) };
+                            // Subtle hairline neutral center tick: 2x10px @ 0.28 resting -> 2x14px @ 0.42 expanded
+                            let half_h = 5.0 + 2.0 * s_expand;
+                            self.ribbons.push_segment(
+                                zx,
+                                y - half_h,
+                                zx,
+                                y + half_h,
+                                STROKE_STANDARD,
+                                rgba(RGB_WHITE, (0.28 + 0.14 * s_expand) * row_alpha),
+                                false,
+                            );
+                        }
+
+                        let rest_a = (1.0 - s_expand * 1.15).max(0.0) * row_alpha;
+                        if rest_a > 0.02 {
+                            self.ribbons.push_segment(
+                                x0,
+                                y,
+                                x1,
+                                y,
+                                STROKE_SLIDER_TRACK,
+                                rgba(RGB_WHITE, day_mix(0.18, 0.32, f.day_w) * rest_a),
+                                true,
+                            );
+                            if is_bipolar {
+                                // Bipolar sliders fill outward from neutral center (0 -> knob); at 0, only the dot sits on the tick!
+                                if (fx - zx).abs() > 1.5 {
+                                    let (fa, fb) = if fx < zx { (fx, zx) } else { (zx, fx) };
+                                    self.ribbons.push_segment(
+                                        fa,
+                                        y,
+                                        fb,
+                                        y,
+                                        STROKE_SLIDER_FILL,
+                                        rgba(RGB_WHITE, rest_a),
+                                        true,
+                                    );
+                                }
+                            } else if (fx - x0).abs() > 1.5 {
                                 self.ribbons.push_segment(
-                                    fa,
+                                    x0,
                                     y,
-                                    fb,
+                                    fx,
                                     y,
                                     STROKE_SLIDER_FILL,
                                     rgba(RGB_WHITE, rest_a),
                                     true,
                                 );
                             }
-                        } else if (fx - x0).abs() > 1.5 {
-                            self.ribbons.push_segment(
-                                x0,
-                                y,
+                            self.ribbons.push_disc(
                                 fx,
                                 y,
-                                STROKE_SLIDER_FILL,
+                                RADIUS_SLIDER_KNOB,
                                 rgba(RGB_WHITE, rest_a),
-                                true,
                             );
                         }
-                        self.ribbons
-                            .push_disc(fx, y, RADIUS_SLIDER_KNOB, rgba(RGB_WHITE, rest_a));
-                    }
 
-                    if s_expand > 0.01 {
-                        let zero_norm = if is_bipolar {
-                            Some(((0 - min) as f32 / (max - min) as f32).clamp(0.0, 1.0))
+                        if s_expand > 0.01 {
+                            let zero_norm = if is_bipolar {
+                                Some(((0 - min) as f32 / (max - min) as f32).clamp(0.0, 1.0))
+                            } else {
+                                None
+                            };
+                            self.ribbons.push_inline_silk_slider(
+                                y, s_expand, norm, zero_norm, f.time_s, set_vis, day_boost,
+                            );
+                        }
+
+                        let val_label = crate::state::format_slider_value(val, unit, format);
+                        let val_px = (FONT_BODY + 6.0 * s_expand).round();
+                        let val_col = if s_expand > 0.25 {
+                            rgba(RGB_MINT_BRIGHT, row_alpha)
                         } else {
-                            None
+                            rgba(RGB_WHITE, row_alpha)
                         };
-                        self.ribbons.push_inline_silk_slider(
-                            y, s_expand, norm, zero_norm, f.time_s, set_vis, day_boost,
+                        self.text.push_text(
+                            val_label.as_str(),
+                            ROW_VALUE_RIGHT_X,
+                            y,
+                            FontWeight::Medium,
+                            val_px,
+                            TextAlign::Right,
+                            val_col,
                         );
                     }
-
-                    let val_label = crate::state::format_slider_value(val, unit, format);
-                    let val_px = (FONT_BODY + 6.0 * s_expand).round();
-                    let val_col = if s_expand > 0.25 {
-                        rgba(RGB_MINT_BRIGHT, row_alpha)
-                    } else {
-                        rgba(RGB_WHITE, row_alpha)
-                    };
-                    self.text.push_text(
-                        val_label.as_str(),
-                        ROW_VALUE_RIGHT_X,
-                        y,
-                        FontWeight::Medium,
-                        val_px,
-                        TextAlign::Right,
-                        val_col,
-                    );
                 }
                 SettingKind::Cycle { options, idx } => {
-                    let opt = options.get(idx).copied().unwrap_or("");
-                    self.str_buf.clear();
-                    let _ = if is_adj {
-                        write!(self.str_buf, "‹  {opt}  ›")
-                    } else {
-                        write!(self.str_buf, "{opt}  ›")
-                    };
-                    let (cw, csz, ccol) = if is_adj {
-                        (
-                            FontWeight::Medium,
-                            FONT_SUBHEAD,
-                            rgba(RGB_MINT_BRIGHT, row_alpha),
-                        )
-                    } else {
-                        (
+                    if let Some(badge) = disabled_badge {
+                        self.text.push_text(
+                            badge,
+                            ROW_VALUE_RIGHT_X,
+                            y,
                             FontWeight::Regular,
-                            FONT_BODY,
-                            rgba(RGB_TEXT_BODY, day_mix(0.86, 0.96, f.day_w) * row_alpha),
-                        )
-                    };
-                    self.text.push_text(
-                        self.str_buf.as_str(),
-                        ROW_VALUE_RIGHT_X,
-                        y,
-                        cw,
-                        csz,
-                        TextAlign::Right,
-                        ccol,
-                    );
+                            FONT_CAPTION,
+                            TextAlign::Right,
+                            [0.82, 0.88, 0.94, row_alpha],
+                        );
+                    } else {
+                        let opt = options.get(idx).copied().unwrap_or("");
+                        self.str_buf.clear();
+                        let _ = if is_adj {
+                            write!(self.str_buf, "‹  {opt}  ›")
+                        } else {
+                            write!(self.str_buf, "{opt}  ›")
+                        };
+                        let (cw, csz, ccol) = if is_adj {
+                            (
+                                FontWeight::Medium,
+                                FONT_SUBHEAD,
+                                rgba(RGB_MINT_BRIGHT, row_alpha),
+                            )
+                        } else {
+                            (
+                                FontWeight::Regular,
+                                FONT_BODY,
+                                rgba(RGB_TEXT_BODY, day_mix(0.86, 0.96, f.day_w) * row_alpha),
+                            )
+                        };
+                        self.text.push_text(
+                            self.str_buf.as_str(),
+                            ROW_VALUE_RIGHT_X,
+                            y,
+                            cw,
+                            csz,
+                            TextAlign::Right,
+                            ccol,
+                        );
+                    }
                 }
                 SettingKind::Action { hint, .. } => {
                     if let Some(badge) = disabled_badge {

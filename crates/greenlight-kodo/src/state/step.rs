@@ -9,10 +9,10 @@ use super::{
     REVERSE_EXIT_HOLD_TIMEOUT_SECS, REVERSE_EXIT_NATIVE_DISSOLVE_SECS, REVERSE_WARMUP_TIMEOUT_SECS,
     ReverseExitPhase, SET_ROW_PITCH, SET_ROW_TOP, SET_VISIBLE_ROWS, STANDBY_ROW_PITCH,
     STANDBY_ROW_TOP, Screen, SettingsZone, StandbyMode, VOL_ENTER_SECS, VOL_EXIT_SECS,
-    VOL_HOLD_ACTIVE_SECS, VOL_HOLD_MUTED_SECS, VOL_PEARL_OFF_LUMA, VOL_PEARL_ON_LUMA, VolHudPhase,
-    WAKE_REVEAL_SECS, acc_off_exhale_wake, compute_3d_poses_with_transitions, ease_out_cubic,
-    ease_out_cubic_01, freq_to_x, get_vol_stream_colors, preset_center_x, settings_cat_x,
-    station_for_freq,
+    VOL_HOLD_ACTIVE_SECS, VOL_HOLD_MUTED_SECS, VOL_PEARL_OFF_LUMA, VOL_PEARL_ON_LUMA, VehicleZone,
+    VolHudPhase, WAKE_REVEAL_SECS, acc_off_exhale_wake, compute_3d_poses_with_transitions,
+    ease_out_cubic, ease_out_cubic_01, freq_to_x, get_vol_stream_colors, preset_center_x,
+    settings_cat_x, station_for_freq,
 };
 
 impl KodoEngine {
@@ -301,6 +301,12 @@ impl KodoEngine {
             } else {
                 0.0
             };
+        self.springs.vehicle_w.target =
+            if base_screen == Screen::Vehicle || keep_outgoing == Some(Screen::Vehicle) {
+                1.0
+            } else {
+                0.0
+            };
         self.springs.map_recenter_w.target =
             if base_screen == Screen::Maps && self.map_pack_loaded && self.map_panned {
                 1.0
@@ -462,17 +468,57 @@ impl KodoEngine {
         // Continuous live Home backdrop weights driven by home_scroll.v
         self.update_home_backdrop_targets(base_screen, is_rev);
 
-        // CarPlay-Primary 3-Level Z-Depth Hierarchy: 0 = CarPlay, 1 = Home, 2 = FM/USB, Maps, Settings, or Standby
+        // CarPlay-Primary 3-Level Z-Depth Hierarchy: 0 = CarPlay, 1 = Home, 2 = FM/USB, Maps, Vehicle, Settings, or Standby
         self.springs.cam_z.target = match base_screen {
             Screen::CarPlay => 0.0,
             Screen::Home => 1.0,
             Screen::Fm
             | Screen::Maps
+            | Screen::Vehicle
             | Screen::Settings
             | Screen::CarPlayStandby
             | Screen::Reverse => 2.0,
         };
         self.springs.cat_x.target = settings_cat_x(self.set_cat_idx, self.settings.len());
+        self.springs.vehicle_tab_x.target = crate::layout::vehicle_tab_x(self.vehicle_tab.index());
+
+        // Native 3-Tab Vehicle App live energy integration & wheel/stream animation kinematics
+        if let Some(regen_w) = self.vehicle_tel.regen_watts()
+            && regen_w > 0
+        {
+            self.vehicle_tel.regen_wh_accum += (f32::from(regen_w) * dt) / 3600.0;
+        }
+        let speed_mps = f32::from(self.vehicle_tel.speed_kph_x10) / 36.0;
+        if speed_mps > 0.05 {
+            // Mazda3 205/60R16 / 215/45R18 rolling radius ≈ 0.326 m
+            let omega = speed_mps / 0.326;
+            self.vehicle_tel.wheel_angle_rad =
+                (self.vehicle_tel.wheel_angle_rad + omega * dt).rem_euclid(core::f32::consts::TAU);
+            self.vehicle_tel.road_scroll_px = (self.vehicle_tel.road_scroll_px
+                + (speed_mps * 22.0).min(520.0) * dt)
+                .rem_euclid(128.0);
+        }
+        let regen_active = self.vehicle_tel.is_regen_active();
+        let supply_active = self.vehicle_tel.is_supply_active();
+        if regen_active {
+            let regen_rate = 90.0
+                + (f32::from(self.vehicle_tel.regen_watts().unwrap_or(800)) / 3000.0)
+                    .clamp(0.0, 1.0)
+                    * 160.0;
+            self.vehicle_tel.regen_flow_px =
+                (self.vehicle_tel.regen_flow_px + regen_rate * dt).rem_euclid(1000.0);
+        }
+        if supply_active {
+            let supply_rate = 68.0
+                + (f32::from(self.vehicle_tel.elec_load_watts().unwrap_or(280)) / 1200.0)
+                    .clamp(0.0, 1.0)
+                    * 110.0;
+            self.vehicle_tel.supply_flow_px =
+                (self.vehicle_tel.supply_flow_px + supply_rate * dt).rem_euclid(1000.0);
+        }
+        self.springs.vehicle_cap_s.target = self.vehicle_tel.cap_charge_frac().unwrap_or(0.0);
+        self.springs.vehicle_regen_glow.target = if regen_active { 1.0 } else { 0.0 };
+        self.springs.vehicle_supply_glow.target = if supply_active { 1.0 } else { 0.0 };
 
         self.springs.row_y.target = SET_ROW_TOP + (self.set_row_idx as f32) * SET_ROW_PITCH;
         let set_row_len = self.settings[self.set_cat_idx].rows.len();
@@ -683,6 +729,18 @@ impl KodoEngine {
                 self.springs.focus_x.target = 400.0;
                 self.springs.focus_y.target = if self.map_pack_loaded { 326.0 } else { 266.0 };
             }
+            Screen::Vehicle => {
+                self.springs.focus_x.target = if self.vehicle_zone == VehicleZone::Tabs {
+                    self.springs.vehicle_tab_x.target
+                } else {
+                    400.0
+                };
+                self.springs.focus_y.target = if self.vehicle_zone == VehicleZone::Tabs {
+                    98.0
+                } else {
+                    266.0
+                };
+            }
             Screen::CarPlayStandby => {
                 self.springs.focus_x.target = 400.0;
                 self.springs.focus_y.target = match self.standby_mode {
@@ -782,12 +840,14 @@ impl KodoEngine {
             self.springs.set_w.snap(0.0);
             self.springs.fm_w.snap(0.0);
             self.springs.maps_w.snap(0.0);
+            self.springs.vehicle_w.snap(0.0);
             self.springs.standby_w.snap(0.0);
             match keep_outgoing {
                 Some(Screen::Home) => self.springs.home_w.snap(1.0),
                 Some(Screen::Settings) => self.springs.set_w.snap(1.0),
                 Some(Screen::Fm) => self.springs.fm_w.snap(1.0),
                 Some(Screen::Maps) => self.springs.maps_w.snap(1.0),
+                Some(Screen::Vehicle) => self.springs.vehicle_w.snap(1.0),
                 Some(Screen::CarPlayStandby) => self.springs.standby_w.snap(1.0),
                 _ => {}
             }

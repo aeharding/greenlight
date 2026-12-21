@@ -91,6 +91,7 @@ pub struct KodoSprings {
     pub set_w: Spring,
     pub fm_w: Spring,
     pub maps_w: Spring,
+    pub vehicle_w: Spring,
     pub map_zoom: Spring,
     pub map_recenter_w: Spring,
     pub standby_w: Spring,
@@ -110,11 +111,18 @@ pub struct KodoSprings {
     pub day_w: Spring,
     pub steer: Spring,
 
-    // Home stop backdrop weights (CarPlay, FM/USB, Maps, Settings)
+    // Home stop backdrop weights (CarPlay, FM/USB, Maps, Vehicle, Settings)
     pub bg_w0: Spring,
     pub bg_w1: Spring,
     pub bg_w2: Spring,
     pub bg_w3: Spring,
+    pub bg_w4: Spring,
+
+    // Native 3-Tab Vehicle App (i-ELOOP / Economy / Maintenance)
+    pub vehicle_tab_x: Spring,
+    pub vehicle_cap_s: Spring,
+    pub vehicle_regen_glow: Spring,
+    pub vehicle_supply_glow: Spring,
 
     // Settings
     pub row_y: Spring,
@@ -186,6 +194,7 @@ impl KodoSprings {
             set_w: Spring::new(0.0, 155.0, 24.2),
             fm_w: Spring::new(0.0, 155.0, 24.2),
             maps_w: Spring::new(0.0, 155.0, 24.2),
+            vehicle_w: Spring::new(0.0, 155.0, 24.2),
             map_zoom: Spring::new(15.0, 220.0, 29.6),
             map_recenter_w: Spring::new(0.0, 180.0, 26.8),
             standby_w: Spring::new(0.0, 155.0, 24.2),
@@ -209,6 +218,12 @@ impl KodoSprings {
             bg_w1: Spring::new(0.0, 135.0, 22.0),
             bg_w2: Spring::new(0.0, 135.0, 22.0),
             bg_w3: Spring::new(0.0, 135.0, 22.0),
+            bg_w4: Spring::new(0.0, 135.0, 22.0),
+
+            vehicle_tab_x: Spring::new(crate::layout::VEHICLE_TAB_XS[0], 240.0, 29.0),
+            vehicle_cap_s: Spring::new(0.0, 95.0, 18.0),
+            vehicle_regen_glow: Spring::new(0.0, 110.0, 20.0),
+            vehicle_supply_glow: Spring::new(0.0, 110.0, 20.0),
 
             row_y: Spring::new(SET_ROW_TOP, 210.0, 28.2),
             set_scroll_y: Spring::new(0.0, 210.0, 28.2),
@@ -276,6 +291,7 @@ impl KodoSprings {
         step_spring(&mut self.set_w, dt);
         step_spring(&mut self.fm_w, dt);
         step_spring(&mut self.maps_w, dt);
+        step_spring(&mut self.vehicle_w, dt);
         step_spring(&mut self.map_zoom, dt);
         step_spring(&mut self.map_recenter_w, dt);
         step_spring(&mut self.standby_w, dt);
@@ -303,6 +319,12 @@ impl KodoSprings {
         step_spring(&mut self.bg_w1, dt);
         step_spring(&mut self.bg_w2, dt);
         step_spring(&mut self.bg_w3, dt);
+        step_spring(&mut self.bg_w4, dt);
+
+        step_spring(&mut self.vehicle_tab_x, dt);
+        step_spring(&mut self.vehicle_cap_s, dt);
+        step_spring(&mut self.vehicle_regen_glow, dt);
+        step_spring(&mut self.vehicle_supply_glow, dt);
 
         step_spring(&mut self.row_y, dt);
         step_spring(&mut self.set_scroll_y, dt);

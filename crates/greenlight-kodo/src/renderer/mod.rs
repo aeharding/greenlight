@@ -22,6 +22,7 @@ mod overlays;
 mod settings;
 pub mod shaders;
 mod standby;
+mod vehicle;
 
 #[cfg(test)]
 mod tests;
@@ -2353,6 +2354,15 @@ impl KodoRenderer {
         if standby_vis > 0.015 {
             self.last_stats.active_ui_planes += 1;
             self.draw_carplay_standby_plane(engine, f, standby_vis, ui_vis, day_boost);
+        }
+
+        // ------------------------------------------------------------------
+        // PASS 7c: NATIVE 3-TAB VEHICLE APP 3D HORIZON PLANE (Z=2, Wave 29)
+        // ------------------------------------------------------------------
+        let veh_vis = smoothstep(0.50, 0.90, f.vehicle_w) * plane_gate;
+        if veh_vis > 0.015 {
+            self.last_stats.active_ui_planes += 1;
+            self.draw_vehicle_plane(engine, f, veh_vis, ui_vis, day_boost);
         }
 
         // ------------------------------------------------------------------

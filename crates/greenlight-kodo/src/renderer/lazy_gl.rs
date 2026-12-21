@@ -826,8 +826,10 @@ impl KodoRenderer {
         if self.vbo_ring_warmed_slots < PREWARM_FLUSH_SLOTS {
             let fidx = self.vbo_ring_warmed_slots as usize;
             let rib_cap = match fidx {
-                0 => INIT_PRIMARY_RIBBON_VBO_VERTS,
-                1 | 2 => INIT_SECONDARY_RIBBON_VBO_VERTS * 2,
+                // Flush slots 0 and 1 both need primary ribbon capacity so crossfading
+                // Home <-> Vehicle (`i-ELOOP` Mazda3 wireframe ~6.7k verts) never grows a VBO!
+                0 | 1 => INIT_PRIMARY_RIBBON_VBO_VERTS,
+                2 => INIT_SECONDARY_RIBBON_VBO_VERTS * 2,
                 _ => INIT_SECONDARY_RIBBON_VBO_VERTS,
             };
             let txt_cap = match fidx {

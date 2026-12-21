@@ -23,23 +23,27 @@ mod tests;
 
 pub use data::{
     AUDIO_EQ_UI_ORDER, AUDIO_ROW_NAV_DUCKING, AUDIO_ROW_STARTUP_VOL_CAP, BCM_AUTO_RELOCK_OPTIONS,
-    BCM_AUTO_RELOCK_VALUES, BCM_DOOR_LOCK_OPTIONS, BCM_HEADLIGHT_SENS_OPTIONS,
-    BCM_INTERIOR_LIGHT_OPTIONS, BCM_INTERIOR_LIGHT_VALUES, CARPLAY_PAIRED_START,
-    CARPLAY_ROW_CLEAR_PAIRINGS, CARPLAY_ROW_COMMANDER_HOME, CARPLAY_ROW_PAIR_NEW,
-    CARPLAY_STANDBY_PALETTE, CAT_AUDIO, CAT_CARPLAY, CAT_DISPLAY, CAT_SYSTEM,
-    DISPLAY_ROW_AUDIO_BREATH, DISPLAY_ROW_AUTO_SCREEN_OFF, DISPLAY_ROW_ILLUMINATION,
-    DISPLAY_ROW_NIGHT_TRIM, DISPLAY_ROW_TIME_FORMAT, DISPLAY_ROW_TIMEZONE,
-    DISPLAY_ROW_WAKE_FOR_NAV, FM_PRESETS, HOME_ITEMS, HOME_STOP_CARPLAY, HOME_STOP_FM,
-    HOME_STOP_MAPS, HOME_STOP_SETTINGS, KodoVehicleState, SETTINGS_CATS, SYSTEM_ROW_BOOT_OPTIONS,
-    SYSTEM_ROW_OS_VERSION, SYSTEM_ROW_REBOOT_STOCK, SYSTEM_ROW_STORAGE, SYSTEM_ROW_VIP_LINK,
-    SettingCategoryId, SettingCategorySpec, SettingRowId, SliderFormat, StackStr, TONE_OBSIDIAN,
-    TONE_TAKUMI, TONES, TonePalette, USB_AUDIO_PALETTE, USB_TRACKS, UsbTrackSpec,
-    VEHICLE_BCM_UI_ORDER, audio_eq_bounds, audio_eq_param_slot, audio_eq_ui_label,
-    compute_map_scale_bar, default_settings_cats, format_map_distance_imperial, format_mm_ss,
-    format_slider_row, format_slider_val, format_slider_value, format_ssp_passkey, freq_to_x,
-    get_vol_stream_colors, preset_center_x, settings_cat_index_at_x, settings_cat_span,
-    settings_cat_x, settings_cat_y, station_for_freq, tone_palette, vehicle_setting_cycle_to_value,
-    vehicle_setting_default_i32, vehicle_setting_key_slot, vehicle_setting_ui_label,
+    BCM_AUTO_RELOCK_VALUES, BCM_DISTANCE_UNIT_OPTIONS, BCM_DOOR_LOCK_OPTIONS,
+    BCM_HEADLIGHT_SENS_OPTIONS, BCM_HEADLIGHT_TIMER_OPTIONS, BCM_HEADLIGHT_TIMER_VALUES,
+    BCM_INTERIOR_DOOR_OPEN_OPTIONS, BCM_INTERIOR_DOOR_OPEN_VALUES, BCM_INTERIOR_LIGHT_OPTIONS,
+    BCM_INTERIOR_LIGHT_VALUES, BCM_KEYLESS_BEEP_OPTIONS, BCM_KEYLESS_UNLOCK_OPTIONS,
+    BCM_LDWS_SOUND_OPTIONS, BCM_LDWS_VOL_OPTIONS, BCM_TEMP_UNIT_OPTIONS, BCM_TURN_VOL_OPTIONS,
+    BCM_VOL_OFF_LOW_HIGH_OPTIONS, CARPLAY_PAIRED_START, CARPLAY_ROW_CLEAR_PAIRINGS,
+    CARPLAY_ROW_COMMANDER_HOME, CARPLAY_ROW_PAIR_NEW, CARPLAY_STANDBY_PALETTE, CAT_AUDIO,
+    CAT_CARPLAY, CAT_DISPLAY, CAT_SYSTEM, DISPLAY_ROW_AUDIO_BREATH, DISPLAY_ROW_AUTO_SCREEN_OFF,
+    DISPLAY_ROW_ILLUMINATION, DISPLAY_ROW_NIGHT_TRIM, DISPLAY_ROW_TIME_FORMAT,
+    DISPLAY_ROW_TIMEZONE, DISPLAY_ROW_WAKE_FOR_NAV, FM_PRESETS, HOME_ITEMS, HOME_STOP_CARPLAY,
+    HOME_STOP_FM, HOME_STOP_MAPS, HOME_STOP_SETTINGS, HOME_STOP_VEHICLE, KodoVehicleState,
+    SETTINGS_CATS, SYSTEM_ROW_BOOT_OPTIONS, SYSTEM_ROW_OS_VERSION, SYSTEM_ROW_REBOOT_STOCK,
+    SYSTEM_ROW_STORAGE, SYSTEM_ROW_VIP_LINK, SettingCategoryId, SettingCategorySpec, SettingRowId,
+    SliderFormat, StackStr, TONE_OBSIDIAN, TONE_TAKUMI, TONES, TonePalette, USB_AUDIO_PALETTE,
+    USB_TRACKS, UsbTrackSpec, VEHICLE_BCM_COUNT, VEHICLE_BCM_UI_ORDER, audio_eq_bounds,
+    audio_eq_param_slot, audio_eq_ui_label, compute_map_scale_bar, default_settings_cats,
+    format_map_distance_imperial, format_mm_ss, format_slider_row, format_slider_val,
+    format_slider_value, format_ssp_passkey, freq_to_x, get_vol_stream_colors, preset_center_x,
+    settings_cat_index_at_x, settings_cat_span, settings_cat_x, settings_cat_y, station_for_freq,
+    tone_palette, vehicle_setting_cycle_to_value, vehicle_setting_default_i32,
+    vehicle_setting_key_slot, vehicle_setting_ui_label,
 };
 pub use glyph::{GlyphShape, morph_glyph_into, sample_all_glyphs, sample_glyph};
 pub use greenlight_compositor::HudManeuver;
@@ -47,7 +51,8 @@ pub use greenlight_maps::{
     GeoCoord, PIXELS_PER_TILE, ViewportCamera, fractional_tile_to_geo, geo_to_fractional_tile,
 };
 pub use mzd_protocol::{
-    AudioEqDescriptor, AudioEqParam, CapabilitySupport, HalHello, UsbUpdateMode,
+    AudioEqDescriptor, AudioEqParam, CapabilitySupport, EnergyEconomyEvent, HalHello,
+    IgnitionState, MaintenanceAction, MaintenanceEvent, UsbUpdateMode, VehicleGear,
     VehicleSettingDescriptor, VehicleSettingKey, VehicleSettingValue,
 };
 pub use pose::{
@@ -82,7 +87,7 @@ pub struct KodoEngine {
     settings: Vec<SettingCategory>,
     usb_tracks: Vec<UsbTrack>,
     paired_devices: Vec<PairedDeviceUi>,
-    glyph_shapes: [GlyphShape; 4],
+    glyph_shapes: [GlyphShape; 5],
     pub(crate) springs: KodoSprings,
 
     // Core UI state
@@ -198,6 +203,12 @@ pub struct KodoEngine {
     system_vip_text: StackStr<48>,
     vehicle_state: KodoVehicleState,
     vehicle_rows_scratch: Vec<SettingRow>,
+
+    // Native 3-Tab Kodo Obsidian Vehicle App (Wave 29: i-ELOOP / Economy / Maintenance)
+    pub(crate) vehicle_tab: VehicleTab,
+    pub(crate) vehicle_zone: VehicleZone,
+    pub(crate) vehicle_action_idx: usize,
+    pub(crate) vehicle_tel: KodoVehicleTelemetry,
 
     // FM / USB Audio
     pub(crate) audio_source: AudioSource,
@@ -384,7 +395,11 @@ impl KodoEngine {
             system_os_text: StackStr::from_str_trunc("v1.0.0 · i.MX6Q"),
             system_vip_text: StackStr::from_str_trunc("Offline"),
             vehicle_state: KodoVehicleState::default(),
-            vehicle_rows_scratch: Vec::with_capacity(12),
+            vehicle_rows_scratch: Vec::with_capacity(32),
+            vehicle_tab: VehicleTab::IEloop,
+            vehicle_zone: VehicleZone::Tabs,
+            vehicle_action_idx: 0,
+            vehicle_tel: KodoVehicleTelemetry::default(),
             audio_source: AudioSource::Fm,
             usb_drive_state: UsbDriveState::Ready,
             fm_mode: FmMode::Presets,
@@ -752,6 +767,10 @@ impl KodoEngine {
 
     pub fn live_rds(&self) -> Option<&LiveRdsOverlay> {
         self.live_rds.as_ref()
+    }
+
+    pub fn vehicle_telemetry(&self) -> &KodoVehicleTelemetry {
+        &self.vehicle_tel
     }
 
     /// Zero-alloc action push (bounded by pre-allocated capacity).

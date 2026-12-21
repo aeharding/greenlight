@@ -5,16 +5,16 @@ use std::f32::consts::PI;
 
 use super::{KodoRenderer, day_mix};
 use crate::layout::{
-    HOME_DOWN_CHEVRON_Y, HORIZON_BREADCRUMB_CHEVRON_Y, HORIZON_BREADCRUMB_Y, PAIRING_CTA_RETRY_Y,
-    PAIRING_CTA_STOP_Y, device_dot_x,
+    HOME_BEAD_PITCH, HOME_BEAD_START_X, HOME_BEAD_Y, HOME_DOWN_CHEVRON_Y,
+    HORIZON_BREADCRUMB_CHEVRON_Y, HORIZON_BREADCRUMB_Y, PAIRING_CTA_RETRY_Y, PAIRING_CTA_STOP_Y,
+    device_dot_x, home_bead_x,
 };
 use crate::msdf::{FontWeight, TextAlign};
 use crate::renderer::geometry::{StackStr, smoothstep};
-use crate::renderer::gl::*;
 use crate::state::{
     AudioSource, CarPlayLinkStatus, HOME_STOP_CARPLAY, HOME_STOP_FM, HOME_STOP_MAPS,
-    HOME_STOP_SETTINGS, KodoEngine, KodoFrameState, MapGuidanceUiState, PAIRING_WINDOW_SECS,
-    ease_out_cubic_01, ease_out_quart_01, format_map_distance_imperial,
+    HOME_STOP_SETTINGS, HOME_STOP_VEHICLE, KodoEngine, KodoFrameState, MapGuidanceUiState,
+    PAIRING_WINDOW_SECS, ease_out_cubic_01, ease_out_quart_01, format_map_distance_imperial,
 };
 use crate::tokens::{
     DEVICE_DOT_HEIGHT, DEVICE_DOT_Y, FONT_ACTION, FONT_BODY_LG, FONT_CAPTION, FONT_HERO_PAIR,
@@ -208,6 +208,29 @@ impl KodoRenderer {
                     0.75 * f.bg_weights[HOME_STOP_FM] * sculpture_vis * day_boost,
                 );
             }
+            if f.bg_weights[HOME_STOP_VEHICLE] > 0.03 {
+                // Subtle kinetic energy pulse along the curved Kodo horizon for Stop 3 (Vehicle)
+                let vw = f.bg_weights[HOME_STOP_VEHICLE] * sculpture_vis * day_boost;
+                let flow_u = (f.time_s * 0.24).rem_euclid(1.0);
+                let px = 140.0 + 520.0 * flow_u;
+                let hnx = (px - SCREEN_CENTER_X) / 350.0;
+                let py = HINGE_HOME_Y + hnx * hnx * 19.0;
+                let edge_fade = (flow_u * PI).sin();
+                self.ribbons.push_radial_glow(
+                    px,
+                    py,
+                    48.0,
+                    0.07,
+                    [0.220, 0.741, 0.973, 0.26 * edge_fade * vw],
+                );
+                self.ribbons.push_radial_glow(
+                    px,
+                    py,
+                    16.0,
+                    0.16,
+                    [0.655, 0.953, 0.816, 0.52 * edge_fade * vw],
+                );
+            }
             if f.bg_weights[HOME_STOP_SETTINGS] > 0.03 {
                 self.ribbons.push_settings_orbital_rings(
                     f.col_a,
@@ -235,8 +258,8 @@ impl KodoRenderer {
         //    into the quiet top-center "⌃ CarPlay" breadcrumb on Down-Bump!)
         let inactive_floor = day_mix(0.60, 0.74, f.day_w);
         let items = engine.home_items();
-        let fallback_names = ["CarPlay", "FM Radio", "Maps", "Settings"];
-        let count = if items.is_empty() { 4 } else { items.len() };
+        let fallback_names = ["CarPlay", "FM Radio", "Maps", "Vehicle", "Settings"];
+        let count = if items.is_empty() { 5 } else { items.len() };
         for i in 0..count {
             let delta = i as f32 - f.home_scroll;
             let abs_d = delta.abs();
@@ -254,7 +277,7 @@ impl KodoRenderer {
             } else if i < items.len() {
                 items[i].name
             } else {
-                fallback_names[i.min(3)]
+                fallback_names[i.min(4)]
             };
 
             if i == HOME_STOP_CARPLAY && dive > 0.005 {
@@ -591,6 +614,58 @@ impl KodoRenderer {
                         ],
                     );
                 }
+                HOME_STOP_VEHICLE => {
+                    let avg = f.vehicle_tel.cluster_avg_display(f.vehicle_imperial);
+                    let cap_pct = f.vehicle_tel.cap_soc_pct().or_else(|| {
+                        f.vehicle_tel
+                            .cap_charge_bars()
+                            .map(|b| ((u16::from(b) * 100 + 3) / 6).min(100) as u8)
+                    });
+                    let unit = if f.vehicle_imperial { "MPG" } else { "L/100km" };
+                    match (avg, cap_pct) {
+                        (Some(a), Some(c)) => {
+                            let _ = write!(main_str, "{a:.1} {unit}  ·  i-ELOOP {c}%");
+                        }
+                        (Some(a), None) => {
+                            let _ = write!(main_str, "{a:.1} {unit}");
+                        }
+                        (None, Some(c)) => {
+                            let _ = write!(main_str, "i-ELOOP  {c}%");
+                        }
+                        (None, None) => {
+                            // Rule 05 / Wave 8 live-state-only honesty: keep horizon serene until live telemetry arrives!
+                        }
+                    }
+                    if !main_str.as_str().is_empty() {
+                        self.text.push_truncated(
+                            main_str.as_str(),
+                            700.0,
+                            SCREEN_CENTER_X,
+                            326.0 + sub_lift,
+                            FontWeight::Medium,
+                            26.0,
+                            TextAlign::Center,
+                            [1.0, 1.0, 1.0, home_sub_a],
+                        );
+                    }
+                    if !sub_str.as_str().is_empty() {
+                        self.text.push_truncated(
+                            sub_str.as_str(),
+                            700.0,
+                            SCREEN_CENTER_X,
+                            SUB_HORIZON_Y + sub_lift,
+                            FontWeight::Regular,
+                            FONT_CAPTION,
+                            TextAlign::Center,
+                            [
+                                0.835,
+                                0.871,
+                                0.914,
+                                day_mix(0.80, 0.92, f.day_w) * home_sub_a,
+                            ],
+                        );
+                    }
+                }
                 _ => {
                     // Settings stop has no live state on Home — keep the horizon completely clean!
                 }
@@ -878,67 +953,77 @@ impl KodoRenderer {
             }
         }
 
+        // 5-bead liquid-mercury Home indicator rendered cleanly via RibbonBatcher
+        // (zero edits to `shaders.rs`, preserving Mesa 24.0.9 Vivante GC2000 shader disk cache!).
         let merc_vis = text_alpha * home_fade;
-        let use_mercury_shader = merc_vis > 0.015 && !self.mercury.is_uninit();
-        if merc_vis > 0.015 && !use_mercury_shader {
+        if merc_vis > 0.015 {
             let bead_a = merc_vis * day_boost;
+            let by = HOME_BEAD_Y + sub_wake_lift;
+            let first_x = home_bead_x(0);
+            let last_x = home_bead_x(count.saturating_sub(1));
             self.ribbons.push_segment(
-                332.0,
-                430.0 + sub_wake_lift,
-                468.0,
-                430.0 + sub_wake_lift,
+                first_x - 14.0,
+                by,
+                last_x + 14.0,
+                by,
                 1.0,
-                [0.96, 0.98, 1.0, (0.16 * bead_a).min(1.0)],
+                [0.96, 0.98, 1.0, (0.14 * bead_a).min(1.0)],
                 true,
             );
-            for i in 0..4 {
-                let bx = 346.0 + (i as f32) * 36.0;
+            let max_s = count.saturating_sub(1) as f32;
+            let lead_x =
+                HOME_BEAD_START_X + f.dot_pos[0].clamp(-0.22, max_s + 0.22) * HOME_BEAD_PITCH;
+            let trail_x =
+                HOME_BEAD_START_X + f.dot_pos[1].clamp(-0.22, max_s + 0.22) * HOME_BEAD_PITCH;
+            let glow_rgb = [
+                (f.col_a[0] + 0.26).min(1.0),
+                (f.col_a[1] + 0.26).min(1.0),
+                (f.col_a[2] + 0.26).min(1.0),
+            ];
+            self.ribbons.push_radial_glow(
+                lead_x,
+                by,
+                24.0,
+                0.14,
+                [
+                    glow_rgb[0],
+                    glow_rgb[1],
+                    glow_rgb[2],
+                    (0.30 * bead_a).min(1.0),
+                ],
+            );
+            for i in 0..count {
+                let bx = home_bead_x(i);
                 let foc = (1.0 - (i as f32 - f.dot_pos[0]).abs()).clamp(0.0, 1.0);
-                let r = 2.6 + foc * 2.4;
+                let r = 2.6 + foc * 2.0;
                 self.ribbons.push_disc(
                     bx,
-                    430.0 + sub_wake_lift,
+                    by,
                     r,
-                    [0.96, 0.98, 1.0, ((0.38 + 0.58 * foc) * bead_a).min(1.0)],
+                    [0.96, 0.98, 1.0, ((0.36 + 0.56 * foc) * bead_a).min(1.0)],
+                );
+            }
+            // Spring-lagged liquid-mercury droplet connecting trail -> lead bead cleanly!
+            if (lead_x - trail_x).abs() > 0.5 {
+                self.ribbons.push_segment(
+                    trail_x,
+                    by,
+                    lead_x,
+                    by,
+                    8.4,
+                    [0.97, 0.985, 1.0, (0.96 * bead_a).min(1.0)],
+                    true,
+                );
+            } else {
+                self.ribbons.push_disc(
+                    lead_x,
+                    by,
+                    4.6,
+                    [0.98, 0.99, 1.0, (0.98 * bead_a).min(1.0)],
                 );
             }
         }
         self.flush_ribbons(&mvp, false);
-        if use_mercury_shader {
-            let merc_mvp = if sub_wake_lift > 0.01 {
-                let mut pose = f.pose_home;
-                pose.pos[1] += sub_wake_lift;
-                pose.to_mvp_800x480()
-            } else {
-                mvp
-            };
-            self.draw_mercury_indicator(&merc_mvp, f, merc_vis, day_boost);
-        }
         self.flush_text(&mvp, false);
-    }
-
-    fn draw_mercury_indicator(
-        &mut self,
-        mvp: &[f32; 16],
-        f: &KodoFrameState,
-        alpha: f32,
-        day_boost: f32,
-    ) {
-        let Some(mercury) = self.ensure_mercury() else {
-            return;
-        };
-        let gl = &self.gl;
-        unsafe {
-            (gl.enable)(GL_BLEND);
-            (gl.blend_func)(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
-            (gl.use_program)(mercury.prog);
-            (gl.uniform_matrix_4fv)(mercury.u_mvp, 1, GL_FALSE, mvp.as_ptr());
-            (gl.uniform_2f)(mercury.u_dot_pos, f.dot_pos[0], f.dot_pos[1]);
-            (gl.uniform_3f)(mercury.u_col_a, f.col_a[0], f.col_a[1], f.col_a[2]);
-            (gl.uniform_1f)(mercury.u_alpha, alpha);
-            (gl.uniform_1f)(mercury.u_day_boost, day_boost);
-            self.draw_static_2d_strip(self.vbo_mercury_quad);
-        }
-        self.last_stats.draw_calls += 1;
     }
 }

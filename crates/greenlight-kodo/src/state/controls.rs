@@ -2,9 +2,10 @@
 
 use super::{
     AudioSource, AudioStream, BootVeilPhase, FM_PRESETS, FmMode, HOME_ITEMS, HOME_STOP_CARPLAY,
-    HOME_STOP_FM, HOME_STOP_MAPS, HOME_STOP_SETTINGS, HardKey, KodoAction, KodoEngine,
-    LifecycleOpState, MapGuidanceUiState, PAIRING_WINDOW_SECS, SET_ROW_PITCH, SET_ROW_TOP, Screen,
-    SettingKind, SettingsRowAction, SettingsZone, StandbyMode,
+    HOME_STOP_FM, HOME_STOP_MAPS, HOME_STOP_SETTINGS, HOME_STOP_VEHICLE, HardKey, KodoAction,
+    KodoEngine, LifecycleOpState, MapGuidanceUiState, PAIRING_WINDOW_SECS, SET_ROW_PITCH,
+    SET_ROW_TOP, Screen, SettingKind, SettingsRowAction, SettingsZone, StandbyMode, VehicleTab,
+    VehicleZone,
 };
 
 impl KodoEngine {
@@ -90,6 +91,26 @@ impl KodoEngine {
                 if self.map_pack_loaded {
                     self.ripple_energy = 1.0;
                     self.nudge_map_zoom(delta as f32);
+                }
+            }
+            Screen::Vehicle => {
+                self.disarm_boot_auto_launch();
+                self.pending_carplay_foreground = false;
+                self.ripple_energy = 1.0;
+                match self.vehicle_zone {
+                    VehicleZone::Tabs => {
+                        self.step_vehicle_tab(delta);
+                    }
+                    VehicleZone::Actions => {
+                        let count = self.vehicle_tab.action_count();
+                        if count == 0 {
+                            self.vehicle_zone = VehicleZone::Tabs;
+                        } else {
+                            let max_a = (count - 1) as i32;
+                            self.vehicle_action_idx =
+                                ((self.vehicle_action_idx as i32) + delta).clamp(0, max_a) as usize;
+                        }
+                    }
                 }
             }
             Screen::CarPlayStandby => {
@@ -315,6 +336,12 @@ impl KodoEngine {
                         self.disarm_boot_auto_launch();
                         self.go_screen(Screen::Maps);
                     }
+                    HOME_STOP_VEHICLE => {
+                        self.disarm_boot_auto_launch();
+                        self.vehicle_zone = VehicleZone::Tabs;
+                        self.vehicle_action_idx = 0;
+                        self.go_screen(Screen::Vehicle);
+                    }
                     HOME_STOP_SETTINGS => {
                         self.disarm_boot_auto_launch();
                         self.set_zone = SettingsZone::Rail;
@@ -329,6 +356,21 @@ impl KodoEngine {
                         self.recenter_map();
                     } else {
                         self.toggle_map_orientation();
+                    }
+                }
+            }
+            Screen::Vehicle => {
+                self.disarm_boot_auto_launch();
+                self.pending_carplay_foreground = false;
+                match self.vehicle_zone {
+                    VehicleZone::Tabs => {
+                        if self.vehicle_tab.action_count() > 0 {
+                            self.vehicle_zone = VehicleZone::Actions;
+                            self.vehicle_action_idx = 0;
+                        }
+                    }
+                    VehicleZone::Actions => {
+                        self.request_vehicle_reset(self.vehicle_tab, self.vehicle_action_idx);
                     }
                 }
             }
@@ -400,12 +442,20 @@ impl KodoEngine {
                         }
                         let cat_i = self.set_cat_idx;
                         let row_i = self.set_row_idx;
-                        match self.settings[cat_i].rows[row_i].kind {
+                        let row = self.settings[cat_i].rows[row_i];
+                        match row.kind {
                             SettingKind::Toggle { on } => {
                                 self.set_setting_toggle(cat_i, row_i, !on);
                             }
                             SettingKind::Slider { .. } | SettingKind::Cycle { .. } => {
-                                self.set_zone = SettingsZone::Adjust;
+                                if let Some(badge) = self.setting_row_disabled_badge(row.id) {
+                                    self.set_status_notice_for(
+                                        Self::vehicle_setting_block_notice(badge),
+                                        3.0,
+                                    );
+                                } else {
+                                    self.set_zone = SettingsZone::Adjust;
+                                }
                             }
                             SettingKind::Action { action, .. } => {
                                 if let SettingsRowAction::ConnectPairedDevice(dev_idx) = action {
@@ -506,6 +556,13 @@ impl KodoEngine {
                     self.go_screen(Screen::Home);
                 }
             }
+            Screen::Vehicle => match self.vehicle_zone {
+                VehicleZone::Actions => self.vehicle_zone = VehicleZone::Tabs,
+                VehicleZone::Tabs => {
+                    self.home_idx = HOME_STOP_VEHICLE;
+                    self.go_screen(Screen::Home);
+                }
+            },
             Screen::Fm => {
                 if self.audio_source == AudioSource::Fm && self.fm_mode == FmMode::FineTune {
                     self.fm_mode = FmMode::Presets;
@@ -580,6 +637,10 @@ impl KodoEngine {
                     }
                     Screen::Maps => {
                         self.home_idx = HOME_STOP_MAPS;
+                        self.go_screen(Screen::Home);
+                    }
+                    Screen::Vehicle => {
+                        self.home_idx = HOME_STOP_VEHICLE;
                         self.go_screen(Screen::Home);
                     }
                     Screen::Settings => {
@@ -693,6 +754,15 @@ impl KodoEngine {
                     self.sync_settings_scroll(false);
                 } else if self.screen == Screen::Settings && self.expanded_phone_idx.is_some() {
                     // Stay focused on inline action strip while expanded
+                } else if self.screen == Screen::Vehicle {
+                    if self.vehicle_zone == VehicleZone::Tabs {
+                        if self.vehicle_tab.action_count() > 0 {
+                            self.vehicle_zone = VehicleZone::Actions;
+                            self.vehicle_action_idx = 0;
+                        }
+                    } else {
+                        self.cmd_rotate(1);
+                    }
                 } else {
                     self.cmd_rotate(1);
                 }
@@ -729,6 +799,14 @@ impl KodoEngine {
                     && self.set_row_idx == 0
                 {
                     self.set_zone = SettingsZone::Rail;
+                } else if self.screen == Screen::Vehicle {
+                    if self.vehicle_zone == VehicleZone::Actions {
+                        if self.vehicle_action_idx == 0 {
+                            self.vehicle_zone = VehicleZone::Tabs;
+                        } else {
+                            self.vehicle_action_idx -= 1;
+                        }
+                    }
                 } else {
                     self.cmd_rotate(-1);
                 }
@@ -755,6 +833,8 @@ impl KodoEngine {
                     }
                 } else if self.screen == Screen::Settings {
                     self.step_settings_category(-1);
+                } else if self.screen == Screen::Vehicle {
+                    self.step_vehicle_tab(-1);
                 } else {
                     self.cmd_rotate(-1);
                 }
@@ -781,9 +861,33 @@ impl KodoEngine {
                     }
                 } else if self.screen == Screen::Settings {
                     self.step_settings_category(1);
+                } else if self.screen == Screen::Vehicle {
+                    self.step_vehicle_tab(1);
                 } else {
                     self.cmd_rotate(1);
                 }
+            }
+        }
+    }
+
+    /// Switch active tab inside `Screen::Vehicle` (`i-ELOOP` / `Economy` / `Maintenance`) via
+    /// Commander Rotate (in `Tabs` zone) or Left/Right bump (clamped `0..=2`, zero wrap-around).
+    fn step_vehicle_tab(&mut self, delta: i32) {
+        if delta == 0 {
+            return;
+        }
+        self.ripple_energy = 1.0;
+        self.disarm_boot_auto_launch();
+        self.pending_carplay_foreground = false;
+        let cur = self.vehicle_tab.index() as i32;
+        let clamped = (cur + delta).clamp(0, 2) as usize;
+        if clamped == self.vehicle_tab.index() {
+            self.springs.vehicle_tab_x.vel += (delta as f32) * 320.0;
+        } else {
+            self.vehicle_tab = VehicleTab::from_index(clamped);
+            self.vehicle_action_idx = 0;
+            if self.vehicle_tab.action_count() == 0 {
+                self.vehicle_zone = VehicleZone::Tabs;
             }
         }
     }

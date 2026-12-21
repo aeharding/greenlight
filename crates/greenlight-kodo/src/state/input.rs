@@ -1,5 +1,7 @@
 //! Zero-alloc hardware Commander, Touch, Audio, Maps, and Vehicle HAL input dispatch.
 
+use mzd_protocol::{EEM_VALID_PULSES, IgnitionState, VehicleGear};
+
 use super::{
     AudioStream, BootVeilPhase, CARPLAY_UNBLUR_SECS, ConfirmKind, GeoCoord, HOME_STOP_CARPLAY,
     KodoAction, KodoEngine, KodoInput, MAP_ZOOM_DEFAULT_DRIVING, MAP_ZOOM_DEFAULT_OVERVIEW,
@@ -334,6 +336,89 @@ impl KodoEngine {
             KodoInput::RightEdgeLuma(luma) => {
                 self.right_edge_luma = luma;
                 self.update_vol_pearl_target();
+            }
+            KodoInput::EnergyEconomyUpdated(ev) => {
+                if (ev.valid_mask & EEM_VALID_PULSES) != 0 {
+                    match self.vehicle_tel.trip_start_odo_pulse {
+                        None => self.vehicle_tel.trip_start_odo_pulse = Some(ev.odo_pulse_total),
+                        Some(start) if ev.odo_pulse_total < start => {
+                            self.vehicle_tel.trip_start_odo_pulse = Some(ev.odo_pulse_total);
+                        }
+                        _ => {}
+                    }
+                    match self.vehicle_tel.trip_start_fuel_pulse {
+                        None => self.vehicle_tel.trip_start_fuel_pulse = Some(ev.fuel_pulse_total),
+                        Some(start) if ev.fuel_pulse_total < start => {
+                            self.vehicle_tel.trip_start_fuel_pulse = Some(ev.fuel_pulse_total);
+                        }
+                        _ => {}
+                    }
+                }
+                self.vehicle_tel.eco = ev;
+            }
+            KodoInput::MaintenanceUpdated(ev) => {
+                self.vehicle_tel.maint = ev;
+            }
+            KodoInput::VehicleMotionUpdated {
+                speed_kph_x10,
+                gear,
+                parking_brake,
+            } => {
+                self.vehicle_tel.speed_kph_x10 = speed_kph_x10;
+                self.vehicle_tel.gear = gear;
+                self.vehicle_tel.parking_brake = parking_brake;
+                self.lifecycle.speed_kph_x10 = speed_kph_x10;
+                self.lifecycle.vehicle_parked = speed_kph_x10 == 0
+                    && !matches!(
+                        gear,
+                        VehicleGear::Drive | VehicleGear::Low | VehicleGear::Reverse
+                    );
+                if self.is_vehicle_unparked_for_interlock() {
+                    if matches!(
+                        self.confirm,
+                        Some(
+                            ConfirmKind::UsbOsBundlePrompt { .. }
+                                | ConfirmKind::UsbKeyPrompt { .. }
+                                | ConfirmKind::UsbUpdateConfirm { .. }
+                                | ConfirmKind::MaintenanceReset { .. }
+                        )
+                    ) {
+                        self.confirm = None;
+                    }
+                    // If driver was mid-Adjust on a parked-only Vehicle setting and shifted into
+                    // Drive or rolled forward, exit Adjust cleanly!
+                    if self.screen == Screen::Settings
+                        && self.set_zone == SettingsZone::Adjust
+                        && let Some(row) = self
+                            .settings
+                            .get(self.set_cat_idx)
+                            .and_then(|c| c.rows.get(self.set_row_idx))
+                        && self.setting_row_disabled_badge(row.id).is_some()
+                    {
+                        self.set_zone = SettingsZone::Pane;
+                    }
+                } else {
+                    self.maybe_present_usb_os_bundle_prompt();
+                }
+            }
+            KodoInput::IgnitionStateChanged(ignition) => {
+                self.vehicle_tel.ignition = ignition;
+                if ignition == IgnitionState::Off
+                    && matches!(self.confirm, Some(ConfirmKind::MaintenanceReset { .. }))
+                {
+                    self.confirm = None;
+                }
+                if ignition != IgnitionState::Run
+                    && self.screen == Screen::Settings
+                    && self.set_zone == SettingsZone::Adjust
+                    && let Some(row) = self
+                        .settings
+                        .get(self.set_cat_idx)
+                        .and_then(|c| c.rows.get(self.set_row_idx))
+                    && self.setting_row_disabled_badge(row.id).is_some()
+                {
+                    self.set_zone = SettingsZone::Pane;
+                }
             }
         }
 

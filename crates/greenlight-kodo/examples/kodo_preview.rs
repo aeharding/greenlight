@@ -20,8 +20,8 @@ mod macos_preview {
     use greenlight_kodo::renderer::{KodoRenderer, fill_demo_carplay_rgba, fill_demo_reverse_rgba};
     use greenlight_kodo::state::{
         AudioSource, AudioStream, CAT_DISPLAY, ConfirmKind, HOME_STOP_MAPS, HOME_STOP_SETTINGS,
-        HardKey, HudManeuver, KodoEngine, KodoInput, MapGuidanceUiState, PairedDeviceUi, Screen,
-        StackStr, TouchEventKind, UsbDriveState,
+        HOME_STOP_VEHICLE, HardKey, HudManeuver, KodoEngine, KodoInput, MapGuidanceUiState,
+        PairedDeviceUi, Screen, StackStr, TouchEventKind, UsbDriveState, VehicleTab,
     };
     use greenlight_kodo::{SCREEN_H, SCREEN_W};
     use greenlight_maps::{
@@ -276,10 +276,17 @@ mod macos_preview {
     }
 
     pub fn run() -> Result<(), String> {
-        let out_dir = std::env::args()
-            .nth(1)
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("/tmp/kodo-preview"));
+        let args: Vec<String> = std::env::args().collect();
+        let wave29_only = args.get(1).map(String::as_str) == Some("--wave29");
+        let out_dir = if wave29_only {
+            args.get(2)
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("/tmp/kodo-preview-wave29"))
+        } else {
+            args.get(1)
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("/tmp/kodo-preview"))
+        };
         fs::create_dir_all(&out_dir).map_err(|e| format!("mkdir {}: {e}", out_dir.display()))?;
 
         let host = cgl_host::OffscreenMacGl::new()?;
@@ -379,6 +386,360 @@ mod macos_preview {
             );
             Ok(())
         };
+
+        let render_wave29_suite = |ren: &mut KodoRenderer,
+                                   prefix_mode: bool|
+         -> Result<(), String> {
+            use greenlight_kodo::state::{
+                AUDIO_EQ_UI_ORDER, AudioEqDescriptor, CapabilitySupport, HalHello,
+                KodoVehicleState, SettingCategoryId, VehicleSettingDescriptor, VehicleSettingKey,
+                VehicleSettingValue, audio_eq_bounds, vehicle_setting_default_i32,
+            };
+            use mzd_protocol::{
+                EEM_VALID_CLUSTER_AVG, EEM_VALID_IELOOP_BARS, EEM_VALID_IELOOP_FLOW,
+                EEM_VALID_IELOOP_TOTALS, EEM_VALID_IELOOP_WARN, EEM_VALID_ISTOP_READINESS,
+                EEM_VALID_ISTOP_STATE, EEM_VALID_PULSES, EEM_VALID_UNITS, EnergyEconomyEvent,
+                GuestStorageBacking, GuestStorageInfo, ISTOP_FLAG_DENY_AC, ISTOP_FLAG_PT_READY,
+                IgnitionState, MAINT_VALID_MAINT_WRENCH, MAINT_VALID_OIL_DTR_ACTIVE,
+                MAINT_VALID_OIL_DTR_PCT, MAINT_VALID_OIL_DTR_WARN, MAINT_VALID_OIL_LEVEL_MONITOR,
+                MAINT_VALID_OIL_LEVEL_SENS_WARN, MaintenanceEvent, VehicleGear, VehicleRegion,
+            };
+
+            let w29_name =
+                |short: &'static str, full: &'static str| if prefix_mode { full } else { short };
+            let mut wt = 10.0f64;
+
+            let base_eco = EnergyEconomyEvent {
+                valid_mask: EEM_VALID_CLUSTER_AVG
+                    | EEM_VALID_PULSES
+                    | EEM_VALID_UNITS
+                    | EEM_VALID_IELOOP_FLOW
+                    | EEM_VALID_IELOOP_BARS
+                    | EEM_VALID_IELOOP_TOTALS
+                    | EEM_VALID_IELOOP_WARN
+                    | EEM_VALID_ISTOP_STATE
+                    | EEM_VALID_ISTOP_READINESS,
+                odo_pulse_total: 100_000,
+                fuel_pulse_total: 10_000,
+                cluster_avg_fuel_raw: 749, // 7.49 L/100km = 31.4 MPG
+                dist_unit_cfg: 2,          // miles / MPG
+                fuel_unit_cfg: 2,          // MPG (US)
+                cap_soc_level: 5,
+                energy_flow_state: 2,
+                cap_to_elec_active: 1,
+                regen_bar_lvl: 0,
+                cap_charge_bar_lvl: 5,
+                regen_power_iel_raw: 0,
+                elec_load_iel_raw: 380,
+                cap_soc_pct_warn: 83,
+                istop_flags: ISTOP_FLAG_PT_READY | ISTOP_FLAG_DENY_AC,
+                siss_status: 1,
+                ..EnergyEconomyEvent::default()
+            };
+
+            let base_maint = MaintenanceEvent {
+                valid_mask: MAINT_VALID_OIL_DTR_PCT
+                    | MAINT_VALID_OIL_DTR_ACTIVE
+                    | MAINT_VALID_OIL_DTR_WARN
+                    | MAINT_VALID_OIL_LEVEL_MONITOR
+                    | MAINT_VALID_OIL_LEVEL_SENS_WARN
+                    | MAINT_VALID_MAINT_WRENCH,
+                oil_deterioration_pct: 74,
+                oil_deterioration_active: 1,
+                oil_deterioration_warn: 0,
+                oil_level_monitor: 4, // 3..=6 => "Level OK"
+                oil_level_sens_warn: 0,
+                maint_wrench_active: 0,
+                ..MaintenanceEvent::default()
+            };
+
+            let make_w29_engine = |wt_ref: &mut f64| -> KodoEngine {
+                let mut e = KodoEngine::new_live();
+                e.handle_input(
+                    KodoInput::ClockSync {
+                        hour_24: 10,
+                        minute: 14,
+                        date_label: StackStr::from_str_trunc("SAT · DEC 19"),
+                        clock_valid: true,
+                        outside_temp_f: Some(64),
+                    },
+                    *wt_ref,
+                );
+                e.handle_input(
+                    KodoInput::CarPlayDeviceName(StackStr::from_str_trunc("Alexander's iPhone")),
+                    *wt_ref,
+                );
+                e.set_paired_devices(&[PairedDeviceUi::new("Alexander's iPhone", true, false)]);
+                e.handle_input(KodoInput::CarPlayConnected(true), *wt_ref);
+                e.handle_input(KodoInput::IgnitionStateChanged(IgnitionState::Run), *wt_ref);
+                e.handle_input(
+                    KodoInput::VehicleMotionUpdated {
+                        speed_kph_x10: 0,
+                        gear: VehicleGear::Park,
+                        parking_brake: true,
+                    },
+                    *wt_ref,
+                );
+                e.handle_input(KodoInput::EnergyEconomyUpdated(base_eco), *wt_ref);
+                e.handle_input(KodoInput::MaintenanceUpdated(base_maint), *wt_ref);
+                e
+            };
+
+            // 01. Home Stop 3 ("Vehicle") with live subtitle + 5-bead liquid mercury indicator
+            let mut h_veh = make_w29_engine(&mut wt);
+            h_veh.handle_input(KodoInput::GoScreen(Screen::Home), wt);
+            while h_veh.frame().home_idx < HOME_STOP_VEHICLE {
+                h_veh.handle_input(KodoInput::CommanderRotate(1), wt);
+                step_settled(&mut h_veh, 12, &mut wt);
+            }
+            step_settled(&mut h_veh, 60, &mut wt);
+            shot(
+                w29_name("01-home-vehicle-stop", "102-w29-home-vehicle-stop"),
+                &h_veh,
+                ren,
+            )?;
+
+            // 02. Screen::Vehicle -> i-ELOOP tab (Active Coasting Regeneration: sky-cyan flow!)
+            let mut v_regen = make_w29_engine(&mut wt);
+            let eco_regen = EnergyEconomyEvent {
+                cap_soc_level: 4,
+                cap_charge_bar_lvl: 4,
+                cap_soc_pct_warn: 72,
+                energy_flow_state: 1,
+                cap_to_elec_active: 0,
+                regen_bar_lvl: 4,
+                regen_power_iel_raw: 1800, // +1.8 kW regen
+                elec_load_iel_raw: 360,    // 360 W cabin draw
+                ..base_eco
+            };
+            v_regen.handle_input(KodoInput::EnergyEconomyUpdated(eco_regen), wt);
+            v_regen.handle_input(
+                KodoInput::VehicleMotionUpdated {
+                    speed_kph_x10: 676, // 42.0 mph
+                    gear: VehicleGear::Drive,
+                    parking_brake: false,
+                },
+                wt,
+            );
+            v_regen.handle_input(KodoInput::GoScreen(Screen::Vehicle), wt);
+            // Step enough frames so wheels rotate, road ticks animate, and regen_wh_accum > 0
+            step_settled(&mut v_regen, 120, &mut wt);
+            shot(
+                w29_name("02-vehicle-ieloop-regen", "103-w29-vehicle-ieloop-regen"),
+                &v_regen,
+                ren,
+            )?;
+
+            // 03. Screen::Vehicle -> i-ELOOP tab (Capacitor Discharging to Cabin 12V: emerald flow!)
+            let mut v_dis = make_w29_engine(&mut wt);
+            // Brief prior coasting regen accumulates realistic Drive Regen before cruising discharge
+            v_dis.handle_input(KodoInput::EnergyEconomyUpdated(eco_regen), wt);
+            v_dis.handle_input(
+                KodoInput::VehicleMotionUpdated {
+                    speed_kph_x10: 966, // 60.0 mph
+                    gear: VehicleGear::Drive,
+                    parking_brake: false,
+                },
+                wt,
+            );
+            v_dis.handle_input(KodoInput::GoScreen(Screen::Vehicle), wt);
+            step_settled(&mut v_dis, 120, &mut wt);
+            let eco_dis = EnergyEconomyEvent {
+                cap_soc_level: 5,
+                cap_charge_bar_lvl: 5,
+                cap_soc_pct_warn: 88,
+                energy_flow_state: 2,
+                cap_to_elec_active: 1,
+                regen_bar_lvl: 0,
+                regen_power_iel_raw: 0,
+                elec_load_iel_raw: 380, // 380 W cabin draw
+                ..base_eco
+            };
+            v_dis.handle_input(KodoInput::EnergyEconomyUpdated(eco_dis), wt);
+            step_settled(&mut v_dis, 90, &mut wt);
+            shot(
+                w29_name(
+                    "03-vehicle-ieloop-discharge",
+                    "104-w29-vehicle-ieloop-discharge",
+                ),
+                &v_dis,
+                ren,
+            )?;
+
+            // 04. Screen::Vehicle -> Economy tab (Cluster Avg 31.4 MPG, Drive 34.8 MPG · 12.4 mi, i-stop 3-icon)
+            let mut v_eco = make_w29_engine(&mut wt);
+            // Advance unwrapped pulses by 99,779 odo pulses (19.956 km = 12.40 mi) & 6,748 fuel pulses (1.350 L -> 34.8 MPG)
+            let eco_drive = EnergyEconomyEvent {
+                odo_pulse_total: base_eco.odo_pulse_total + 99_779,
+                fuel_pulse_total: base_eco.fuel_pulse_total + 6_748,
+                ..base_eco
+            };
+            v_eco.handle_input(KodoInput::EnergyEconomyUpdated(eco_drive), wt);
+            v_eco.handle_input(KodoInput::GoScreen(Screen::Vehicle), wt);
+            step_settled(&mut v_eco, 30, &mut wt);
+            v_eco.handle_input(KodoInput::CommanderRotate(1), wt); // Tabs -> Economy
+            step_settled(&mut v_eco, 60, &mut wt);
+            assert_eq!(v_eco.frame().vehicle_tab, VehicleTab::Economy);
+            shot(
+                w29_name("04-vehicle-economy", "105-w29-vehicle-economy"),
+                &v_eco,
+                ren,
+            )?;
+
+            // 05. Screen::Vehicle -> Maintenance tab (74% Oil Life arc, Level OK, All Clear, 4 confirm-gated resets)
+            let mut v_maint = make_w29_engine(&mut wt);
+            v_maint.handle_input(KodoInput::GoScreen(Screen::Vehicle), wt);
+            step_settled(&mut v_maint, 25, &mut wt);
+            v_maint.handle_input(KodoInput::CommanderRotate(2), wt); // Tabs -> Maintenance
+            step_settled(&mut v_maint, 35, &mut wt);
+            v_maint.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), wt); // Enter Actions (focus row 0)
+            step_settled(&mut v_maint, 50, &mut wt);
+            assert_eq!(v_maint.frame().vehicle_tab, VehicleTab::Maintenance);
+            shot(
+                w29_name("05-vehicle-maintenance", "106-w29-vehicle-maintenance"),
+                &v_maint,
+                ren,
+            )?;
+
+            // 06. Screen::Settings -> Vehicle tab (Alexander's 25 real Mazda3 s GT settings parity!)
+            let mazda3_keys: [VehicleSettingKey; 25] = [
+                VehicleSettingKey::HudActive,
+                VehicleSettingKey::HudHeight,
+                VehicleSettingKey::HudBrightness,
+                VehicleSettingKey::HudAutoBrightness,
+                VehicleSettingKey::HudCalibration,
+                VehicleSettingKey::HudTilt,
+                VehicleSettingKey::DoorLockMode,
+                VehicleSettingKey::WalkAwayLock,
+                VehicleSettingKey::AutoRelockTimeSec,
+                VehicleSettingKey::KeylessUnlockMode,
+                VehicleSettingKey::KeylessBeepVolume,
+                VehicleSettingKey::AutoHeadlightSensitivity,
+                VehicleSettingKey::HeadlightOffTimerSec,
+                VehicleSettingKey::HeadlightOnWarningVol,
+                VehicleSettingKey::HighBeamControl,
+                VehicleSettingKey::DrlEnabled,
+                VehicleSettingKey::InteriorLightTimeoutSec,
+                VehicleSettingKey::InteriorLightDoorOpenMin,
+                VehicleSettingKey::RainSensingWipers,
+                VehicleSettingKey::ThreeBlinkTurnSignal,
+                VehicleSettingKey::TurnSignalVolume,
+                VehicleSettingKey::BsmEnabled,
+                VehicleSettingKey::BsmVolume,
+                VehicleSettingKey::FuelTripASync,
+                VehicleSettingKey::DistanceUnitMiles,
+            ];
+            let hello_w29 = HalHello {
+                board_id: "mazda-gen1-imx6q".into(),
+                display: [800, 480],
+                has_backup_camera: true,
+                has_carplay: true,
+                has_tuner: true,
+                has_hud: true,
+                hud_support: CapabilitySupport::Verified,
+                hud_live_tx_enabled: true,
+                bose_amp: true,
+                max_volume: 63,
+                region: VehicleRegion::NorthAmerica,
+                boot1_bytes: 0,
+                verified_eq_mask: 0x7f,
+                verified_bcm_mask: mazda3_keys.iter().fold(0u32, |acc, &k| acc | k.mask_bit()),
+                audio_eq: AUDIO_EQ_UI_ORDER
+                    .iter()
+                    .map(|&p| {
+                        let (min, max) = audio_eq_bounds(p);
+                        AudioEqDescriptor {
+                            param: p,
+                            support: CapabilitySupport::Verified,
+                            min,
+                            max,
+                            default: 0,
+                            live_tx: true,
+                        }
+                    })
+                    .collect(),
+                vehicle_settings: mazda3_keys
+                    .iter()
+                    .map(|&k| VehicleSettingDescriptor {
+                        key_id: k,
+                        key: k.as_str().to_string(),
+                        support: CapabilitySupport::Verified,
+                        value_kind: u8::from(!k.is_bool()),
+                        live_tx: true,
+                    })
+                    .collect(),
+                guest_storage: GuestStorageInfo {
+                    path: "/var/lib/mzd/guest/greenlight".into(),
+                    backing: GuestStorageBacking::Memory,
+                    quota_bytes: 0,
+                },
+            };
+            let st_w29 = KodoVehicleState::from_hal_hello(
+                &hello_w29,
+                75,
+                |_| 0,
+                |k| match k {
+                    VehicleSettingKey::HudActive => VehicleSettingValue::Bool(true),
+                    VehicleSettingKey::HudHeight => VehicleSettingValue::Int(4),
+                    VehicleSettingKey::HudBrightness => VehicleSettingValue::Int(6),
+                    VehicleSettingKey::HudAutoBrightness => VehicleSettingValue::Bool(true),
+                    VehicleSettingKey::HudCalibration => VehicleSettingValue::Int(0),
+                    VehicleSettingKey::HudTilt => VehicleSettingValue::Int(0),
+                    VehicleSettingKey::DoorLockMode => VehicleSettingValue::Int(2),
+                    VehicleSettingKey::WalkAwayLock => VehicleSettingValue::Bool(true),
+                    VehicleSettingKey::AutoRelockTimeSec => VehicleSettingValue::Int(60),
+                    VehicleSettingKey::KeylessUnlockMode => VehicleSettingValue::Int(1),
+                    VehicleSettingKey::KeylessBeepVolume => VehicleSettingValue::Int(2),
+                    VehicleSettingKey::AutoHeadlightSensitivity => VehicleSettingValue::Int(3),
+                    VehicleSettingKey::HeadlightOffTimerSec => VehicleSettingValue::Int(30),
+                    VehicleSettingKey::HeadlightOnWarningVol => VehicleSettingValue::Int(1),
+                    VehicleSettingKey::HighBeamControl => VehicleSettingValue::Bool(true),
+                    VehicleSettingKey::DrlEnabled => VehicleSettingValue::Bool(true),
+                    VehicleSettingKey::InteriorLightTimeoutSec => VehicleSettingValue::Int(15),
+                    VehicleSettingKey::InteriorLightDoorOpenMin => VehicleSettingValue::Int(10),
+                    VehicleSettingKey::RainSensingWipers => VehicleSettingValue::Bool(true),
+                    VehicleSettingKey::ThreeBlinkTurnSignal => VehicleSettingValue::Bool(true),
+                    VehicleSettingKey::TurnSignalVolume => VehicleSettingValue::Int(1),
+                    VehicleSettingKey::BsmEnabled => VehicleSettingValue::Bool(true),
+                    VehicleSettingKey::BsmVolume => VehicleSettingValue::Int(2),
+                    VehicleSettingKey::FuelTripASync => VehicleSettingValue::Bool(true),
+                    VehicleSettingKey::DistanceUnitMiles => VehicleSettingValue::Bool(true),
+                    _ if k.is_bool() => {
+                        VehicleSettingValue::Bool(vehicle_setting_default_i32(k) != 0)
+                    }
+                    _ => VehicleSettingValue::Int(vehicle_setting_default_i32(k)),
+                },
+            );
+            let mut s_veh = make_w29_engine(&mut wt);
+            s_veh.handle_input(KodoInput::VehicleCapabilitiesUpdated(st_w29), wt);
+            s_veh.handle_input(KodoInput::GoScreen(Screen::Settings), wt);
+            step_settled(&mut s_veh, 30, &mut wt);
+            s_veh.handle_input(
+                KodoInput::FocusSettingsCategory(SettingCategoryId::Vehicle),
+                wt,
+            );
+            s_veh.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), wt); // Enter Vehicle Pane
+            // Scroll down into Doors & Lighting so Door Lock Mode, Walk Away Lock, Auto Relock, Keyless are prominently visible!
+            for _ in 0..7 {
+                s_veh.handle_input(KodoInput::CommanderRotate(1), wt);
+            }
+            step_settled(&mut s_veh, 55, &mut wt);
+            shot(
+                w29_name(
+                    "06-settings-vehicle-parity",
+                    "107-w29-settings-vehicle-parity",
+                ),
+                &s_veh,
+                ren,
+            )?;
+
+            Ok(())
+        };
+
+        if wave29_only {
+            render_wave29_suite(&mut renderer, false)?;
+            return Ok(());
+        }
 
         let shot_map = |name: &str,
                         eng: &KodoEngine,
@@ -855,27 +1216,20 @@ mod macos_preview {
             }
         };
         let bcm_desc = |key: VehicleSettingKey, support: CapabilitySupport, live_tx: bool| {
-            let is_bool = matches!(
-                key,
-                VehicleSettingKey::WalkAwayLock
-                    | VehicleSettingKey::ThreeBlinkTurnSignal
-                    | VehicleSettingKey::RainSensingWipers
-            );
             VehicleSettingDescriptor {
                 key_id: key,
                 key: key.as_str().to_string(),
                 support,
-                value_kind: u8::from(!is_bool),
+                value_kind: u8::from(!key.is_bool()),
                 live_tx,
             }
         };
-        let bcm_default = |key: VehicleSettingKey| match key {
-            VehicleSettingKey::WalkAwayLock
-            | VehicleSettingKey::ThreeBlinkTurnSignal
-            | VehicleSettingKey::RainSensingWipers => {
+        let bcm_default = |key: VehicleSettingKey| {
+            if key.is_bool() {
                 VehicleSettingValue::Bool(vehicle_setting_default_i32(key) != 0)
+            } else {
+                VehicleSettingValue::Int(vehicle_setting_default_i32(key))
             }
-            _ => VehicleSettingValue::Int(vehicle_setting_default_i32(key)),
         };
 
         let make_oem_eng = |veh_state: KodoVehicleState, now_t: &mut f64| -> KodoEngine {
@@ -2181,6 +2535,9 @@ mod macos_preview {
             renderer.render_frame(&bv_home, target_fbo);
         }
         shot("101-boot-veil-to-home", &bv_home, &mut renderer)?;
+
+        // 102..107. Wave 29 Vehicle App + Settings -> Vehicle Parity Previews
+        render_wave29_suite(&mut renderer, true)?;
 
         // Benchmark 120 frames of Home + Kawase + Ribbons + MSDF for frame-time report
         let b0 = Instant::now();

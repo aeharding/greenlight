@@ -21,7 +21,8 @@ use crate::guest_storage::GuestStorage;
 use greenlight_kodo::state::{
     AUDIO_EQ_UI_ORDER, AudioStream as KodoAudioStream, InterlockBlockReason, KodoInput,
     KodoVehicleState, LifecycleOpState, StorageMode as KodoStorageMode, SystemLifecycleUiState,
-    UsbOsBundleUi, VEHICLE_BCM_UI_ORDER, audio_eq_param_slot, vehicle_setting_key_slot,
+    UsbOsBundleUi, VEHICLE_BCM_COUNT, VEHICLE_BCM_UI_ORDER, audio_eq_param_slot,
+    vehicle_setting_key_slot,
 };
 use mzd_protocol::{
     AckStatus, AudioStream as MzdAudioStream, CapabilitySupport, GuestStorageBacking,
@@ -445,7 +446,7 @@ pub fn mzd_hello_to_kodo_vehicle_state(
         && hello.hud_support == CapabilitySupport::Verified
         && hello.hud_live_tx_enabled;
     st.eq_verified = [false; 7];
-    st.bcm_verified = [false; 10];
+    st.bcm_verified = [false; VEHICLE_BCM_COUNT];
 
     for desc in &hello.audio_eq {
         if desc.support == CapabilitySupport::Verified && desc.live_tx {
@@ -867,5 +868,74 @@ mod tests {
         );
         assert!(live_usb.live_usb_try);
         assert!(snap.is_live_usb());
+    }
+
+    #[test]
+    fn wave29_hello_maps_all_31_bcm_settings_and_mask_bits() {
+        use greenlight_kodo::state::{
+            KodoVehicleState, VEHICLE_BCM_COUNT, VEHICLE_BCM_UI_ORDER, vehicle_setting_key_slot,
+        };
+        use mzd_protocol::{
+            CapabilitySupport, GuestStorageBacking, GuestStorageInfo, VehicleRegion,
+            VehicleSettingDescriptor, VehicleSettingKey,
+        };
+
+        let all_mask = VEHICLE_BCM_UI_ORDER
+            .iter()
+            .fold(0u32, |acc, &k| acc | k.mask_bit());
+        let hello = HalHello {
+            board_id: "mazda-gen1-imx6q".into(),
+            display: [800, 480],
+            has_backup_camera: true,
+            has_carplay: true,
+            has_tuner: true,
+            has_hud: true,
+            hud_support: CapabilitySupport::Verified,
+            hud_live_tx_enabled: true,
+            bose_amp: true,
+            max_volume: 63,
+            region: VehicleRegion::NorthAmerica,
+            boot1_bytes: 0,
+            verified_eq_mask: 0,
+            verified_bcm_mask: all_mask,
+            audio_eq: Vec::new(),
+            vehicle_settings: VEHICLE_BCM_UI_ORDER
+                .iter()
+                .map(|&k| VehicleSettingDescriptor {
+                    key_id: k,
+                    key: k.as_str().to_string(),
+                    support: CapabilitySupport::Verified,
+                    value_kind: u8::from(!k.is_bool()),
+                    live_tx: true,
+                })
+                .collect(),
+            guest_storage: GuestStorageInfo {
+                path: "/var/lib/mzd/guest/greenlight".into(),
+                backing: GuestStorageBacking::Memory,
+                quota_bytes: 0,
+            },
+        };
+
+        let st = mzd_hello_to_kodo_vehicle_state(&hello, &KodoVehicleState::default());
+        assert_eq!(st.bcm_verified.len(), VEHICLE_BCM_COUNT);
+        for &key in &VEHICLE_BCM_UI_ORDER {
+            let slot = vehicle_setting_key_slot(key).expect("slot");
+            assert!(
+                st.bcm_verified[slot],
+                "Wave 29 key {key:?} (slot {slot}) must be verified"
+            );
+        }
+        assert!(
+            st.bcm_verified
+                [vehicle_setting_key_slot(VehicleSettingKey::DistanceUnitMiles).unwrap()]
+        );
+        assert!(
+            st.bcm_verified
+                [vehicle_setting_key_slot(VehicleSettingKey::TempUnitFahrenheit).unwrap()]
+        );
+        assert!(
+            st.bcm_verified[vehicle_setting_key_slot(VehicleSettingKey::HudCalibration).unwrap()]
+        );
+        assert!(st.bcm_verified[vehicle_setting_key_slot(VehicleSettingKey::AfsEnabled).unwrap()]);
     }
 }

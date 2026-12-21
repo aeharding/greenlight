@@ -8,8 +8,8 @@
 use greenlight_compositor::ui::{ActiveView, HomeTile, SettingsTab};
 use greenlight_kodo::state::{
     AudioSource, CAT_CARPLAY, CAT_DISPLAY, CAT_SYSTEM, HOME_STOP_CARPLAY, HOME_STOP_FM,
-    HOME_STOP_MAPS, HOME_STOP_SETTINGS, KodoEngine, KodoInput, ReverseExitPhase, Screen,
-    SettingCategoryId, SettingsZone,
+    HOME_STOP_MAPS, HOME_STOP_SETTINGS, HOME_STOP_VEHICLE, KodoEngine, KodoInput, ReverseExitPhase,
+    Screen, SettingCategoryId, SettingsZone,
 };
 use mzd_dmabuf_egl::{DmabufIpcClient, DmabufIpcEvent};
 use std::os::unix::io::RawFd;
@@ -194,12 +194,13 @@ pub fn kodo_frame_to_active_view(engine: &KodoEngine, rev_hw: bool) -> ActiveVie
             HOME_STOP_CARPLAY => HomeTile::CarPlay,
             HOME_STOP_FM => HomeTile::Entertainment,
             HOME_STOP_MAPS => HomeTile::Navigation,
-            HOME_STOP_SETTINGS => HomeTile::Settings,
+            HOME_STOP_VEHICLE | HOME_STOP_SETTINGS => HomeTile::Settings,
             _ => HomeTile::CarPlay,
         }),
         Screen::CarPlay | Screen::CarPlayStandby => ActiveView::CarPlay,
         Screen::Fm => ActiveView::Entertainment,
         Screen::Maps => ActiveView::Navigation,
+        Screen::Vehicle => ActiveView::Settings(SettingsTab::MazdaVehicle),
         Screen::Settings => {
             let tab = match engine.settings_cats().get(frame.set_cat_idx).map(|c| c.id) {
                 Some(SettingCategoryId::Display) => SettingsTab::Display,

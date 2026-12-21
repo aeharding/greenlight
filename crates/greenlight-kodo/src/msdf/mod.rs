@@ -237,6 +237,101 @@ impl TextBatcher {
         w
     }
 
+    /// Measure width using fixed tabular digit cells (`'0'` advance for `'0'..='9'`) so live
+    /// telemetry counters never jitter horizontally (zero heap allocations).
+    pub fn measure_tabular_width(&self, text: &str, weight: FontWeight, size_px: f32) -> f32 {
+        if size_px <= 0.0 {
+            return 0.0;
+        }
+        let digit_adv = self
+            .atlas
+            .lookup(weight, '0')
+            .map(|g| g.advance * size_px)
+            .unwrap_or(0.6 * size_px);
+        let mut w = 0.0f32;
+        for ch in text.chars() {
+            if ch.is_ascii_digit() {
+                w += digit_adv;
+            } else if let Some(g) = self.atlas.lookup(weight, ch) {
+                w += g.advance * size_px;
+            }
+        }
+        w
+    }
+
+    /// Push text with fixed tabular digit cells (`'0'..='9'` centered inside `'0'`'s advance box)
+    /// for rock-steady live automotive telemetry readouts (zero heap allocations).
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_tabular_text(
+        &mut self,
+        text: &str,
+        x: f32,
+        y_middle: f32,
+        weight: FontWeight,
+        size_px: f32,
+        align: TextAlign,
+        color: [f32; 4],
+    ) {
+        if text.is_empty() || size_px <= 0.0 {
+            return;
+        }
+        let digit_adv = self
+            .atlas
+            .lookup(weight, '0')
+            .map(|g| g.advance * size_px)
+            .unwrap_or(0.6 * size_px);
+        let total_w = self.measure_tabular_width(text, weight, size_px);
+        let mut pen_x = match align {
+            TextAlign::Left => x,
+            TextAlign::Center => x - total_w * 0.5,
+            TextAlign::Right => x - total_w,
+        };
+        let baseline_y = y_middle + (self.atlas.cap_height * 0.5) * size_px;
+        let screen_px_range = (self.atlas.px_range * (size_px / self.atlas.glyph_px)).max(1.0);
+
+        for ch in text.chars() {
+            let Some(g) = self.atlas.lookup(weight, ch) else {
+                continue;
+            };
+            let cell_w = if ch.is_ascii_digit() {
+                digit_adv
+            } else {
+                g.advance * size_px
+            };
+            let glyph_x = if ch.is_ascii_digit() {
+                pen_x + (cell_w - g.advance * size_px) * 0.5
+            } else {
+                pen_x
+            };
+            if g.uv_right > g.uv_left && g.uv_bottom > g.uv_top {
+                if self.verts.len() + 6 > self.verts.capacity() {
+                    break;
+                }
+                let x0 = glyph_x + g.plane_left * size_px;
+                let x1 = glyph_x + g.plane_right * size_px;
+                let y0 = baseline_y + g.plane_top * size_px;
+                let y1 = baseline_y + g.plane_bottom * size_px;
+                let mk = |px, py, u, v| TextVertex {
+                    x: px,
+                    y: py,
+                    u,
+                    v,
+                    r: color[0],
+                    g: color[1],
+                    b: color[2],
+                    a: color[3],
+                    screen_px_range,
+                };
+                let tl = mk(x0, y0, g.uv_left, g.uv_top);
+                let tr = mk(x1, y0, g.uv_right, g.uv_top);
+                let bl = mk(x0, y1, g.uv_left, g.uv_bottom);
+                let br = mk(x1, y1, g.uv_right, g.uv_bottom);
+                self.verts.extend_from_slice(&[tl, bl, tr, tr, bl, br]);
+            }
+            pen_x += cell_w;
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn push_text(
         &mut self,

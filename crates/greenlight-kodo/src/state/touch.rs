@@ -11,8 +11,8 @@
 //! - FMVSS 111 safety rule: touch NEVER dismisses Reverse while hardware reverse is engaged.
 
 use super::data::{
-    FM_PRESETS, HOME_ITEMS, HOME_STOP_CARPLAY, HOME_STOP_MAPS, SettingRowId, preset_center_x,
-    settings_cat_index_at_x,
+    FM_PRESETS, HOME_ITEMS, HOME_STOP_CARPLAY, HOME_STOP_MAPS, HOME_STOP_VEHICLE, SettingRowId,
+    preset_center_x, settings_cat_index_at_x,
 };
 use super::settings::settings_row_screen_y;
 use super::springs::rubber_band;
@@ -20,7 +20,8 @@ use super::{
     AudioSource, AudioStream, BootVeilPhase, FmMode, KodoAction, KodoEngine, LifecycleOpState,
     SET_ROW_PITCH, SET_ROW_TOP, SET_VISIBLE_ROWS, STANDBY_ROW_PITCH, STANDBY_ROW_TOP, Screen,
     SettingKind, SettingsRowAction, SettingsZone, StandbyMode, TouchEventKind, VOL_TOUCH_Y_BOT,
-    VOL_TOUCH_Y_TOP, VolHudPhase, ease_out_cubic_01, inverse_perceptual_volume_taper,
+    VOL_TOUCH_Y_TOP, VehicleTab, VehicleZone, VolHudPhase, ease_out_cubic_01,
+    inverse_perceptual_volume_taper,
 };
 use crate::layout::{
     AUDIO_BOTTOM_SHELF_TOP_Y, DEV_HORIZON_LEFT_MAX_X, DEV_HORIZON_RIGHT_MIN_X, FM_FREQ_MIN,
@@ -30,11 +31,12 @@ use crate::layout::{
     HIT_MAPS_ZOOM_PLUS, HIT_MID_CALL_TIMER, HIT_OVERLAY_ACTION_BAND, HIT_PAIRING_HORIZON_CTA,
     HIT_SETTINGS_RAIL, HIT_STANDBY_DEVICE_LIST, HIT_STANDBY_FAULT_CTA, HIT_STANDBY_PAIRING_CTA,
     HIT_SUB_CARPLAY_STATUS, HIT_TOP_BACK, HIT_TOP_BACK_FM, HIT_TOP_BACK_MAPS, HIT_USB_TAB,
-    HIT_VOL_CRESCENT, HOME_TAP_LEFT_MAX_X, HOME_TAP_RIGHT_MIN_X, PHONE_INLINE_DISMISS_BELOW_DY,
-    SETTINGS_PANE_TOP_Y, SETTINGS_ROW_HALF_HIT_H, SLIDER_REST_HIT_X0, SLIDER_REST_HIT_X1,
-    audio_wave_x_to_frac, confirm_touch_action_idx, device_dot_index_at, home_bead_index_at_x,
-    phone_inline_action_band, slider_expand_x_to_norm, slider_expanded_hit_rect,
-    slider_rest_x_to_norm, usb_track_index_at_x,
+    HIT_VEHICLE_ECO_RESET, HIT_VEHICLE_TABS, HIT_VOL_CRESCENT, HOME_TAP_LEFT_MAX_X,
+    HOME_TAP_RIGHT_MIN_X, PHONE_INLINE_DISMISS_BELOW_DY, SETTINGS_PANE_TOP_Y,
+    SETTINGS_ROW_HALF_HIT_H, SLIDER_REST_HIT_X0, SLIDER_REST_HIT_X1, audio_wave_x_to_frac,
+    confirm_touch_action_idx, device_dot_index_at, home_bead_index_at_x, phone_inline_action_band,
+    slider_expand_x_to_norm, slider_expanded_hit_rect, slider_rest_x_to_norm, usb_track_index_at_x,
+    vehicle_maint_action_at, vehicle_tab_index_at_x,
 };
 use crate::tokens::SCREEN_CENTER_X;
 
@@ -435,10 +437,9 @@ impl KodoEngine {
                     .round() as isize;
                 let row_len = self.settings[self.set_cat_idx].rows.len() as isize;
                 let hit_is_slider = if hit_i >= 0 && hit_i < row_len {
-                    matches!(
-                        self.settings[self.set_cat_idx].rows[hit_i as usize].kind,
-                        SettingKind::Slider { .. }
-                    )
+                    let hit_row = self.settings[self.set_cat_idx].rows[hit_i as usize];
+                    matches!(hit_row.kind, SettingKind::Slider { .. })
+                        && self.setting_row_disabled_badge(hit_row.id).is_none()
                 } else {
                     false
                 };
@@ -796,6 +797,53 @@ impl KodoEngine {
                     self.recenter_map();
                 }
             }
+            Screen::Vehicle => {
+                // Unified top-left Touch Back chevron (<) returns cleanly to Home Stop 3 (Vehicle)
+                if HIT_TOP_BACK.contains_half_open(x, y) {
+                    self.home_idx = HOME_STOP_VEHICLE;
+                    self.go_screen(Screen::Home);
+                    return;
+                }
+                // Mid-call top-center timer jumps straight to CarPlay
+                if self.frame.active_call_secs.is_some()
+                    && self.carplay_live
+                    && HIT_MID_CALL_TIMER.contains(x, y)
+                {
+                    self.go_screen(Screen::CarPlay);
+                    return;
+                }
+                // Top-right live CarPlay dot + Wi-Fi jumps straight back into CarPlay
+                if HIT_SUB_CARPLAY_STATUS.contains_x_incl_y_excl(x, y) && self.carplay_live {
+                    self.go_screen(Screen::CarPlay);
+                    return;
+                }
+                // 3-tab top rail (`i-ELOOP`, `Economy`, `Maintenance`)
+                if HIT_VEHICLE_TABS.contains(x, y) {
+                    if let Some(tab_idx) = vehicle_tab_index_at_x(x) {
+                        self.vehicle_tab = VehicleTab::from_index(tab_idx);
+                        self.vehicle_zone = VehicleZone::Tabs;
+                        self.vehicle_action_idx = 0;
+                    }
+                    return;
+                }
+                match self.vehicle_tab {
+                    VehicleTab::IEloop => {}
+                    VehicleTab::Economy => {
+                        if HIT_VEHICLE_ECO_RESET.contains(x, y) {
+                            self.vehicle_zone = VehicleZone::Actions;
+                            self.vehicle_action_idx = 0;
+                            self.request_vehicle_reset(VehicleTab::Economy, 0);
+                        }
+                    }
+                    VehicleTab::Maintenance => {
+                        if let Some(idx) = vehicle_maint_action_at(x, y) {
+                            self.vehicle_zone = VehicleZone::Actions;
+                            self.vehicle_action_idx = idx;
+                            self.request_vehicle_reset(VehicleTab::Maintenance, idx);
+                        }
+                    }
+                }
+            }
             Screen::Home => {
                 // In-Place Bloomed Pairing Horizon touch parity
                 if self.pairing_horizon_open {
@@ -966,13 +1014,20 @@ impl KodoEngine {
                                 self.set_setting_cycle(cat_i, row_i, new_idx);
                             }
                             SettingKind::Slider { min, max, step, .. } => {
-                                self.set_zone = SettingsZone::Adjust;
-                                if (SLIDER_REST_HIT_X0..=SLIDER_REST_HIT_X1).contains(&x) {
-                                    let norm = slider_rest_x_to_norm(x);
-                                    let raw = (min as f32) + norm * ((max - min) as f32);
-                                    let snapped = ((raw / (step as f32)).round() as i32 * step)
-                                        .clamp(min, max);
-                                    self.set_setting_slider(cat_i, row_i, snapped);
+                                if let Some(badge) = self.setting_row_disabled_badge(row.id) {
+                                    self.set_status_notice_for(
+                                        Self::vehicle_setting_block_notice(badge),
+                                        3.0,
+                                    );
+                                } else {
+                                    self.set_zone = SettingsZone::Adjust;
+                                    if (SLIDER_REST_HIT_X0..=SLIDER_REST_HIT_X1).contains(&x) {
+                                        let norm = slider_rest_x_to_norm(x);
+                                        let raw = (min as f32) + norm * ((max - min) as f32);
+                                        let snapped = ((raw / (step as f32)).round() as i32 * step)
+                                            .clamp(min, max);
+                                        self.set_setting_slider(cat_i, row_i, snapped);
+                                    }
                                 }
                             }
                             SettingKind::Action { action, .. } => {

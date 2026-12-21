@@ -12,9 +12,10 @@ use super::data::{
 };
 use super::{
     AudioSource, CarPlayLinkStatus, ConfirmKind, HOME_STOP_FM, HOME_STOP_MAPS, HOME_STOP_SETTINGS,
-    KodoAction, KodoEngine, KodoSettingValue, LifecycleOpKind, RowText, SET_ROW_PITCH, SET_ROW_TOP,
-    SET_VISIBLE_ROWS, STANDBY_RECONNECT_HINT_SECS, Screen, SettingCategory, SettingKind,
-    SettingRow, SettingsRowAction, SettingsZone, StandbyMode, UsbKeyKind,
+    HOME_STOP_VEHICLE, KodoAction, KodoEngine, KodoSettingValue, LifecycleOpKind, RowText,
+    SET_ROW_PITCH, SET_ROW_TOP, SET_VISIBLE_ROWS, STANDBY_RECONNECT_HINT_SECS, Screen,
+    SettingCategory, SettingKind, SettingRow, SettingsRowAction, SettingsZone, StandbyMode,
+    UsbKeyKind,
 };
 
 /// Computes the visual screen Y coordinate for `row_idx` inside the active Settings pane,
@@ -148,7 +149,7 @@ impl KodoEngine {
                 self.settings[v_idx].rows.extend_from_slice(&vehicle_rows);
                 self.vehicle_rows_scratch = vehicle_rows;
             } else {
-                let mut rows = Vec::with_capacity(12);
+                let mut rows = Vec::with_capacity(32);
                 rows.extend_from_slice(&vehicle_rows);
                 self.vehicle_rows_scratch = vehicle_rows;
                 let insert_at = self
@@ -563,7 +564,21 @@ impl KodoEngine {
         }
     }
 
+    pub(crate) fn vehicle_setting_block_notice(badge: &'static str) -> &'static str {
+        match badge {
+            "Ignition Required" => "Switch Ignition to ON to change vehicle settings",
+            "Park Required" => "Shift to Park to change vehicle settings",
+            other => other,
+        }
+    }
+
     pub(crate) fn set_setting_toggle(&mut self, cat_idx: usize, row_idx: usize, new_on: bool) {
+        if let Some(row) = self.settings.get(cat_idx).and_then(|c| c.rows.get(row_idx))
+            && let Some(badge) = self.setting_row_disabled_badge(row.id)
+        {
+            self.set_status_notice_for(Self::vehicle_setting_block_notice(badge), 3.0);
+            return;
+        }
         let mut changed_id: Option<SettingRowId> = None;
         if let Some(SettingRow {
             id,
@@ -604,6 +619,12 @@ impl KodoEngine {
     }
 
     pub(crate) fn set_setting_slider(&mut self, cat_idx: usize, row_idx: usize, new_val: i32) {
+        if let Some(row) = self.settings.get(cat_idx).and_then(|c| c.rows.get(row_idx))
+            && let Some(badge) = self.setting_row_disabled_badge(row.id)
+        {
+            self.set_status_notice_for(Self::vehicle_setting_block_notice(badge), 3.0);
+            return;
+        }
         let mut changed_id: Option<SettingRowId> = None;
         let mut clamped = new_val;
         if let Some(SettingRow {
@@ -655,6 +676,12 @@ impl KodoEngine {
     }
 
     pub(crate) fn set_setting_cycle(&mut self, cat_idx: usize, row_idx: usize, new_idx: usize) {
+        if let Some(row) = self.settings.get(cat_idx).and_then(|c| c.rows.get(row_idx))
+            && let Some(badge) = self.setting_row_disabled_badge(row.id)
+        {
+            self.set_status_notice_for(Self::vehicle_setting_block_notice(badge), 3.0);
+            return;
+        }
         let prev_day = self.effective_day_mode();
         let mut changed_id: Option<SettingRowId> = None;
         if let Some(SettingRow {
@@ -830,6 +857,10 @@ impl KodoEngine {
             Screen::Maps => TonePalette {
                 col_a: HOME_ITEMS[HOME_STOP_MAPS].col_a,
                 col_b: HOME_ITEMS[HOME_STOP_MAPS].col_b,
+            },
+            Screen::Vehicle => TonePalette {
+                col_a: HOME_ITEMS[HOME_STOP_VEHICLE].col_a,
+                col_b: HOME_ITEMS[HOME_STOP_VEHICLE].col_b,
             },
             Screen::Settings | Screen::CarPlay | Screen::Reverse => TonePalette {
                 col_a: HOME_ITEMS[HOME_STOP_SETTINGS].col_a,

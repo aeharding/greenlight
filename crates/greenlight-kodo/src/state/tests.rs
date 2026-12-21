@@ -27,11 +27,12 @@ fn wake_engine() -> KodoEngine {
 fn data_tables_and_helpers_match_spec() {
     let eng = KodoEngine::new();
 
-    // 4 honest Home destinations (CarPlay, FM Radio, Maps, Settings)
-    assert_eq!(eng.home_items().len(), 4);
+    // 5 honest Home destinations (CarPlay, FM Radio, Maps, Vehicle, Settings)
+    assert_eq!(eng.home_items().len(), 5);
     assert_eq!(eng.home_items()[HOME_STOP_CARPLAY].id, "carplay");
     assert_eq!(eng.home_items()[HOME_STOP_FM].id, "fm");
     assert_eq!(eng.home_items()[HOME_STOP_MAPS].id, "maps");
+    assert_eq!(eng.home_items()[HOME_STOP_VEHICLE].id, "vehicle");
     assert_eq!(eng.home_items()[HOME_STOP_SETTINGS].id, "settings");
 
     // 3 tones
@@ -486,17 +487,17 @@ fn hard_keys_nav_home_back_music_and_clock_temp_omission() {
         "short Home on Home Stop 0 with live CarPlay must enter CarPlay cleanly"
     );
 
-    // Return to Home and jump to Settings stop (Stop 3): short Home glides to Stop 0 (no CarPlay!).
+    // Return to Home and jump to Settings stop (Stop 4): short Home glides to Stop 0 (no CarPlay!).
     eng.handle_input(KodoInput::KeyPress(HardKey::Home), 2.16);
     let _ = eng.drain_actions().count();
-    eng.handle_input(KodoInput::CommanderRotate(3), 2.17);
+    eng.handle_input(KodoInput::CommanderRotate(4), 2.17);
     assert_eq!(eng.frame().home_idx, HOME_STOP_SETTINGS);
     eng.handle_input(KodoInput::KeyPress(HardKey::Home), 2.18);
     assert_eq!(eng.frame().screen, Screen::Home);
     assert_eq!(eng.frame().home_idx, HOME_STOP_CARPLAY);
     assert!(
         eng.drain_actions().next().is_none(),
-        "short Home on Settings Stop 3 must calmly glide to Stop 0 without entering CarPlay"
+        "short Home on Settings Stop 4 must calmly glide to Stop 0 without entering CarPlay"
     );
 
     // Music jumps to active audio (FM/USB)
@@ -747,7 +748,7 @@ fn ios_rubber_band_curve_and_home_live_swipe_inertial_flick() {
         },
         t + 0.035,
     );
-    assert_eq!(eng.frame().home_idx, HOME_STOP_SETTINGS);
+    assert_eq!(eng.frame().home_idx, HOME_STOP_VEHICLE);
     assert!(eng.springs.home_scroll.vel > 3.0);
 
     // Mid-glide touch catch zeros velocity immediately!
@@ -776,20 +777,20 @@ fn ios_rubber_band_curve_and_home_live_swipe_inertial_flick() {
 fn touch_parity_1tap_cycle_back_chevron_carplay_jump_beads_sliders_and_fm() {
     let mut eng = wake_engine();
 
-    // 4-bead mercury tap to Stop 3 (Settings): bead 3 is at x = 349 + 3*34 = 451, y = 426
+    // 5-bead mercury tap to Stop 4 (Settings): bead 4 is at x = 328 + 4*36 = 472, y = 430
     eng.handle_input(
         KodoInput::Touch {
             kind: TouchEventKind::Down,
-            x: 451.0,
-            y: 426.0,
+            x: 472.0,
+            y: 430.0,
         },
         2.0,
     );
     eng.handle_input(
         KodoInput::Touch {
             kind: TouchEventKind::Up,
-            x: 451.0,
-            y: 426.0,
+            x: 472.0,
+            y: 430.0,
         },
         2.05,
     );
@@ -2541,27 +2542,22 @@ fn issue_31_capability_gated_oem_settings_trims_formatting_actions_focus_and_0ms
         eng.find_setting_row(SettingRowId::SystemAmplifier).map(|r| r.kind),
         Some(SettingKind::Info { val }) if val.as_str() == "Bose External"
     ));
-    // Verify Vehicle tab row order & Fade/Balance/SpeedVol formatting
+    // Verify Vehicle tab exposes all 31 verified BCM + HUD settings in canonical grouped order
     let vehicle_rows: Vec<&str> = eng.settings_cats()[1]
         .rows
         .iter()
         .map(|r| r.label_str())
         .collect();
-    assert_eq!(
-        vehicle_rows,
-        vec![
-            "HUD Height",
-            "HUD Brightness",
-            "HUD Tilt",
-            "Walk-Away Lock",
-            "3-Blink Signal",
-            "Rain Wipers",
-            "Headlight Sens.",
-            "Door Lock Mode",
-            "Auto Relock",
-            "Interior Light",
-        ]
-    );
+    assert_eq!(vehicle_rows.len(), VEHICLE_BCM_COUNT);
+    assert_eq!(vehicle_rows[0], "HUD Display");
+    assert_eq!(vehicle_rows[1], "HUD Height");
+    assert_eq!(vehicle_rows[2], "HUD Brightness");
+    assert_eq!(vehicle_rows[5], "HUD Tilt");
+    assert_eq!(vehicle_rows[6], "Door Lock Mode");
+    assert_eq!(vehicle_rows[7], "Walk-Away Lock");
+    assert_eq!(vehicle_rows[8], "Auto Relock");
+    assert_eq!(vehicle_rows[VEHICLE_BCM_COUNT - 2], "Distance Units");
+    assert_eq!(vehicle_rows[VEHICLE_BCM_COUNT - 1], "Temperature Units");
     assert_eq!(
         format_slider_row(
             eng.find_setting_row(SettingRowId::AudioEq(AudioEqParam::Fade))
@@ -2593,8 +2589,18 @@ fn issue_31_capability_gated_oem_settings_trims_formatting_actions_focus_and_0ms
     let _ = eng.drain_actions().count();
     eng.set_setting_slider(0, 0, 4); // Audio row 0 = Bass -> +4
     eng.set_setting_cycle(0, 7, 2); // Audio row 7 = Nav Ducking -> Strong (2)
-    eng.set_setting_toggle(1, 3, false); // Vehicle row 3 = Walk-Away Lock -> false
-    eng.set_setting_cycle(1, 8, 2); // Vehicle row 8 = Auto Relock -> 90s
+    let walk_away_row = eng.settings_cats()[1]
+        .rows
+        .iter()
+        .position(|r| r.id == SettingRowId::VehicleSetting(VehicleSettingKey::WalkAwayLock))
+        .unwrap();
+    let auto_relock_row = eng.settings_cats()[1]
+        .rows
+        .iter()
+        .position(|r| r.id == SettingRowId::VehicleSetting(VehicleSettingKey::AutoRelockTimeSec))
+        .unwrap();
+    eng.set_setting_toggle(1, walk_away_row, false);
+    eng.set_setting_cycle(1, auto_relock_row, 2); // Auto Relock -> 90s
     let actions: Vec<KodoAction> = eng.drain_actions().collect();
     assert!(actions.contains(&KodoAction::SetAudioEq {
         param: AudioEqParam::Bass,
@@ -5119,20 +5125,20 @@ fn walkup_bug2_multi_detent_rotary_clamps_and_post_usb_dismiss_scrolls_all_stops
     assert_eq!(eng.frame().screen, Screen::Home);
     assert_eq!(eng.frame().home_idx, 0);
 
-    // 1. Multi-detent spins on Home clamp cleanly to [0, 3] instead of dropping overshoot!
-    eng.handle_input(KodoInput::CommanderRotate(4), t);
-    assert_eq!(eng.frame().home_idx, 3, "+4 from 0 must clamp to stop 3");
-    // Already at boundary -> tactile bounce only, stays on 3
+    // 1. Multi-detent spins on Home clamp cleanly to [0, 4] instead of dropping overshoot!
+    eng.handle_input(KodoInput::CommanderRotate(5), t);
+    assert_eq!(eng.frame().home_idx, 4, "+5 from 0 must clamp to stop 4");
+    // Already at boundary -> tactile bounce only, stays on 4
     eng.handle_input(KodoInput::CommanderRotate(2), t + 0.02);
-    assert_eq!(eng.frame().home_idx, 3);
+    assert_eq!(eng.frame().home_idx, 4);
     assert!(eng.springs.home_scroll.vel > 0.0);
     eng.handle_input(KodoInput::CommanderRotate(-6), t + 0.04);
-    assert_eq!(eng.frame().home_idx, 0, "-6 from 3 must clamp to stop 0");
+    assert_eq!(eng.frame().home_idx, 0, "-6 from 4 must clamp to stop 0");
     eng.handle_input(KodoInput::CommanderRotate(1), t + 0.06);
     assert_eq!(eng.frame().home_idx, 1);
-    eng.handle_input(KodoInput::CommanderRotate(3), t + 0.08);
-    assert_eq!(eng.frame().home_idx, 3, "+3 from 1 must clamp to stop 3");
-    eng.handle_input(KodoInput::CommanderRotate(-2), t + 0.10);
+    eng.handle_input(KodoInput::CommanderRotate(4), t + 0.08);
+    assert_eq!(eng.frame().home_idx, 4, "+4 from 1 must clamp to stop 4");
+    eng.handle_input(KodoInput::CommanderRotate(-3), t + 0.10);
     assert_eq!(eng.frame().home_idx, 1);
     eng.handle_input(KodoInput::CommanderRotate(-4), t + 0.12);
     assert_eq!(eng.frame().home_idx, 0);
@@ -5241,19 +5247,21 @@ fn walkup_bug2_multi_detent_rotary_clamps_and_post_usb_dismiss_scrolls_all_stops
             eng.frame().confirm_active.is_none(),
             "mode={tag} must dismiss UsbOsBundlePrompt"
         );
-        // Immediately rotate across all 4 stops with single- and multi-detent deltas!
+        // Immediately rotate across all 5 stops with single- and multi-detent deltas!
         eng.handle_input(KodoInput::CommanderRotate(1), t + 0.03);
         assert_eq!(eng.frame().home_idx, 1, "mode={tag} +1");
         eng.handle_input(KodoInput::CommanderRotate(1), t + 0.05);
         assert_eq!(eng.frame().home_idx, 2, "mode={tag} +1 -> 2");
         eng.handle_input(KodoInput::CommanderRotate(1), t + 0.07);
         assert_eq!(eng.frame().home_idx, 3, "mode={tag} +1 -> 3");
-        eng.handle_input(KodoInput::CommanderRotate(-4), t + 0.09);
-        assert_eq!(eng.frame().home_idx, 0, "mode={tag} -4 -> 0");
+        eng.handle_input(KodoInput::CommanderRotate(1), t + 0.08);
+        assert_eq!(eng.frame().home_idx, 4, "mode={tag} +1 -> 4");
+        eng.handle_input(KodoInput::CommanderRotate(-5), t + 0.09);
+        assert_eq!(eng.frame().home_idx, 0, "mode={tag} -5 -> 0");
         eng.handle_input(KodoInput::CommanderRotate(6), t + 0.11);
-        assert_eq!(eng.frame().home_idx, 3, "mode={tag} +6 -> 3");
-        eng.handle_input(KodoInput::CommanderRotate(-3), t + 0.13);
-        assert_eq!(eng.frame().home_idx, 0, "mode={tag} -3 -> 0");
+        assert_eq!(eng.frame().home_idx, 4, "mode={tag} +6 -> 4");
+        eng.handle_input(KodoInput::CommanderRotate(-4), t + 0.13);
+        assert_eq!(eng.frame().home_idx, 0, "mode={tag} -4 -> 0");
         t = step_frames(&mut eng, 40, 1.0 / 60.0, t + 0.15);
         assert!((eng.frame().home_scroll - 0.0).abs() < 0.05);
         eng.handle_input(KodoInput::UsbOsBundleChanged(None), t);
@@ -5995,7 +6003,7 @@ fn wave12_device_dive_vertical_touch_swipe_down_up_overscroll_and_guards() {
     eng.handle_input(
         KodoInput::Touch {
             kind: TouchEventKind::Down,
-            x: 454.0,
+            x: 472.0,
             y: 430.0,
         },
         t,
@@ -6003,12 +6011,12 @@ fn wave12_device_dive_vertical_touch_swipe_down_up_overscroll_and_guards() {
     eng.handle_input(
         KodoInput::Touch {
             kind: TouchEventKind::Up,
-            x: 454.0,
+            x: 472.0,
             y: 430.0,
         },
         t + 0.03,
     );
-    assert_eq!(eng.frame().home_idx, 3);
+    assert_eq!(eng.frame().home_idx, HOME_STOP_SETTINGS);
     assert!(!eng.is_pending_carplay_foreground());
     eng.handle_input(KodoInput::KeyPress(HardKey::Home), t + 0.05);
     t = step_frames(&mut eng, 30, dt, t + 0.06);
@@ -7247,4 +7255,551 @@ fn wave25c_usb_bundle_install_action_label_uses_upgrade_only_for_installed_green
         usb_bundle_install_action_label(&empty_name, false),
         "Install"
     );
+}
+
+#[test]
+fn wave29_all_31_vehicle_settings_roundtrip_door_lock_slicing_and_interlocks() {
+    use mzd_protocol::{
+        CapabilitySupport, GuestStorageBacking, GuestStorageInfo, HalHello, IgnitionState,
+        VehicleGear, VehicleRegion, VehicleSettingDescriptor, VehicleSettingKey,
+        VehicleSettingValue,
+    };
+
+    // 1. All 31 VEHICLE_BCM_UI_ORDER keys map to unique 0..31 slots, build valid SettingRows,
+    //    and roundtrip every cycle option cleanly through vehicle_setting_cycle_to_value.
+    let mut seen_slots = [false; VEHICLE_BCM_COUNT];
+    let full_state = KodoVehicleState {
+        bcm_verified: [true; VEHICLE_BCM_COUNT],
+        ..Default::default()
+    };
+    for &key in &VEHICLE_BCM_UI_ORDER {
+        let slot = vehicle_setting_key_slot(key).expect("every UI-ordered BCM key must have slot");
+        assert!(slot < VEHICLE_BCM_COUNT);
+        assert!(!seen_slots[slot], "duplicate BCM slot {slot} for {key:?}");
+        seen_slots[slot] = true;
+
+        let row = full_state.build_vehicle_setting_row(key);
+        assert_eq!(row.id, SettingRowId::VehicleSetting(key));
+        assert!(!row.label.as_str().is_empty(), "empty label for {key:?}");
+        if let SettingKind::Cycle { options, .. } = row.kind {
+            assert!(!options.is_empty(), "empty cycle options for {key:?}");
+            for idx in 0..options.len() {
+                let raw = vehicle_setting_cycle_to_value(key, idx)
+                    .expect("cycle index must map to wire value");
+                let mut check_st = full_state;
+                check_st.bcm_values[slot] = match raw {
+                    VehicleSettingValue::Bool(b) => i32::from(b),
+                    VehicleSettingValue::Int(v) => v,
+                };
+                let rebuilt = check_st.build_vehicle_setting_row(key);
+                if let SettingKind::Cycle {
+                    idx: rebuilt_idx, ..
+                } = rebuilt.kind
+                {
+                    assert_eq!(
+                        rebuilt_idx, idx,
+                        "cycle roundtrip mismatch for {key:?} idx={idx} raw={raw:?}"
+                    );
+                } else {
+                    panic!("expected Cycle row for {key:?}");
+                }
+            }
+        }
+    }
+    assert!(
+        seen_slots.iter().all(|&b| b),
+        "all 31 slots must be covered"
+    );
+
+    // 2. Dynamic DoorLockMode slicing: MT (max=2 -> 3 opts), AT5 (max=4 -> 5 opts), AT6 (max=5 -> 6 opts).
+    let dlm_slot = vehicle_setting_key_slot(VehicleSettingKey::DoorLockMode).unwrap();
+    for (max_val, expected_len) in [(2, 3), (4, 5), (5, 6)] {
+        let mut st = full_state;
+        st.bcm_max_values[dlm_slot] = max_val;
+        st.bcm_values[dlm_slot] = 5; // out-of-range value must clamp safely into slice
+        let row = st.build_vehicle_setting_row(VehicleSettingKey::DoorLockMode);
+        match row.kind {
+            SettingKind::Cycle { options, idx } => {
+                assert_eq!(options.len(), expected_len, "DoorLockMode max={max_val}");
+                assert!(idx < options.len());
+            }
+            other => panic!("expected Cycle for DoorLockMode, got {other:?}"),
+        }
+    }
+
+    // 3. Rule 05 fail-closed: empty bench hides Settings -> Vehicle tab completely.
+    let mut eng = wake_engine();
+    assert_eq!(eng.category_index(SettingCategoryId::Vehicle), None);
+
+    // Populate all 31 verified BCM keys via HalHello -> Vehicle tab appears with all 31 rows!
+    let hello = HalHello {
+        board_id: "mazda-gen1-imx6q".into(),
+        display: [800, 480],
+        has_backup_camera: true,
+        has_carplay: true,
+        has_tuner: true,
+        has_hud: true,
+        hud_support: CapabilitySupport::Verified,
+        hud_live_tx_enabled: true,
+        bose_amp: true,
+        max_volume: 63,
+        region: VehicleRegion::NorthAmerica,
+        boot1_bytes: 0,
+        verified_eq_mask: 0,
+        verified_bcm_mask: VEHICLE_BCM_UI_ORDER
+            .iter()
+            .fold(0u32, |acc, &k| acc | k.mask_bit()),
+        audio_eq: Vec::new(),
+        vehicle_settings: VEHICLE_BCM_UI_ORDER
+            .iter()
+            .map(|&k| VehicleSettingDescriptor {
+                key_id: k,
+                key: k.as_str().to_string(),
+                support: CapabilitySupport::Verified,
+                value_kind: u8::from(!k.is_bool()),
+                live_tx: true,
+            })
+            .collect(),
+        guest_storage: GuestStorageInfo {
+            path: "/var/lib/mzd/guest/greenlight".into(),
+            backing: GuestStorageBacking::Memory,
+            quota_bytes: 0,
+        },
+    };
+    let veh_state = KodoVehicleState::from_hal_hello(
+        &hello,
+        50,
+        |_| 0,
+        |k| {
+            if k.is_bool() {
+                VehicleSettingValue::Bool(vehicle_setting_default_i32(k) != 0)
+            } else {
+                VehicleSettingValue::Int(vehicle_setting_default_i32(k))
+            }
+        },
+    );
+    eng.handle_input(KodoInput::VehicleCapabilitiesUpdated(veh_state), 1.0);
+    let veh_cat_idx = eng
+        .category_index(SettingCategoryId::Vehicle)
+        .expect("Vehicle tab must appear");
+    assert_eq!(
+        eng.settings_cats()[veh_cat_idx].rows.len(),
+        VEHICLE_BCM_COUNT
+    );
+
+    // 4. Parked + Ignition Run: both HUD & Chassis rows are interactive (0 badges).
+    eng.handle_input(KodoInput::IgnitionStateChanged(IgnitionState::Run), 1.1);
+    eng.handle_input(
+        KodoInput::VehicleMotionUpdated {
+            speed_kph_x10: 0,
+            gear: VehicleGear::Park,
+            parking_brake: true,
+        },
+        1.1,
+    );
+    assert_eq!(
+        eng.setting_row_disabled_badge(SettingRowId::VehicleSetting(
+            VehicleSettingKey::WalkAwayLock
+        )),
+        None
+    );
+    assert_eq!(
+        eng.setting_row_disabled_badge(SettingRowId::VehicleSetting(VehicleSettingKey::HudHeight)),
+        None
+    );
+    assert_eq!(
+        eng.setting_row_disabled_badge(SettingRowId::VehicleSetting(
+            VehicleSettingKey::DistanceUnitMiles
+        )),
+        None
+    );
+
+    // 5. Moving / Drive in Run: Chassis/Locks/Lighting show "Park Required" & block writes/Adjust,
+    //    while ADD HUD & Cluster Units stay interactive!
+    eng.handle_input(KodoInput::GoScreen(Screen::Settings), 1.2);
+    eng.handle_input(
+        KodoInput::FocusSettingsCategory(SettingCategoryId::Vehicle),
+        1.2,
+    );
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), 1.2); // Enter Pane
+    // Focus DoorLockMode (parked-only) while moving -> blocked!
+    let dlm_row = eng.settings_cats()[veh_cat_idx]
+        .rows
+        .iter()
+        .position(|r| r.id == SettingRowId::VehicleSetting(VehicleSettingKey::DoorLockMode))
+        .unwrap();
+    eng.handle_input(KodoInput::CommanderRotate(dlm_row as i8), 1.3);
+    eng.handle_input(
+        KodoInput::VehicleMotionUpdated {
+            speed_kph_x10: 250,
+            gear: VehicleGear::Drive,
+            parking_brake: false,
+        },
+        1.4,
+    );
+    assert_eq!(
+        eng.setting_row_disabled_badge(SettingRowId::VehicleSetting(
+            VehicleSettingKey::DoorLockMode
+        )),
+        Some("Park Required")
+    );
+    assert_eq!(
+        eng.setting_row_disabled_badge(SettingRowId::VehicleSetting(VehicleSettingKey::HudHeight)),
+        None
+    );
+    assert_eq!(
+        eng.setting_row_disabled_badge(SettingRowId::VehicleSetting(
+            VehicleSettingKey::DistanceUnitMiles
+        )),
+        None
+    );
+    let _ = eng.drain_actions();
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), 1.5);
+    assert!(
+        eng.drain_actions()
+            .into_iter()
+            .all(|a| !matches!(a, KodoAction::SetVehicleSetting { .. })),
+        "Park Required must block SetVehicleSetting while driving"
+    );
+
+    // 6. Ignition Acc / Off: ALL Settings -> Vehicle rows (including HUD & Units) show "Ignition Required"
+    //    matching Layer-1 mzdd-core engine.rs:3558!
+    eng.handle_input(
+        KodoInput::VehicleMotionUpdated {
+            speed_kph_x10: 0,
+            gear: VehicleGear::Park,
+            parking_brake: true,
+        },
+        1.6,
+    );
+    eng.handle_input(KodoInput::IgnitionStateChanged(IgnitionState::Acc), 1.6);
+    assert_eq!(
+        eng.setting_row_disabled_badge(SettingRowId::VehicleSetting(VehicleSettingKey::HudHeight)),
+        Some("Ignition Required")
+    );
+    assert_eq!(
+        eng.setting_row_disabled_badge(SettingRowId::VehicleSetting(
+            VehicleSettingKey::DistanceUnitMiles
+        )),
+        Some("Ignition Required")
+    );
+    assert_eq!(
+        eng.setting_row_disabled_badge(SettingRowId::VehicleSetting(
+            VehicleSettingKey::WalkAwayLock
+        )),
+        Some("Ignition Required")
+    );
+}
+
+#[test]
+fn wave29_vehicle_app_3_tab_navigation_touch_confirm_resets_and_telemetry_math() {
+    use crate::layout::{
+        HIT_TOP_BACK, HIT_VEHICLE_ECO_RESET, VEHICLE_TAB_XS, VEHICLE_TAB_Y,
+        vehicle_maint_action_rect,
+    };
+    use mzd_protocol::{
+        EEM_VALID_CLUSTER_AVG, EEM_VALID_IELOOP_FLOW, EEM_VALID_IELOOP_TOTALS,
+        EEM_VALID_IELOOP_WARN, EEM_VALID_ISTOP_READINESS, EEM_VALID_ISTOP_STATE, EEM_VALID_PULSES,
+        EEM_VALID_UNITS, EnergyEconomyEvent, ISTOP_FLAG_DENY_AC, ISTOP_FLAG_PT_READY,
+        IgnitionState, MAINT_ACTION_RESET_AVG_FUEL, MAINT_ACTION_RESET_OIL_CHANGE,
+        MAINT_ACTION_RESET_OIL_DETERIORATION, MAINT_ACTION_RESET_SCHEDULED_MAINT,
+        MAINT_ACTION_RESET_TIRE_ROTATION, MAINT_VALID_MAINT_WRENCH, MAINT_VALID_OIL_DTR_ACTIVE,
+        MAINT_VALID_OIL_DTR_PCT, MAINT_VALID_OIL_DTR_WARN, MAINT_VALID_OIL_LEVEL_MONITOR,
+        MAINT_VALID_OIL_LEVEL_SENS_WARN, MaintenanceEvent, VehicleGear,
+    };
+
+    // 1. Telemetry math: Cluster Avg, Current Drive (<0.2 km None, >=0.2 km exact, wrap reset),
+    //    regen Wh integration, i-stop flags, Oil Life / Level / Wrench.
+    let mut eng = wake_engine();
+    eng.handle_input(KodoInput::IgnitionStateChanged(IgnitionState::Run), 1.0);
+    eng.handle_input(
+        KodoInput::VehicleMotionUpdated {
+            speed_kph_x10: 0,
+            gear: VehicleGear::Park,
+            parking_brake: true,
+        },
+        1.0,
+    );
+
+    // SNA cluster_avg_fuel_raw (0 / 0xFFFF) -> None
+    let eco_sna = EnergyEconomyEvent {
+        valid_mask: EEM_VALID_CLUSTER_AVG | EEM_VALID_PULSES | EEM_VALID_UNITS,
+        cluster_avg_fuel_raw: 0xFFFF,
+        odo_pulse_total: 1_000,
+        fuel_pulse_total: 100,
+        dist_unit_cfg: 2,
+        ..EnergyEconomyEvent::default()
+    };
+    eng.handle_input(KodoInput::EnergyEconomyUpdated(eco_sna), 1.0);
+    assert_eq!(eng.vehicle_telemetry().cluster_avg_display(true), None);
+    assert_eq!(eng.vehicle_telemetry().trip_avg_display(true), None);
+
+    // Valid cluster avg 7.49 L/100km (~31.40 MPG) + <0.2 km trip stays None
+    let eco_short = EnergyEconomyEvent {
+        valid_mask: EEM_VALID_CLUSTER_AVG
+            | EEM_VALID_PULSES
+            | EEM_VALID_UNITS
+            | EEM_VALID_IELOOP_FLOW
+            | EEM_VALID_IELOOP_TOTALS
+            | EEM_VALID_IELOOP_WARN
+            | EEM_VALID_ISTOP_STATE
+            | EEM_VALID_ISTOP_READINESS,
+        cluster_avg_fuel_raw: 749,
+        odo_pulse_total: 1_500, // +500 * 0.2m = 0.10 km (< 0.2 km threshold!)
+        fuel_pulse_total: 150,
+        dist_unit_cfg: 2,
+        cap_soc_pct_warn: 80,
+        cap_soc_level: 5,
+        energy_flow_state: 1,
+        regen_power_iel_raw: 1800, // +1.8 kW regen
+        istop_flags: ISTOP_FLAG_PT_READY | ISTOP_FLAG_DENY_AC,
+        ..EnergyEconomyEvent::default()
+    };
+    eng.handle_input(KodoInput::EnergyEconomyUpdated(eco_short), 1.1);
+    let mpg = eng.vehicle_telemetry().cluster_avg_display(true).unwrap();
+    assert!((mpg - 31.403).abs() < 0.05, "got {mpg}");
+    let l100 = eng.vehicle_telemetry().cluster_avg_display(false).unwrap();
+    assert!((l100 - 7.49).abs() < 0.01, "got {l100}");
+    assert_eq!(eng.vehicle_telemetry().trip_avg_display(true), None);
+    assert_eq!(eng.vehicle_telemetry().istop_engine_ready(), Some(true));
+    assert_eq!(eng.vehicle_telemetry().istop_battery_ready(), Some(true));
+    assert_eq!(eng.vehicle_telemetry().istop_ac_ready(), Some(false));
+
+    // Step 2.0 s at +1800 W regen -> integrates 1.0 Wh cleanly!
+    let mut t = step_frames(&mut eng, 120, 1.0 / 60.0, 1.2);
+    assert!(
+        (eng.vehicle_telemetry().regen_wh_accum - 1.0).abs() < 0.05,
+        "expected ~1.0 Wh regen, got {}",
+        eng.vehicle_telemetry().regen_wh_accum
+    );
+
+    // Advance >= 0.2 km (+10_000 odo pulses = 2.0 km, +700 fuel pulses = 0.14 L -> 7.0 L/100km = 33.6 MPG)
+    let eco_trip = EnergyEconomyEvent {
+        odo_pulse_total: 11_000,
+        fuel_pulse_total: 800,
+        regen_power_iel_raw: 0,
+        energy_flow_state: 2,
+        cap_to_elec_active: 1,
+        ..eco_short
+    };
+    eng.handle_input(KodoInput::EnergyEconomyUpdated(eco_trip), t);
+    let trip_l100 = eng.vehicle_telemetry().trip_avg_display(false).unwrap();
+    assert!((trip_l100 - 7.0).abs() < 0.05, "got {trip_l100}");
+
+    // Counter wrap/drop resets baseline cleanly without panicking or producing bogus spike
+    let eco_wrap = EnergyEconomyEvent {
+        odo_pulse_total: 50,
+        fuel_pulse_total: 5,
+        ..eco_trip
+    };
+    eng.handle_input(KodoInput::EnergyEconomyUpdated(eco_wrap), t);
+    assert_eq!(eng.vehicle_telemetry().trip_distance_km(), Some(0.0));
+    assert_eq!(eng.vehicle_telemetry().trip_avg_display(true), None);
+
+    // Oil life, level monitor, sensor warn override, wrench
+    let maint = MaintenanceEvent {
+        valid_mask: MAINT_VALID_OIL_DTR_PCT
+            | MAINT_VALID_OIL_DTR_ACTIVE
+            | MAINT_VALID_OIL_DTR_WARN
+            | MAINT_VALID_OIL_LEVEL_MONITOR
+            | MAINT_VALID_OIL_LEVEL_SENS_WARN
+            | MAINT_VALID_MAINT_WRENCH,
+        oil_deterioration_pct: 15,
+        oil_deterioration_active: 1,
+        oil_deterioration_warn: 1,
+        oil_level_monitor: 4,
+        oil_level_sens_warn: 0,
+        maint_wrench_active: 1,
+        ..MaintenanceEvent::default()
+    };
+    eng.handle_input(KodoInput::MaintenanceUpdated(maint), t);
+    assert_eq!(eng.vehicle_telemetry().oil_life_pct(), Some(15));
+    assert!(eng.vehicle_telemetry().is_oil_life_warn());
+    assert_eq!(
+        eng.vehicle_telemetry().oil_level_status(),
+        ("Level OK", OilLevelTone::Good)
+    );
+    assert_eq!(
+        eng.vehicle_telemetry().maint_wrench_status(),
+        ("Service Due", OilLevelTone::Warn)
+    );
+    let maint_fault = MaintenanceEvent {
+        oil_level_sens_warn: 1,
+        ..maint
+    };
+    eng.handle_input(KodoInput::MaintenanceUpdated(maint_fault), t);
+    assert_eq!(
+        eng.vehicle_telemetry().oil_level_status(),
+        ("Sensor Fault", OilLevelTone::Fault)
+    );
+
+    // 2. Home Stop 3 (Vehicle) -> Screen::Vehicle -> Commander & Touch 3-tab navigation!
+    eng.handle_input(KodoInput::GoScreen(Screen::Home), t);
+    while eng.frame().home_idx < HOME_STOP_VEHICLE {
+        eng.handle_input(KodoInput::CommanderRotate(1), t);
+    }
+    assert_eq!(eng.frame().home_idx, HOME_STOP_VEHICLE);
+    assert_eq!(HOME_STOP_VEHICLE, 3);
+    assert_eq!(HOME_STOP_SETTINGS, 4);
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t);
+    assert_eq!(eng.frame().screen, Screen::Vehicle);
+    assert_eq!(eng.frame().vehicle_tab, VehicleTab::IEloop);
+    assert_eq!(eng.frame().vehicle_zone, VehicleZone::Tabs);
+
+    // Rotate through Tabs: IEloop -> Economy -> Maintenance -> clamp
+    eng.handle_input(KodoInput::CommanderRotate(1), t);
+    assert_eq!(eng.frame().vehicle_tab, VehicleTab::Economy);
+    eng.handle_input(KodoInput::CommanderRotate(1), t);
+    assert_eq!(eng.frame().vehicle_tab, VehicleTab::Maintenance);
+    eng.handle_input(KodoInput::CommanderRotate(1), t);
+    assert_eq!(eng.frame().vehicle_tab, VehicleTab::Maintenance);
+
+    // Push enters Actions on Maintenance; Back returns to Tabs; Back returns to Home
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t);
+    assert_eq!(eng.frame().vehicle_zone, VehicleZone::Actions);
+    assert_eq!(eng.frame().vehicle_action_idx, 0);
+    eng.handle_input(KodoInput::KeyPress(HardKey::Back), t);
+    assert_eq!(eng.frame().vehicle_zone, VehicleZone::Tabs);
+    eng.handle_input(KodoInput::KeyPress(HardKey::Back), t);
+    assert_eq!(eng.frame().screen, Screen::Home);
+
+    // Re-enter Vehicle & test Touch tabs + confirm-gated resets for ALL 5 actions!
+    eng.handle_input(KodoInput::GoScreen(Screen::Vehicle), t);
+    t = step_frames(&mut eng, 20, 1.0 / 60.0, t);
+    let tap = |e: &mut KodoEngine, x: f32, y: f32, ts: f64| {
+        e.handle_input(
+            KodoInput::Touch {
+                kind: TouchEventKind::Down,
+                x,
+                y,
+            },
+            ts,
+        );
+        e.handle_input(
+            KodoInput::Touch {
+                kind: TouchEventKind::Up,
+                x,
+                y,
+            },
+            ts + 0.02,
+        );
+    };
+
+    // Tap Economy tab -> tap Reset Average Fuel -> Cancel emits 0 actions -> Confirm emits MAINT_ACTION_RESET_AVG_FUEL!
+    tap(&mut eng, VEHICLE_TAB_XS[1], VEHICLE_TAB_Y, t);
+    assert_eq!(eng.frame().vehicle_tab, VehicleTab::Economy);
+    let (rx, ry) = HIT_VEHICLE_ECO_RESET.center();
+    tap(&mut eng, rx, ry, t + 0.05);
+    assert!(matches!(
+        eng.frame().confirm_active,
+        Some(ConfirmKind::MaintenanceReset { .. })
+    ));
+    let _ = eng.drain_actions();
+    eng.handle_input(KodoInput::KeyPress(HardKey::Back), t + 0.10); // Cancel
+    assert!(eng.frame().confirm_active.is_none());
+    assert!(eng.drain_actions().next().is_none());
+
+    // Confirm Reset Average Fuel -> emits valid wire MaintenanceAction & zeroes regen_wh_accum!
+    tap(&mut eng, rx, ry, t + 0.15);
+    eng.handle_input(KodoInput::CommanderRotate(1), t + 0.18); // Focus "Reset"
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.20);
+    let acts: Vec<_> = eng.drain_actions().collect();
+    assert!(acts.iter().any(|a| match a {
+        KodoAction::MaintenanceAction(m) => {
+            m.action == MAINT_ACTION_RESET_AVG_FUEL && m.value_u8 == 1 && m.validate().is_ok()
+        }
+        _ => false,
+    }));
+    assert_eq!(eng.vehicle_telemetry().regen_wh_accum, 0.0);
+
+    // Tap Maintenance tab & verify all 4 confirm-gated Maintenance actions emit valid wire payloads
+    tap(&mut eng, VEHICLE_TAB_XS[2], VEHICLE_TAB_Y, t + 0.25);
+    assert_eq!(eng.frame().vehicle_tab, VehicleTab::Maintenance);
+    let expected = [
+        (MAINT_ACTION_RESET_OIL_DETERIORATION, 0u8),
+        (MAINT_ACTION_RESET_OIL_CHANGE, 1u8),
+        (MAINT_ACTION_RESET_SCHEDULED_MAINT, 1u8),
+        (MAINT_ACTION_RESET_TIRE_ROTATION, 1u8),
+    ];
+    for (idx, (exp_code, exp_val)) in expected.iter().enumerate() {
+        let (bx, by) = vehicle_maint_action_rect(idx).center();
+        tap(&mut eng, bx, by, t + 0.30 + idx as f64 * 0.1);
+        assert!(matches!(
+            eng.frame().confirm_active,
+            Some(ConfirmKind::MaintenanceReset { .. })
+        ));
+        eng.handle_input(KodoInput::CommanderRotate(1), t + 0.32 + idx as f64 * 0.1);
+        eng.handle_input(
+            KodoInput::KeyPress(HardKey::CommanderPush),
+            t + 0.34 + idx as f64 * 0.1,
+        );
+        let acts: Vec<_> = eng.drain_actions().collect();
+        assert!(
+            acts.iter().any(|a| match a {
+                KodoAction::MaintenanceAction(m) => {
+                    m.action == *exp_code && m.value_u8 == *exp_val && m.validate().is_ok()
+                }
+                _ => false,
+            }),
+            "row {idx} expected action {exp_code} val {exp_val}, got {acts:?}"
+        );
+    }
+
+    // 3. Motion / Ignition-Off auto-dismisses open MaintenanceReset confirm at 0 ms & blocks new ones!
+    let (bx, by) = vehicle_maint_action_rect(0).center();
+    tap(&mut eng, bx, by, t + 1.0);
+    assert!(matches!(
+        eng.frame().confirm_active,
+        Some(ConfirmKind::MaintenanceReset { .. })
+    ));
+    eng.handle_input(
+        KodoInput::VehicleMotionUpdated {
+            speed_kph_x10: 50,
+            gear: VehicleGear::Drive,
+            parking_brake: false,
+        },
+        t + 1.05,
+    );
+    assert!(
+        eng.frame().confirm_active.is_none(),
+        "motion must dismiss confirm at 0 ms"
+    );
+    assert_eq!(
+        eng.maintenance_action_disabled_badge(),
+        Some("Park Required")
+    );
+    tap(&mut eng, bx, by, t + 1.10);
+    assert!(eng.frame().confirm_active.is_none(), "blocked while moving");
+
+    // Parked + Ignition Off also dismisses/blocks with "Ignition Required"
+    eng.handle_input(
+        KodoInput::VehicleMotionUpdated {
+            speed_kph_x10: 0,
+            gear: VehicleGear::Park,
+            parking_brake: true,
+        },
+        t + 1.15,
+    );
+    tap(&mut eng, bx, by, t + 1.20);
+    assert!(matches!(
+        eng.frame().confirm_active,
+        Some(ConfirmKind::MaintenanceReset { .. })
+    ));
+    eng.handle_input(
+        KodoInput::IgnitionStateChanged(IgnitionState::Off),
+        t + 1.25,
+    );
+    assert!(
+        eng.frame().confirm_active.is_none(),
+        "Ignition Off must dismiss confirm at 0 ms"
+    );
+    assert_eq!(
+        eng.maintenance_action_disabled_badge(),
+        Some("Ignition Required")
+    );
+
+    // Tap Top-Left Back arrow returns cleanly to Home
+    let (back_x, back_y) = HIT_TOP_BACK.center();
+    tap(&mut eng, back_x, back_y, t + 1.30);
+    assert_eq!(eng.frame().screen, Screen::Home);
 }

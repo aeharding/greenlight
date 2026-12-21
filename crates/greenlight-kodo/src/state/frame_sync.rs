@@ -20,7 +20,8 @@ impl KodoEngine {
         self.springs.bg_w0.target = (1.0 - hs).max(0.0);
         self.springs.bg_w1.target = (1.0 - (hs - 1.0).abs()).max(0.0);
         self.springs.bg_w2.target = (1.0 - (hs - 2.0).abs()).max(0.0);
-        self.springs.bg_w3.target = (hs - 2.0).max(0.0);
+        self.springs.bg_w3.target = (1.0 - (hs - 3.0).abs()).max(0.0);
+        self.springs.bg_w4.target = (hs - 3.0).max(0.0);
         let cp_live_scroll = (1.0 - hs).max(0.0);
         let warming_passthrough = is_rev
             && !self.camera_signal_live
@@ -48,7 +49,8 @@ impl KodoEngine {
         let w0 = (1.0 - hs).max(0.0);
         let w1 = (1.0 - (hs - 1.0).abs()).max(0.0);
         let w2 = (1.0 - (hs - 2.0).abs()).max(0.0);
-        let w3 = (hs - 2.0).max(0.0);
+        let w3 = (1.0 - (hs - 3.0).abs()).max(0.0);
+        let w4 = (hs - 3.0).max(0.0);
         let cp_vis = if self.screen == Screen::Home && self.carplay_live {
             w0
         } else {
@@ -58,6 +60,7 @@ impl KodoEngine {
         self.springs.bg_w1.snap(w1);
         self.springs.bg_w2.snap(w2);
         self.springs.bg_w3.snap(w3);
+        self.springs.bg_w4.snap(w4);
         self.springs.cp_bg_vis.snap(cp_vis);
     }
 
@@ -185,6 +188,7 @@ impl KodoEngine {
             self.springs.bg_w1.v,
             self.springs.bg_w2.v,
             self.springs.bg_w3.v,
+            self.springs.bg_w4.v,
         ];
         self.frame.cp_bg_vis = self.springs.cp_bg_vis.v;
         self.frame.carplay_live = self.carplay_live;
@@ -394,6 +398,17 @@ impl KodoEngine {
             road_name: self.map_road_name,
             destination_name: self.map_destination_name,
         };
+
+        // Native 3-Tab Vehicle App immediate frame snapshot
+        self.frame.vehicle_tab = self.vehicle_tab;
+        self.frame.vehicle_zone = self.vehicle_zone;
+        self.frame.vehicle_action_idx = self.vehicle_action_idx;
+        self.frame.vehicle_tab_x = self.springs.vehicle_tab_x.v;
+        self.frame.vehicle_cap_s = self.springs.vehicle_cap_s.v;
+        self.frame.vehicle_regen_glow = self.springs.vehicle_regen_glow.v;
+        self.frame.vehicle_supply_glow = self.springs.vehicle_supply_glow.v;
+        self.frame.vehicle_tel = self.vehicle_tel;
+        self.frame.vehicle_imperial = self.vehicle_tel.is_imperial_units(&self.vehicle_state);
     }
 
     pub(super) fn sync_frame_from_state(&mut self, poses: ComputedPoses, audio_rms: f32) {
@@ -405,6 +420,7 @@ impl KodoEngine {
             self.springs.fm_w.v,
         ];
         self.frame.maps_w = self.springs.maps_w.v;
+        self.frame.vehicle_w = self.springs.vehicle_w.v;
         self.frame.standby_w = self.springs.standby_w.v;
         self.frame.cp_w = self.springs.cp_w.v;
         self.frame.day_w = self.springs.day_w.v;
@@ -435,6 +451,7 @@ impl KodoEngine {
         self.frame.pose_set_pane = poses.set_pane;
         self.frame.pose_fm = poses.fm;
         self.frame.pose_maps = poses.maps;
+        self.frame.pose_vehicle = poses.vehicle;
         self.frame.pose_standby = poses.standby;
 
         self.frame.focus_pos = [self.springs.focus_x.v, self.springs.focus_y.v];

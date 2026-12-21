@@ -130,7 +130,7 @@ pub fn hinge_pose_x(hinge_y: f32, tx: f32, ty: f32, tz: f32, rx: f32, ry: f32, r
     }
 }
 
-/// All 7 plane poses + camera targets and motion energy computed from current spring states.
+/// All 8 plane poses + camera targets and motion energy computed from current spring states.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ComputedPoses {
     pub cp: Pose3D,
@@ -139,6 +139,7 @@ pub struct ComputedPoses {
     pub set_pane: Pose3D,
     pub fm: Pose3D,
     pub maps: Pose3D,
+    pub vehicle: Pose3D,
     pub standby: Pose3D,
     pub cam_target_roll: f32,
     pub cam_target_yaw: f32,
@@ -184,6 +185,7 @@ pub fn compute_3d_poses_with_transitions(
     let set_w = springs.set_w.v.clamp(0.0, 1.0);
     let fm_w = springs.fm_w.v.clamp(0.0, 1.0);
     let maps_w = springs.maps_w.v.clamp(0.0, 1.0);
+    let vehicle_w = springs.vehicle_w.v.clamp(0.0, 1.0);
     let standby_w = springs.standby_w.v.clamp(0.0, 1.0);
     let cp_w = springs.cp_w.v.clamp(0.0, 1.0);
     let scroll_vel = springs.home_scroll.vel;
@@ -196,7 +198,7 @@ pub fn compute_3d_poses_with_transitions(
     };
 
     // Home Horizon Crest (Z=1, hinged right on Home's horizon y=266)
-    let home_dive = (set_w + fm_w + maps_w + standby_w).min(1.0);
+    let home_dive = (set_w + fm_w + maps_w + vehicle_w + standby_w).min(1.0);
     let bank = (-scroll_vel * 0.022).clamp(-0.06, 0.06);
     let home_cp = if cp_enter_from == Some(Screen::Home) {
         ep
@@ -286,6 +288,25 @@ pub fn compute_3d_poses_with_transitions(
         0.0,
     );
 
+    // Native 3-Tab Vehicle App Beyond the Horizon (Z=2, exact 18 deg / 0.31 rad unfold around y=266)
+    let vehicle_dist = (1.0 - vehicle_w).max(0.0);
+    let vehicle_ep = if cp_enter_from == Some(Screen::Vehicle) {
+        ep
+    } else if cp_exit_to == Some(Screen::Vehicle) {
+        cp_w
+    } else {
+        0.0
+    };
+    let vehicle = hinge_pose_x(
+        266.0,
+        0.0,
+        -vehicle_dist * 20.0 + vehicle_ep * 10.0,
+        -vehicle_dist * 260.0 - vehicle_ep * 130.0 + z_recede,
+        vehicle_dist * 0.31 + vehicle_ep * 0.14,
+        0.0,
+        0.0,
+    );
+
     // CarPlay Standby / Pairing Beyond the Horizon (Z=2, exact 18 deg / 0.31 rad unfold around y=266)
     let standby_dist = (1.0 - standby_w).max(0.0);
     let standby_ep = if cp_enter_from == Some(Screen::CarPlayStandby) {
@@ -320,6 +341,7 @@ pub fn compute_3d_poses_with_transitions(
         set_pane,
         fm,
         maps,
+        vehicle,
         standby,
         cam_target_roll,
         cam_target_yaw,

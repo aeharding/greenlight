@@ -4260,34 +4260,34 @@ fn wave8_home_live_state_only_subtitles_and_clean_connecting_copy() {
         }
     };
 
-    // 1. Settings Stop 3: visible arc titles (`|i - 3| <= 2.2`) are Stop 1 ("FM Radio", 7) +
-    //    Stop 2 ("Maps", 4) + Stop 3 ("Settings", 8) = 19 non-space glyphs (114 verts), with
+    // 1. Settings Stop 4: visible arc titles (`|i - 4| <= 2.2`) are Stop 2 ("Maps", 4) +
+    //    Stop 3 ("Vehicle", 7) + Stop 4 ("Settings", 8) = 19 non-space glyphs (114 verts), with
     //    ZERO below-horizon subtitle ("Display · Audio · Vehicle" removed!).
     step_settle(&mut eng, &mut now);
-    eng.handle_input(KodoInput::CommanderRotate(3), now); // Settings Stop 3
+    eng.handle_input(KodoInput::CommanderRotate(4), now); // Settings Stop 4
     step_settle(&mut eng, &mut now);
     renderer.render_frame(&eng, 0);
     let settings_verts = renderer.last_stats().text_verts;
     assert_eq!(
         settings_verts,
         19 * 6,
-        "Settings Stop 3 must emit 0 below-horizon subtitle glyphs (got {settings_verts})"
+        "Settings Stop 4 must emit 0 below-horizon subtitle glyphs (got {settings_verts})"
     );
 
-    // 2. Maps Stop 2 when idle / no pack: all 4 titles visible (`CarPlay` 7 + `FM Radio` 7 +
-    //    `Maps` 4 + `Settings` 8 = 26 glyphs = 156 verts), ZERO below-horizon subtitle!
-    eng.handle_input(KodoInput::CommanderRotate(-1), now); // Maps Stop 2
+    // 2. Maps Stop 2 when idle / no pack: all 5 titles visible (`CarPlay` 7 + `FM Radio` 7 +
+    //    `Maps` 4 + `Vehicle` 7 + `Settings` 8 = 33 glyphs = 198 verts), ZERO below-horizon subtitle!
+    eng.handle_input(KodoInput::CommanderRotate(-2), now); // Maps Stop 2
     step_settle(&mut eng, &mut now);
     renderer.render_frame(&eng, 0);
     let maps_idle_verts = renderer.last_stats().text_verts;
     assert_eq!(
         maps_idle_verts,
-        26 * 6,
+        33 * 6,
         "idle Maps Stop 2 must emit 0 below-horizon subtitle glyphs (got {maps_idle_verts})"
     );
 
-    // 3. USB Audio Stop 1 when empty (no tracks): all 4 titles visible (`CarPlay` 7 +
-    //    `USB Audio` 8 + `Maps` 4 + `Settings` 8 = 27 glyphs = 162 verts), ZERO subtitle!
+    // 3. USB Audio Stop 1 when empty (no tracks): stops 0..=3 visible (`CarPlay` 7 +
+    //    `USB Audio` 8 + `Maps` 4 + `Vehicle` 7 = 26 glyphs = 156 verts), ZERO subtitle!
     eng.handle_input(KodoInput::CommanderRotate(-1), now); // Audio Stop 1
     eng.handle_input(KodoInput::SetAudioSource(AudioSource::Usb), now);
     step_settle(&mut eng, &mut now);
@@ -4295,7 +4295,7 @@ fn wave8_home_live_state_only_subtitles_and_clean_connecting_copy() {
     let usb_empty_verts = renderer.last_stats().text_verts;
     assert_eq!(
         usb_empty_verts,
-        27 * 6,
+        26 * 6,
         "empty USB Audio Stop 1 must emit 0 below-horizon subtitle glyphs (got {usb_empty_verts})"
     );
 
@@ -4319,8 +4319,8 @@ fn wave8_home_live_state_only_subtitles_and_clean_connecting_copy() {
         "active USB track must show live track subtitle (live={usb_live_verts}, empty={usb_empty_verts})"
     );
 
-    // 4. FM Radio without RDS: all 4 titles (26 glyphs) + live frequency "89.9 MHz" (7 non-space)
-    //    = 33 glyphs (198 verts) — ZERO static "FM Stereo" / "Live RDS" 2nd line!
+    // 4. FM Radio without RDS: stops 0..=3 titles (25 glyphs) + live frequency "89.9 MHz" (7 non-space)
+    //    = 32 glyphs (192 verts) — ZERO static "FM Stereo" / "Live RDS" 2nd line!
     eng.handle_input(KodoInput::SetAudioSource(AudioSource::Fm), now);
     eng.set_tuned_freq_silent(89_900);
     eng.clear_live_rds();
@@ -4329,7 +4329,7 @@ fn wave8_home_live_state_only_subtitles_and_clean_connecting_copy() {
     let fm_no_rds_verts = renderer.last_stats().text_verts;
     assert_eq!(
         fm_no_rds_verts,
-        33 * 6,
+        32 * 6,
         "FM Radio without RDS must emit only live frequency with zero static 'FM Stereo' filler (fm={fm_no_rds_verts})"
     );
     // Live RDS PS + RT adds live station text cleanly!
@@ -4677,7 +4677,7 @@ fn wave11_settings_all_tabs_usb_and_volume_zero_vbo_grow_after_warmup() {
         eq_values: [2, -1, 0, 1, 1, 1, 1],
         hud_verified: true,
         hud_brightness_percent: 65,
-        bcm_verified: [true; 10],
+        bcm_verified: [true; crate::state::VEHICLE_BCM_COUNT],
         ..KodoVehicleState::default()
     };
     eng.handle_input(KodoInput::VehicleCapabilitiesUpdated(veh), now);
@@ -6274,4 +6274,244 @@ fn wave25_cold_reverse_warms_when_settled_stale_blur_gates_dpfg_and_dark_idr_zer
     assert_eq!(renderer.last_stats().draw_calls, 0);
     assert_eq!(renderer.last_stats().active_ui_planes, 0);
     assert!(!renderer.last_stats().boot_veil_drawn);
+}
+
+#[test]
+fn wave29_vehicle_app_all_tabs_zero_gl_errors_zero_vbo_grow_and_settings_badges() {
+    use crate::state::{
+        CapabilitySupport, HOME_STOP_VEHICLE, HalHello, HardKey, KodoInput, KodoVehicleState,
+        Screen, SettingCategoryId, VEHICLE_BCM_UI_ORDER, VehicleSettingDescriptor,
+        VehicleSettingValue, VehicleTab, vehicle_setting_default_i32,
+    };
+    use mzd_protocol::{
+        EEM_VALID_CLUSTER_AVG, EEM_VALID_IELOOP_BARS, EEM_VALID_IELOOP_FLOW,
+        EEM_VALID_IELOOP_TOTALS, EEM_VALID_IELOOP_WARN, EEM_VALID_ISTOP_READINESS,
+        EEM_VALID_ISTOP_STATE, EEM_VALID_PULSES, EEM_VALID_UNITS, EnergyEconomyEvent,
+        GuestStorageBacking, GuestStorageInfo, ISTOP_FLAG_DENY_AC, ISTOP_FLAG_PT_READY,
+        IgnitionState, MAINT_VALID_MAINT_WRENCH, MAINT_VALID_OIL_DTR_ACTIVE,
+        MAINT_VALID_OIL_DTR_PCT, MAINT_VALID_OIL_DTR_WARN, MAINT_VALID_OIL_LEVEL_MONITOR,
+        MAINT_VALID_OIL_LEVEL_SENS_WARN, MaintenanceEvent, VehicleGear, VehicleRegion,
+    };
+
+    let _guard = mock_gl::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut renderer = KodoRenderer::new(
+        mock_gl::make_gl(mock_gl::MODE_GLES2_GC2000),
+        MsdfAtlas::builtin(),
+    )
+    .expect("GLES2 GC2000 renderer");
+    let dt = 1.0 / 60.0;
+    let mut now = 1.0f64;
+
+    let mut eng = KodoEngine::new_live();
+    eng.handle_input(KodoInput::WakeSleep { awake: true }, now);
+    eng.handle_input(KodoInput::IgnitionStateChanged(IgnitionState::Run), now);
+    eng.handle_input(
+        KodoInput::VehicleMotionUpdated {
+            speed_kph_x10: 676,
+            gear: VehicleGear::Drive,
+            parking_brake: false,
+        },
+        now,
+    );
+
+    // Populate all 31 Vehicle settings so Settings -> Vehicle exercises badges on Toggle/Slider/Cycle!
+    let hello = HalHello {
+        board_id: "mazda-gen1-imx6q".into(),
+        display: [800, 480],
+        has_backup_camera: true,
+        has_carplay: true,
+        has_tuner: true,
+        has_hud: true,
+        hud_support: CapabilitySupport::Verified,
+        hud_live_tx_enabled: true,
+        bose_amp: true,
+        max_volume: 63,
+        region: VehicleRegion::NorthAmerica,
+        boot1_bytes: 0,
+        verified_eq_mask: 0,
+        verified_bcm_mask: VEHICLE_BCM_UI_ORDER
+            .iter()
+            .fold(0u32, |acc, &k| acc | k.mask_bit()),
+        audio_eq: Vec::new(),
+        vehicle_settings: VEHICLE_BCM_UI_ORDER
+            .iter()
+            .map(|&k| VehicleSettingDescriptor {
+                key_id: k,
+                key: k.as_str().to_string(),
+                support: CapabilitySupport::Verified,
+                value_kind: u8::from(!k.is_bool()),
+                live_tx: true,
+            })
+            .collect(),
+        guest_storage: GuestStorageInfo {
+            path: "/var/lib/mzd/guest/greenlight".into(),
+            backing: GuestStorageBacking::Memory,
+            quota_bytes: 0,
+        },
+    };
+    let veh_st = KodoVehicleState::from_hal_hello(
+        &hello,
+        65,
+        |_| 0,
+        |k| {
+            if k.is_bool() {
+                VehicleSettingValue::Bool(vehicle_setting_default_i32(k) != 0)
+            } else {
+                VehicleSettingValue::Int(vehicle_setting_default_i32(k))
+            }
+        },
+    );
+    eng.handle_input(KodoInput::VehicleCapabilitiesUpdated(veh_st), now);
+
+    // Warm up streaming VBOs with peak i-ELOOP regen geometry before locking vbo_grow_count == 0
+    let eco_regen = EnergyEconomyEvent {
+        valid_mask: EEM_VALID_CLUSTER_AVG
+            | EEM_VALID_PULSES
+            | EEM_VALID_UNITS
+            | EEM_VALID_IELOOP_FLOW
+            | EEM_VALID_IELOOP_BARS
+            | EEM_VALID_IELOOP_TOTALS
+            | EEM_VALID_IELOOP_WARN
+            | EEM_VALID_ISTOP_STATE
+            | EEM_VALID_ISTOP_READINESS,
+        odo_pulse_total: 20_000,
+        fuel_pulse_total: 1_500,
+        cluster_avg_fuel_raw: 749,
+        dist_unit_cfg: 2,
+        cap_soc_level: 4,
+        cap_charge_bar_lvl: 4,
+        cap_soc_pct_warn: 72,
+        energy_flow_state: 1,
+        regen_bar_lvl: 4,
+        regen_power_iel_raw: 1800,
+        elec_load_iel_raw: 360,
+        istop_flags: ISTOP_FLAG_PT_READY | ISTOP_FLAG_DENY_AC,
+        ..EnergyEconomyEvent::default()
+    };
+    let maint = MaintenanceEvent {
+        valid_mask: MAINT_VALID_OIL_DTR_PCT
+            | MAINT_VALID_OIL_DTR_ACTIVE
+            | MAINT_VALID_OIL_DTR_WARN
+            | MAINT_VALID_OIL_LEVEL_MONITOR
+            | MAINT_VALID_OIL_LEVEL_SENS_WARN
+            | MAINT_VALID_MAINT_WRENCH,
+        oil_deterioration_pct: 74,
+        oil_deterioration_active: 1,
+        oil_deterioration_warn: 0,
+        oil_level_monitor: 4,
+        oil_level_sens_warn: 0,
+        maint_wrench_active: 0,
+        ..MaintenanceEvent::default()
+    };
+    // Settle initial wake animation (~1.0 s) and complete paced deferred warmup (identical to live
+    // greenlightd post-boot steady state) BEFORE opening Vehicle, proving even the VERY FIRST
+    // Home -> Vehicle (i-ELOOP) crossfade emits strictly 0 mid-transition `glBufferData` allocations!
+    eng.handle_input(KodoInput::GoScreen(Screen::Home), now);
+    for _ in 0..60 {
+        now += dt as f64;
+        eng.step(dt, now);
+        renderer.render_frame(&eng, 0);
+    }
+    assert!(renderer.is_deferred_warm_allowed());
+    while renderer.warm_next_deferred() {}
+    assert!(renderer.is_all_warmed());
+
+    // Reset counters: ALL Wave 29 transitions & screens below MUST emit 0 VBO reallocations!
+    mock_gl::reset_counters();
+
+    let mut check_frames = |e: &mut KodoEngine, t: &mut f64, tag: &str, count: usize| {
+        for i in 0..count {
+            *t += dt as f64;
+            e.step(dt, *t);
+            renderer.render_frame(e, 0);
+            let st = renderer.last_stats();
+            assert_eq!(st.vbo_grow_count, 0, "{tag} frame {i} grew VBO: {st:?}");
+            assert!(
+                st.draw_calls <= 10,
+                "{tag} frame {i} draw_calls={} > 10",
+                st.draw_calls
+            );
+            if i + 1 == count {
+                assert!(
+                    st.ribbon_verts > 0 && st.text_verts > 0,
+                    "{tag} final settled frame rendered empty: {st:?}"
+                );
+            }
+        }
+    };
+
+    // 1. Live Home -> Vehicle (i-ELOOP regen) crossfade + steady regen + discharge + unobserved
+    eng.handle_input(KodoInput::EnergyEconomyUpdated(eco_regen), now);
+    eng.handle_input(KodoInput::MaintenanceUpdated(maint), now);
+    eng.handle_input(KodoInput::GoScreen(Screen::Vehicle), now);
+    check_frames(&mut eng, &mut now, "Home->Vehicle/i-ELOOP regen", 24);
+    eng.handle_input(
+        KodoInput::EnergyEconomyUpdated(EnergyEconomyEvent {
+            energy_flow_state: 2,
+            cap_to_elec_active: 1,
+            regen_power_iel_raw: 0,
+            regen_bar_lvl: 0,
+            ..eco_regen
+        }),
+        now,
+    );
+    check_frames(&mut eng, &mut now, "Vehicle/i-ELOOP discharge", 12);
+    eng.handle_input(
+        KodoInput::EnergyEconomyUpdated(EnergyEconomyEvent::default()),
+        now,
+    );
+    check_frames(&mut eng, &mut now, "Vehicle/i-ELOOP unobserved", 8);
+
+    // 2. Economy tab (restore live eco & advance trip)
+    eng.handle_input(KodoInput::EnergyEconomyUpdated(eco_regen), now);
+    eng.handle_input(KodoInput::CommanderRotate(1), now);
+    assert_eq!(eng.frame().vehicle_tab, VehicleTab::Economy);
+    check_frames(&mut eng, &mut now, "Vehicle/Economy", 15);
+
+    // 3. Maintenance tab + ConfirmKind::MaintenanceReset overlay while parked
+    eng.handle_input(
+        KodoInput::VehicleMotionUpdated {
+            speed_kph_x10: 0,
+            gear: VehicleGear::Park,
+            parking_brake: true,
+        },
+        now,
+    );
+    eng.handle_input(KodoInput::CommanderRotate(1), now);
+    assert_eq!(eng.frame().vehicle_tab, VehicleTab::Maintenance);
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), now); // Actions zone
+    check_frames(&mut eng, &mut now, "Vehicle/Maintenance", 12);
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), now); // Open ConfirmKind::MaintenanceReset
+    assert!(eng.frame().confirm_active.is_some());
+    check_frames(&mut eng, &mut now, "Vehicle/Maintenance Confirm", 12);
+    eng.handle_input(KodoInput::KeyPress(HardKey::Back), now);
+
+    // 4. Home Stop 3 (5-bead liquid mercury via RibbonBatcher!)
+    eng.handle_input(KodoInput::GoScreen(Screen::Home), now);
+    while eng.frame().home_idx < HOME_STOP_VEHICLE {
+        eng.handle_input(KodoInput::CommanderRotate(1), now);
+    }
+    check_frames(&mut eng, &mut now, "Home/Stop 3 Vehicle", 15);
+
+    // 5. Settings -> Vehicle with "Park Required" and "Ignition Required" badges across rows
+    eng.handle_input(KodoInput::GoScreen(Screen::Settings), now);
+    eng.handle_input(
+        KodoInput::FocusSettingsCategory(SettingCategoryId::Vehicle),
+        now,
+    );
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), now);
+    eng.handle_input(
+        KodoInput::VehicleMotionUpdated {
+            speed_kph_x10: 300,
+            gear: VehicleGear::Drive,
+            parking_brake: false,
+        },
+        now,
+    );
+    for _ in 0..8 {
+        eng.handle_input(KodoInput::CommanderRotate(1), now);
+    }
+    check_frames(&mut eng, &mut now, "Settings/Vehicle Park Required", 12);
+    eng.handle_input(KodoInput::IgnitionStateChanged(IgnitionState::Acc), now);
+    check_frames(&mut eng, &mut now, "Settings/Vehicle Ignition Required", 10);
 }

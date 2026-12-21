@@ -3,10 +3,10 @@
 use super::{
     AudioSource, BOOT_VEIL_TIMEOUT_SECS, BootVeilPhase, CARPLAY_EXIT_SECS, CARPLAY_UNBLUR_SECS,
     CarPlayReturnTarget, ConfirmKind, FM_PRESETS, FmMode, HOME_STOP_CARPLAY, HOME_STOP_MAPS,
-    KodoAction, KodoEngine, LiveRdsOverlay, REVERSE_ENTRY_TRANSITION_SECS, ReverseExitPhase,
-    RowText, Screen, SettingKind, SettingRowId, SettingsZone, StackStr, StandbyMode, UsbDriveState,
-    UsbTrack, WAKE_REVEAL_D, WAKE_REVEAL_K, WAKE_REVEAL_SECS, WAKE_SLEEP_D, WAKE_SLEEP_K,
-    freq_to_x, preset_center_x,
+    HOME_STOP_VEHICLE, KodoAction, KodoEngine, LiveRdsOverlay, REVERSE_ENTRY_TRANSITION_SECS,
+    ReverseExitPhase, RowText, Screen, SettingKind, SettingRowId, SettingsZone, StackStr,
+    StandbyMode, UsbDriveState, UsbTrack, VehicleZone, WAKE_REVEAL_D, WAKE_REVEAL_K,
+    WAKE_REVEAL_SECS, WAKE_SLEEP_D, WAKE_SLEEP_K, freq_to_x, preset_center_x,
 };
 
 impl KodoEngine {
@@ -226,11 +226,13 @@ impl KodoEngine {
         self.springs.set_w.snap(0.0);
         self.springs.fm_w.snap(0.0);
         self.springs.maps_w.snap(0.0);
+        self.springs.vehicle_w.snap(0.0);
         self.springs.standby_w.snap(0.0);
         self.cp_unblur_elapsed_s = 0.0;
         self.springs.cp_w.snap(0.0);
         self.frame.screen_w = [0.0, 0.0, 0.0];
         self.frame.maps_w = 0.0;
+        self.frame.vehicle_w = 0.0;
         self.frame.standby_w = 0.0;
         self.frame.cp_w = 0.0;
         self.sync_frame_immediate();
@@ -296,7 +298,7 @@ impl KodoEngine {
                 self.stop_pairing_if_active();
                 self.close_device_horizon(true);
             }
-            if matches!(scr, Screen::Fm | Screen::Maps) {
+            if matches!(scr, Screen::Fm | Screen::Maps | Screen::Vehicle) {
                 self.explicit_launch_pending = false;
             }
         }
@@ -386,6 +388,9 @@ impl KodoEngine {
                 .maps_w
                 .snap(if scr == Screen::Maps { 1.0 } else { 0.0 });
             self.springs
+                .vehicle_w
+                .snap(if scr == Screen::Vehicle { 1.0 } else { 0.0 });
+            self.springs
                 .standby_w
                 .snap(if scr == Screen::CarPlayStandby {
                     1.0
@@ -436,6 +441,9 @@ impl KodoEngine {
         if !preserve_home_idx && scr == Screen::Maps {
             self.home_idx = HOME_STOP_MAPS;
         }
+        if !preserve_home_idx && scr == Screen::Vehicle {
+            self.home_idx = HOME_STOP_VEHICLE;
+        }
         self.screen = scr;
 
         // When exiting CarPlay directly onto a native screen (e.g. Long-Press Home -> Settings),
@@ -474,6 +482,18 @@ impl KodoEngine {
         let (fx, fy) = match scr {
             Screen::Home => (400.0, 236.0),
             Screen::Maps => (400.0, if self.map_pack_loaded { 326.0 } else { 266.0 }),
+            Screen::Vehicle => (
+                if self.vehicle_zone == VehicleZone::Tabs {
+                    self.springs.vehicle_tab_x.v
+                } else {
+                    400.0
+                },
+                if self.vehicle_zone == VehicleZone::Tabs {
+                    98.0
+                } else {
+                    266.0
+                },
+            ),
             Screen::CarPlayStandby => (
                 400.0,
                 match self.standby_mode {
@@ -629,6 +649,7 @@ impl KodoEngine {
                     | ConfirmKind::UsbKeyPrompt { .. }
                     | ConfirmKind::UsbUpdateConfirm { .. }
                     | ConfirmKind::UsbOsBundlePrompt { .. }
+                    | ConfirmKind::MaintenanceReset { .. }
             )
         ) {
             self.confirm = None;
@@ -727,9 +748,11 @@ impl KodoEngine {
                 self.springs.set_w.snap(0.0);
                 self.springs.fm_w.snap(0.0);
                 self.springs.maps_w.snap(0.0);
+                self.springs.vehicle_w.snap(0.0);
                 self.springs.standby_w.snap(0.0);
                 self.frame.screen_w = [0.0, 0.0, 0.0];
                 self.frame.maps_w = 0.0;
+                self.frame.vehicle_w = 0.0;
                 self.frame.standby_w = 0.0;
             }
             if had_live_camera {
@@ -796,6 +819,7 @@ impl KodoEngine {
         let sw = if dest == Screen::Settings { 1.0 } else { 0.0 };
         let fw = if dest == Screen::Fm { 1.0 } else { 0.0 };
         let mw = if dest == Screen::Maps { 1.0 } else { 0.0 };
+        let vw = if dest == Screen::Vehicle { 1.0 } else { 0.0 };
         let stw = if dest == Screen::CarPlayStandby {
             1.0
         } else {
@@ -805,10 +829,12 @@ impl KodoEngine {
         self.springs.set_w.snap(sw);
         self.springs.fm_w.snap(fw);
         self.springs.maps_w.snap(mw);
+        self.springs.vehicle_w.snap(vw);
         self.springs.standby_w.snap(stw);
         self.springs.cp_w.snap(0.0);
         self.frame.screen_w = [hw, sw, fw];
         self.frame.maps_w = mw;
+        self.frame.vehicle_w = vw;
         self.frame.standby_w = stw;
         self.frame.cp_w = 0.0;
     }

@@ -1,9 +1,15 @@
 //! Zero-SD dual-boot lifecycle state, safety interlocks, and reusable Zero-Box Confirm Overlays (#28, #29, #54, #55).
 
+use mzd_protocol::{
+    IgnitionState, MAINT_ACTION_RESET_AVG_FUEL, MAINT_ACTION_RESET_OIL_CHANGE,
+    MAINT_ACTION_RESET_SCHEDULED_MAINT, MAINT_ACTION_RESET_TIRE_ROTATION, MaintenanceAction,
+    VehicleGear,
+};
+
 use super::{
     ConfirmKind, InterlockBlockReason, KodoAction, KodoEngine, LifecycleOpKind, LifecycleOpState,
     Screen, SettingCategoryId, SettingRowId, SettingsZone, SystemLifecycleUiState, UsbKeyKind,
-    UsbOsBundleUi, UsbUpdateMode,
+    UsbOsBundleUi, UsbUpdateMode, VehicleTab,
 };
 
 impl KodoEngine {
@@ -123,6 +129,7 @@ impl KodoEngine {
                     ConfirmKind::UsbOsBundlePrompt { .. }
                         | ConfirmKind::UsbKeyPrompt { .. }
                         | ConfirmKind::UsbUpdateConfirm { .. }
+                        | ConfirmKind::MaintenanceReset { .. }
                 )
             ) {
                 self.confirm = None;
@@ -158,8 +165,20 @@ impl KodoEngine {
         self.open_confirm(ConfirmKind::UsbOsBundlePrompt { bundle });
     }
 
+    /// True when vehicle motion or gear state violates Layer-1's parked safety gate
+    /// (`speed_kph_x10 > 0`, `Drive`/`Low`/`Reverse`, or `lifecycle.is_moving_or_unparked()`).
+    pub(crate) fn is_vehicle_unparked_for_interlock(&self) -> bool {
+        self.lifecycle.is_moving_or_unparked()
+            || self.vehicle_tel.speed_kph_x10 > 0
+            || matches!(
+                self.vehicle_tel.gear,
+                VehicleGear::Drive | VehicleGear::Low | VehicleGear::Reverse
+            )
+    }
+
     /// Returns the right-aligned disabled badge (`"Park Required"`, `"Low Battery"`, `"Backup Missing"`,
-    /// `"Ignition Required"`, `"Busy"`) for safety-gated `Settings -> System` action rows when blocked (#55).
+    /// `"Ignition Required"`, `"Busy"`) for safety-gated `Settings -> System` & `Settings -> Vehicle`
+    /// rows when blocked (#55, Wave 29).
     pub fn setting_row_disabled_badge(&self, id: SettingRowId) -> Option<&'static str> {
         match id {
             SettingRowId::SystemBootOptions => self
@@ -171,7 +190,111 @@ impl KodoEngine {
             SettingRowId::SystemUsbKey => self
                 .effective_interlock_block(LifecycleOpKind::UsbUpdate)
                 .map(InterlockBlockReason::row_badge),
+            SettingRowId::VehicleSetting(key) => {
+                if self.hw_reverse_engaged || self.screen == Screen::Reverse {
+                    Some("Park Required")
+                } else if self.vehicle_tel.ignition != IgnitionState::Run {
+                    Some("Ignition Required")
+                } else if key.requires_parked() && self.is_vehicle_unparked_for_interlock() {
+                    Some("Park Required")
+                } else {
+                    None
+                }
+            }
+            SettingRowId::VehicleHudBrightnessPercent => {
+                if self.hw_reverse_engaged || self.screen == Screen::Reverse {
+                    Some("Park Required")
+                } else if self.vehicle_tel.ignition != IgnitionState::Run {
+                    Some("Ignition Required")
+                } else {
+                    None
+                }
+            }
             _ => None,
+        }
+    }
+
+    /// Disabled badge (`"Park Required"` / `"Ignition Required"`) for Vehicle app maintenance and
+    /// average-fuel resets (`CmdMaintenanceAction`, Wave 29).
+    pub fn maintenance_action_disabled_badge(&self) -> Option<&'static str> {
+        if self.hw_reverse_engaged || self.screen == Screen::Reverse {
+            Some("Park Required")
+        } else if self.vehicle_tel.ignition == IgnitionState::Off {
+            Some("Ignition Required")
+        } else if self.is_vehicle_unparked_for_interlock() {
+            Some("Park Required")
+        } else {
+            None
+        }
+    }
+
+    /// Canonical confirm-gated Vehicle reset specification `(action, title, detail)` by tab & row index.
+    pub const fn vehicle_reset_spec(
+        tab: VehicleTab,
+        idx: usize,
+    ) -> Option<(MaintenanceAction, &'static str, &'static str)> {
+        match (tab, idx) {
+            (VehicleTab::Economy, 0) => Some((
+                MaintenanceAction {
+                    action: MAINT_ACTION_RESET_AVG_FUEL,
+                    value_u8: 1,
+                    distance_u32: 0,
+                },
+                "Reset Average Fuel?",
+                "Clears cluster average fuel economy & trip baseline.",
+            )),
+            (VehicleTab::Maintenance, 0) => Some((
+                MaintenanceAction::reset_oil_deterioration(),
+                "Reset Oil Life?",
+                "Resets flexible engine oil life monitor to 100%.",
+            )),
+            (VehicleTab::Maintenance, 1) => Some((
+                MaintenanceAction {
+                    action: MAINT_ACTION_RESET_OIL_CHANGE,
+                    value_u8: 1,
+                    distance_u32: 0,
+                },
+                "Reset Oil Change?",
+                "Clears the oil change service reminder.",
+            )),
+            (VehicleTab::Maintenance, 2) => Some((
+                MaintenanceAction {
+                    action: MAINT_ACTION_RESET_SCHEDULED_MAINT,
+                    value_u8: 1,
+                    distance_u32: 0,
+                },
+                "Reset Scheduled Service?",
+                "Clears the scheduled maintenance reminder.",
+            )),
+            (VehicleTab::Maintenance, 3) => Some((
+                MaintenanceAction {
+                    action: MAINT_ACTION_RESET_TIRE_ROTATION,
+                    value_u8: 1,
+                    distance_u32: 0,
+                },
+                "Reset Tire Rotation?",
+                "Clears the tire rotation service reminder.",
+            )),
+            _ => None,
+        }
+    }
+
+    /// Open a confirm-gated Vehicle reset overlay if parked & ignition active, else show calm notice.
+    pub(crate) fn request_vehicle_reset(&mut self, tab: VehicleTab, idx: usize) {
+        if let Some(badge) = self.maintenance_action_disabled_badge() {
+            let msg = match badge {
+                "Ignition Required" => "Switch Ignition to ON to reset",
+                _ => "Shift to Park to reset",
+            };
+            self.set_status_notice_for(msg, 3.0);
+            return;
+        }
+        if let Some((action, title, detail)) = Self::vehicle_reset_spec(tab, idx) {
+            self.open_confirm(ConfirmKind::MaintenanceReset {
+                action,
+                title,
+                detail,
+            });
         }
     }
 
@@ -245,6 +368,11 @@ impl KodoEngine {
 
         // If vehicle starts moving or an interlock trips mid-confirm -> 0 ms abort!
         if next.is_moving_or_unparked() || next.interlock_block.is_some() {
+            if matches!(self.confirm, Some(ConfirmKind::MaintenanceReset { .. }))
+                && self.maintenance_action_disabled_badge().is_some()
+            {
+                self.confirm = None;
+            }
             if matches!(self.confirm, Some(ConfirmKind::UsbOsBundlePrompt { .. }))
                 && self.effective_usb_bundle_interlock_block(false).is_some()
             {
@@ -526,6 +654,27 @@ impl KodoEngine {
                     self.usb_os_bundle_dismissed_fp = Some(bundle.fingerprint);
                 }
             },
+            ConfirmKind::MaintenanceReset { action, .. } => {
+                if accepted {
+                    if let Some(badge) = self.maintenance_action_disabled_badge() {
+                        let msg = match badge {
+                            "Ignition Required" => "Switch Ignition to ON to reset",
+                            _ => "Shift to Park to reset",
+                        };
+                        self.set_status_notice_for(msg, 3.0);
+                    } else {
+                        if action.action == MAINT_ACTION_RESET_AVG_FUEL {
+                            self.vehicle_tel.trip_start_odo_pulse =
+                                Some(self.vehicle_tel.eco.odo_pulse_total);
+                            self.vehicle_tel.trip_start_fuel_pulse =
+                                Some(self.vehicle_tel.eco.fuel_pulse_total);
+                            self.vehicle_tel.regen_wh_accum = 0.0;
+                        }
+                        self.push_action(KodoAction::MaintenanceAction(action));
+                        self.set_status_notice_for("Reset sent to vehicle", 2.5);
+                    }
+                }
+            }
         }
         self.sync_frame_immediate();
     }

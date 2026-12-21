@@ -402,6 +402,31 @@ impl KodoRenderer {
                     meta_col,
                 );
             }
+            ConfirmKind::MaintenanceReset { title, detail, .. } => {
+                let title_px = fit_title_px(&self.text, title);
+                self.text.push_truncated(
+                    title,
+                    CONFIRM_B3_LEFT_MAX_W,
+                    CONFIRM_B3_LEFT_X,
+                    CONFIRM_B3_TITLE_Y,
+                    FontWeight::Medium,
+                    title_px,
+                    TextAlign::Left,
+                    rgba(RGB_WHITE, a),
+                );
+                self.text.push_wrapped(
+                    detail,
+                    CONFIRM_B3_LEFT_MAX_W + 16.0,
+                    2,
+                    28.0,
+                    CONFIRM_B3_LEFT_X,
+                    CONFIRM_B3_META_Y,
+                    FontWeight::Regular,
+                    FONT_MICRO,
+                    TextAlign::Left,
+                    meta_col,
+                );
+            }
         }
 
         // 4. Right column (x=469..744): spacious 78 px vertical rotary rows (29 px Med / 25 px Reg)
@@ -432,6 +457,7 @@ impl KodoRenderer {
                 kind: UsbKeyKind::Reinstall,
                 ..
             } => ["Cancel", "Reinstall", ""],
+            ConfirmKind::MaintenanceReset { .. } => ["Cancel", "Reset", ""],
         };
 
         // Continuous Gaussian proximity morph (`25 -> 29 px`, `0.62 -> 1.0` alpha, ZERO X-shift!)
@@ -760,9 +786,10 @@ impl KodoRenderer {
         let sw = f.screen_w[1].clamp(0.0, 1.0);
         let fw = f.screen_w[2].clamp(0.0, 1.0);
         let mw = f.maps_w.clamp(0.0, 1.0);
+        let vw = f.vehicle_w.clamp(0.0, 1.0);
         let stw = f.standby_w.clamp(0.0, 1.0);
-        let sub_w = (sw + fw + mw + stw).min(1.0);
-        let sub_non_standby_w = (sw + fw + mw).min(1.0);
+        let sub_w = (sw + fw + mw + vw + stw).min(1.0);
+        let sub_non_standby_w = (sw + fw + mw + vw).min(1.0);
 
         self.ribbons.clear();
         self.text.clear();

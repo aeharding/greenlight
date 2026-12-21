@@ -18,7 +18,8 @@ pub struct GlyphShape {
 /// - `0`: CarPlay — sculpted superellipse aperture (A) + curved inner play-drop (B)
 /// - `1`: FM / USB Audio — primary harmonic sine wave (A) + counter-harmonic silk wave (B)
 /// - `2`: Offline Maps (#24) — compass meridian ring (A) + sculpted navigation chevron (B)
-/// - `3` (or any `>= 3`): Settings — interlocking fluid dual-orbital rings tilted ±34° (`0.58 rad`)
+/// - `3`: Vehicle (Wave 29) — aerodynamic Kodo fastback roof/horizon sweep (A) + kinetic i-ELOOP energy arc (B)
+/// - `4` (or any `>= 4`): Settings — interlocking fluid dual-orbital rings tilted ±34° (`0.58 rad`)
 pub fn sample_glyph(idx: usize) -> GlyphShape {
     let mut a = [[0.0f32; 2]; MORPH_N + 1];
     let mut b = [[0.0f32; 2]; MORPH_N + 1];
@@ -49,7 +50,10 @@ pub fn sample_glyph(idx: usize) -> GlyphShape {
             let p1 = [6.5_f32, 0.0_f32];
             let p2 = [-4.2_f32, 5.5_f32];
             let (bx, by) = if tri_a < 1.0 {
-                (p0[0] + (p1[0] - p0[0]) * tri_a, p0[1] + (p1[1] - p0[1]) * tri_a)
+                (
+                    p0[0] + (p1[0] - p0[0]) * tri_a,
+                    p0[1] + (p1[1] - p0[1]) * tri_a,
+                )
             } else if tri_a < 2.0 {
                 let f = tri_a - 1.0;
                 (p1[0] + (p2[0] - p1[0]) * f, p1[1] + (p2[1] - p1[1]) * f)
@@ -91,6 +95,53 @@ pub fn sample_glyph(idx: usize) -> GlyphShape {
                 (p3[0] + (p0[0] - p3[0]) * f, p3[1] + (p0[1] - p3[1]) * f)
             };
             b[i] = [bx, by];
+        } else if idx == 3 {
+            // Vehicle (Wave 29): Iconic low-slung Kodo Mazda3 5-Door fastback silhouette (A)
+            // over a clean ground sill with dual recessed wheel arches (B).
+            let x = -22.0 + u * 44.0;
+            let roof = if u < 0.08 {
+                // Sculpted front nose rising cleanly to hood edge
+                let t = u / 0.08;
+                5.4 - 4.4 * (t * (2.0 - t))
+            } else if u < 0.34 {
+                // Long low Kodo hood sweeping gently toward the A-pillar
+                let t = (u - 0.08) / 0.26;
+                1.0 - 1.4 * t
+            } else if u < 0.56 {
+                // Raked windshield climbing smoothly into the crown of the roof
+                let t = (u - 0.34) / 0.22;
+                let s = t * t * (3.0 - 2.0 * t);
+                -0.4 - 7.8 * s
+            } else if u < 0.86 {
+                // Fastback roofline flowing smoothly into rear hatch spoiler
+                let t = (u - 0.56) / 0.30;
+                -8.2 + 3.0 * (t * t)
+            } else {
+                // Compact muscular hatch tail drop to rear bumper
+                let t = (u - 0.86) / 0.14;
+                -5.2 + 9.8 * (t * (2.0 - t * 0.6))
+            };
+            a[i] = [x, roof];
+
+            // Clean rocker sill with twin circular wheel wells at x = -11.5 and x = +12.0
+            let bx = -20.5 + u * 41.0;
+            let front_arch = {
+                let dx = (bx + 11.5) / 5.2;
+                if dx.abs() < 1.0 {
+                    (1.0 - dx * dx).sqrt() * 4.4
+                } else {
+                    0.0
+                }
+            };
+            let rear_arch = {
+                let dx = (bx - 12.0) / 5.2;
+                if dx.abs() < 1.0 {
+                    (1.0 - dx * dx).sqrt() * 4.4
+                } else {
+                    0.0
+                }
+            };
+            b[i] = [bx, 6.4 - front_arch.max(rear_arch)];
         } else {
             // Settings: Interlocking fluid dual-orbital rings (A tilted +34°, B tilted -34°)
             let rx = 15.5_f32;
@@ -106,20 +157,21 @@ pub fn sample_glyph(idx: usize) -> GlyphShape {
     GlyphShape { a, b }
 }
 
-/// Precomputes all 4 focal glyph stops once at `KodoEngine::new()`.
-pub fn sample_all_glyphs() -> [GlyphShape; 4] {
+/// Precomputes all 5 focal glyph stops once at `KodoEngine::new()`.
+pub fn sample_all_glyphs() -> [GlyphShape; 5] {
     [
         sample_glyph(0),
         sample_glyph(1),
         sample_glyph(2),
         sample_glyph(3),
+        sample_glyph(4),
     ]
 }
 
-/// Smoothstep-interpolates the 49 twin-contour vertices for continuous `scroll_pos` (`0.0..=3.0`)
+/// Smoothstep-interpolates the 49 twin-contour vertices for continuous `scroll_pos` (`0.0..=4.0`)
 /// directly into `out_a` and `out_b` with zero heap allocations.
 pub fn morph_glyph_into(
-    shapes: &[GlyphShape; 4],
+    shapes: &[GlyphShape; 5],
     scroll_pos: f32,
     out_a: &mut [[f32; 2]; MORPH_N + 1],
     out_b: &mut [[f32; 2]; MORPH_N + 1],

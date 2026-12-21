@@ -145,16 +145,16 @@ pub const HIT_USB_TAB: HitRect = HitRect::from_bounds(122.0, 0.0, 196.0, 64.0);
 // 2. Home Horizon, Liquid-Mercury Beads & Spatial Device / Pairing Horizon
 // ---------------------------------------------------------------------------
 
-/// Tight `170×52` GLES2 quad for the 4-bead `smin()` liquid-mercury indicator (`MERCURY_FRAG`).
-pub const HOME_MERCURY_QUAD: HitRect = HitRect::from_bounds(315.0, 404.0, 485.0, 456.0);
-/// First liquid-mercury bead X center, inter-bead pitch, and baseline Y (synced with `MERCURY_FRAG`).
-pub const HOME_BEAD_START_X: f32 = 346.0;
+/// Tight `206×52` logical quad for the 5-bead liquid-mercury Home indicator.
+pub const HOME_MERCURY_QUAD: HitRect = HitRect::from_bounds(297.0, 404.0, 503.0, 456.0);
+/// First liquid-mercury bead X center, inter-bead pitch, and baseline Y (5 stops centered at `400.0`).
+pub const HOME_BEAD_START_X: f32 = 328.0;
 pub const HOME_BEAD_PITCH: f32 = 36.0;
 pub const HOME_BEAD_Y: f32 = 430.0;
-/// Touch hit-rect over the 4-bead liquid-mercury indicator.
-pub const HIT_HOME_BEADS: HitRect = HitRect::from_bounds(315.0, 400.0, 485.0, 458.0);
+/// Touch hit-rect over the 5-bead liquid-mercury indicator.
+pub const HIT_HOME_BEADS: HitRect = HitRect::from_bounds(297.0, 400.0, 503.0, 458.0);
 
-/// Horizontal X center of Home liquid-mercury bead `idx` (`0..4`).
+/// Horizontal X center of Home liquid-mercury bead `idx` (`0..5`).
 #[inline]
 pub fn home_bead_x(idx: usize) -> f32 {
     HOME_BEAD_START_X + (idx as f32) * HOME_BEAD_PITCH
@@ -475,6 +475,76 @@ pub const fn confirm_touch_action_idx(action_count: u8, x: f32, y: f32) -> Optio
     }
 }
 
+// ---------------------------------------------------------------------------
+// 9. Native 3-Tab Kodo Obsidian Vehicle App (`renderer/vehicle.rs`, `touch.rs`)
+// ---------------------------------------------------------------------------
+
+/// Vehicle top tab label baseline Y (`78 px`) and luminous focus beam Y (`98 px`).
+pub const VEHICLE_TAB_Y: f32 = 78.0;
+pub const VEHICLE_TAB_BEAM_Y: f32 = 98.0;
+/// Horizontal centers of the 3 Vehicle tabs (`i-ELOOP`, `Economy`, `Maintenance`), exact match to `eloop-demo.js`.
+pub const VEHICLE_TAB_XS: [f32; 3] = [208.0, 400.0, 592.0];
+/// Touch hit-rect spanning the 3 Vehicle tab labels (`624×58 px`).
+pub const HIT_VEHICLE_TABS: HitRect = HitRect::from_bounds(88.0, 56.0, 712.0, 114.0);
+
+/// Center X coordinate of Vehicle tab `idx` (`0..3`).
+#[inline]
+pub const fn vehicle_tab_x(idx: usize) -> f32 {
+    match idx {
+        0 => VEHICLE_TAB_XS[0],
+        1 => VEHICLE_TAB_XS[1],
+        _ => VEHICLE_TAB_XS[2],
+    }
+}
+
+/// Map a touch `x` inside [`HIT_VEHICLE_TABS`] to tab index `0..3`.
+#[inline]
+pub fn vehicle_tab_index_at_x(x: f32) -> Option<usize> {
+    if x < HIT_VEHICLE_TABS.x0 || x > HIT_VEHICLE_TABS.x1 {
+        return None;
+    }
+    if x < (VEHICLE_TAB_XS[0] + VEHICLE_TAB_XS[1]) * 0.5 {
+        Some(0)
+    } else if x < (VEHICLE_TAB_XS[1] + VEHICLE_TAB_XS[2]) * 0.5 {
+        Some(1)
+    } else {
+        Some(2)
+    }
+}
+
+/// Economy tab `"Reset Average Fuel"` confirm-gated button hit-rect (`320×58 px`).
+pub const HIT_VEHICLE_ECO_RESET: HitRect = HitRect::from_bounds(240.0, 402.0, 560.0, 460.0);
+
+/// Maintenance tab right-column confirm-gated reset list geometry (`4` rows at `70 px` pitch).
+pub const VEHICLE_MAINT_ROW_TOP: f32 = 166.0;
+pub const VEHICLE_MAINT_ROW_PITCH: f32 = 70.0;
+pub const VEHICLE_MAINT_ROW_X0: f32 = 376.0;
+pub const VEHICLE_MAINT_ROW_X1: f32 = 756.0;
+
+/// Center Y coordinate of Maintenance tab reset row `idx` (`0..4`).
+#[inline]
+pub fn vehicle_maint_row_y(idx: usize) -> f32 {
+    VEHICLE_MAINT_ROW_TOP + (idx as f32) * VEHICLE_MAINT_ROW_PITCH
+}
+
+/// Touch hit-rect for Maintenance tab confirm-gated reset row `idx` (`380×64 px`).
+#[inline]
+pub fn vehicle_maint_action_rect(idx: usize) -> HitRect {
+    let cy = vehicle_maint_row_y(idx.min(3));
+    HitRect::from_bounds(
+        VEHICLE_MAINT_ROW_X0,
+        cy - 32.0,
+        VEHICLE_MAINT_ROW_X1,
+        cy + 32.0,
+    )
+}
+
+/// Hit-test a tap `(x, y)` against the 4 Maintenance tab reset rows (`0..4`).
+#[inline]
+pub fn vehicle_maint_action_at(x: f32, y: f32) -> Option<usize> {
+    (0..4).find(|&idx| vehicle_maint_action_rect(idx).contains(x, y))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -487,7 +557,7 @@ mod tests {
     fn all_hit_rects_fit_800x480_and_meet_automotive_min_target_size() {
         // Every interactive touch hit-rect on the 7" 133-PPI LVDS dash must fit inside 800x480
         // and satisfy ISO 15008 comfortable finger-target dimensions (>= 48 px in both axes).
-        let rects: [(&str, HitRect); 24] = [
+        let rects: [(&str, HitRect); 26] = [
             ("HIT_TOP_BACK", HIT_TOP_BACK),
             ("HIT_TOP_BACK_MAPS", HIT_TOP_BACK_MAPS),
             ("HIT_TOP_BACK_FM", HIT_TOP_BACK_FM),
@@ -512,6 +582,8 @@ mod tests {
             ("HIT_CARPLAY_OEM_RETURN", HIT_CARPLAY_OEM_RETURN),
             ("HIT_VOL_CRESCENT", HIT_VOL_CRESCENT),
             ("HIT_OVERLAY_ACTION_BAND", HIT_OVERLAY_ACTION_BAND),
+            ("HIT_VEHICLE_TABS", HIT_VEHICLE_TABS),
+            ("HIT_VEHICLE_ECO_RESET", HIT_VEHICLE_ECO_RESET),
         ];
 
         for (name, r) in rects {
@@ -590,12 +662,12 @@ mod tests {
         assert_eq!(HIT_TOP_BACK_FM.x1, HIT_FM_TAB.x0);
         assert_eq!(HIT_FM_TAB.x1, HIT_USB_TAB.x0);
 
-        // 2. Home liquid-mercury beads & Down-Bump / Horizon anchors
-        for i in 0..4 {
+        // 2. Home liquid-mercury beads & Down-Bump / Horizon anchors (5 stops)
+        for i in 0..5 {
             let bx = home_bead_x(i);
             assert!(HOME_MERCURY_QUAD.contains(bx, HOME_BEAD_Y));
             assert!(HIT_HOME_BEADS.contains(bx, HOME_BEAD_Y));
-            assert_eq!(home_bead_index_at_x(bx, 4), i);
+            assert_eq!(home_bead_index_at_x(bx, 5), i);
         }
         assert!(HIT_HOME_DOWN_BUMP.contains(SCREEN_CENTER_X, HOME_DOWN_CHEVRON_Y));
         assert!(
@@ -694,5 +766,19 @@ mod tests {
             confirm_action_hit_rect(3, 1).y1,
             confirm_action_hit_rect(3, 2).y0
         );
+
+        // 8. Native 3-tab Vehicle app anchors
+        for i in 0..3 {
+            let tx = vehicle_tab_x(i);
+            assert!(HIT_VEHICLE_TABS.contains(tx, VEHICLE_TAB_Y));
+            assert_eq!(vehicle_tab_index_at_x(tx), Some(i));
+        }
+        for i in 0..4 {
+            let r = vehicle_maint_action_rect(i);
+            assert!(r.within_viewport());
+            assert!(r.width() >= TOUCH_TARGET_MIN && r.height() >= TOUCH_TARGET_MIN);
+            let (cx, cy) = r.center();
+            assert_eq!(vehicle_maint_action_at(cx, cy), Some(i));
+        }
     }
 }
