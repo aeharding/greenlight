@@ -1051,6 +1051,9 @@ pub enum KodoInput {
     /// Wave 30: Authoritative `AckStatus::Ok` from `mzdd` on a user Maintenance reset, triggering
     /// the emerald chassis reset-wave sweep animation.
     MaintenanceResetConfirmed,
+    /// Wave 30: Roll back optimistic `oil_flexible` toggle in `KodoEngine` when `mzdd` rejects
+    /// `MAINT_ACTION_SET_OIL_MONITOR_MODE` or HAL is disconnected.
+    OilMonitorModeReverted(bool),
 }
 
 /// Zero-allocation `Copy` payload mirroring `mzd_protocol::VehicleSettingValue` for [`KodoAction`].

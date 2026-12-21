@@ -2294,7 +2294,7 @@ impl KodoRenderer {
         let (bx0, bx1, by) = (378.0f32, 744.0f32, 186.0f32);
         let max_val = unit.ribbon_max();
         let inst_norm = if is_fuel_cut {
-            1.0
+            if unit.higher_is_better() { 1.0 } else { 0.0 }
         } else {
             inst_opt
                 .map(|v| (v / max_val).clamp(0.0, 1.0))
@@ -2328,8 +2328,19 @@ impl KodoRenderer {
             },
         );
 
-        if is_fuel_cut {
+        if is_fuel_cut && unit.higher_is_better() {
             push_dfco_infinity(&mut self.ribbons, bx1 - uw - 28.0, 146.0, vis, day_boost);
+        } else if is_fuel_cut {
+            // Metric L/100km fuel-cut coast is strictly `0.0 L/100km` (NEVER `∞ L/100km`!).
+            self.text.push_text(
+                "0.0",
+                bx1 - uw - 10.0,
+                146.0,
+                FontWeight::Semibold,
+                28.0,
+                TextAlign::Right,
+                rgba(RGB_ICE_LIGHT, text_a),
+            );
         } else {
             self.str_buf.clear();
             if let Some(v) = inst_opt {
@@ -2395,12 +2406,22 @@ impl KodoRenderer {
             } else {
                 RGB_AMBER_RIB
             };
-            let glow_col = rgba(rib_rgb, (0.28 * vis * day_boost).min(1.0));
-            self.ribbons.begin_path(bx0, by, glow_col);
-            self.ribbons.path_line_to(fx, by, glow_col);
-            self.ribbons.stroke_path_glow(10.0, 0.24, false);
-            self.ribbons
-                .push_segment(bx0, by, fx, by, 4.8, rgba(rib_rgb, vis), true);
+            if fx > bx0 + 1.0 {
+                let glow_col = rgba(rib_rgb, (0.28 * vis * day_boost).min(1.0));
+                self.ribbons.begin_path(bx0, by, glow_col);
+                self.ribbons.path_line_to(fx, by, glow_col);
+                self.ribbons.stroke_path_glow(10.0, 0.24, false);
+                self.ribbons
+                    .push_segment(bx0, by, fx, by, 4.8, rgba(rib_rgb, vis), true);
+            } else if is_fuel_cut {
+                self.ribbons.push_radial_glow(
+                    fx,
+                    by,
+                    12.0,
+                    0.22,
+                    rgba(RGB_SKY_CYAN, (0.45 * vis * day_boost).min(1.0)),
+                );
+            }
             self.ribbons.push_disc(fx, by, 5.2, rgba(RGB_WHITE, vis));
         }
         if let Some(an) = avg_norm {

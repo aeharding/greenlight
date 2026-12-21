@@ -431,9 +431,9 @@ mod macos_preview {
                 fuel_pulse_total: 10_000,
                 cluster_avg_fuel_raw: 749, // 7.49 L/100km = 31.4 MPG
                 dist_unit_cfg: 2,          // miles / MPG
-                fuel_unit_cfg: 2,          // MPG (US)
-                regen_type: 2,             // i-ELOOP equipped
-                fuel_type: 10,             // i-stop equipped
+                fuel_unit_cfg: 1, // 0x0134 b11 US Mazda3 default (ignored when dist=2 Miles)
+                regen_type: 2,    // i-ELOOP equipped
+                fuel_type: 10,    // i-stop equipped
                 cap_soc_level: 5,
                 energy_flow_state: 2,
                 cap_to_elec_active: 1,
@@ -801,7 +801,7 @@ mod macos_preview {
                 fuel_pulse_total: 10_000,
                 cluster_avg_fuel_raw: 676, // 34.8 MPG
                 dist_unit_cfg: 2,          // miles
-                fuel_unit_cfg: 3,          // MPG (US)
+                fuel_unit_cfg: 1,          // 0x0134 b11 US Mazda3 default (dist=2 Miles -> MPG)
                 regen_type: 2,             // i-ELOOP equipped
                 fuel_type: 2,              // US Skyactiv-G (no i-stop — trim-honest hidden!)
                 cap_soc_level: 5,
@@ -998,17 +998,16 @@ mod macos_preview {
                 ..base_eco
             };
             e5.handle_input(KodoInput::EnergyEconomyUpdated(eco_trip), wt);
-            // Step 0.6 s coasting at 0 pedal + 0 fuel pulses so DFCO ∞ activates cleanly!
+            // Step >= 0.45 s coasting with real 0x0107 zero-fuel distance pulses (+100 odo = 20 m <= 250 guard, +0 fuel)
             e5.handle_input(KodoInput::GoScreen(Screen::Vehicle), wt);
             e5.handle_input(KodoInput::CommanderRotate(1), wt); // Tabs -> Economy
             let eco_dfco = EnergyEconomyEvent {
-                odo_pulse_total: eco_trip.odo_pulse_total + 800,
+                odo_pulse_total: eco_trip.odo_pulse_total + 100,
                 fuel_pulse_total: eco_trip.fuel_pulse_total,
-                svd_fuel_rate_raw: 0,
                 ..eco_trip
             };
             e5.handle_input(KodoInput::EnergyEconomyUpdated(eco_dfco), wt);
-            step_settled(&mut e5, 65, &mut wt);
+            step_settled(&mut e5, 40, &mut wt);
             e5.vehicle_telemetry_mut().skyline.seed_mpg_samples(
                 &[
                     26.4, 29.8, 34.2, 38.6, 31.5, 28.0, 35.4, 44.2, 39.8, 33.2, 30.4, 37.6, 42.0,

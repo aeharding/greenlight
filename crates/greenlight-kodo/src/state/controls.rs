@@ -1012,11 +1012,10 @@ impl KodoEngine {
                     .vehicle_maint_edit_row
                     .min(next_count.saturating_sub(1));
                 self.vehicle_maint_adjusting = false;
+                // Wait for `mzdd` `AckStatus::Ok` before persisting `oil_flexible` into
+                // `settings.json` (and roll back cleanly via `OilMonitorModeReverted` on rejection).
                 self.push_action(KodoAction::MaintenanceAction(
                     MaintenanceAction::set_oil_monitor_mode(if next_flex { 2 } else { 1 }),
-                ));
-                self.push_action(KodoAction::MaintenanceSchedulesUpdated(
-                    self.vehicle_tel.maint_schedules,
                 ));
             }
             MaintenanceEditRowKind::DistanceSlider | MaintenanceEditRowKind::TimeSlider => {

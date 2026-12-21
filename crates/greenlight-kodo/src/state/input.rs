@@ -372,6 +372,9 @@ impl KodoEngine {
             }
             KodoInput::PowertrainUpdated(pt) => {
                 self.vehicle_tel.powertrain.merge_from(&pt);
+                if let Some(raw_fuel) = pt.fuel_level_raw {
+                    self.vehicle_tel.ingest_fuel_level_raw(raw_fuel);
+                }
                 let odo = self.vehicle_tel.powertrain.odometer_km;
                 let day = self.vehicle_tel.utc_day;
                 if self
@@ -410,6 +413,16 @@ impl KodoEngine {
             }
             KodoInput::MaintenanceResetConfirmed => {
                 self.vehicle_maint_reset_wave = 1.0;
+            }
+            KodoInput::OilMonitorModeReverted(prev_flexible) => {
+                self.vehicle_tel.maint_schedules.oil_flexible = prev_flexible;
+                let svc =
+                    super::vehicle::MaintenanceServiceId::from_index(self.vehicle_maint_focus_row);
+                let (_, next_count) = self.vehicle_tel.maint_schedules.edit_rows(svc);
+                self.vehicle_maint_edit_row = self
+                    .vehicle_maint_edit_row
+                    .min(next_count.saturating_sub(1));
+                self.vehicle_maint_adjusting = false;
             }
             KodoInput::VehicleMotionUpdated {
                 speed_kph_x10,

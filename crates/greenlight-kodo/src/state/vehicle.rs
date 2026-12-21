@@ -488,13 +488,13 @@ impl EconomySkylineRing {
         }
 
         // Instantaneous DFCO (deceleration fuel-cut coast) detection:
-        // Moving >= 10 km/h with engine spinning (> 500 RPM or unknown) and zero fuel injection.
+        // Moving >= 10 km/h with engine spinning (> 500 RPM or unknown) and real `0x0107`
+        // zero-fuel-pulse distance (`dist >= 0.002 km` and `fuel <= 0.000_05 L`).
+        // NOTE: Do NOT use `0x0149 svd_fuel_rate_raw` — that field is `SvdFuelRate_D_Actl`
+        // (fuel saved by i-stop/i-ELOOP in 8 nL/s), NOT fuel injection rate!
         let moving_fast = speed_kph_x10 >= 100 || pt.pcm_speed_kph_x100.is_some_and(|s| s >= 1_000);
         let engine_running = pt.engine_rpm.is_none_or(|r| r >= 500);
         let zero_pedal = pt.accel_pedal_raw == Some(0);
-        let zero_svd_fuel = (eco.valid_mask & EEM_VALID_IELOOP_TOTALS) != 0
-            && eco.svd_fuel_rate_raw == 0
-            && moving_fast;
 
         self.inst_elapsed_s += dt;
         if self.inst_elapsed_s >= 1.0 {
@@ -504,9 +504,7 @@ impl EconomySkylineRing {
                 self.instant_is_dfco = false;
                 self.dfco_hold_s = 0.0;
                 self.instant_l_per_100km = None;
-            } else if engine_running
-                && ((dist >= 0.002 && fuel <= 0.000_05) || (zero_pedal && zero_svd_fuel))
-            {
+            } else if engine_running && dist >= 0.002 && fuel <= 0.000_05 {
                 self.dfco_hold_s = (self.dfco_hold_s + self.inst_elapsed_s).min(10.0);
                 self.instant_is_dfco = true;
                 self.instant_l_per_100km = Some(0.0);
@@ -522,15 +520,22 @@ impl EconomySkylineRing {
             self.inst_elapsed_s = 0.0;
             self.inst_dist_km = 0.0;
             self.inst_fuel_l = 0.0;
-        } else if moving_fast && engine_running && zero_pedal && zero_svd_fuel {
+        } else if moving_fast
+            && engine_running
+            && zero_pedal
+            && self.inst_dist_km >= 0.002
+            && self.inst_fuel_l <= 0.000_05
+        {
             self.dfco_hold_s = (self.dfco_hold_s + dt).min(10.0);
             if self.dfco_hold_s >= 0.45 {
                 self.instant_is_dfco = true;
                 self.instant_l_per_100km = Some(0.0);
             }
-        } else if !moving_fast {
-            self.instant_is_dfco = false;
+        } else if !moving_fast || self.inst_fuel_l > 0.000_05 {
             self.dfco_hold_s = 0.0;
+            if !moving_fast {
+                self.instant_is_dfco = false;
+            }
         }
 
         // Advance 1-minute Skyline bucket whenever vehicle has valid pulse telemetry.
@@ -1209,6 +1214,9 @@ pub struct KodoVehicleTelemetry {
     pub skyline: EconomySkylineRing,
     pub recent_drives: RecentDrivesRing,
     pub maint_schedules: KodoMaintenanceSchedules,
+    /// Slosh-damped `0x011B` fuel gauge level (0.25 L/unit) preventing 1 Hz driving range bounce.
+    pub fuel_level_smoothed: Option<f32>,
+    fuel_refuel_streak: i8,
 }
 
 impl Default for KodoVehicleTelemetry {
@@ -1238,6 +1246,8 @@ impl Default for KodoVehicleTelemetry {
             skyline: EconomySkylineRing::default(),
             recent_drives: RecentDrivesRing::default(),
             maint_schedules: KodoMaintenanceSchedules::default(),
+            fuel_level_smoothed: None,
+            fuel_refuel_streak: 0,
         }
     }
 }
@@ -1263,7 +1273,7 @@ impl KodoVehicleTelemetry {
     }
 
     /// True when the Vehicle app should display imperial distance units (`mi`, `mph`),
-    /// honoring live BCM `DistanceUnitMiles` first, then `0x0124` `dist_unit_cfg`, defaulting US imperial.
+    /// honoring live BCM `DistanceUnitMiles` first, then `0x0134` `dist_unit_cfg`, defaulting US imperial.
     pub fn is_imperial_units(&self, vehicle_state: &KodoVehicleState) -> bool {
         if let Some(slot) =
             super::data::vehicle_setting_key_slot(VehicleSettingKey::DistanceUnitMiles)
@@ -1277,22 +1287,69 @@ impl KodoVehicleTelemetry {
         true
     }
 
-    /// Canonical fuel economy unit honoring `0x0124` `fuel_unit_cfg` and BCM distance unit.
+    /// Canonical fuel economy unit matching Stock `svcjcieem.so :: EEM_GET_FuelEconomyUnit`
+    /// (`@ 0xfe94..0xff9c`) + `EEM_GET_FuelEconomyUnit_KM` (`@ 0x10044..0x1009c`):
+    /// - When distance is Miles (`is_imperial_units == true`): always returns `MPG` without
+    ///   consulting `0x0134 b11` (`AVGFUELUNITCNFG_D_INIT`).
+    /// - When distance is Metric (`km`): `fuel_unit_cfg == 2` selects `km/L`, while `0 | 1` (and
+    ///   default) select `L/100km`.
     pub fn fuel_unit(&self, vehicle_state: &KodoVehicleState) -> FuelEconomyUnit {
-        let imperial = self.is_imperial_units(vehicle_state);
-        if (self.eco.valid_mask & EEM_VALID_UNITS) != 0 {
-            match self.eco.fuel_unit_cfg {
-                1 => return FuelEconomyUnit::KmPerL,
-                2 => return FuelEconomyUnit::LPer100Km,
-                3 => return FuelEconomyUnit::MpgUs,
-                4 => return FuelEconomyUnit::MpgUk,
-                _ => {}
-            }
+        if self.is_imperial_units(vehicle_state) {
+            return FuelEconomyUnit::MpgUs;
         }
-        if imperial {
-            FuelEconomyUnit::MpgUs
+        if (self.eco.valid_mask & EEM_VALID_UNITS) != 0 && self.eco.fuel_unit_cfg == 2 {
+            FuelEconomyUnit::KmPerL
         } else {
             FuelEconomyUnit::LPer100Km
+        }
+    }
+
+    /// Ingest a live `0x011B (mask=0x04)` fuel tank gauge byte (`1..=254`, 0.25 L/step) with heavy
+    /// driving slosh rejection (real Mazda3 corpus sloshes `17..74` at 1 Hz while driving) while
+    /// still snapping cleanly on sustained stationary refuels.
+    pub fn ingest_fuel_level_raw(&mut self, raw: u8) {
+        if raw == 0 || raw == 0xFF {
+            return;
+        }
+        let raw_f = f32::from(raw);
+        let Some(cur) = self.fuel_level_smoothed else {
+            self.fuel_level_smoothed = Some(raw_f);
+            self.fuel_refuel_streak = 0;
+            return;
+        };
+        let parked =
+            self.speed_kph_x10 < 20 && self.powertrain.pcm_speed_kph_x100.is_none_or(|s| s < 200);
+        if parked {
+            let delta = raw_f - cur;
+            if delta >= 8.0 {
+                self.fuel_refuel_streak = if self.fuel_refuel_streak > 0 {
+                    self.fuel_refuel_streak.saturating_add(1)
+                } else {
+                    1
+                };
+                if self.fuel_refuel_streak >= 4 {
+                    self.fuel_level_smoothed = Some(raw_f);
+                    self.fuel_refuel_streak = 0;
+                }
+            } else if delta <= -8.0 {
+                self.fuel_refuel_streak = if self.fuel_refuel_streak < 0 {
+                    self.fuel_refuel_streak.saturating_sub(1)
+                } else {
+                    -1
+                };
+                if self.fuel_refuel_streak <= -4 {
+                    self.fuel_level_smoothed = Some(raw_f);
+                    self.fuel_refuel_streak = 0;
+                }
+            } else {
+                self.fuel_refuel_streak = 0;
+                self.fuel_level_smoothed = Some(cur + delta * 0.12);
+            }
+        } else {
+            self.fuel_refuel_streak = 0;
+            // Slew-clamped slosh damper: <= 0.10 units/sample (~0.025 L/s) eliminates ±60 mi bounce.
+            let clamped_delta = (raw_f - cur).clamp(-2.0, 2.0);
+            self.fuel_level_smoothed = Some(cur + clamped_delta * 0.05);
         }
     }
 
@@ -1376,18 +1433,23 @@ impl KodoVehicleTelemetry {
             .and_then(|l100| unit.from_l_per_100km(l100))
     }
 
-    /// Estimated remaining driving range in km from `0x011B` fuel gauge (`fuel_level_raw`,
-    /// ~50 L Skyactiv-G BM Mazda3 tank) and live fuel economy, or `None` when unobserved.
+    /// Estimated remaining driving range in km from slosh-damped `0x011B` fuel gauge
+    /// (~50 L Skyactiv-G BM Mazda3 tank) and live fuel economy, or `None` when unobserved.
     pub fn estimated_range_km(&self) -> Option<f32> {
-        let fuel_raw = self.powertrain.fuel_level_raw?;
-        if fuel_raw == 0 || fuel_raw == 0xFF {
+        let fuel_units = self.fuel_level_smoothed.or_else(|| {
+            self.powertrain
+                .fuel_level_raw
+                .filter(|&r| r > 0 && r != 0xFF)
+                .map(f32::from)
+        })?;
+        if fuel_units <= 0.0 {
             return None;
         }
         let l100 = self
             .cluster_avg_l_per_100km()
             .or_else(|| self.trip_avg_l_per_100km())?;
         // Mazda BM tank level byte: 0..=200 (0.25 L/step up to ~50 L; clamp to 50 L max).
-        let liters = (f32::from(fuel_raw) * 0.25).clamp(0.0, 50.0);
+        let liters = (fuel_units * 0.25).clamp(0.0, 50.0);
         Some(((liters / l100) * 100.0).clamp(0.0, 1_500.0))
     }
 

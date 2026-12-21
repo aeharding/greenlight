@@ -68,9 +68,9 @@ use mzd_protocol::{
     HalCommand, HalEvent, HalFrame, INPUT_FLAG_STEALTH_DARK, INPUT_FLAG_WAKE_CONSUMED,
     IgnitionState, InputKind, InputPhase, MAINT_ACTION_RESET_OIL_CHANGE,
     MAINT_ACTION_RESET_OIL_DETERIORATION, MAINT_ACTION_RESET_SCHEDULED_MAINT,
-    MAINT_ACTION_RESET_TIRE_ROTATION, MaintenanceAction, MzdFlags, MzdInputEvent, NightModePolicy,
-    RadioBand, RotaryId, StateSnapshot, UsbUpdateMode, VehicleGear,
-    VehicleSettingKey as MzdVehicleSettingKey, VehicleSettingValue,
+    MAINT_ACTION_RESET_TIRE_ROTATION, MAINT_ACTION_SET_OIL_MONITOR_MODE, MaintenanceAction,
+    MzdFlags, MzdInputEvent, NightModePolicy, RadioBand, RotaryId, StateSnapshot, UsbUpdateMode,
+    VehicleGear, VehicleSettingKey as MzdVehicleSettingKey, VehicleSettingValue,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::os::unix::io::RawFd;
@@ -2411,6 +2411,72 @@ fn maybe_sync_maint_cluster_plan(
     }
 }
 
+/// Concise driver-facing notice for a rejected user-initiated Maintenance HAL command.
+fn maint_action_ack_error_notice(action: u8, status: AckStatus, detail: &str) -> &str {
+    if status == AckStatus::BlockedByInterlock {
+        if action == MAINT_ACTION_SET_OIL_MONITOR_MODE {
+            "Shift to Park (IG-ON) to change oil mode"
+        } else {
+            "Shift to Park (IG-ON) to reset"
+        }
+    } else if !detail.is_empty() {
+        detail
+    } else if action == MAINT_ACTION_SET_OIL_MONITOR_MODE {
+        "Oil mode change unavailable"
+    } else {
+        "Vehicle action unavailable"
+    }
+}
+
+/// Reconcile a user-initiated Maintenance HAL ACK against `KodoEngine` and `GuestStorage`.
+/// Returns `true` when cluster maintenance sync should be refreshed (e.g., confirmed or rolled-back
+/// oil monitor mode switch).
+fn apply_user_maint_action_ack(
+    act: MaintenanceAction,
+    ack: &mzd_protocol::HalAck,
+    rev_hw: bool,
+    elapsed_s: f64,
+    engine: &mut KodoEngine,
+    storage: &mut GuestStorage,
+) -> bool {
+    if act.action == MAINT_ACTION_SET_OIL_MONITOR_MODE {
+        if ack.status == AckStatus::Ok {
+            let _ = storage.set_maintenance_schedules(engine.vehicle_telemetry().maint_schedules);
+        } else {
+            // Roll back optimistic toggle in both KodoEngine and GuestStorage so UI & settings.json
+            // never desync from the real PCM mode when mzdd rejects the write.
+            let prev_flexible = act.value_u8 != 2;
+            engine.handle_input(KodoInput::OilMonitorModeReverted(prev_flexible), elapsed_s);
+            let _ = storage.set_maintenance_schedules(engine.vehicle_telemetry().maint_schedules);
+            if !rev_hw {
+                engine.set_status_notice_for(
+                    maint_action_ack_error_notice(act.action, ack.status, &ack.detail),
+                    3.0,
+                );
+            }
+        }
+        return true;
+    }
+
+    if ack.status == AckStatus::Ok
+        && matches!(
+            act.action,
+            MAINT_ACTION_RESET_OIL_DETERIORATION
+                | MAINT_ACTION_RESET_OIL_CHANGE
+                | MAINT_ACTION_RESET_TIRE_ROTATION
+                | MAINT_ACTION_RESET_SCHEDULED_MAINT
+        )
+    {
+        engine.handle_input(KodoInput::MaintenanceResetConfirmed, elapsed_s);
+    } else if ack.status != AckStatus::Ok && !rev_hw {
+        engine.set_status_notice_for(
+            maint_action_ack_error_notice(act.action, ack.status, &ack.detail),
+            3.0,
+        );
+    }
+    false
+}
+
 /// Push persisted Guest display preferences to `mzdd` (called on boot and on `mzdd` reconnect).
 fn push_display_prefs_to_mzdd(settings: &GuestSettings, mzd: &mut MzdGuestClient) {
     let _ = mzd.send_cmd(HalCommand::SetNightMode {
@@ -4259,9 +4325,32 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                     }
                     HalEvent::Maintenance(ev) => {
                         engine.handle_input(KodoInput::MaintenanceUpdated(ev), elapsed_s);
+                        maybe_sync_maint_cluster_plan(
+                            &mut mzd,
+                            &engine,
+                            rev_hw,
+                            last_ignition,
+                            last_speed_kph_x10,
+                            last_vehicle_gear,
+                            &mut pending_maint_cmds,
+                            &mut last_synced_maint_plan,
+                        );
                     }
                     HalEvent::Powertrain(pt) => {
+                        let has_odo = pt.odometer_km.is_some();
                         engine.handle_input(KodoInput::PowertrainUpdated(pt), elapsed_s);
+                        if has_odo {
+                            maybe_sync_maint_cluster_plan(
+                                &mut mzd,
+                                &engine,
+                                rev_hw,
+                                last_ignition,
+                                last_speed_kph_x10,
+                                last_vehicle_gear,
+                                &mut pending_maint_cmds,
+                                &mut last_synced_maint_plan,
+                            );
+                        }
                     }
                     HalEvent::Lifecycle {
                         storage: backing,
@@ -4330,28 +4419,26 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                             ack.status,
                             ack.detail
                         );
-                        if is_user {
-                            if ack.status == AckStatus::Ok
-                                && matches!(
-                                    act.action,
-                                    MAINT_ACTION_RESET_OIL_DETERIORATION
-                                        | MAINT_ACTION_RESET_OIL_CHANGE
-                                        | MAINT_ACTION_RESET_TIRE_ROTATION
-                                        | MAINT_ACTION_RESET_SCHEDULED_MAINT
-                                )
-                            {
-                                engine
-                                    .handle_input(KodoInput::MaintenanceResetConfirmed, elapsed_s);
-                            } else if ack.status != AckStatus::Ok && !rev_hw {
-                                let msg = if ack.status == AckStatus::BlockedByInterlock {
-                                    "Shift to Park (IG-ON) to reset"
-                                } else if !ack.detail.is_empty() {
-                                    ack.detail.as_str()
-                                } else {
-                                    "Vehicle action unavailable"
-                                };
-                                engine.set_status_notice_for(msg, 3.0);
-                            }
+                        if is_user
+                            && apply_user_maint_action_ack(
+                                act,
+                                &ack,
+                                rev_hw,
+                                elapsed_s,
+                                &mut engine,
+                                &mut storage,
+                            )
+                        {
+                            maybe_sync_maint_cluster_plan(
+                                &mut mzd,
+                                &engine,
+                                rev_hw,
+                                last_ignition,
+                                last_speed_kph_x10,
+                                last_vehicle_gear,
+                                &mut pending_maint_cmds,
+                                &mut last_synced_maint_plan,
+                            );
                         }
                     }
                     if pending_usb_update_cmd_id == Some(id) {
@@ -5578,8 +5665,20 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                             pending_maint_cmds.clear();
                         }
                         pending_maint_cmds.insert(id, (action, true));
-                    } else if !rev_hw {
-                        engine.set_status_notice_for("Mazda HAL unavailable", 3.0);
+                    } else {
+                        if action.action == MAINT_ACTION_SET_OIL_MONITOR_MODE {
+                            let prev_flexible = action.value_u8 != 2;
+                            engine.handle_input(
+                                KodoInput::OilMonitorModeReverted(prev_flexible),
+                                elapsed_s,
+                            );
+                            let _ = storage.set_maintenance_schedules(
+                                engine.vehicle_telemetry().maint_schedules,
+                            );
+                        }
+                        if !rev_hw {
+                            engine.set_status_notice_for("Mazda HAL unavailable", 3.0);
+                        }
                     }
                 }
                 KodoAction::MaintenanceSchedulesUpdated(sched) => {
@@ -5815,6 +5914,18 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
             if utc_day_now != last_utc_day {
                 last_utc_day = utc_day_now;
                 engine.handle_input(KodoInput::UtcDayUpdated(last_utc_day), elapsed_s);
+                if last_utc_day.is_some() {
+                    maybe_sync_maint_cluster_plan(
+                        &mut mzd,
+                        &engine,
+                        rev_hw,
+                        last_ignition,
+                        last_speed_kph_x10,
+                        last_vehicle_gear,
+                        &mut pending_maint_cmds,
+                        &mut last_synced_maint_plan,
+                    );
+                }
             }
             if let Some((usb_st, tracks)) = media::cached_usb_kodo_snapshot(&mut last_usb_gen) {
                 engine.set_usb_tracks(usb_st, &tracks);
@@ -10259,5 +10370,98 @@ mod tests {
             vehicle_setting_ack_error_notice(AckStatus::InvalidValue, ""),
             "Option not supported on this trim"
         );
+    }
+
+    #[test]
+    fn wave30_oil_mode_ack_commit_rollback_and_notice_text() {
+        let dir = PathBuf::from(format!(
+            "/tmp/gl-sup-w30-oilmode-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut storage = GuestStorage::open(dir.clone(), 4 * 1024 * 1024);
+        let mut engine = KodoEngine::new_live();
+        assert!(engine.vehicle_telemetry().maint_schedules.oil_flexible);
+        assert!(storage.settings().maintenance_schedules.oil_flexible);
+
+        // 1. User toggles Flexible -> Fixed (value_u8 = 1), mzdd rejects with BlockedByInterlock:
+        //    both KodoEngine AND GuestStorage stay Flexible + show oil-mode-specific notice!
+        engine.vehicle_telemetry_mut().maint_schedules.oil_flexible = false;
+        let act_to_fixed = MaintenanceAction::set_oil_monitor_mode(1);
+        let ack_blocked = mzd_protocol::HalAck {
+            status: AckStatus::BlockedByInterlock,
+            detail: String::new(),
+            persisted: false,
+        };
+        assert!(apply_user_maint_action_ack(
+            act_to_fixed,
+            &ack_blocked,
+            false,
+            1.0,
+            &mut engine,
+            &mut storage,
+        ));
+        assert!(engine.vehicle_telemetry().maint_schedules.oil_flexible);
+        assert!(storage.settings().maintenance_schedules.oil_flexible);
+        assert_eq!(
+            engine.frame().status_notice.as_str(),
+            "Shift to Park (IG-ON) to change oil mode"
+        );
+
+        // 2. Even if storage had been dirtied concurrently before a DisabledByPolicy rejection,
+        //    rollback restores both KodoEngine and GuestStorage cleanly!
+        engine.vehicle_telemetry_mut().maint_schedules.oil_flexible = false;
+        let _ = storage.set_maintenance_schedules(engine.vehicle_telemetry().maint_schedules);
+        assert!(!storage.settings().maintenance_schedules.oil_flexible);
+        let ack_disabled = mzd_protocol::HalAck {
+            status: AckStatus::DisabledByPolicy,
+            detail: "live TX disabled".into(),
+            persisted: false,
+        };
+        assert!(apply_user_maint_action_ack(
+            act_to_fixed,
+            &ack_disabled,
+            false,
+            2.0,
+            &mut engine,
+            &mut storage,
+        ));
+        assert!(engine.vehicle_telemetry().maint_schedules.oil_flexible);
+        assert!(storage.settings().maintenance_schedules.oil_flexible);
+        assert_eq!(engine.frame().status_notice.as_str(), "live TX disabled");
+
+        // 3. On AckStatus::Ok, Fixed mode commits cleanly to GuestStorage!
+        engine.vehicle_telemetry_mut().maint_schedules.oil_flexible = false;
+        let ack_ok = mzd_protocol::HalAck {
+            status: AckStatus::Ok,
+            detail: String::new(),
+            persisted: true,
+        };
+        assert!(apply_user_maint_action_ack(
+            act_to_fixed,
+            &ack_ok,
+            false,
+            3.0,
+            &mut engine,
+            &mut storage,
+        ));
+        assert!(!engine.vehicle_telemetry().maint_schedules.oil_flexible);
+        assert!(!storage.settings().maintenance_schedules.oil_flexible);
+
+        // 4. Reset action interlock keeps "Shift to Park (IG-ON) to reset" copy intact.
+        assert_eq!(
+            maint_action_ack_error_notice(
+                MAINT_ACTION_RESET_OIL_CHANGE,
+                AckStatus::BlockedByInterlock,
+                "",
+            ),
+            "Shift to Park (IG-ON) to reset"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

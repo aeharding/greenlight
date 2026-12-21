@@ -8291,18 +8291,35 @@ fn wave30_economy_skyline_dfco_and_recent_drives() {
         }),
         1.0,
     );
-    // Coast 0.8 s at zero pedal & zero fuel -> DFCO triggers cleanly!
+    // 1. SvdFuelRate_D_Actl == 0 MUST NOT false-trigger DFCO when real 0x0107 fuel pulses are firing!
     eng.handle_input(
         KodoInput::EnergyEconomyUpdated(EnergyEconomyEvent {
-            valid_mask: EEM_VALID_PULSES,
-            odo_pulse_total: 10_150,
-            fuel_pulse_total: 1_000,
+            valid_mask: EEM_VALID_PULSES | mzd_protocol::EEM_VALID_IELOOP_TOTALS,
+            odo_pulse_total: 10_100,
+            fuel_pulse_total: 1_010, // nonzero real fuel injection!
             svd_fuel_rate_raw: 0,
             ..EnergyEconomyEvent::default()
         }),
         1.1,
     );
     let mut t = step_frames(&mut eng, 50, 1.0 / 60.0, 1.1);
+    assert!(
+        !eng.vehicle_telemetry().skyline.instant_is_dfco,
+        "svd_fuel_rate_raw == 0 must NOT trigger DFCO while 0x0107 fuel pulses are firing"
+    );
+
+    // 2. Real 0x0107 zero-fuel coast pulses (+100 odo = 20 m <= 250 guard, +0 fuel) DO trigger DFCO cleanly!
+    eng.handle_input(
+        KodoInput::EnergyEconomyUpdated(EnergyEconomyEvent {
+            valid_mask: EEM_VALID_PULSES | mzd_protocol::EEM_VALID_IELOOP_TOTALS,
+            odo_pulse_total: 10_200,
+            fuel_pulse_total: 1_010,
+            svd_fuel_rate_raw: 32_500, // constant real-car Mazda3 SvdFuelRate value!
+            ..EnergyEconomyEvent::default()
+        }),
+        t,
+    );
+    t = step_frames(&mut eng, 40, 1.0 / 60.0, t);
     assert!(eng.vehicle_telemetry().skyline.instant_is_dfco);
 
     // Load 6 recent drives & verify 7th push evicts oldest cleanly (cap == RECENT_DRIVES_MAX)
@@ -8502,6 +8519,167 @@ fn wave30_maintenance_concept_c_drilldown_sliders_cluster_sync_and_interlock() {
     eng.handle_input(KodoInput::MaintenanceResetConfirmed, 1.25);
     let _ = step_frames(&mut eng, 1, 1.0 / 60.0, 1.25);
     assert!(eng.frame().vehicle_maint_reset_wave > 0.8);
+
+    // OilMonitorModeReverted rolls back `oil_flexible` and clamps `vehicle_maint_edit_row` cleanly!
+    eng.handle_input(KodoInput::KeyPress(HardKey::Back), 1.30); // Exit Tire drill-down
+    eng.handle_input(KodoInput::CommanderRotate(-1), 1.31); // Focus Oil Change
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), 1.32); // Enter Oil drill-down (Fixed=5 or Flex=3)
+    eng.vehicle_telemetry_mut().maint_schedules.oil_flexible = false;
+    eng.handle_input(KodoInput::CommanderRotate(4), 1.33); // row 4 (5-row Fixed mode)
+    assert_eq!(eng.frame().vehicle_maint_edit_row, 4);
+    eng.handle_input(KodoInput::OilMonitorModeReverted(true), 1.34); // Roll back to 3-row Flexible
+    assert!(eng.vehicle_telemetry().maint_schedules.oil_flexible);
+    assert!(eng.frame().vehicle_maint_edit_row <= 2);
+}
+
+#[test]
+fn wave30_audit_p1_fuel_unit_stock_svcjcieem_and_p2_fuel_level_slosh_damping() {
+    use mzd_protocol::{
+        EEM_VALID_CLUSTER_AVG, EEM_VALID_UNITS, EnergyEconomyEvent, VehicleGear, VehicleSettingKey,
+    };
+
+    let mut tel = KodoVehicleTelemetry::default();
+    let mut veh = KodoVehicleState::default();
+
+    // P1-1: Stock `svcjcieem.so :: EEM_GET_FuelEconomyUnit` + `EEM_GET_FuelEconomyUnit_KM` matrix:
+    // 1. Imperial (dist_unit_cfg=2 Miles) ALWAYS returns MpgUs regardless of fuel_unit_cfg (`0/1/2`)!
+    for fuel_cfg in [0u8, 1, 2] {
+        tel.eco = EnergyEconomyEvent {
+            valid_mask: EEM_VALID_UNITS,
+            dist_unit_cfg: 2,
+            fuel_unit_cfg: fuel_cfg,
+            ..EnergyEconomyEvent::default()
+        };
+        assert_eq!(
+            tel.fuel_unit(&veh),
+            FuelEconomyUnit::MpgUs,
+            "dist=2 (Miles) with fuel_unit_cfg={fuel_cfg} must return MpgUs"
+        );
+    }
+
+    // 2. Metric (dist_unit_cfg=1 km): `0 | 1 => LPer100Km`, `2 => KmPerL`
+    for (fuel_cfg, exp) in [
+        (0u8, FuelEconomyUnit::LPer100Km),
+        (1, FuelEconomyUnit::LPer100Km),
+        (2, FuelEconomyUnit::KmPerL),
+    ] {
+        tel.eco = EnergyEconomyEvent {
+            valid_mask: EEM_VALID_UNITS,
+            dist_unit_cfg: 1,
+            fuel_unit_cfg: fuel_cfg,
+            ..EnergyEconomyEvent::default()
+        };
+        assert_eq!(
+            tel.fuel_unit(&veh),
+            exp,
+            "dist=1 (km) with fuel_unit_cfg={fuel_cfg} expected {exp:?}"
+        );
+    }
+
+    // 3. Verified BCM `DistanceUnitMiles` overrides `dist_unit_cfg` cleanly in both directions!
+    let slot = vehicle_setting_key_slot(VehicleSettingKey::DistanceUnitMiles).unwrap();
+    veh.bcm_verified[slot] = true;
+    veh.bcm_values[slot] = 1; // Miles
+    tel.eco.dist_unit_cfg = 1;
+    tel.eco.fuel_unit_cfg = 2; // km/L in metric, MUST still be MpgUs when BCM says Miles!
+    assert_eq!(tel.fuel_unit(&veh), FuelEconomyUnit::MpgUs);
+    veh.bcm_values[slot] = 0; // Metric km
+    assert_eq!(tel.fuel_unit(&veh), FuelEconomyUnit::KmPerL);
+    tel.eco.fuel_unit_cfg = 1;
+    assert_eq!(tel.fuel_unit(&veh), FuelEconomyUnit::LPer100Km);
+
+    // P2-1: Real Drive 9a 1 Hz driving slosh (`17..74`) keeps `estimated_range_km()` rock-smooth,
+    // while sustained parked refuel (`59 -> 180` for 4 samples) snaps cleanly!
+    let mut eng = wake_engine();
+    eng.handle_input(
+        KodoInput::EnergyEconomyUpdated(EnergyEconomyEvent {
+            valid_mask: EEM_VALID_CLUSTER_AVG,
+            cluster_avg_fuel_raw: 710, // 7.10 L/100km
+            ..EnergyEconomyEvent::default()
+        }),
+        1.0,
+    );
+    eng.handle_input(
+        KodoInput::VehicleMotionUpdated {
+            speed_kph_x10: 0,
+            gear: VehicleGear::Park,
+            parking_brake: true,
+        },
+        1.0,
+    );
+    // Parked steady seed at 59 units (`14.75 L -> 207.7 km`)
+    eng.handle_input(
+        KodoInput::PowertrainUpdated(PowertrainTelemetry {
+            fuel_level_raw: Some(59),
+            ..PowertrainTelemetry::default()
+        }),
+        1.1,
+    );
+    let initial_range = eng.vehicle_telemetry().estimated_range_km().unwrap();
+    assert!((initial_range - 207.7).abs() < 1.0);
+
+    // Driving with real Drive 9a 1 Hz slosh (`17..74` would bounce 60..260 km raw!)
+    eng.handle_input(
+        KodoInput::VehicleMotionUpdated {
+            speed_kph_x10: 650,
+            gear: VehicleGear::Drive,
+            parking_brake: false,
+        },
+        2.0,
+    );
+    let slosh = [
+        26u8, 17, 18, 32, 43, 32, 22, 35, 48, 53, 39, 32, 60, 74, 41, 25, 58, 66,
+    ];
+    let mut min_r = f32::INFINITY;
+    let mut max_r = f32::NEG_INFINITY;
+    for (i, &raw) in slosh.iter().enumerate() {
+        eng.handle_input(
+            KodoInput::PowertrainUpdated(PowertrainTelemetry {
+                fuel_level_raw: Some(raw),
+                ..PowertrainTelemetry::default()
+            }),
+            2.0 + (i as f64),
+        );
+        let r = eng.vehicle_telemetry().estimated_range_km().unwrap();
+        min_r = min_r.min(r);
+        max_r = max_r.max(r);
+    }
+    assert!(
+        max_r - min_r < 8.0,
+        "driving slosh range spread must stay < 8 km, got {min_r:.1}..{max_r:.1} km"
+    );
+
+    // Parked refuel (`~59 -> 180` = 45 L -> ~633.8 km): 1 glitch ignored, 4 sustained snaps!
+    eng.handle_input(
+        KodoInput::VehicleMotionUpdated {
+            speed_kph_x10: 0,
+            gear: VehicleGear::Park,
+            parking_brake: true,
+        },
+        30.0,
+    );
+    for i in 0..3 {
+        eng.handle_input(
+            KodoInput::PowertrainUpdated(PowertrainTelemetry {
+                fuel_level_raw: Some(180),
+                ..PowertrainTelemetry::default()
+            }),
+            31.0 + i as f64,
+        );
+    }
+    assert!(eng.vehicle_telemetry().estimated_range_km().unwrap() < 250.0);
+    eng.handle_input(
+        KodoInput::PowertrainUpdated(PowertrainTelemetry {
+            fuel_level_raw: Some(180),
+            ..PowertrainTelemetry::default()
+        }),
+        34.0,
+    );
+    let refueled = eng.vehicle_telemetry().estimated_range_km().unwrap();
+    assert!(
+        (refueled - 633.8).abs() < 2.0,
+        "sustained parked refuel must snap cleanly, got {refueled:.1} km"
+    );
 }
 
 #[test]

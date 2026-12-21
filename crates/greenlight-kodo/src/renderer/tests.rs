@@ -6605,7 +6605,7 @@ fn wave30_vehicle_v3_all_4_ieloop_states_skyline_recent_drives_and_drilldown_zer
         fuel_pulse_total: 10_000,
         cluster_avg_fuel_raw: 676,
         dist_unit_cfg: 2,
-        fuel_unit_cfg: 3,
+        fuel_unit_cfg: 1, // 0x0134 b11 real US Mazda3 default (dist=2 Miles -> MPG)
         regen_type: 2,
         fuel_type: 2,
         cap_charge_bar_lvl: 5,
@@ -6767,10 +6767,22 @@ fn wave30_vehicle_v3_all_4_ieloop_states_skyline_recent_drives_and_drilldown_zer
     );
     check_frames(&mut eng, &mut now, "W30/i-ELOOP Cold DcDcStandby", 12);
 
-    // Economy Skyline + Recent Drives toggle
+    // Economy Skyline + Metric L/100km DFCO (0.0 L/100km) + Recent Drives toggle
     eng.handle_input(KodoInput::CommanderRotate(1), now);
     assert_eq!(eng.frame().vehicle_tab, VehicleTab::Economy);
     check_frames(&mut eng, &mut now, "W30/Economy Skyline", 12);
+    eng.handle_input(
+        KodoInput::EnergyEconomyUpdated(EnergyEconomyEvent {
+            dist_unit_cfg: 1, // Metric km
+            fuel_unit_cfg: 1, // L/100km
+            odo_pulse_total: base_eco.odo_pulse_total + 100,
+            fuel_pulse_total: base_eco.fuel_pulse_total,
+            ..base_eco
+        }),
+        now,
+    );
+    check_frames(&mut eng, &mut now, "W30/Economy Metric L100 DFCO", 35);
+    assert!(eng.vehicle_telemetry().skyline.instant_is_dfco);
     eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), now);
     eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), now);
     check_frames(&mut eng, &mut now, "W30/Economy RecentDrives", 12);
