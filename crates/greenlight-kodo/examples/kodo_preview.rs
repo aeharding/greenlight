@@ -733,6 +733,24 @@ mod macos_preview {
                 ren,
             )?;
 
+            // 07. Screen::Vehicle -> Maintenance tab (Ignition OFF / ACC-only inhibited state:
+            //     verifies >= 40 px clean gap between row titles & concise "IG-ON" badges + bottom hint!)
+            let mut v_maint_off = make_w29_engine(&mut wt);
+            v_maint_off.handle_input(KodoInput::IgnitionStateChanged(IgnitionState::Off), wt);
+            v_maint_off.handle_input(KodoInput::GoScreen(Screen::Vehicle), wt);
+            step_settled(&mut v_maint_off, 25, &mut wt);
+            v_maint_off.handle_input(KodoInput::CommanderRotate(2), wt); // Tabs -> Maintenance
+            step_settled(&mut v_maint_off, 55, &mut wt);
+            assert_eq!(v_maint_off.frame().vehicle_tab, VehicleTab::Maintenance);
+            shot(
+                w29_name(
+                    "07-vehicle-maintenance-inhibited",
+                    "108-w29-vehicle-maintenance-inhibited",
+                ),
+                &v_maint_off,
+                ren,
+            )?;
+
             Ok(())
         };
 

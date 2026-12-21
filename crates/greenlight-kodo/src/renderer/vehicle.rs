@@ -42,7 +42,6 @@ const RGB_SKY_CYAN: [f32; 3] = [56.0 / 255.0, 189.0 / 255.0, 248.0 / 255.0];
 const RGB_EMERALD: [f32; 3] = [52.0 / 255.0, 211.0 / 255.0, 153.0 / 255.0];
 const RGB_ICE_LIGHT: [f32; 3] = [186.0 / 255.0, 230.0 / 255.0, 253.0 / 255.0];
 const RGB_MINT_SOFT: [f32; 3] = [167.0 / 255.0, 243.0 / 255.0, 208.0 / 255.0];
-const RGB_WIRE_SILVER: [f32; 3] = [192.0 / 255.0, 216.0 / 255.0, 242.0 / 255.0];
 
 #[inline]
 fn road_arc_y(x: f32) -> f32 {
@@ -74,14 +73,19 @@ fn push_energy_stream(
     vis: f32,
     day_boost: f32,
 ) {
-    // Resting hairline conduit
+    // Resting hairline conduit (tuned for 7" backlit TN-LVDS night legibility)
     r.push_segment(
         x0,
         y0,
         x1,
         y1,
         2.0,
-        [148.0 / 255.0, 163.0 / 255.0, 184.0 / 255.0, 0.20 * vis],
+        [
+            168.0 / 255.0,
+            186.0 / 255.0,
+            208.0 / 255.0,
+            (0.30 * vis).min(1.0),
+        ],
         true,
     );
     if intensity <= 0.04 {
@@ -153,10 +157,27 @@ fn push_energy_stream(
 fn push_mazda3_wireframe(r: &mut RibbonBatcher, cx: f32, cy: f32, scale: f32, alpha: f32) {
     let tx = |x: f32| cx + x * scale;
     let ty = |y: f32| cy + y * scale;
-    let col_body = rgba(RGB_WIRE_SILVER, (0.44 * alpha).min(1.0));
-    let col_glass = rgba(RGB_WIRE_SILVER, (0.34 * alpha).min(1.0));
-    let col_b_pillar = rgba(RGB_WIRE_SILVER, (0.16 * alpha).min(1.0));
-    let col_lamps = rgba(RGB_WIRE_SILVER, (0.36 * alpha).min(1.0));
+    // Calibrated for real Mazda3 7" TN-LVDS night legibility while staying softer than
+    // active cyan/emerald energy flows and bright 10-spoke alloy wheels.
+    let col_body = [
+        224.0 / 255.0,
+        236.0 / 255.0,
+        250.0 / 255.0,
+        (0.74 * alpha).min(1.0),
+    ];
+    let col_glass = [
+        206.0 / 255.0,
+        224.0 / 255.0,
+        244.0 / 255.0,
+        (0.54 * alpha).min(1.0),
+    ];
+    let col_b_pillar = [
+        196.0 / 255.0,
+        214.0 / 255.0,
+        236.0 / 255.0,
+        (0.34 * alpha).min(1.0),
+    ];
+    let col_lamps = [224.0 / 255.0, 240.0 / 255.0, 1.0, (0.62 * alpha).min(1.0)];
 
     // 1. Continuous outer silhouette (front wheel arch -> nose -> hood -> A-pillar -> fastback roof -> hatch -> rear bumper)
     r.begin_path(tx(-221.8), ty(17.9), col_body);
@@ -312,7 +333,7 @@ fn push_mazda3_wireframe(r: &mut RibbonBatcher, cx: f32, cy: f32, scale: f32, al
         6,
         col_body,
     );
-    r.stroke_path(1.75, false, true);
+    r.stroke_path(2.15, false, true);
 
     // 2. Rocker sill between front & rear arches
     r.push_segment(
@@ -320,7 +341,7 @@ fn push_mazda3_wireframe(r: &mut RibbonBatcher, cx: f32, cy: f32, scale: f32, al
         ty(18.0),
         tx(144.6),
         ty(17.6),
-        1.75,
+        2.15,
         col_body,
         true,
     );
@@ -334,7 +355,7 @@ fn push_mazda3_wireframe(r: &mut RibbonBatcher, cx: f32, cy: f32, scale: f32, al
         CAR_R_ARCH * scale,
         f_a0,
         f_a1,
-        1.75,
+        2.15,
         col_body,
         22,
         true,
@@ -347,7 +368,7 @@ fn push_mazda3_wireframe(r: &mut RibbonBatcher, cx: f32, cy: f32, scale: f32, al
         CAR_R_ARCH * scale,
         r_a0,
         r_a1,
-        1.75,
+        2.15,
         col_body,
         22,
         true,
@@ -395,7 +416,7 @@ fn push_mazda3_wireframe(r: &mut RibbonBatcher, cx: f32, cy: f32, scale: f32, al
         7,
         col_glass,
     );
-    r.stroke_path(1.30, true, false);
+    r.stroke_path(1.60, true, false);
 
     // 5. Subtle B-pillar glass divider
     r.push_segment(
@@ -403,7 +424,7 @@ fn push_mazda3_wireframe(r: &mut RibbonBatcher, cx: f32, cy: f32, scale: f32, al
         ty(-138.5),
         tx(45.2),
         ty(-89.2),
-        1.20,
+        1.35,
         col_b_pillar,
         true,
     );
@@ -412,13 +433,13 @@ fn push_mazda3_wireframe(r: &mut RibbonBatcher, cx: f32, cy: f32, scale: f32, al
     r.begin_path(tx(-288.5), ty(-41.6), col_lamps);
     r.path_quad_to(tx(-252.6), ty(-60.1), tx(-212.5), ty(-63.1), 6, col_lamps);
     r.path_quad_to(tx(-241.3), ty(-46.1), tx(-273.1), ty(-38.5), 6, col_lamps);
-    r.stroke_path(1.40, false, true);
+    r.stroke_path(1.65, false, true);
 
     r.begin_path(tx(235.1), ty(-89.2), col_lamps);
     r.path_quad_to(tx(265.9), ty(-91.9), tx(293.0), ty(-87.2), 5, col_lamps);
     r.path_quad_to(tx(295.7), ty(-78.1), tx(290.6), ty(-69.3), 5, col_lamps);
     r.path_quad_to(tx(261.8), ty(-74.0), tx(235.1), ty(-89.2), 5, col_lamps);
-    r.stroke_path(1.40, false, true);
+    r.stroke_path(1.65, false, true);
 }
 
 /// Draw one transparent 18" 10-spoke Mazda3 alloy wheel with motion blur & optional regen aura.
@@ -1112,7 +1133,12 @@ impl KodoRenderer {
             if alt_regen {
                 rgba(RGB_ICE_CYAN, veh_vis)
             } else {
-                [186.0 / 255.0, 206.0 / 255.0, 230.0 / 255.0, 0.48 * veh_vis]
+                [
+                    198.0 / 255.0,
+                    216.0 / 255.0,
+                    238.0 / 255.0,
+                    (0.62 * veh_vis).min(1.0),
+                ]
             },
             24,
             false,
@@ -1322,7 +1348,12 @@ impl KodoRenderer {
             if dc_active {
                 rgba(RGB_MINT_CONNECTED, veh_vis)
             } else {
-                [186.0 / 255.0, 206.0 / 255.0, 230.0 / 255.0, 0.44 * veh_vis]
+                [
+                    198.0 / 255.0,
+                    216.0 / 255.0,
+                    238.0 / 255.0,
+                    (0.60 * veh_vis).min(1.0),
+                ]
             },
         );
         self.text.push_text(
@@ -1369,7 +1400,12 @@ impl KodoRenderer {
             if dc_active {
                 rgba(RGB_MINT_CONNECTED, veh_vis)
             } else {
-                [186.0 / 255.0, 206.0 / 255.0, 230.0 / 255.0, 0.44 * veh_vis]
+                [
+                    198.0 / 255.0,
+                    216.0 / 255.0,
+                    238.0 / 255.0,
+                    (0.60 * veh_vis).min(1.0),
+                ]
             },
             24,
             false,
@@ -1935,7 +1971,7 @@ impl KodoRenderer {
         );
         self.text.push_text(
             oil_lvl_str,
-            334.0,
+            322.0,
             336.0,
             FontWeight::Medium,
             FONT_CAPTION,
@@ -1945,10 +1981,10 @@ impl KodoRenderer {
         self.ribbons.push_segment(
             56.0,
             366.0,
-            334.0,
+            322.0,
             366.0,
             1.0,
-            [1.0, 1.0, 1.0, 0.10 * veh_vis],
+            [1.0, 1.0, 1.0, 0.12 * veh_vis],
             false,
         );
         self.text.push_text(
@@ -1962,7 +1998,7 @@ impl KodoRenderer {
         );
         self.text.push_text(
             wrench_str,
-            334.0,
+            322.0,
             396.0,
             FontWeight::Medium,
             FONT_CAPTION,
@@ -1972,13 +2008,13 @@ impl KodoRenderer {
 
         // 3. Whisper-fine vertical spatial divider between Status & Reset Actions
         self.ribbons.push_tapered_v_beam(
-            356.0,
+            340.0,
             274.0,
             116.0,
             1.6,
             1.8,
             1.5,
-            [0.94, 0.97, 1.0, 0.20 * veh_vis * day_boost],
+            [0.94, 0.97, 1.0, 0.22 * veh_vis * day_boost],
             22,
         );
 
@@ -1990,13 +2026,18 @@ impl KodoRenderer {
             "Reset Tire Rotation",
         ];
         let disabled_badge = engine.maintenance_action_disabled_badge();
+        let row_badge = disabled_badge.map(|b| match b {
+            "Ignition Required" => "IG-ON",
+            "Park Required" => "Park",
+            other => other,
+        });
         let in_actions = f.vehicle_zone == VehicleZone::Actions;
 
         for (idx, label) in actions.iter().enumerate() {
             let y = vehicle_maint_row_y(idx);
             let is_foc = in_actions && f.vehicle_action_idx == idx;
             let row_a = if disabled_badge.is_some() {
-                if is_foc { 0.78 } else { 0.56 }
+                if is_foc { 0.86 } else { 0.68 }
             } else if is_foc {
                 1.0
             } else if in_actions {
@@ -2010,14 +2051,14 @@ impl KodoRenderer {
                 self.ribbons.push_gaussian_aura(
                     cx,
                     y,
-                    168.0,
+                    182.0,
                     26.0,
                     [0.902, 0.949, 1.0, 0.14 * veh_vis * day_boost],
                 );
                 self.ribbons.push_tapered_h_beam(
                     cx,
                     y + 24.0,
-                    148.0,
+                    162.0,
                     STROKE_STANDARD,
                     3.6,
                     1.25,
@@ -2033,18 +2074,14 @@ impl KodoRenderer {
                     VEHICLE_MAINT_ROW_X1 - 8.0,
                     y + 35.0,
                     1.0,
-                    [1.0, 1.0, 1.0, 0.08 * veh_vis],
+                    [1.0, 1.0, 1.0, 0.10 * veh_vis],
                     false,
                 );
             }
 
             self.text.push_truncated(
                 label,
-                if disabled_badge.is_some() {
-                    232.0
-                } else {
-                    276.0
-                },
+                276.0,
                 VEHICLE_MAINT_ROW_X0 + 12.0,
                 y,
                 if is_foc {
@@ -2057,15 +2094,15 @@ impl KodoRenderer {
                 rgba(if is_foc { RGB_WHITE } else { RGB_TEXT_ROW }, row_a),
             );
 
-            if let Some(badge) = disabled_badge {
+            if let Some(short_badge) = row_badge {
                 self.text.push_text(
-                    badge,
+                    short_badge,
                     VEHICLE_MAINT_ROW_X1 - 12.0,
                     y,
-                    FontWeight::Regular,
+                    FontWeight::Medium,
                     FONT_MICRO,
                     TextAlign::Right,
-                    [0.82, 0.88, 0.94, row_a],
+                    [0.78, 0.86, 0.95, (0.92 * row_a).min(1.0)],
                 );
             } else {
                 self.text.push_text(
@@ -2082,6 +2119,24 @@ impl KodoRenderer {
                     rgba(if is_foc { RGB_MINT_GLOW } else { RGB_TEXT_HINT }, row_a),
                 );
             }
+        }
+
+        // Single calm interlock hint cleanly centered beneath the 4 rows when inhibited.
+        if let Some(badge) = disabled_badge {
+            let hint = match badge {
+                "Ignition Required" => "Switch Ignition to ON to reset",
+                "Park Required" => "Shift to Park to reset",
+                other => other,
+            };
+            self.text.push_text(
+                hint,
+                (VEHICLE_MAINT_ROW_X0 + VEHICLE_MAINT_ROW_X1) * 0.5,
+                432.0,
+                FontWeight::Regular,
+                FONT_MICRO,
+                TextAlign::Center,
+                [0.78, 0.86, 0.95, 0.78 * text_a],
+            );
         }
     }
 }

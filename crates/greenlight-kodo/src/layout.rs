@@ -518,8 +518,8 @@ pub const HIT_VEHICLE_ECO_RESET: HitRect = HitRect::from_bounds(240.0, 402.0, 56
 /// Maintenance tab right-column confirm-gated reset list geometry (`4` rows at `70 px` pitch).
 pub const VEHICLE_MAINT_ROW_TOP: f32 = 166.0;
 pub const VEHICLE_MAINT_ROW_PITCH: f32 = 70.0;
-pub const VEHICLE_MAINT_ROW_X0: f32 = 376.0;
-pub const VEHICLE_MAINT_ROW_X1: f32 = 756.0;
+pub const VEHICLE_MAINT_ROW_X0: f32 = 356.0;
+pub const VEHICLE_MAINT_ROW_X1: f32 = 762.0;
 
 /// Center Y coordinate of Maintenance tab reset row `idx` (`0..4`).
 #[inline]
