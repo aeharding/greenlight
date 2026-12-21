@@ -496,7 +496,9 @@ impl KodoEngine {
                 self.nav_stack.reset_to(NavRoute::Settings(cat_id));
             }
             Screen::CarPlayStandby => {
-                if self.pairing_origin_screen == Screen::Settings {
+                if self.standby_mode == StandbyMode::Pairing
+                    && self.pairing_origin_screen == Screen::Settings
+                {
                     self.nav_stack.reset_two_under_home(
                         NavRoute::Settings(self.current_settings_cat_id()),
                         NavRoute::CarPlayStandby,

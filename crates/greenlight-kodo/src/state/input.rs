@@ -288,7 +288,12 @@ impl KodoEngine {
                     self.set_scroll_idx = 0;
                     self.set_zone = SettingsZone::Rail;
                     self.sync_settings_scroll(true);
-                    if self.screen == Screen::Settings {
+                    if self.screen == Screen::Settings
+                        || matches!(
+                            self.nav_stack.top(),
+                            super::NavRoute::Settings(_) | super::NavRoute::SettingsGroup(_)
+                        )
+                    {
                         self.nav_stack.reset_to(super::NavRoute::Settings(cat_id));
                     }
                 }
@@ -361,10 +366,15 @@ impl KodoEngine {
                 self.vehicle_tel.skyline.ingest_pulses(&ev);
                 self.vehicle_tel.eco = ev;
                 let now_ieloop = self.vehicle_tel.ieloop_equipped();
-                if now_ieloop && !was_ieloop && self.screen != Screen::Vehicle {
+                let in_vehicle = self.screen == Screen::Vehicle
+                    || matches!(
+                        self.nav_stack.top(),
+                        super::NavRoute::Vehicle(_) | super::NavRoute::VehicleMaintDetail(_)
+                    );
+                if now_ieloop && !was_ieloop && !in_vehicle {
                     self.vehicle_tab = VehicleTab::IEloop;
                 }
-                self.ensure_valid_vehicle_tab(self.screen != Screen::Vehicle);
+                self.ensure_valid_vehicle_tab(!in_vehicle);
             }
             KodoInput::MaintenanceUpdated(ev) => {
                 self.vehicle_tel.maint = ev;

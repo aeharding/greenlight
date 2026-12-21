@@ -334,7 +334,9 @@ impl KodoEngine {
         self.pairing_expired = false;
         self.pairing_horizon_open = false;
         self.springs.pairing_morph_s.target = 0.0;
-        if self.pairing_origin_screen == Screen::Settings {
+        let origin = self.pairing_origin_screen;
+        self.pairing_origin_screen = Screen::Home;
+        if origin == Screen::Settings {
             self.device_horizon_open = false;
             self.springs.dive_s.snap(0.0);
             self.springs.pairing_morph_s.snap(0.0);
@@ -541,6 +543,7 @@ impl KodoEngine {
         self.just_paired_hint = false;
         if !force_pairing && self.carplay_fault.is_some() {
             self.standby_mode = StandbyMode::Fault;
+            self.pairing_origin_screen = Screen::Home;
             self.go_screen(Screen::CarPlayStandby);
         } else {
             let origin = if self.screen == Screen::Settings {
@@ -556,7 +559,9 @@ impl KodoEngine {
     pub(crate) fn exit_pairing_screen(&mut self) {
         self.stop_pairing_if_active();
         self.pairing_expired = false;
-        if self.pairing_origin_screen == Screen::Settings {
+        let origin = self.pairing_origin_screen;
+        self.pairing_origin_screen = Screen::Home;
+        if origin == Screen::Settings {
             self.go_screen(Screen::Settings);
         } else {
             self.go_screen(Screen::Home);

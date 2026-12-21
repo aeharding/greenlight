@@ -140,11 +140,15 @@ impl NavStack {
         Some(popped)
     }
 
-    /// Replace the top route in-place (preserving stack depth and parent history).
+    /// Replace the top route in-place while strictly preserving the root `entries[0] == Home` invariant.
     #[inline]
     pub fn replace_top(&mut self, route: NavRoute) {
-        let idx = (self.len.saturating_sub(1) as usize).min(NAV_STACK_CAP - 1);
-        self.entries[idx] = route;
+        if self.len <= 1 {
+            self.reset_to(route);
+        } else {
+            let idx = ((self.len - 1) as usize).min(NAV_STACK_CAP - 1);
+            self.entries[idx] = route;
+        }
     }
 
     /// Reset to `[Home]` if `route == NavRoute::Home`, else `[Home, route]`.

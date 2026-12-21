@@ -9350,3 +9350,150 @@ fn wave32a_nav_stack_lifecycle_maint_detail_single_back_and_reverse_preservation
     assert!(!eng.frame().vehicle_maint_editing);
     assert_eq!(eng.nav_route(), NavRoute::Vehicle(VehicleTab::Maintenance));
 }
+
+#[test]
+fn wave32a_audit_regressions_pairing_origin_reverse_ieloop_replace_top_and_focus_cat() {
+    use crate::layout::HIT_TOP_BACK;
+    use mzd_protocol::{EEM_VALID_REGEN_EQUIP, EnergyEconomyEvent};
+
+    // P2-1: NavStack::replace_top() never overwrites root entries[0] == Home, and push saturates at NAV_STACK_CAP.
+    let mut stack = NavStack::new();
+    stack.replace_top(NavRoute::Fm);
+    assert_eq!(stack.as_slice(), &[NavRoute::Home, NavRoute::Fm]);
+    assert_eq!(stack.len(), 2);
+    stack.replace_top(NavRoute::Maps);
+    assert_eq!(stack.as_slice(), &[NavRoute::Home, NavRoute::Maps]);
+    let mut root_only = NavStack::new();
+    root_only.replace_top(NavRoute::Home);
+    assert_eq!(root_only.as_slice(), &[NavRoute::Home]);
+    assert_eq!(root_only.len(), 1);
+    assert!(root_only.push(NavRoute::Settings(SettingCategoryId::Vehicle)));
+    assert!(root_only.push(NavRoute::SettingsGroup(1)));
+    assert!(root_only.push(NavRoute::CarPlayStandby));
+    assert_eq!(root_only.len(), NAV_STACK_CAP);
+    assert!(root_only.push(NavRoute::Fm)); // saturates top cleanly without exceeding NAV_STACK_CAP
+    assert_eq!(root_only.len(), NAV_STACK_CAP);
+    assert_eq!(root_only.as_slice()[0], NavRoute::Home);
+    assert_eq!(root_only.top(), NavRoute::Fm);
+
+    // P1-1: Pairing opened from Settings -> Phones and exited MUST NOT poison subsequent
+    // CarPlayStandby (Fault) opened from Home into popping back to Settings!
+    let mut eng = wake_engine();
+    eng.handle_input(KodoInput::CarPlayConnected(false), 1.0);
+    eng.handle_input(KodoInput::GoScreen(Screen::Settings), 1.0);
+    eng.handle_input(
+        KodoInput::FocusSettingsCategory(SettingCategoryId::CarPlay),
+        1.0,
+    );
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), 1.02); // Rail -> Pane (row 0 = Pair New)
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), 1.04); // Open Pairing Horizon from Settings!
+    assert!(eng.frame().pairing_horizon_open);
+    eng.handle_input(KodoInput::KeyPress(HardKey::Back), 1.06); // Exit Pairing back to Settings
+    assert_eq!(eng.frame().screen, Screen::Settings);
+    eng.handle_input(KodoInput::KeyPress(HardKey::Back), 1.08); // Back to Home
+    assert_eq!(eng.frame().screen, Screen::Home);
+    eng.handle_input(KodoInput::KeyPress(HardKey::Home), 1.10); // Ensure Home Stop 0
+    eng.handle_input(
+        KodoInput::CarPlayFault(Some(StackStr::from_str_trunc("Wi-Fi unavailable"))),
+        1.12,
+    );
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), 1.14); // Enter Fault standby from Home
+    assert_eq!(eng.frame().screen, Screen::CarPlayStandby);
+    assert_eq!(eng.frame().standby_mode, StandbyMode::Fault);
+    assert_eq!(
+        eng.nav_stack().as_slice(),
+        &[NavRoute::Home, NavRoute::CarPlayStandby]
+    );
+    let mut eng_touch = eng.clone();
+    eng.handle_input(KodoInput::KeyPress(HardKey::Back), 1.16);
+    let (bx, by) = HIT_TOP_BACK.center();
+    eng_touch.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Down,
+            x: bx,
+            y: by,
+        },
+        1.16,
+    );
+    eng_touch.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Up,
+            x: bx,
+            y: by,
+        },
+        1.18,
+    );
+    assert_eq!(eng.frame().screen, Screen::Home);
+    assert_eq!(eng_touch.frame().screen, Screen::Home);
+    assert_eq!(eng.nav_stack(), eng_touch.nav_stack());
+
+    // P1-2: EnergyEconomyUpdated(regen_type=2) arriving during FMVSS 111 Reverse over
+    // VehicleMaintDetail(Oil) MUST NOT hijack vehicle_tab to IEloop or desync NavStack!
+    let mut rev_eng = wake_engine();
+    assert!(!rev_eng.vehicle_has_ieloop());
+    rev_eng.handle_input(KodoInput::GoScreen(Screen::Vehicle), 2.0);
+    assert_eq!(rev_eng.frame().vehicle_tab, VehicleTab::Economy);
+    rev_eng.handle_input(KodoInput::CommanderRotate(1), 2.02); // Economy -> Maintenance
+    rev_eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), 2.04); // Actions (Oil)
+    rev_eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), 2.06); // Enter Oil Detail
+    assert!(rev_eng.frame().vehicle_maint_editing);
+    assert_eq!(
+        rev_eng.nav_route(),
+        NavRoute::VehicleMaintDetail(MaintenanceServiceId::Oil)
+    );
+    rev_eng.handle_input(KodoInput::ReverseChanged { engaged: true }, 2.08);
+    assert_eq!(rev_eng.frame().screen, Screen::Reverse);
+    // Late 0x0148 i-ELOOP frame arrives during Reverse!
+    rev_eng.handle_input(
+        KodoInput::EnergyEconomyUpdated(EnergyEconomyEvent {
+            valid_mask: EEM_VALID_REGEN_EQUIP,
+            regen_type: 2,
+            ..EnergyEconomyEvent::default()
+        }),
+        2.10,
+    );
+    rev_eng.handle_input(KodoInput::ReverseChanged { engaged: false }, 2.12);
+    assert_eq!(rev_eng.frame().screen, Screen::Vehicle);
+    assert_eq!(rev_eng.frame().vehicle_tab, VehicleTab::Maintenance);
+    assert!(rev_eng.frame().vehicle_maint_editing);
+    assert_eq!(
+        rev_eng.nav_route(),
+        NavRoute::VehicleMaintDetail(MaintenanceServiceId::Oil)
+    );
+    // Single Back pops Oil detail -> Maintenance summary cleanly (never swallowed!)
+    rev_eng.handle_input(KodoInput::KeyPress(HardKey::Back), 2.14);
+    assert_eq!(rev_eng.frame().screen, Screen::Vehicle);
+    assert!(!rev_eng.frame().vehicle_maint_editing);
+    assert_eq!(
+        rev_eng.nav_route(),
+        NavRoute::Vehicle(VehicleTab::Maintenance)
+    );
+    rev_eng.handle_input(KodoInput::KeyPress(HardKey::Back), 2.16);
+    assert_eq!(rev_eng.frame().screen, Screen::Home);
+
+    // P2-2: FocusSettingsCategory arriving during non-hw Reverse over Screen::Settings keeps NavStack synced!
+    let mut cat_eng = wake_engine();
+    cat_eng.handle_input(KodoInput::GoScreen(Screen::Settings), 3.0);
+    assert_eq!(
+        cat_eng.nav_route(),
+        NavRoute::Settings(SettingCategoryId::Audio)
+    );
+    cat_eng.handle_input(KodoInput::GoScreen(Screen::Reverse), 3.02); // non-hw Reverse preview
+    assert_eq!(cat_eng.frame().screen, Screen::Reverse);
+    cat_eng.handle_input(
+        KodoInput::FocusSettingsCategory(SettingCategoryId::Display),
+        3.04,
+    );
+    cat_eng.handle_input(KodoInput::KeyPress(HardKey::Back), 3.06); // Exit non-hw Reverse -> Settings
+    assert_eq!(cat_eng.frame().screen, Screen::Settings);
+    assert_eq!(
+        cat_eng.nav_route(),
+        NavRoute::Settings(SettingCategoryId::Display)
+    );
+    assert_eq!(
+        cat_eng.frame().set_cat_idx,
+        cat_eng
+            .category_index(SettingCategoryId::Display)
+            .expect("Display category")
+    );
+}
