@@ -12,13 +12,13 @@ pub mod unix_ipc;
 use greenlight_carplay::modes::ResourceTransfer;
 use greenlight_carplay::{
     BenchLocationFeed, BorrowReason, ButtonRouter, ButtonRouterConfig, CallStatus,
-    CallTimerTracker, CarPlayHidAction, CarPlayRouteGuidance, CarPlayRouteState, CarPlayUiUrl,
-    CommanderHomeMapping, ContinuityCommand, ContinuityEvent, Entity, FavoritesMapping, GnssFix,
-    GnssFixQuality as CarPlayGnssFixQuality, MAX_NAV_GAIN_DB, MIN_NAV_GAIN_DB, ModeArbitrator,
-    ModeChangeRequest, ModeEffect, ModeTransferType, NativeDestination, NightModeOverride,
-    NightModeSync, NmeaSentenceMask, OemIconSet, ResourceConstraint, ResourceKind, RouteAction,
-    encode_gpgga, encode_gphdt, encode_gprmc, encode_gpvtg, encode_nmea_bundle,
-    verify_nmea_sentence,
+    CallTimerTracker, CarPlayHidAction, CarPlayManeuverType, CarPlayRouteGuidance,
+    CarPlayRouteState, CarPlayUiUrl, CommanderHomeMapping, ContinuityCommand, ContinuityEvent,
+    Entity, FavoritesMapping, GnssFix, GnssFixQuality as CarPlayGnssFixQuality, MAX_NAV_GAIN_DB,
+    MIN_NAV_GAIN_DB, ModeArbitrator, ModeChangeRequest, ModeEffect, ModeTransferType,
+    NativeDestination, NightModeOverride, NightModeSync, NmeaSentenceMask, OemIconSet,
+    ResourceConstraint, ResourceKind, RouteAction, encode_gpgga, encode_gphdt, encode_gprmc,
+    encode_gpvtg, encode_nmea_bundle, verify_nmea_sentence,
 };
 use greenlight_kodo::state::{
     AudioSource, HOME_STOP_CARPLAY, HardKey, KodoEngine, KodoInput, LifecycleOpState, Screen,
@@ -658,6 +658,11 @@ pub struct GuestSubsystems {
     /// Last `(enabled, hold)` pair pushed via `ContinuityCommand::SetNavSplit` on the active
     /// `/run/cprxd/control.sock` connection (`None` until synced on this connection).
     last_sent_nav_split: Option<(bool, bool)>,
+    /// Last `(maneuver, distance_m, road, speed_limit_kph)` pushed via `HalCommand::SetHudNav`
+    /// for CarPlay, used to deduplicate identical updates and suppress redundant `ClearHud`.
+    last_hud_nav_sent: Option<(String, u32, Option<String>, Option<u16>)>,
+    /// Last `(route_state, maneuver, road)` logged via `HUD_NAV_FWD` so distance ticks never spam.
+    last_hud_nav_log_key: Option<(CarPlayRouteState, String, Option<String>)>,
     bench_loc_feed: Option<BenchLocationFeed>,
     location_streaming: bool,
     location_mask: NmeaSentenceMask,
@@ -714,6 +719,8 @@ impl GuestSubsystems {
             nav_hud_hold_active: false,
             nav_split_hold_release_at_ms: None,
             last_sent_nav_split: None,
+            last_hud_nav_sent: None,
+            last_hud_nav_log_key: None,
             bench_loc_feed,
             location_streaming: false,
             location_mask: NmeaSentenceMask::default(),
@@ -1576,6 +1583,7 @@ impl GuestSubsystems {
         if self.modes.carplay_connected() {
             self.on_carplay_connected(false, now_ms, engine, now_s);
         }
+        self.clear_carplay_hud_if_active("continuity_disconnect");
     }
 
     fn force_local_carplay_teardown(&mut self, now_ms: u64, engine: &mut KodoEngine, now_s: f64) {
@@ -1800,9 +1808,7 @@ impl GuestSubsystems {
                 stream: MzdAudioStream::Nav,
                 active: false,
             });
-            self.push_hal(HalCommand::ClearHud {
-                source: HudGuidanceSource::Carplay,
-            });
+            self.clear_carplay_hud_if_active("session_disconnect");
         }
     }
 
@@ -1905,6 +1911,9 @@ impl GuestSubsystems {
                     engine,
                     now_s,
                 );
+                if !connected {
+                    self.clear_carplay_hud_if_active("session_disconnect");
+                }
             }
             ContinuityEvent::ModesChanged { snapshot } => {
                 // Once `cprxd` confirms permanent `Controller` ownership after `focus_carplay()`,
@@ -2213,21 +2222,94 @@ impl GuestSubsystems {
         }
     }
 
-    fn handle_route_guidance(&mut self, g: &CarPlayRouteGuidance) {
-        if g.route_state != CarPlayRouteState::Active {
+    fn clear_carplay_hud_if_active(&mut self, reason: &str) {
+        if self.last_hud_nav_sent.take().is_some() {
+            self.last_hud_nav_log_key = None;
+            gl_log!("HUD_NAV_FWD: clear reason={reason}");
             self.push_hal(HalCommand::ClearHud {
                 source: HudGuidanceSource::Carplay,
             });
+        }
+    }
+
+    fn handle_route_guidance(&mut self, g: &CarPlayRouteGuidance) {
+        let (maneuver, distance_m, road) = match g.route_state {
+            CarPlayRouteState::NotSet => {
+                self.clear_carplay_hud_if_active("not_set");
+                return;
+            }
+            CarPlayRouteState::Cancelled => {
+                self.clear_carplay_hud_if_active("cancelled");
+                return;
+            }
+            CarPlayRouteState::Paused => {
+                self.clear_carplay_hud_if_active("paused");
+                return;
+            }
+            CarPlayRouteState::Rerouting
+                if g.maneuver == CarPlayManeuverType::NoTurn
+                    && g.distance_to_maneuver_m.is_none() =>
+            {
+                // Keep HUD quiet/unchanged while iOS recalculates instead of flashing 0 m NoTurn.
+                return;
+            }
+            CarPlayRouteState::Arrived => {
+                let maneuver = if g.maneuver_raw_code == Some(24)
+                    || g.maneuver == CarPlayManeuverType::ArriveLeft
+                {
+                    "ArriveLeft".to_string()
+                } else if g.maneuver_raw_code == Some(25)
+                    || g.maneuver == CarPlayManeuverType::ArriveRight
+                {
+                    "ArriveRight".to_string()
+                } else {
+                    "Arrive".to_string()
+                };
+                let road = clean_hud_road(g.destination_name.as_deref())
+                    .or_else(|| clean_hud_road(g.road_name.as_deref()));
+                (maneuver, g.distance_to_maneuver_m.unwrap_or(0), road)
+            }
+            CarPlayRouteState::Active | CarPlayRouteState::Rerouting => {
+                let maneuver = format_carplay_hud_maneuver(g);
+                let is_arriving =
+                    matches!(maneuver.as_str(), "Arrive" | "ArriveLeft" | "ArriveRight");
+                let road = clean_hud_road(g.road_name.as_deref())
+                    .or_else(|| clean_hud_road(g.current_road_name.as_deref()))
+                    .or_else(|| {
+                        if is_arriving {
+                            clean_hud_road(g.destination_name.as_deref())
+                        } else {
+                            None
+                        }
+                    });
+                (maneuver, g.distance_to_maneuver_m.unwrap_or(0), road)
+            }
+        };
+
+        let payload = (maneuver, distance_m, road, g.speed_limit_kph);
+        if self.last_hud_nav_sent.as_ref() == Some(&payload) {
             return;
         }
-        let maneuver = format!("{:?}", g.maneuver);
-        let road = g.road_name.clone().filter(|r| !r.is_empty());
+        let log_key = (g.route_state, payload.0.clone(), payload.2.clone());
+        if self.last_hud_nav_log_key.as_ref() != Some(&log_key) {
+            gl_log!(
+                "HUD_NAV_FWD: state={:?} maneuver={} dist_m={} road={:?} speed_limit_kph={:?}",
+                g.route_state,
+                payload.0,
+                payload.1,
+                payload.2.as_deref().unwrap_or(""),
+                payload.3,
+            );
+            self.last_hud_nav_log_key = Some(log_key);
+        }
+        let (maneuver, distance_m, road, speed_limit_kph) = payload.clone();
+        self.last_hud_nav_sent = Some(payload);
         self.push_hal(HalCommand::SetHudNav {
             source: HudGuidanceSource::Carplay,
             maneuver,
-            distance_m: g.distance_to_maneuver_m.unwrap_or(0),
+            distance_m,
             road,
-            speed_limit_kph: None,
+            speed_limit_kph,
         });
     }
 
@@ -2884,6 +2966,71 @@ pub const fn car_key_to_hard_key(key: CarKey) -> Option<HardKey> {
         CarKey::CommanderRight => Some(HardKey::Right),
         _ => None,
     }
+}
+
+fn clean_hud_road(raw: Option<&str>) -> Option<String> {
+    let filtered: String = raw?.chars().filter(|c| !c.is_control()).collect();
+    let trimmed = filtered.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+/// Format a CarPlay route-guidance maneuver into the canonical string consumed by `mzdd`'s
+/// `HalCommand::SetHudNav` handler (zero `mzd-protocol` ABI changes).
+fn format_carplay_hud_maneuver(g: &CarPlayRouteGuidance) -> String {
+    match g.maneuver_raw_code {
+        Some(9) => return "OnRamp".to_string(),
+        Some(15) => return "Ferry".to_string(),
+        Some(16) => return "ExitFerry".to_string(),
+        Some(24) => return "ArriveLeft".to_string(),
+        Some(25) => return "ArriveRight".to_string(),
+        _ => {}
+    }
+
+    let side = if g.driving_side_left == Some(true) {
+        'L'
+    } else {
+        'R'
+    };
+    if let CarPlayManeuverType::RoundaboutExit { exit_number } = g.maneuver {
+        if let Some(deg) = g.junction_exit_angle_deg {
+            return format!("RoundaboutAngle:{side}:{deg}");
+        }
+        return format!("RoundaboutExit:{side}:{}", exit_number.max(1));
+    }
+    if g.junction_type == Some(1)
+        && let Some(deg) = g.junction_exit_angle_deg
+    {
+        return format!("RoundaboutAngle:{side}:{deg}");
+    }
+
+    match g.maneuver {
+        CarPlayManeuverType::NoTurn => "NoTurn",
+        CarPlayManeuverType::Straight => "Straight",
+        CarPlayManeuverType::SlightLeft => "SlightLeft",
+        CarPlayManeuverType::Left => "Left",
+        CarPlayManeuverType::SharpLeft => "SharpLeft",
+        CarPlayManeuverType::SlightRight => "SlightRight",
+        CarPlayManeuverType::Right => "Right",
+        CarPlayManeuverType::SharpRight => "SharpRight",
+        CarPlayManeuverType::UTurnLeft => "UTurnLeft",
+        CarPlayManeuverType::UTurnRight => "UTurnRight",
+        CarPlayManeuverType::RoundaboutExit { .. } => "RoundaboutExit:R:1",
+        CarPlayManeuverType::MergeLeft => "MergeLeft",
+        CarPlayManeuverType::MergeRight => "MergeRight",
+        CarPlayManeuverType::KeepLeft => "KeepLeft",
+        CarPlayManeuverType::KeepRight => "KeepRight",
+        CarPlayManeuverType::OffRampLeft => "OffRampLeft",
+        CarPlayManeuverType::OffRampRight => "OffRampRight",
+        CarPlayManeuverType::Arrive => "Arrive",
+        CarPlayManeuverType::ArriveLeft => "ArriveLeft",
+        CarPlayManeuverType::ArriveRight => "ArriveRight",
+        CarPlayManeuverType::OffRoute => "OffRoute",
+    }
+    .to_string()
 }
 
 #[cfg(test)]
@@ -6153,5 +6300,445 @@ mod tests {
             ContinuityCommand::ChangeModes { request }
                 if request.screen.is_some_and(|s| s.entity == Entity::Accessory)
         )));
+    }
+
+    fn base_route_guidance(
+        route_state: CarPlayRouteState,
+        maneuver: CarPlayManeuverType,
+    ) -> CarPlayRouteGuidance {
+        CarPlayRouteGuidance {
+            route_state,
+            maneuver,
+            distance_to_maneuver_m: None,
+            distance_units: None,
+            road_name: None,
+            current_road_name: None,
+            destination_name: None,
+            speed_limit_kph: None,
+            eta_seconds: None,
+            distance_display: None,
+            maneuver_state: None,
+            driving_side_left: None,
+            junction_type: None,
+            junction_exit_angle_deg: None,
+            maneuver_raw_code: None,
+        }
+    }
+
+    #[test]
+    fn wave27_route_guidance_hud_fidelity_dedup_and_disconnect_clear() {
+        let mut subsys = GuestSubsystems::new(ButtonRouterConfig::default(), None);
+        let mut eng = KodoEngine::new_live();
+
+        // 1. Idle `NotSet` / `Cancelled` / `Paused` before any active HUD emits zero `ClearHud`.
+        for state in [
+            CarPlayRouteState::NotSet,
+            CarPlayRouteState::Cancelled,
+            CarPlayRouteState::Paused,
+        ] {
+            let g = base_route_guidance(state, CarPlayManeuverType::NoTurn);
+            subsys.on_continuity_event(
+                ContinuityEvent::RouteGuidance { guidance: g },
+                100,
+                &mut eng,
+                0.1,
+            );
+        }
+        assert!(subsys.outbox_hal.is_empty());
+
+        // 2. Active standard turn forwards maneuver, distance, road name, and `speed_limit_kph`.
+        let mut active = base_route_guidance(CarPlayRouteState::Active, CarPlayManeuverType::Right);
+        active.distance_to_maneuver_m = Some(250);
+        active.road_name = Some("  E Washington Ave\n ".into());
+        active.current_road_name = Some("S Blair St".into());
+        active.speed_limit_kph = Some(50);
+        subsys.on_continuity_event(
+            ContinuityEvent::RouteGuidance {
+                guidance: active.clone(),
+            },
+            200,
+            &mut eng,
+            0.2,
+        );
+        assert_eq!(
+            subsys.outbox_hal.pop_front(),
+            Some(HalCommand::SetHudNav {
+                source: HudGuidanceSource::Carplay,
+                maneuver: "Right".into(),
+                distance_m: 250,
+                road: Some("E Washington Ave".into()),
+                speed_limit_kph: Some(50),
+            })
+        );
+
+        // Identical duplicate is deduplicated (0 HAL commands).
+        subsys.on_continuity_event(
+            ContinuityEvent::RouteGuidance {
+                guidance: active.clone(),
+            },
+            250,
+            &mut eng,
+            0.25,
+        );
+        assert!(subsys.outbox_hal.is_empty());
+
+        // Road fallback: empty `road_name` -> `current_road_name`.
+        let mut fallback = active.clone();
+        fallback.road_name = Some("   ".into());
+        fallback.distance_to_maneuver_m = Some(200);
+        subsys.on_continuity_event(
+            ContinuityEvent::RouteGuidance { guidance: fallback },
+            300,
+            &mut eng,
+            0.3,
+        );
+        assert_eq!(
+            subsys.outbox_hal.pop_front(),
+            Some(HalCommand::SetHudNav {
+                source: HudGuidanceSource::Carplay,
+                maneuver: "Right".into(),
+                distance_m: 200,
+                road: Some("S Blair St".into()),
+                speed_limit_kph: Some(50),
+            })
+        );
+
+        // 3. High-fidelity raw iAP2 codes (`OnRamp`, `Ferry`, `ExitFerry`, `ArriveLeft`, `ArriveRight`).
+        for (raw_code, fallback_maneuver, expected) in [
+            (9u16, CarPlayManeuverType::MergeRight, "OnRamp"),
+            (15u16, CarPlayManeuverType::Straight, "Ferry"),
+            (16u16, CarPlayManeuverType::Straight, "ExitFerry"),
+            (24u16, CarPlayManeuverType::Arrive, "ArriveLeft"),
+            (25u16, CarPlayManeuverType::Arrive, "ArriveRight"),
+        ] {
+            let mut g = base_route_guidance(CarPlayRouteState::Active, fallback_maneuver);
+            g.maneuver_raw_code = Some(raw_code);
+            g.distance_to_maneuver_m = Some(100);
+            g.destination_name = Some("Capitol Square".into());
+            subsys.on_continuity_event(
+                ContinuityEvent::RouteGuidance { guidance: g },
+                400,
+                &mut eng,
+                0.4,
+            );
+            let cmd = subsys.outbox_hal.pop_front();
+            let expected_road = if matches!(expected, "ArriveLeft" | "ArriveRight") {
+                Some("Capitol Square".into())
+            } else {
+                None
+            };
+            assert_eq!(
+                cmd,
+                Some(HalCommand::SetHudNav {
+                    source: HudGuidanceSource::Carplay,
+                    maneuver: expected.into(),
+                    distance_m: 100,
+                    road: expected_road,
+                    speed_limit_kph: None,
+                })
+            );
+        }
+
+        // 4. Roundabout encoding: RHT angle, LHT angle, junction_type=1 angle, and exit-number fallback.
+        let mut rht_angle = base_route_guidance(
+            CarPlayRouteState::Active,
+            CarPlayManeuverType::RoundaboutExit { exit_number: 2 },
+        );
+        rht_angle.distance_to_maneuver_m = Some(150);
+        rht_angle.driving_side_left = Some(false);
+        rht_angle.junction_type = Some(1);
+        rht_angle.junction_exit_angle_deg = Some(-90);
+        subsys.on_continuity_event(
+            ContinuityEvent::RouteGuidance {
+                guidance: rht_angle,
+            },
+            500,
+            &mut eng,
+            0.5,
+        );
+        assert_eq!(
+            subsys.outbox_hal.pop_front(),
+            Some(HalCommand::SetHudNav {
+                source: HudGuidanceSource::Carplay,
+                maneuver: "RoundaboutAngle:R:-90".into(),
+                distance_m: 150,
+                road: None,
+                speed_limit_kph: None,
+            })
+        );
+
+        let mut lht_angle = base_route_guidance(
+            CarPlayRouteState::Active,
+            CarPlayManeuverType::RoundaboutExit { exit_number: 3 },
+        );
+        lht_angle.distance_to_maneuver_m = Some(140);
+        lht_angle.driving_side_left = Some(true);
+        lht_angle.junction_type = Some(1);
+        lht_angle.junction_exit_angle_deg = Some(90);
+        subsys.on_continuity_event(
+            ContinuityEvent::RouteGuidance {
+                guidance: lht_angle,
+            },
+            550,
+            &mut eng,
+            0.55,
+        );
+        assert_eq!(
+            subsys.outbox_hal.pop_front(),
+            Some(HalCommand::SetHudNav {
+                source: HudGuidanceSource::Carplay,
+                maneuver: "RoundaboutAngle:L:90".into(),
+                distance_m: 140,
+                road: None,
+                speed_limit_kph: None,
+            })
+        );
+
+        let mut junc_angle =
+            base_route_guidance(CarPlayRouteState::Active, CarPlayManeuverType::Straight);
+        junc_angle.distance_to_maneuver_m = Some(130);
+        junc_angle.junction_type = Some(1);
+        junc_angle.junction_exit_angle_deg = Some(-45);
+        subsys.on_continuity_event(
+            ContinuityEvent::RouteGuidance {
+                guidance: junc_angle,
+            },
+            575,
+            &mut eng,
+            0.575,
+        );
+        assert_eq!(
+            subsys.outbox_hal.pop_front(),
+            Some(HalCommand::SetHudNav {
+                source: HudGuidanceSource::Carplay,
+                maneuver: "RoundaboutAngle:R:-45".into(),
+                distance_m: 130,
+                road: None,
+                speed_limit_kph: None,
+            })
+        );
+
+        let mut exit_only = base_route_guidance(
+            CarPlayRouteState::Active,
+            CarPlayManeuverType::RoundaboutExit { exit_number: 0 },
+        );
+        exit_only.distance_to_maneuver_m = Some(120);
+        exit_only.driving_side_left = Some(true);
+        subsys.on_continuity_event(
+            ContinuityEvent::RouteGuidance {
+                guidance: exit_only,
+            },
+            590,
+            &mut eng,
+            0.59,
+        );
+        assert_eq!(
+            subsys.outbox_hal.pop_front(),
+            Some(HalCommand::SetHudNav {
+                source: HudGuidanceSource::Carplay,
+                maneuver: "RoundaboutExit:L:1".into(),
+                distance_m: 120,
+                road: None,
+                speed_limit_kph: None,
+            })
+        );
+
+        // 5. `Rerouting` with `NoTurn` + `None` distance keeps HUD quiet/unchanged;
+        //    `Rerouting` with a real maneuver passes through normally.
+        let quiet_reroute =
+            base_route_guidance(CarPlayRouteState::Rerouting, CarPlayManeuverType::NoTurn);
+        subsys.on_continuity_event(
+            ContinuityEvent::RouteGuidance {
+                guidance: quiet_reroute,
+            },
+            600,
+            &mut eng,
+            0.6,
+        );
+        assert!(subsys.outbox_hal.is_empty());
+
+        let mut active_reroute =
+            base_route_guidance(CarPlayRouteState::Rerouting, CarPlayManeuverType::Left);
+        active_reroute.distance_to_maneuver_m = Some(90);
+        active_reroute.road_name = Some("State St".into());
+        subsys.on_continuity_event(
+            ContinuityEvent::RouteGuidance {
+                guidance: active_reroute,
+            },
+            650,
+            &mut eng,
+            0.65,
+        );
+        assert_eq!(
+            subsys.outbox_hal.pop_front(),
+            Some(HalCommand::SetHudNav {
+                source: HudGuidanceSource::Carplay,
+                maneuver: "Left".into(),
+                distance_m: 90,
+                road: Some("State St".into()),
+                speed_limit_kph: None,
+            })
+        );
+
+        // 6. `Arrived` emits `Arrive` / `ArriveLeft` / `ArriveRight` with destination fallback!
+        let mut arrived =
+            base_route_guidance(CarPlayRouteState::Arrived, CarPlayManeuverType::Arrive);
+        arrived.destination_name = Some("Home".into());
+        arrived.road_name = Some("Maple St".into());
+        arrived.speed_limit_kph = Some(40);
+        subsys.on_continuity_event(
+            ContinuityEvent::RouteGuidance { guidance: arrived },
+            700,
+            &mut eng,
+            0.7,
+        );
+        assert_eq!(
+            subsys.outbox_hal.pop_front(),
+            Some(HalCommand::SetHudNav {
+                source: HudGuidanceSource::Carplay,
+                maneuver: "Arrive".into(),
+                distance_m: 0,
+                road: Some("Home".into()),
+                speed_limit_kph: Some(40),
+            })
+        );
+
+        let mut arrived_left =
+            base_route_guidance(CarPlayRouteState::Arrived, CarPlayManeuverType::Arrive);
+        arrived_left.maneuver_raw_code = Some(24);
+        arrived_left.road_name = Some("Maple St".into());
+        subsys.on_continuity_event(
+            ContinuityEvent::RouteGuidance {
+                guidance: arrived_left,
+            },
+            720,
+            &mut eng,
+            0.72,
+        );
+        assert_eq!(
+            subsys.outbox_hal.pop_front(),
+            Some(HalCommand::SetHudNav {
+                source: HudGuidanceSource::Carplay,
+                maneuver: "ArriveLeft".into(),
+                distance_m: 0,
+                road: Some("Maple St".into()),
+                speed_limit_kph: None,
+            })
+        );
+
+        let mut arrived_right =
+            base_route_guidance(CarPlayRouteState::Arrived, CarPlayManeuverType::ArriveRight);
+        arrived_right.maneuver_raw_code = Some(25);
+        arrived_right.destination_name = Some("Coffee Shop".into());
+        subsys.on_continuity_event(
+            ContinuityEvent::RouteGuidance {
+                guidance: arrived_right,
+            },
+            740,
+            &mut eng,
+            0.74,
+        );
+        assert_eq!(
+            subsys.outbox_hal.pop_front(),
+            Some(HalCommand::SetHudNav {
+                source: HudGuidanceSource::Carplay,
+                maneuver: "ArriveRight".into(),
+                distance_m: 0,
+                road: Some("Coffee Shop".into()),
+                speed_limit_kph: None,
+            })
+        );
+
+        // 7. `Cancelled` clears once; repeat `NotSet` / `Paused` does NOT spam `ClearHud`.
+        subsys.on_continuity_event(
+            ContinuityEvent::RouteGuidance {
+                guidance: base_route_guidance(
+                    CarPlayRouteState::Cancelled,
+                    CarPlayManeuverType::NoTurn,
+                ),
+            },
+            800,
+            &mut eng,
+            0.8,
+        );
+        assert_eq!(
+            subsys.outbox_hal.pop_front(),
+            Some(HalCommand::ClearHud {
+                source: HudGuidanceSource::Carplay,
+            })
+        );
+        subsys.on_continuity_event(
+            ContinuityEvent::RouteGuidance {
+                guidance: base_route_guidance(
+                    CarPlayRouteState::NotSet,
+                    CarPlayManeuverType::NoTurn,
+                ),
+            },
+            850,
+            &mut eng,
+            0.85,
+        );
+        assert!(subsys.outbox_hal.is_empty());
+
+        // 8. `SessionState { connected: false }` auto-clears active CarPlay HUD exactly once!
+        subsys.on_continuity_event(
+            ContinuityEvent::SessionState {
+                connected: true,
+                device_name: Some("Alexander’s iPhone".into()),
+                wireless: true,
+            },
+            900,
+            &mut eng,
+            0.9,
+        );
+        subsys.outbox_hal.clear();
+        subsys.on_continuity_event(
+            ContinuityEvent::RouteGuidance { guidance: active },
+            950,
+            &mut eng,
+            0.95,
+        );
+        assert!(matches!(
+            subsys.outbox_hal.pop_front(),
+            Some(HalCommand::SetHudNav { .. })
+        ));
+        subsys.outbox_hal.clear();
+        subsys.on_continuity_event(
+            ContinuityEvent::SessionState {
+                connected: false,
+                device_name: None,
+                wireless: true,
+            },
+            1_000,
+            &mut eng,
+            1.0,
+        );
+        let clear_count = subsys
+            .outbox_hal
+            .iter()
+            .filter(|c| {
+                matches!(
+                    c,
+                    HalCommand::ClearHud {
+                        source: HudGuidanceSource::Carplay
+                    }
+                )
+            })
+            .count();
+        assert_eq!(clear_count, 1);
+
+        // Repeated disconnect must NOT emit another `ClearHud`.
+        subsys.outbox_hal.clear();
+        subsys.on_continuity_event(
+            ContinuityEvent::SessionState {
+                connected: false,
+                device_name: None,
+                wireless: true,
+            },
+            1_050,
+            &mut eng,
+            1.05,
+        );
+        assert!(subsys.outbox_hal.is_empty());
     }
 }

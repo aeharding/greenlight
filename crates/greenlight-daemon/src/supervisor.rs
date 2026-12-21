@@ -62,8 +62,8 @@ use greenlight_maps::{GeoCoord, GpsFix};
 use greenlight_recorder::{FlightEmitter, FlightEvent};
 use mzd_dmabuf_egl::{DmabufIpcEvent, resolve_camera_sock_path, resolve_video_sock_path};
 use mzd_protocol::{
-    AckStatus, AudioStream as MzdAudioStream, BluetoothDevice, CarKey as MzdCarKey, DrmYieldReason,
-    GUEST_CAP_BOOT_UI, GUEST_CAP_REVERSE_RENDER, HalCommand, HalEvent, HalFrame,
+    AckStatus, AudioEqParam, AudioStream as MzdAudioStream, BluetoothDevice, CarKey as MzdCarKey,
+    DrmYieldReason, GUEST_CAP_BOOT_UI, GUEST_CAP_REVERSE_RENDER, HalCommand, HalEvent, HalFrame,
     INPUT_FLAG_STEALTH_DARK, INPUT_FLAG_WAKE_CONSUMED, InputKind, InputPhase, MzdFlags,
     MzdInputEvent, NightModePolicy, RadioBand, RotaryId, StateSnapshot, UsbUpdateMode,
     VehicleSettingKey as MzdVehicleSettingKey, VehicleSettingValue,
@@ -1215,6 +1215,157 @@ fn handle_hal_hello_guest_ready(
             let _ = mzd.send_cmd(cmd);
         }
         let _ = mzd.signal_guest_ready(caps);
+    }
+}
+
+/// Grace window suppressing stale in-flight `HalEvent::Audio` / `HalEvent::VehicleSetting`
+/// hardware echoes after a local user EQ, BCM setting, or HUD brightness mutation (Wave 27).
+const VEHICLE_ECHO_GRACE: Duration = Duration::from_millis(600);
+
+/// Optimistic local mirror + per-key echo-suppression guard for `KodoVehicleState` mutations.
+///
+/// Prevents delayed TAU/BCM hardware readback echoes (e.g., `0x019C` carrying step `N-1` while
+/// the user is already at step `N+1`) from snapping EQ/Vehicle/HUD sliders backwards under the
+/// driver's knob or finger, while immediately confirming matching echoes and accepting hardware's
+/// authoritative value once [`VEHICLE_ECHO_GRACE`] elapses or `mzdd` reconnects.
+#[derive(Debug, Default)]
+struct VehicleStateEchoGuard {
+    pending_eq: HashMap<AudioEqParam, (i8, Instant)>,
+    pending_bcm: HashMap<MzdVehicleSettingKey, (VehicleSettingValue, Instant)>,
+    pending_hud_brightness: Option<(u8, Instant)>,
+}
+
+impl VehicleStateEchoGuard {
+    fn on_local_eq(
+        &mut self,
+        vehicle_state: &mut KodoVehicleState,
+        param: AudioEqParam,
+        value: i8,
+        now: Instant,
+    ) {
+        vehicle_state.set_eq_value(param, value);
+        let target = vehicle_state.eq_value(param);
+        self.pending_eq
+            .insert(param, (target, now + VEHICLE_ECHO_GRACE));
+    }
+
+    fn on_local_bcm(
+        &mut self,
+        vehicle_state: &mut KodoVehicleState,
+        key: MzdVehicleSettingKey,
+        value: VehicleSettingValue,
+        now: Instant,
+    ) {
+        if key == MzdVehicleSettingKey::Custom {
+            return;
+        }
+        vehicle_state.set_bcm_value(key, &value);
+        if key == MzdVehicleSettingKey::HudBrightness {
+            if let VehicleSettingValue::Int(pct) = value {
+                vehicle_state.hud_brightness_percent = pct.clamp(0, 100) as u8;
+            }
+            // Reconcile `HudBrightness` echoes strictly against the exact BCM value target.
+            self.pending_hud_brightness = None;
+        }
+        self.pending_bcm
+            .insert(key, (value, now + VEHICLE_ECHO_GRACE));
+    }
+
+    fn on_local_hud_brightness(
+        &mut self,
+        vehicle_state: &mut KodoVehicleState,
+        percent: u8,
+        now: Instant,
+    ) {
+        let clamped = percent.min(100);
+        vehicle_state.hud_brightness_percent = clamped;
+        vehicle_state.set_bcm_value(
+            MzdVehicleSettingKey::HudBrightness,
+            &VehicleSettingValue::Int(i32::from(clamped)),
+        );
+        self.pending_hud_brightness = Some((clamped, now + VEHICLE_ECHO_GRACE));
+        self.pending_bcm
+            .remove(&MzdVehicleSettingKey::HudBrightness);
+    }
+
+    fn apply_hal_audio(
+        &mut self,
+        vehicle_state: &mut KodoVehicleState,
+        bose_amp: bool,
+        eq: impl IntoIterator<Item = (AudioEqParam, i8)>,
+        now: Instant,
+    ) -> bool {
+        let prev = *vehicle_state;
+        vehicle_state.bose_amp_present = bose_amp;
+        for (param, val) in eq {
+            let clamped = param.clamp(val);
+            if let Some(&(expected, deadline)) = self.pending_eq.get(&param) {
+                if clamped == expected {
+                    self.pending_eq.remove(&param);
+                    vehicle_state.set_eq_value(param, clamped);
+                } else if now < deadline {
+                    continue;
+                } else {
+                    self.pending_eq.remove(&param);
+                    vehicle_state.set_eq_value(param, clamped);
+                }
+            } else {
+                vehicle_state.set_eq_value(param, clamped);
+            }
+        }
+        *vehicle_state != prev
+    }
+
+    fn apply_hal_vehicle_setting(
+        &mut self,
+        vehicle_state: &mut KodoVehicleState,
+        resolved: MzdVehicleSettingKey,
+        value: &VehicleSettingValue,
+        now: Instant,
+    ) -> bool {
+        if resolved == MzdVehicleSettingKey::Custom {
+            return false;
+        }
+        let prev = *vehicle_state;
+        if let Some(&(expected, deadline)) = self.pending_bcm.get(&resolved) {
+            if *value == expected {
+                self.pending_bcm.remove(&resolved);
+            } else if now < deadline {
+                return false;
+            } else {
+                self.pending_bcm.remove(&resolved);
+            }
+        }
+        if resolved == MzdVehicleSettingKey::HudBrightness
+            && let Some((expected_pct, deadline)) = self.pending_hud_brightness
+        {
+            let matches = matches!(
+                *value,
+                VehicleSettingValue::Int(pct) if pct.clamp(0, 100) as u8 == expected_pct
+            );
+            if matches {
+                self.pending_hud_brightness = None;
+            } else if now < deadline {
+                return false;
+            } else {
+                self.pending_hud_brightness = None;
+            }
+        }
+        vehicle_state.set_bcm_value(resolved, value);
+        if resolved == MzdVehicleSettingKey::HudBrightness
+            && let VehicleSettingValue::Int(pct) = *value
+        {
+            vehicle_state.hud_brightness_percent = pct.clamp(0, 100) as u8;
+        }
+        *vehicle_state != prev
+    }
+
+    /// Clear in-flight optimistic guards on an authoritative `mzdd` reconnect resync so post-restart
+    /// hardware snapshots hydrate cleanly.
+    fn clear_pending(&mut self) {
+        self.pending_eq.clear();
+        self.pending_bcm.clear();
+        self.pending_hud_brightness = None;
     }
 }
 
@@ -3138,6 +3289,7 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
     let mut last_usb_rms_bits: Option<u32> = None;
     let mut last_1hz_sec: u64 = 0;
     let mut demand_flip = DemandFlipState::new(engine.frame().night_scrim_alpha);
+    let mut vehicle_echo_guard = VehicleStateEchoGuard::default();
 
     while !STOP_REQUESTED.load(Ordering::SeqCst) {
         let now = Instant::now();
@@ -3435,6 +3587,12 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                         last_1hz_sec = u64::MAX;
                     }
                     last_max_vol = hello.max_volume.max(1);
+                    if !mzd.is_guest_ready_sent() {
+                        // Authoritative full reconnect resync after `mzdd` restart (or late
+                        // initial connect): drop pre-reconnect optimistic guards so subsequent
+                        // hardware Audio/VehicleSetting snapshots hydrate cleanly.
+                        vehicle_echo_guard.clear_pending();
+                    }
                     let next_veh = mzd_hello_to_kodo_vehicle_state(&hello, &vehicle_state);
                     subsys.on_bose_amp_changed(next_veh.bose_amp_present, now_ms);
                     if next_veh != vehicle_state {
@@ -3479,13 +3637,12 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                             last_max_vol = max_volume;
                         }
                         subsys.on_bose_amp_changed(bose_amp, now_ms);
-                        let mut next_veh = vehicle_state;
-                        next_veh.bose_amp_present = bose_amp;
-                        for (param, val) in eq {
-                            next_veh.set_eq_value(param, val);
-                        }
-                        if next_veh != vehicle_state {
-                            vehicle_state = next_veh;
+                        if vehicle_echo_guard.apply_hal_audio(
+                            &mut vehicle_state,
+                            bose_amp,
+                            eq,
+                            Instant::now(),
+                        ) {
                             engine.handle_input(
                                 KodoInput::VehicleCapabilitiesUpdated(vehicle_state),
                                 elapsed_s,
@@ -3498,21 +3655,16 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                         } else {
                             MzdVehicleSettingKey::from_key_str(&key)
                         };
-                        if resolved != MzdVehicleSettingKey::Custom {
-                            let mut next_veh = vehicle_state;
-                            next_veh.set_bcm_value(resolved, &value);
-                            if resolved == MzdVehicleSettingKey::HudBrightness
-                                && let VehicleSettingValue::Int(pct) = value
-                            {
-                                next_veh.hud_brightness_percent = pct.clamp(0, 100) as u8;
-                            }
-                            if next_veh != vehicle_state {
-                                vehicle_state = next_veh;
-                                engine.handle_input(
-                                    KodoInput::VehicleCapabilitiesUpdated(vehicle_state),
-                                    elapsed_s,
-                                );
-                            }
+                        if vehicle_echo_guard.apply_hal_vehicle_setting(
+                            &mut vehicle_state,
+                            resolved,
+                            &value,
+                            Instant::now(),
+                        ) {
+                            engine.handle_input(
+                                KodoInput::VehicleCapabilitiesUpdated(vehicle_state),
+                                elapsed_s,
+                            );
                         }
                     }
                     HalEvent::YieldDrmMaster {
@@ -4925,6 +5077,12 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                     let _ = mzd.send_cmd(HalCommand::BtClearAll);
                 }
                 KodoAction::SetAudioEq { param, value } => {
+                    vehicle_echo_guard.on_local_eq(
+                        &mut vehicle_state,
+                        param,
+                        value,
+                        Instant::now(),
+                    );
                     let _ = mzd.send_cmd(HalCommand::SetEq { param, value });
                 }
                 KodoAction::SetVehicleSetting { key, value } => {
@@ -4932,6 +5090,7 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                         KodoSettingValue::Bool(b) => VehicleSettingValue::Bool(b),
                         KodoSettingValue::Int(i) => VehicleSettingValue::Int(i),
                     };
+                    vehicle_echo_guard.on_local_bcm(&mut vehicle_state, key, v, Instant::now());
                     let _ = mzd.send_cmd(HalCommand::SetVehicleSetting {
                         key_id: key,
                         key: key.as_str().to_string(),
@@ -4939,6 +5098,11 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                     });
                 }
                 KodoAction::SetHudBrightness { percent } => {
+                    vehicle_echo_guard.on_local_hud_brightness(
+                        &mut vehicle_state,
+                        percent,
+                        Instant::now(),
+                    );
                     let _ = mzd.send_cmd(HalCommand::SetHudBrightness { percent });
                 }
                 KodoAction::RequestEnterBootMenu => {
@@ -9189,5 +9353,239 @@ mod tests {
         assert_eq!(sync.on_power_event(false, false, &snap), (None, false));
         assert_eq!(sync.on_power_event(true, false, &snap), (Some(true), true));
         assert_eq!(sync.on_power_event(true, false, &snap), (None, false));
+    }
+
+    #[test]
+    fn wave27_vehicle_echo_guard_eq_suppresses_stale_confirms_and_expires() {
+        let mut guard = VehicleStateEchoGuard::default();
+        let mut veh = KodoVehicleState::default();
+        let t0 = Instant::now();
+
+        // 1. Rapid Bass adjustments `0 -> +1 -> +2 -> +3` with interleaved stale `0` & `+1` echoes
+        //    must produce ZERO snap-backs and keep `eq_bass == 3`.
+        guard.on_local_eq(&mut veh, AudioEqParam::Bass, 1, t0);
+        assert_eq!(veh.eq_value(AudioEqParam::Bass), 1);
+        assert!(
+            !guard.apply_hal_audio(
+                &mut veh,
+                false,
+                [(AudioEqParam::Bass, 0)],
+                t0 + Duration::from_millis(20),
+            ),
+            "stale pre-TX Bass=0 echo must be suppressed"
+        );
+        assert_eq!(veh.eq_value(AudioEqParam::Bass), 1);
+
+        guard.on_local_eq(
+            &mut veh,
+            AudioEqParam::Bass,
+            2,
+            t0 + Duration::from_millis(40),
+        );
+        guard.on_local_eq(
+            &mut veh,
+            AudioEqParam::Bass,
+            3,
+            t0 + Duration::from_millis(80),
+        );
+        assert_eq!(veh.eq_value(AudioEqParam::Bass), 3);
+
+        // Stale `+1` echo arrives 120 ms later -> suppressed, zero VehicleCapabilitiesUpdated!
+        assert!(!guard.apply_hal_audio(
+            &mut veh,
+            false,
+            [(AudioEqParam::Bass, 1)],
+            t0 + Duration::from_millis(160),
+        ));
+        assert_eq!(veh.eq_value(AudioEqParam::Bass), 3);
+
+        // Unrelated EQ param & `bose_amp` in the same frame still apply while keeping Bass=3!
+        assert!(guard.apply_hal_audio(
+            &mut veh,
+            true,
+            [(AudioEqParam::Bass, 0), (AudioEqParam::Treble, 2)],
+            t0 + Duration::from_millis(200),
+        ));
+        assert!(veh.bose_amp_present);
+        assert_eq!(veh.eq_value(AudioEqParam::Bass), 3);
+        assert_eq!(veh.eq_value(AudioEqParam::Treble), 2);
+
+        // 2. Matching echo `+3` clears pending guard immediately so a subsequent external `+2`
+        //    applies right away without waiting for the 600 ms grace window!
+        assert!(!guard.apply_hal_audio(
+            &mut veh,
+            true,
+            [(AudioEqParam::Bass, 3)],
+            t0 + Duration::from_millis(220),
+        ));
+        assert!(guard.apply_hal_audio(
+            &mut veh,
+            true,
+            [(AudioEqParam::Bass, 2)],
+            t0 + Duration::from_millis(250),
+        ));
+        assert_eq!(veh.eq_value(AudioEqParam::Bass), 2);
+
+        // 3. After 600 ms expiry without matching echo, hardware's authoritative value is accepted
+        //    cleanly (no permanent desync if TAU rejected/clamped a value).
+        let t_edit = t0 + Duration::from_millis(300);
+        guard.on_local_eq(&mut veh, AudioEqParam::Bass, 5, t_edit);
+        assert_eq!(veh.eq_value(AudioEqParam::Bass), 5);
+        assert!(!guard.apply_hal_audio(
+            &mut veh,
+            true,
+            [(AudioEqParam::Bass, 4)],
+            t_edit + Duration::from_millis(599),
+        ));
+        assert_eq!(veh.eq_value(AudioEqParam::Bass), 5);
+        assert!(guard.apply_hal_audio(
+            &mut veh,
+            true,
+            [(AudioEqParam::Bass, 4)],
+            t_edit + VEHICLE_ECHO_GRACE,
+        ));
+        assert_eq!(veh.eq_value(AudioEqParam::Bass), 4);
+
+        // 4. Reconnect `clear_pending()` immediately allows authoritative hardware snapshot.
+        let t_reconn = t_edit + Duration::from_secs(1);
+        guard.on_local_eq(&mut veh, AudioEqParam::Bass, 6, t_reconn);
+        guard.clear_pending();
+        assert!(guard.apply_hal_audio(
+            &mut veh,
+            true,
+            [(AudioEqParam::Bass, 1)],
+            t_reconn + Duration::from_millis(10),
+        ));
+        assert_eq!(veh.eq_value(AudioEqParam::Bass), 1);
+    }
+
+    #[test]
+    fn wave27_vehicle_echo_guard_bcm_and_hud_brightness() {
+        let mut guard = VehicleStateEchoGuard::default();
+        let mut veh = KodoVehicleState::default();
+        let t0 = Instant::now();
+
+        // 1. BCM toggle & int slider: stale echoes suppressed, matching confirms, expiry accepts.
+        guard.on_local_bcm(
+            &mut veh,
+            MzdVehicleSettingKey::WalkAwayLock,
+            VehicleSettingValue::Bool(true),
+            t0,
+        );
+        assert_eq!(veh.bcm_value(MzdVehicleSettingKey::WalkAwayLock), 1);
+        assert!(!guard.apply_hal_vehicle_setting(
+            &mut veh,
+            MzdVehicleSettingKey::WalkAwayLock,
+            &VehicleSettingValue::Bool(false),
+            t0 + Duration::from_millis(100),
+        ));
+        assert_eq!(veh.bcm_value(MzdVehicleSettingKey::WalkAwayLock), 1);
+        // Confirm match -> immediate subsequent external flip applies cleanly.
+        assert!(!guard.apply_hal_vehicle_setting(
+            &mut veh,
+            MzdVehicleSettingKey::WalkAwayLock,
+            &VehicleSettingValue::Bool(true),
+            t0 + Duration::from_millis(140),
+        ));
+        assert!(guard.apply_hal_vehicle_setting(
+            &mut veh,
+            MzdVehicleSettingKey::WalkAwayLock,
+            &VehicleSettingValue::Bool(false),
+            t0 + Duration::from_millis(160),
+        ));
+        assert_eq!(veh.bcm_value(MzdVehicleSettingKey::WalkAwayLock), 0);
+
+        // BCM Int expiry accepts hardware's clamped/authoritative value after 600 ms.
+        guard.on_local_bcm(
+            &mut veh,
+            MzdVehicleSettingKey::HudHeight,
+            VehicleSettingValue::Int(7),
+            t0 + Duration::from_millis(200),
+        );
+        assert_eq!(veh.bcm_value(MzdVehicleSettingKey::HudHeight), 7);
+        assert!(!guard.apply_hal_vehicle_setting(
+            &mut veh,
+            MzdVehicleSettingKey::HudHeight,
+            &VehicleSettingValue::Int(4),
+            t0 + Duration::from_millis(799),
+        ));
+        assert!(guard.apply_hal_vehicle_setting(
+            &mut veh,
+            MzdVehicleSettingKey::HudHeight,
+            &VehicleSettingValue::Int(4),
+            t0 + Duration::from_millis(800),
+        ));
+        assert_eq!(veh.bcm_value(MzdVehicleSettingKey::HudHeight), 4);
+
+        // 2. HUD brightness (`0..=100%` slider): rapid steps + stale echoes + confirm + expiry.
+        let t_hud = t0 + Duration::from_secs(2);
+        guard.on_local_hud_brightness(&mut veh, 80, t_hud);
+        guard.on_local_hud_brightness(&mut veh, 90, t_hud + Duration::from_millis(30));
+        assert_eq!(veh.hud_brightness_percent, 90);
+        assert!(!guard.apply_hal_vehicle_setting(
+            &mut veh,
+            MzdVehicleSettingKey::HudBrightness,
+            &VehicleSettingValue::Int(60),
+            t_hud + Duration::from_millis(80),
+        ));
+        assert!(!guard.apply_hal_vehicle_setting(
+            &mut veh,
+            MzdVehicleSettingKey::HudBrightness,
+            &VehicleSettingValue::Int(80),
+            t_hud + Duration::from_millis(120),
+        ));
+        assert_eq!(veh.hud_brightness_percent, 90);
+        // Matching `90` clears guard so immediate external `75` applies.
+        assert!(!guard.apply_hal_vehicle_setting(
+            &mut veh,
+            MzdVehicleSettingKey::HudBrightness,
+            &VehicleSettingValue::Int(90),
+            t_hud + Duration::from_millis(150),
+        ));
+        assert!(guard.apply_hal_vehicle_setting(
+            &mut veh,
+            MzdVehicleSettingKey::HudBrightness,
+            &VehicleSettingValue::Int(75),
+            t_hud + Duration::from_millis(180),
+        ));
+        assert_eq!(veh.hud_brightness_percent, 75);
+        // Expiry after 600 ms accepts hardware value.
+        guard.on_local_hud_brightness(&mut veh, 100, t_hud + Duration::from_millis(200));
+        assert!(!guard.apply_hal_vehicle_setting(
+            &mut veh,
+            MzdVehicleSettingKey::HudBrightness,
+            &VehicleSettingValue::Int(70),
+            t_hud + Duration::from_millis(799),
+        ));
+        assert!(guard.apply_hal_vehicle_setting(
+            &mut veh,
+            MzdVehicleSettingKey::HudBrightness,
+            &VehicleSettingValue::Int(70),
+            t_hud + Duration::from_millis(800),
+        ));
+        assert_eq!(veh.hud_brightness_percent, 70);
+
+        // 3. Negative signed BCM `HudBrightness` offset (-5) must not falsely confirm on stale `0`.
+        let t_neg = t0 + Duration::from_secs(4);
+        guard.on_local_bcm(
+            &mut veh,
+            MzdVehicleSettingKey::HudBrightness,
+            VehicleSettingValue::Int(-5),
+            t_neg,
+        );
+        assert!(!guard.apply_hal_vehicle_setting(
+            &mut veh,
+            MzdVehicleSettingKey::HudBrightness,
+            &VehicleSettingValue::Int(0),
+            t_neg + Duration::from_millis(50),
+        ));
+        assert_eq!(veh.bcm_value(MzdVehicleSettingKey::HudBrightness), -5);
+        assert!(!guard.apply_hal_vehicle_setting(
+            &mut veh,
+            MzdVehicleSettingKey::HudBrightness,
+            &VehicleSettingValue::Int(-5),
+            t_neg + Duration::from_millis(100),
+        ));
+        assert_eq!(veh.bcm_value(MzdVehicleSettingKey::HudBrightness), -5);
     }
 }

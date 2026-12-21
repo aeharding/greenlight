@@ -414,6 +414,12 @@ fn continuity_ipc_ndjson_udp_and_unix_roundtrips() {
                     destination_name: Some("Capitol Square".into()),
                     speed_limit_kph: Some(50),
                     eta_seconds: Some(240),
+                    distance_display: None,
+                    maneuver_state: None,
+                    driving_side_left: None,
+                    junction_type: None,
+                    junction_exit_angle_deg: None,
+                    maneuver_raw_code: None,
                 },
             },
         ),
@@ -644,6 +650,12 @@ fn hud_turn_by_turn_maneuver_mapping_and_night_wake() {
         destination_name: None,
         speed_limit_kph: Some(65),
         eta_seconds: Some(180),
+        distance_display: None,
+        maneuver_state: None,
+        driving_side_left: None,
+        junction_type: None,
+        junction_exit_angle_deg: None,
+        maneuver_raw_code: None,
     };
     assert!(g.should_wake_night_screen(500));
     assert!(!g.should_wake_night_screen(150));
@@ -682,6 +694,63 @@ fn hud_turn_by_turn_maneuver_mapping_and_night_wake() {
         }
     ));
     assert!(reroute.should_wake_night_screen(100));
+}
+
+#[test]
+fn route_guidance_wave27_optional_fields_roundtrip_and_backward_compat() {
+    // Legacy `IPC_V1` JSON without Wave 27 optional fields deserializes cleanly with `None`s.
+    let legacy_json = r#"{"v":1,"ts_ms":77,"event":{"type":"route_guidance","guidance":{"route_state":"active","maneuver":{"kind":"right"},"distance_to_maneuver_m":250,"road_name":"Main St"}}}"#;
+    let parsed_legacy = ContinuityEnvelope::from_ndjson_line(legacy_json).unwrap();
+    match parsed_legacy.body {
+        ContinuityMessage::Event(ContinuityEvent::RouteGuidance { guidance }) => {
+            assert_eq!(guidance.route_state, CarPlayRouteState::Active);
+            assert_eq!(guidance.maneuver, CarPlayManeuverType::Right);
+            assert_eq!(guidance.distance_to_maneuver_m, Some(250));
+            assert_eq!(guidance.road_name.as_deref(), Some("Main St"));
+            assert_eq!(guidance.distance_display, None);
+            assert_eq!(guidance.maneuver_state, None);
+            assert_eq!(guidance.driving_side_left, None);
+            assert_eq!(guidance.junction_type, None);
+            assert_eq!(guidance.junction_exit_angle_deg, None);
+            assert_eq!(guidance.maneuver_raw_code, None);
+            // Omitted optional fields stay absent on re-serialization (`skip_serializing_if`).
+            let reencoded =
+                ContinuityEnvelope::event(77, ContinuityEvent::RouteGuidance { guidance })
+                    .to_ndjson_line()
+                    .unwrap();
+            assert!(!reencoded.contains("distance_display"));
+            assert!(!reencoded.contains("maneuver_raw_code"));
+            assert!(!reencoded.contains("junction_exit_angle_deg"));
+        }
+        other => panic!("unexpected legacy body: {other:?}"),
+    }
+
+    // Full Wave 27 payload with all 6 optional fields round-trips losslessly over NDJSON.
+    let full = ContinuityEnvelope::event(
+        78,
+        ContinuityEvent::RouteGuidance {
+            guidance: CarPlayRouteGuidance {
+                route_state: CarPlayRouteState::Active,
+                maneuver: CarPlayManeuverType::RoundaboutExit { exit_number: 2 },
+                distance_to_maneuver_m: Some(180),
+                distance_units: Some(DistanceUnits::Meters),
+                road_name: Some("Capitol Loop".into()),
+                current_road_name: Some("E Washington Ave".into()),
+                destination_name: Some("State Capitol".into()),
+                speed_limit_kph: Some(50),
+                eta_seconds: Some(120),
+                distance_display: Some("600 ft".into()),
+                maneuver_state: Some(2),
+                driving_side_left: Some(false),
+                junction_type: Some(1),
+                junction_exit_angle_deg: Some(-90),
+                maneuver_raw_code: Some(29),
+            },
+        },
+    );
+    let line = full.to_ndjson_line().unwrap();
+    let roundtrip = ContinuityEnvelope::from_ndjson_line(&line).unwrap();
+    assert_eq!(roundtrip, full);
 }
 
 #[test]

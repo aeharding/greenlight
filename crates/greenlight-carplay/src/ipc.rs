@@ -1337,20 +1337,32 @@ impl CarPlayManeuverType {
 pub struct CarPlayRouteGuidance {
     pub route_state: CarPlayRouteState,
     pub maneuver: CarPlayManeuverType,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub distance_to_maneuver_m: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub distance_units: Option<DistanceUnits>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub road_name: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub current_road_name: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub destination_name: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub speed_limit_kph: Option<u16>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub eta_seconds: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub distance_display: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub maneuver_state: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub driving_side_left: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub junction_type: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub junction_exit_angle_deg: Option<i16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub maneuver_raw_code: Option<u16>,
 }
 
 impl CarPlayRouteGuidance {
