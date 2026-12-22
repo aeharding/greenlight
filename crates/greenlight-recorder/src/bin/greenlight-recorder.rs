@@ -133,7 +133,8 @@ mod linux_daemon {
 
         let mut out = Vec::new();
         let mut tmp = [0u8; 4096];
-        let mut drain_stdout = |stdout: &mut Option<std::process::ChildStdout>, out: &mut Vec<u8>| {
+        let mut drain_stdout = |stdout: &mut Option<std::process::ChildStdout>,
+                                out: &mut Vec<u8>| {
             let Some(pipe) = stdout.as_mut() else {
                 return;
             };
@@ -369,7 +370,8 @@ mod linux_daemon {
                         );
                         return (root, true);
                     }
-                    let _ = run_cmd_bounded("/bin/umount", &["/mnt/recorder"], Duration::from_secs(3));
+                    let _ =
+                        run_cmd_bounded("/bin/umount", &["/mnt/recorder"], Duration::from_secs(3));
                 }
             }
         }
@@ -575,13 +577,37 @@ mod linux_daemon {
 
         add(&mut out, "MONO_US", format!("{}\n", mono_us()));
         add(&mut out, "UPTIME", readf("/proc/uptime"));
-        add(&mut out, "MEMINFO", readf("/proc/meminfo").lines().take(12).collect::<Vec<_>>().join("\n"));
+        add(
+            &mut out,
+            "MEMINFO",
+            readf("/proc/meminfo")
+                .lines()
+                .take(12)
+                .collect::<Vec<_>>()
+                .join("\n"),
+        );
         add(&mut out, "IMX_UART", readf("/proc/tty/driver/IMX-uart"));
         add(&mut out, "INTERRUPTS", readf("/proc/interrupts"));
-        add(&mut out, "VIFS_STATE", readf("/sys/kernel/debug/ieee80211/phy0/wlcore/vifs_state"));
-        add(&mut out, "SLEEP_AUTH", readf("/sys/kernel/debug/ieee80211/phy0/wlcore/sleep_auth"));
-        add(&mut out, "BT_COEX", readf("/sys/bus/platform/devices/wl12xx.0.auto/bt_coex_state"));
-        add(&mut out, "IW_STATION", run("/usr/bin/iw", &["dev", "wlan0", "station", "dump"]));
+        add(
+            &mut out,
+            "VIFS_STATE",
+            readf("/sys/kernel/debug/ieee80211/phy0/wlcore/vifs_state"),
+        );
+        add(
+            &mut out,
+            "SLEEP_AUTH",
+            readf("/sys/kernel/debug/ieee80211/phy0/wlcore/sleep_auth"),
+        );
+        add(
+            &mut out,
+            "BT_COEX",
+            readf("/sys/bus/platform/devices/wl12xx.0.auto/bt_coex_state"),
+        );
+        add(
+            &mut out,
+            "IW_STATION",
+            run("/usr/bin/iw", &["dev", "wlan0", "station", "dump"]),
+        );
         add(&mut out, "TCP6", readf("/proc/net/tcp6"));
         add(&mut out, "PS", run("/bin/ps", &["w"]));
         add(&mut out, "DMESG_TAIL", {
@@ -644,7 +670,8 @@ mod linux_daemon {
         }
 
         // Snapshot rolling H.264 bitstream ring -> video.glvid (single buffer, bounded 20-30s clip)
-        let vid_info = snapshot_h264_ring_to_file_from(&job.ring_shm_path, &inc_dir.join("video.glvid"));
+        let vid_info =
+            snapshot_h264_ring_to_file_from(&job.ring_shm_path, &inc_dir.join("video.glvid"));
 
         // Point-in-time hardware/kernel snapshot (runs on worker thread, never blocks ingest loop;
         // skipped during SIGTERM/ACC_OFF shutdown so we stay well inside the 3s powerdown window)
@@ -698,8 +725,11 @@ mod linux_daemon {
     /// Simple length-prefixed framing: `GLINC1\n` + `<incident_id>\n` + repeated (`<filename>\n<u64_le_len><bytes>`) + `END\n`.
     fn push_incident_to_bench(collector_host: &str, incident_dir: &Path, incident_id: &str) {
         let addr = format!("{collector_host}:5515");
-        let Ok(addr_parsed) = addr.parse() else { return };
-        let Ok(mut stream) = TcpStream::connect_timeout(&addr_parsed, Duration::from_millis(800)) else {
+        let Ok(addr_parsed) = addr.parse() else {
+            return;
+        };
+        let Ok(mut stream) = TcpStream::connect_timeout(&addr_parsed, Duration::from_millis(800))
+        else {
             return;
         };
         let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
@@ -709,13 +739,21 @@ mod linux_daemon {
         {
             return;
         }
-        for name in ["incident.json", "events.glrec", "snapshot.txt", "video.glvid"] {
+        for name in [
+            "incident.json",
+            "events.glrec",
+            "snapshot.txt",
+            "video.glvid",
+        ] {
             let p = incident_dir.join(name);
             if let Ok(bytes) = fs::read(&p) {
                 if stream.write_all(format!("{name}\n").as_bytes()).is_err() {
                     return;
                 }
-                if stream.write_all(&(bytes.len() as u64).to_le_bytes()).is_err() {
+                if stream
+                    .write_all(&(bytes.len() as u64).to_le_bytes())
+                    .is_err()
+                {
                     return;
                 }
                 if stream.write_all(&bytes).is_err() {
@@ -745,9 +783,15 @@ mod linux_daemon {
                         // /dev/kmsg format: "<prio>,<seq>,<ts_us>,<flags>;<message>\n"
                         if let Some((hdr, body)) = raw.split_once(';') {
                             let parts: Vec<&str> = hdr.split(',').collect();
-                            let level =
-                                parts.first().and_then(|s| s.parse::<u8>().ok()).unwrap_or(6) & 7;
-                            let seq = parts.get(1).and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+                            let level = parts
+                                .first()
+                                .and_then(|s| s.parse::<u8>().ok())
+                                .unwrap_or(6)
+                                & 7;
+                            let seq = parts
+                                .get(1)
+                                .and_then(|s| s.parse::<u64>().ok())
+                                .unwrap_or(0);
                             let k_ts = parts
                                 .get(2)
                                 .and_then(|s| s.parse::<u64>().ok())
@@ -832,7 +876,8 @@ mod linux_daemon {
                     .and_then(|s| s.trim().parse::<i32>().ok())
                     .unwrap_or(0);
 
-                let (mut uart_rx, mut uart_fe, mut uart_pe, mut uart_brk) = (0u64, 0u64, 0u64, 0u64);
+                let (mut uart_rx, mut uart_fe, mut uart_pe, mut uart_brk) =
+                    (0u64, 0u64, 0u64, 0u64);
                 if let Ok(s) = fs::read_to_string("/proc/tty/driver/IMX-uart")
                     && let Some(line) = s.lines().find(|l| l.starts_with("0:"))
                 {
@@ -849,7 +894,8 @@ mod linux_daemon {
                     }
                 }
 
-                let (mut rssi_dbm, mut rx_mbps_x10, mut tx_retries, mut tx_failed) = (0i32, 0u32, 0u64, 0u64);
+                let (mut rssi_dbm, mut rx_mbps_x10, mut tx_retries, mut tx_failed) =
+                    (0i32, 0u32, 0u64, 0u64);
                 if Path::new("/sys/class/net/wlan0").exists()
                     && let Ok(res) = run_cmd_bounded(
                         "/usr/bin/iw",
@@ -862,9 +908,17 @@ mod linux_daemon {
                     for line in txt.lines() {
                         let t = line.trim();
                         if let Some(rest) = t.strip_prefix("signal avg:") {
-                            rssi_dbm = rest.split_whitespace().next().and_then(|v| v.parse().ok()).unwrap_or(0);
+                            rssi_dbm = rest
+                                .split_whitespace()
+                                .next()
+                                .and_then(|v| v.parse().ok())
+                                .unwrap_or(0);
                         } else if let Some(rest) = t.strip_prefix("rx bitrate:") {
-                            if let Some(v) = rest.split_whitespace().next().and_then(|v| v.parse::<f64>().ok()) {
+                            if let Some(v) = rest
+                                .split_whitespace()
+                                .next()
+                                .and_then(|v| v.parse::<f64>().ok())
+                            {
                                 rx_mbps_x10 = (v * 10.0).round() as u32;
                             }
                         } else if let Some(rest) = t.strip_prefix("tx retries:") {
@@ -875,23 +929,26 @@ mod linux_daemon {
                     }
                 }
 
-                let bt_coex = fs::read_to_string("/sys/bus/platform/devices/wl12xx.0.auto/bt_coex_state")
-                    .ok()
-                    .and_then(|s| s.lines().next().and_then(|l| l.trim().parse::<i8>().ok()))
-                    .unwrap_or(-1);
-                let sleep_auth = fs::read_to_string("/sys/kernel/debug/ieee80211/phy0/wlcore/sleep_auth")
-                    .ok()
-                    .and_then(|s| s.trim().parse::<i8>().ok())
-                    .unwrap_or(-1);
-                let beacon_int = fs::read_to_string("/sys/kernel/debug/ieee80211/phy0/wlcore/vifs_state")
-                    .ok()
-                    .and_then(|s| {
-                        s.lines()
-                            .find(|l| l.starts_with("beacon_int"))
-                            .and_then(|l| l.split('=').nth(1))
-                            .and_then(|v| v.trim().parse::<u16>().ok())
-                    })
-                    .unwrap_or(0);
+                let bt_coex =
+                    fs::read_to_string("/sys/bus/platform/devices/wl12xx.0.auto/bt_coex_state")
+                        .ok()
+                        .and_then(|s| s.lines().next().and_then(|l| l.trim().parse::<i8>().ok()))
+                        .unwrap_or(-1);
+                let sleep_auth =
+                    fs::read_to_string("/sys/kernel/debug/ieee80211/phy0/wlcore/sleep_auth")
+                        .ok()
+                        .and_then(|s| s.trim().parse::<i8>().ok())
+                        .unwrap_or(-1);
+                let beacon_int =
+                    fs::read_to_string("/sys/kernel/debug/ieee80211/phy0/wlcore/vifs_state")
+                        .ok()
+                        .and_then(|s| {
+                            s.lines()
+                                .find(|l| l.starts_with("beacon_int"))
+                                .and_then(|l| l.split('=').nth(1))
+                                .and_then(|v| v.trim().parse::<u16>().ok())
+                        })
+                        .unwrap_or(0);
 
                 let rec = FlightRecord::now(
                     "telem",
@@ -1037,8 +1094,9 @@ mod linux_daemon {
             {
                 let can_start = pending_inc.is_none()
                     && (bypass
-                        || last_auto_incident
-                            .is_none_or(|t| t.elapsed() >= Duration::from_secs(AUTO_COOLDOWN_SECS)));
+                        || last_auto_incident.is_none_or(|t| {
+                            t.elapsed() >= Duration::from_secs(AUTO_COOLDOWN_SECS)
+                        }));
                 if can_start {
                     if !bypass {
                         *last_auto_incident = Some(Instant::now());
@@ -1207,7 +1265,14 @@ mod linux_daemon {
 
             let mut pos = 0usize;
             for &(seq, ts_us, flags) in frames {
-                let payload = [0, 0, 0, 1, if flags != 0 { 0x65 } else { 0x41 }, (seq & 0xff) as u8];
+                let payload = [
+                    0,
+                    0,
+                    0,
+                    1,
+                    if flags != 0 { 0x65 } else { 0x41 },
+                    (seq & 0xff) as u8,
+                ];
                 let off = H264_RING_HEADER_BYTES + pos;
                 buf[off..off + 4].copy_from_slice(&H264_ENTRY_MAGIC.to_le_bytes());
                 buf[off + 4..off + 8].copy_from_slice(&(payload.len() as u32).to_le_bytes());
@@ -1235,7 +1300,13 @@ mod linux_daemon {
 
             // 90s clip with only session-start IDR -> must save bounded 20s clip (21 frames)!
             let frames: Vec<(u32, u64, u32)> = (0..=90u32)
-                .map(|s| (s + 1, u64::from(s) * 1_000_000, if s == 0 { H264_FLAG_IDR } else { 0 }))
+                .map(|s| {
+                    (
+                        s + 1,
+                        u64::from(s) * 1_000_000,
+                        if s == 0 { H264_FLAG_IDR } else { 0 },
+                    )
+                })
                 .collect();
             write_test_ring(&ring_path, &frames);
 
@@ -1322,13 +1393,19 @@ mod linux_daemon {
             fat32[0x42] = 0x29;
             fat32[0x52..0x57].copy_from_slice(b"FAT32");
             fat32[0x47..0x52].copy_from_slice(b"CMUBOOT    ");
-            assert_eq!(parse_fs_label_from_header(&fat32).as_deref(), Some("CMUBOOT"));
+            assert_eq!(
+                parse_fs_label_from_header(&fat32).as_deref(),
+                Some("CMUBOOT")
+            );
 
             let mut ext4 = [0u8; 2048];
             ext4[1024 + 0x38] = 0x53;
             ext4[1024 + 0x39] = 0xEF;
             ext4[1024 + 0x78..1024 + 0x7F].copy_from_slice(b"GL_DATA");
-            assert_eq!(parse_fs_label_from_header(&ext4).as_deref(), Some("GL_DATA"));
+            assert_eq!(
+                parse_fs_label_from_header(&ext4).as_deref(),
+                Some("GL_DATA")
+            );
 
             let mounts = "/dev/mmcblk0p1 /mnt/emmc ext4 ro 0 0\n/dev/sdb1 /mnt/usb vfat rw 0 0\n";
             assert!(!mountpoint_backing_is_safe("/mnt/emmc", mounts));

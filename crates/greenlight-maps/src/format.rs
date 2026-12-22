@@ -31,7 +31,7 @@
 //! - Rejects duplicate `TileId`s, overlapping/out-of-bounds offsets, unknown flags/layers,
 //!   out-of-extent coordinates (`> TILE_EXTENT`), and trailing garbage bytes.
 
-use crate::geo::{TileId, TILE_EXTENT};
+use crate::geo::{TILE_EXTENT, TileId};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -61,14 +61,28 @@ const DIR_ENTRY_BYTES: usize = 24;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MapError {
     Io(String),
-    PackTooLarge { size: usize, max: usize },
+    PackTooLarge {
+        size: usize,
+        max: usize,
+    },
     Truncated,
     InvalidMagic,
     UnsupportedVersion(u16),
     NonZeroReserved,
-    PackCrcMismatch { expected: u32, actual: u32 },
-    TileCrcMismatch { tile: TileId, expected: u32, actual: u32 },
-    InvalidTileId { z: u8, x: u32, y: u32 },
+    PackCrcMismatch {
+        expected: u32,
+        actual: u32,
+    },
+    TileCrcMismatch {
+        tile: TileId,
+        expected: u32,
+        actual: u32,
+    },
+    InvalidTileId {
+        z: u8,
+        x: u32,
+        y: u32,
+    },
     DuplicateTile(TileId),
     InvalidTileSlice(TileId),
     LimitExceeded(&'static str),
@@ -76,7 +90,10 @@ pub enum MapError {
     InvalidUtf8,
     TrailingBytes(usize),
     PermissionDenied(&'static str),
-    RollbackRejected { current_version: u64, candidate_version: u64 },
+    RollbackRejected {
+        current_version: u64,
+        candidate_version: u64,
+    },
     InvalidRoute(&'static str),
     TurnByTurnOwnedByCarPlay,
 }
@@ -93,7 +110,10 @@ impl fmt::Display for MapError {
             Self::UnsupportedVersion(v) => write!(f, "unsupported map pack version {v}"),
             Self::NonZeroReserved => write!(f, "non-zero reserved header or directory bytes"),
             Self::PackCrcMismatch { expected, actual } => {
-                write!(f, "pack CRC32 mismatch: expected 0x{expected:08X}, got 0x{actual:08X}")
+                write!(
+                    f,
+                    "pack CRC32 mismatch: expected 0x{expected:08X}, got 0x{actual:08X}"
+                )
             }
             Self::TileCrcMismatch {
                 tile,
@@ -106,7 +126,9 @@ impl fmt::Display for MapError {
             ),
             Self::InvalidTileId { z, x, y } => write!(f, "invalid tile id {z}/{x}/{y}"),
             Self::DuplicateTile(t) => write!(f, "duplicate tile {}/{}/{}", t.z, t.x, t.y),
-            Self::InvalidTileSlice(t) => write!(f, "invalid tile payload slice {}/{}/{}", t.z, t.x, t.y),
+            Self::InvalidTileSlice(t) => {
+                write!(f, "invalid tile payload slice {}/{}/{}", t.z, t.x, t.y)
+            }
             Self::LimitExceeded(what) => write!(f, "map pack safety limit exceeded: {what}"),
             Self::InvalidFeature(what) => write!(f, "invalid vector feature: {what}"),
             Self::InvalidUtf8 => write!(f, "invalid UTF-8 label or region string"),
@@ -205,7 +227,9 @@ impl VectorFeature {
             GeometryKind::Polygon => 3,
         };
         if vertices.len() < min_verts {
-            return Err(MapError::InvalidFeature("insufficient vertices for geometry kind"));
+            return Err(MapError::InvalidFeature(
+                "insufficient vertices for geometry kind",
+            ));
         }
         if vertices.len() > MAX_VERTICES_PER_FEATURE {
             return Err(MapError::LimitExceeded("MAX_VERTICES_PER_FEATURE"));
@@ -456,7 +480,9 @@ pub fn decode_tile_payload(id: TileId, bytes: &[u8]) -> Result<VectorTile, MapEr
             || bbox_max_x > TILE_EXTENT
             || bbox_max_y > TILE_EXTENT
         {
-            return Err(MapError::InvalidFeature("inconsistent feature bounding box"));
+            return Err(MapError::InvalidFeature(
+                "inconsistent feature bounding box",
+            ));
         }
 
         let label = if label_len > 0 {
@@ -673,8 +699,18 @@ pub fn parse_and_verify_pack_index(bytes: &[u8]) -> Result<VerifiedPackIndex, Ma
         if bytes[pos + 1] != 0 || bytes[pos + 2] != 0 || bytes[pos + 3] != 0 {
             return Err(MapError::NonZeroReserved);
         }
-        let x = u32::from_le_bytes([bytes[pos + 4], bytes[pos + 5], bytes[pos + 6], bytes[pos + 7]]);
-        let y = u32::from_le_bytes([bytes[pos + 8], bytes[pos + 9], bytes[pos + 10], bytes[pos + 11]]);
+        let x = u32::from_le_bytes([
+            bytes[pos + 4],
+            bytes[pos + 5],
+            bytes[pos + 6],
+            bytes[pos + 7],
+        ]);
+        let y = u32::from_le_bytes([
+            bytes[pos + 8],
+            bytes[pos + 9],
+            bytes[pos + 10],
+            bytes[pos + 11],
+        ]);
         let offset = usize::try_from(u32::from_le_bytes([
             bytes[pos + 12],
             bytes[pos + 13],

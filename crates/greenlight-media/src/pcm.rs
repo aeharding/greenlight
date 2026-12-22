@@ -11,7 +11,7 @@
 //!   touches the shared TLV320 hardware master DAC volume (preserving Nav/Alerts headroom).
 
 use crate::metadata::{AudioFormat, TrackMetadata};
-use crate::scanner::{open_audio_file_within_config, OpenRejectReason, ScannerConfig};
+use crate::scanner::{OpenRejectReason, ScannerConfig, open_audio_file_within_config};
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 
@@ -272,8 +272,8 @@ impl<R: Read + Seek + Send> WavPcmSource<R> {
     }
 
     fn frames_to_ms(&self, frames: u64) -> u64 {
-        ((u128::from(frames) * 1000) / u128::from(self.sample_rate_hz))
-            .min(u128::from(u64::MAX)) as u64
+        ((u128::from(frames) * 1000) / u128::from(self.sample_rate_hz)).min(u128::from(u64::MAX))
+            as u64
     }
 }
 
@@ -330,10 +330,7 @@ impl<R: Read + Seek + Send> PcmSource for WavPcmSource<R> {
             let base = f * ba;
             let left = Self::decode_sample(self.encoding, &self.raw_scratch[base..base + bps]);
             let right = if self.channels == 2 {
-                Self::decode_sample(
-                    self.encoding,
-                    &self.raw_scratch[base + bps..base + 2 * bps],
-                )
+                Self::decode_sample(self.encoding, &self.raw_scratch[base + bps..base + 2 * bps])
             } else {
                 left
             };

@@ -135,9 +135,16 @@ fn parse_track_number(s: &str) -> Option<u16> {
 }
 
 fn parse_year(s: &str) -> Option<u16> {
-    let digits: String = s.chars().take_while(|c| c.is_ascii_digit()).take(4).collect();
+    let digits: String = s
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .take(4)
+        .collect();
     if digits.len() == 4 {
-        digits.parse::<u16>().ok().filter(|&y| (1900..=2100).contains(&y))
+        digits
+            .parse::<u16>()
+            .ok()
+            .filter(|&y| (1900..=2100).contains(&y))
     } else {
         None
     }
@@ -163,8 +170,9 @@ pub fn parse_metadata_from_reader<R: Read + Seek>(
     path: &Path,
     file_len: u64,
 ) -> io::Result<TrackMetadata> {
-    let format = AudioFormat::from_extension(path)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "unsupported audio extension"))?;
+    let format = AudioFormat::from_extension(path).ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidInput, "unsupported audio extension")
+    })?;
 
     reader.seek(SeekFrom::Start(0))?;
     let fields = match format {
@@ -231,10 +239,16 @@ fn parse_wav<R: Read + Seek>(r: &mut R, file_len: u64) -> io::Result<ParsedField
 
     let mut riff_hdr = [0u8; 12];
     if !read_exact_bounded(r, &mut riff_hdr, &mut budget)? {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "truncated WAV header"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "truncated WAV header",
+        ));
     }
     if &riff_hdr[0..4] != b"RIFF" || &riff_hdr[8..12] != b"WAVE" {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "not a RIFF/WAVE file"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "not a RIFF/WAVE file",
+        ));
     }
 
     let mut byte_rate = 0u32;
@@ -262,7 +276,8 @@ fn parse_wav<R: Read + Seek>(r: &mut R, file_len: u64) -> io::Result<ParsedField
                 if read_exact_bounded(r, &mut fmt_buf, &mut budget)? {
                     let ch = u16::from_le_bytes([fmt_buf[2], fmt_buf[3]]);
                     let sr = u32::from_le_bytes([fmt_buf[4], fmt_buf[5], fmt_buf[6], fmt_buf[7]]);
-                    byte_rate = u32::from_le_bytes([fmt_buf[8], fmt_buf[9], fmt_buf[10], fmt_buf[11]]);
+                    byte_rate =
+                        u32::from_le_bytes([fmt_buf[8], fmt_buf[9], fmt_buf[10], fmt_buf[11]]);
                     let bps = u16::from_le_bytes([fmt_buf[14], fmt_buf[15]]);
                     fields.channels = ch.min(8) as u8;
                     fields.sample_rate_hz = sr;
@@ -276,7 +291,9 @@ fn parse_wav<R: Read + Seek>(r: &mut R, file_len: u64) -> io::Result<ParsedField
                 let list_len = bounded_len as usize;
                 if list_len <= budget {
                     let mut list_buf = vec![0u8; list_len];
-                    if read_exact_bounded(r, &mut list_buf, &mut budget)? && &list_buf[0..4] == b"INFO" {
+                    if read_exact_bounded(r, &mut list_buf, &mut budget)?
+                        && &list_buf[0..4] == b"INFO"
+                    {
                         parse_wav_info_subchunks(&list_buf[4..], &mut fields);
                     }
                 }
@@ -297,9 +314,8 @@ fn parse_wav<R: Read + Seek>(r: &mut R, file_len: u64) -> io::Result<ParsedField
     if byte_rate > 0 && data_bytes > 0 {
         fields.duration_ms = ((u128::from(data_bytes) * 1000) / u128::from(byte_rate))
             .min(u128::from(u64::MAX)) as u64;
-        fields.bitrate_kbps = Some(
-            ((u64::from(byte_rate) * 8) / 1000).min(u64::from(u32::MAX)) as u32,
-        );
+        fields.bitrate_kbps =
+            Some(((u64::from(byte_rate) * 8) / 1000).min(u64::from(u32::MAX)) as u32);
     }
 
     Ok(fields)
@@ -311,9 +327,8 @@ fn parse_wav_info_subchunks(info: &[u8], fields: &mut ParsedFields) {
     while off.checked_add(8).is_some_and(|e| e <= info.len()) && count < 64 {
         count += 1;
         let id = &info[off..off + 4];
-        let len =
-            u32::from_le_bytes([info[off + 4], info[off + 5], info[off + 6], info[off + 7]])
-                as usize;
+        let len = u32::from_le_bytes([info[off + 4], info[off + 5], info[off + 6], info[off + 7]])
+            as usize;
         off += 8;
         let end = off.saturating_add(len).min(info.len());
         let text = decode_latin1_or_utf8(&info[off..end]);
@@ -344,7 +359,10 @@ fn parse_flac<R: Read + Seek>(r: &mut R, file_len: u64) -> io::Result<ParsedFiel
 
     let mut magic = [0u8; 4];
     if !read_exact_bounded(r, &mut magic, &mut budget)? || &magic != b"fLaC" {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "not a FLAC stream"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "not a FLAC stream",
+        ));
     }
 
     let mut pos = 4u64;
@@ -436,9 +454,9 @@ fn parse_vorbis_comments(data: &[u8], fields: &mut ParsedFields) {
     if count_end > data.len() {
         return;
     }
-    let count =
-        (u32::from_le_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]) as usize)
-            .min(MAX_VORBIS_COMMENTS);
+    let count = (u32::from_le_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]])
+        as usize)
+        .min(MAX_VORBIS_COMMENTS);
     pos = count_end;
 
     for _ in 0..count {
@@ -528,7 +546,15 @@ fn parse_mp3<R: Read + Seek>(r: &mut R, file_len: u64) -> io::Result<ParsedField
             }
 
             let tag_unsync = (flags & 0x80) != 0;
-            parse_id3v2_frames(r, ver_major, tag_unsync, pos, tag_end, &mut budget, &mut fields)?;
+            parse_id3v2_frames(
+                r,
+                ver_major,
+                tag_unsync,
+                pos,
+                tag_end,
+                &mut budget,
+                &mut fields,
+            )?;
         }
     }
 
@@ -542,13 +568,19 @@ fn parse_mp3<R: Read + Seek>(r: &mut R, file_len: u64) -> io::Result<ParsedField
             has_id3v1 = true;
             audio_end = file_len - 128;
             if !has_id3v2 || fields.title.is_none() {
-                fields.title = fields.title.or_else(|| sanitize_tag_string(&decode_latin1_or_utf8(&tail[3..33])));
+                fields.title = fields
+                    .title
+                    .or_else(|| sanitize_tag_string(&decode_latin1_or_utf8(&tail[3..33])));
             }
             if !has_id3v2 || fields.artist.is_none() {
-                fields.artist = fields.artist.or_else(|| sanitize_tag_string(&decode_latin1_or_utf8(&tail[33..63])));
+                fields.artist = fields
+                    .artist
+                    .or_else(|| sanitize_tag_string(&decode_latin1_or_utf8(&tail[33..63])));
             }
             if !has_id3v2 || fields.album.is_none() {
-                fields.album = fields.album.or_else(|| sanitize_tag_string(&decode_latin1_or_utf8(&tail[63..93])));
+                fields.album = fields
+                    .album
+                    .or_else(|| sanitize_tag_string(&decode_latin1_or_utf8(&tail[63..93])));
             }
             if fields.year.is_none() {
                 fields.year = parse_year(&decode_latin1_or_utf8(&tail[93..97]));
@@ -854,9 +886,8 @@ fn parse_mpeg_audio_props(scan: &[u8], audio_bytes: u64, fields: &mut ParsedFiel
                 ]);
                 if total_frames > 0 {
                     let total_samples = u128::from(total_frames) * u128::from(samples_per_frame);
-                    fields.duration_ms = ((total_samples * 1000) / u128::from(sr))
-                        .min(u128::from(u64::MAX))
-                        as u64;
+                    fields.duration_ms =
+                        ((total_samples * 1000) / u128::from(sr)).min(u128::from(u64::MAX)) as u64;
                     if fields.duration_ms > 0 {
                         let kbps = ((u128::from(audio_bytes) * 8) / u128::from(fields.duration_ms))
                             .min(u128::from(u32::MAX)) as u32;

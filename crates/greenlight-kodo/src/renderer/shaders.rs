@@ -736,7 +736,8 @@ void main() {
     float align = dot(N2, L2);
     float slopeMask = smoothstep(0.06, 0.42, nxyLen);
     float posAlign = max(align, 1e-5);
-    float perpFace = pow(posAlign, 2.76) * slopeMask;
+    float log2PosAlign = log2(posAlign);
+    float perpFace = exp2(2.76 * log2PosAlign) * slopeMask;
 
     float z2 = uLightPos.z * uLightPos.z;
     float atten3 = (z2 + 0.065) / (r2 + z2 + 0.065);
@@ -745,14 +746,15 @@ void main() {
 
     float ndh = max(dot(N, H), 1e-5);
     float ndl = max(dot(N, L3), 1e-5);
-    float chamferCatch = pow(ndl, 1.85);
-    float specShoulder = pow(ndh, 28.38);
-    float specBroad = pow(ndh, 12.384);
+    float log2Ndh = log2(ndh);
+    float chamferCatch = exp2(1.85 * log2(ndl));
+    float specShoulder = exp2(28.38 * log2Ndh);
+    float specBroad = exp2(12.384 * log2Ndh);
 
     vec3 baseCol = vec3(0.88, 0.91, 0.96) * (0.008 * (0.58 + 0.42 * nz));
     float edgeReflect = 1.18 * bevel * (0.82 * chamferCatch + 0.78 * specShoulder) * perpFace;
     float bodySheen = 0.055 * (1.0 - 0.50 * bevel) * (0.28 * ndl + 0.72 * specBroad)
-        * (0.12 + 0.88 * pow(posAlign, 1.4));
+        * (0.12 + 0.88 * exp2(1.4 * log2PosAlign));
 
     float hotPeak = clamp(edgeReflect * atten * 0.85, 0.0, 0.70);
     vec3 glintTint = mix(vec3(0.95, 0.97, 1.00), vec3(1.0), hotPeak);

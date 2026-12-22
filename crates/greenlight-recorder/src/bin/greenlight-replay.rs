@@ -163,12 +163,7 @@ fn cmd_replay_input(args: &[String]) {
                 let down = if *phase == 2 { 0 } else { 1 };
                 schedule.push((r.ts_us, format!("T {down} {x} {y}")));
             }
-            FlightEvent::TouchHid {
-                action,
-                down,
-                x,
-                y,
-            } if !use_raw_touch && action != "held" => {
+            FlightEvent::TouchHid { action, down, x, y } if !use_raw_touch && action != "held" => {
                 schedule.push((r.ts_us, format!("T {} {x} {y}", i32::from(*down))));
             }
             FlightEvent::KnobHid {

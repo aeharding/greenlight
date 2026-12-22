@@ -85,8 +85,7 @@ impl AlsaConfig {
             ));
         }
         let valid = device.bytes().all(|b| {
-            b.is_ascii_alphanumeric()
-                || matches!(b, b':' | b',' | b'_' | b'.' | b'=' | b'-')
+            b.is_ascii_alphanumeric() || matches!(b, b':' | b',' | b'_' | b'.' | b'=' | b'-')
         });
         if !valid {
             return Err(io::Error::new(

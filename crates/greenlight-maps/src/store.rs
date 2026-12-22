@@ -12,10 +12,10 @@
 //!   `pack_version` BEFORE swapping active map state (aligned with `#4` `OtaAssetKind::OsmTiles`).
 
 use crate::format::{
-    crc32_ieee, decode_tile_payload, parse_and_verify_pack_index, MapError, VectorTile,
-    VerifiedPackIndex, MAX_PACK_BYTES,
+    MAX_PACK_BYTES, MapError, VectorTile, VerifiedPackIndex, crc32_ieee, decode_tile_payload,
+    parse_and_verify_pack_index,
 };
-use crate::geo::{tile_bounds, GeoBounds, GeoCoord, TileId};
+use crate::geo::{GeoBounds, GeoCoord, TileId, tile_bounds};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
@@ -24,14 +24,14 @@ use std::path::{Component, Path, PathBuf};
 
 #[cfg(unix)]
 use std::ffi::CString;
+#[cfg(not(unix))]
+use std::fs::OpenOptions;
 #[cfg(unix)]
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 #[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
-#[cfg(not(unix))]
-use std::fs::OpenOptions;
 
 /// Default allowed offline map pack directories on Greenlight OS (zero internal flash touches).
 pub const DEFAULT_ALLOWED_MAP_ROOTS: &[&str] = &[
@@ -169,8 +169,7 @@ pub fn read_pack_file_secure(path: &Path, cfg: &TileStoreConfig) -> Result<Vec<u
             let err = std::io::Error::last_os_error();
             if err.raw_os_error() == Some(libc::ELOOP)
                 || (err.raw_os_error() == Some(libc::ENOTDIR)
-                    && fs::symlink_metadata(matched_root)
-                        .is_ok_and(|m| m.file_type().is_symlink()))
+                    && fs::symlink_metadata(matched_root).is_ok_and(|m| m.file_type().is_symlink()))
             {
                 return Err(MapError::PermissionDenied(
                     "allowed map root must be a real directory (not a symlink)",
@@ -262,7 +261,9 @@ pub fn read_pack_file_secure(path: &Path, cfg: &TileStoreConfig) -> Result<Vec<u
         if raw < 0 {
             let err = std::io::Error::last_os_error();
             if err.raw_os_error() == Some(libc::ELOOP) {
-                return Err(MapError::PermissionDenied("refusing to open symlink map pack"));
+                return Err(MapError::PermissionDenied(
+                    "refusing to open symlink map pack",
+                ));
             }
             return Err(MapError::Io(err.to_string()));
         }

@@ -2080,6 +2080,7 @@ bool write_atlas_rs(const AtlasData& atlas, const std::string& path) {
     f << "};\n\n";
 
     f << "/// Strictly sorted by `(weight, codepoint)` for O(log N) `binary_search_by_key`.\n";
+    f << "#[rustfmt::skip]\n";
     f << "pub static GLYPHS: [GlyphMetric; " << atlas.glyphs.size() << "] = [\n";
     for (const auto& g : atlas.glyphs) {
         f << "    GlyphMetric { "

@@ -123,12 +123,33 @@ pub struct Gl {
     pub get_uniform_location: unsafe extern "C" fn(GLuint, *const GLchar) -> GLint,
     pub link_program: unsafe extern "C" fn(GLuint),
     pub pixel_store_i: unsafe extern "C" fn(GLenum, GLint),
-    pub read_pixels: unsafe extern "C" fn(GLint, GLint, GLsizei, GLsizei, GLenum, GLenum, *mut c_void),
+    pub read_pixels:
+        unsafe extern "C" fn(GLint, GLint, GLsizei, GLsizei, GLenum, GLenum, *mut c_void),
     pub scissor: unsafe extern "C" fn(GLint, GLint, GLsizei, GLsizei),
     pub shader_source: unsafe extern "C" fn(GLuint, GLsizei, *const *const GLchar, *const GLint),
-    pub tex_image_2d: unsafe extern "C" fn(GLenum, GLint, GLint, GLsizei, GLsizei, GLint, GLenum, GLenum, *const c_void),
+    pub tex_image_2d: unsafe extern "C" fn(
+        GLenum,
+        GLint,
+        GLint,
+        GLsizei,
+        GLsizei,
+        GLint,
+        GLenum,
+        GLenum,
+        *const c_void,
+    ),
     pub tex_parameter_i: unsafe extern "C" fn(GLenum, GLenum, GLint),
-    pub tex_sub_image_2d: unsafe extern "C" fn(GLenum, GLint, GLint, GLint, GLsizei, GLsizei, GLenum, GLenum, *const c_void),
+    pub tex_sub_image_2d: unsafe extern "C" fn(
+        GLenum,
+        GLint,
+        GLint,
+        GLint,
+        GLsizei,
+        GLsizei,
+        GLenum,
+        GLenum,
+        *const c_void,
+    ),
     pub uniform_1f: unsafe extern "C" fn(GLint, GLfloat),
     pub uniform_1i: unsafe extern "C" fn(GLint, GLint),
     pub uniform_2f: unsafe extern "C" fn(GLint, GLfloat, GLfloat),
@@ -136,7 +157,8 @@ pub struct Gl {
     pub uniform_4f: unsafe extern "C" fn(GLint, GLfloat, GLfloat, GLfloat, GLfloat),
     pub uniform_matrix_4fv: unsafe extern "C" fn(GLint, GLsizei, GLboolean, *const GLfloat),
     pub use_program: unsafe extern "C" fn(GLuint),
-    pub vertex_attrib_pointer: unsafe extern "C" fn(GLuint, GLint, GLenum, GLboolean, GLsizei, *const c_void),
+    pub vertex_attrib_pointer:
+        unsafe extern "C" fn(GLuint, GLint, GLenum, GLboolean, GLsizei, *const c_void),
     pub viewport: unsafe extern "C" fn(GLint, GLint, GLsizei, GLsizei),
 }
 
@@ -216,10 +238,7 @@ impl Gl {
             enable: load!("glEnable"),
             enable_vertex_attrib_array: load!("glEnableVertexAttribArray"),
             finish: load!("glFinish"),
-            framebuffer_texture_2d: load_fb!(
-                "glFramebufferTexture2D",
-                "glFramebufferTexture2DEXT"
-            ),
+            framebuffer_texture_2d: load_fb!("glFramebufferTexture2D", "glFramebufferTexture2DEXT"),
             gen_buffers: load!("glGenBuffers"),
             gen_framebuffers: load_fb!("glGenFramebuffers", "glGenFramebuffersEXT"),
             gen_textures: load!("glGenTextures"),
@@ -352,12 +371,7 @@ impl Gl {
         }
     }
 
-    fn compile_shader_stage(
-        &self,
-        label: &str,
-        kind: GLenum,
-        src: &str,
-    ) -> Result<GLuint, String> {
+    fn compile_shader_stage(&self, label: &str, kind: GLenum, src: &str) -> Result<GLuint, String> {
         unsafe {
             let sh = (self.create_shader)(kind);
             let ptr = src.as_ptr() as *const GLchar;

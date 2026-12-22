@@ -18,7 +18,7 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   RUST_TOOLCHAIN_VERSION: "1.100.1"
-  MZD_KIT_REF: "e95cbbefd279d226e10b4f3985f03cc4f0cb5c49e537699e5d574e77055f2703"
+  MZD_TOOLS_VERSION: "0.4.0"
 
 jobs:
   safety-gate:
@@ -51,38 +51,26 @@ jobs:
         run: ./scripts/test-hil-harness.sh
 
   rust-linux:
-    name: Rust Workspace Tests, Clippy & Desktop Simulator (Linux)
+    name: Rust Format, Workspace Tests, Clippy & Desktop Simulator (Linux)
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    defaults:
-      run:
-        working-directory: greenlight
     steps:
-      - name: Checkout Greenlight
+      - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          path: greenlight
           persist-credentials: false
 
-      - name: Checkout Pinned mzd-kit SDK (MZD_KIT_REF until crates.io 0.4.0 publish)
-        working-directory: .
-        run: |
-          git init --object-format=sha256 mzd-kit
-          git -C mzd-kit remote add origin https://github.com/aeharding/mzd-kit.git
-          git -C mzd-kit fetch --depth=1 origin "${MZD_KIT_REF}"
-          git -C mzd-kit checkout --detach FETCH_HEAD
-          test "$(git -C mzd-kit rev-parse HEAD)" = "${MZD_KIT_REF}"
-
-      - name: Install Pinned Rust Toolchain + Clippy
+      - name: Install Pinned Rust Toolchain (rustfmt, clippy)
         uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN_VERSION }}
-          components: clippy
+          components: rustfmt, clippy
 
       - name: Cache Cargo Build Artifacts
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          workspaces: greenlight -> target
+
+      - name: Enforce Workspace Formatting (cargo fmt --all -- --check)
+        run: cargo fmt --all -- --check
 
       - name: Run Full Workspace Test Suite (All Features)
         run: cargo test --locked --workspace --all-features
@@ -94,45 +82,44 @@ jobs:
         run: cargo test --locked -p greenlight-daemon --test mzd_v1_loopback
 
   rust-armv7-cross:
-    name: ARMv7 Cross-Compile & Clippy (i.MX6Q Target)
+    name: ARMv7 Release Build, Clippy & ABI Gate (Bullseye, glibc <= 2.34)
     runs-on: ubuntu-latest
-    timeout-minutes: 15
-    defaults:
-      run:
-        working-directory: greenlight
+    container:
+      image: mirror.gcr.io/library/rust:1-bullseye
+    timeout-minutes: 20
     steps:
-      - name: Checkout Greenlight
+      - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          path: greenlight
           persist-credentials: false
 
-      - name: Checkout Pinned mzd-kit SDK (MZD_KIT_REF until crates.io 0.4.0 publish)
-        working-directory: .
+      - name: Install Pinned Rust Toolchain, Clippy & ARMv7 Cross-Toolchain (Debian 11 / glibc 2.31)
         run: |
-          git init --object-format=sha256 mzd-kit
-          git -C mzd-kit remote add origin https://github.com/aeharding/mzd-kit.git
-          git -C mzd-kit fetch --depth=1 origin "${MZD_KIT_REF}"
-          git -C mzd-kit checkout --detach FETCH_HEAD
-          test "$(git -C mzd-kit rev-parse HEAD)" = "${MZD_KIT_REF}"
+          apt-get update -qq
+          apt-get install -y -qq --no-install-recommends \
+            gcc-arm-linux-gnueabihf \
+            libc6-dev-armhf-cross
+          rustup toolchain install "${RUST_TOOLCHAIN_VERSION}" \
+            --profile minimal \
+            --component clippy \
+            --target armv7-unknown-linux-gnueabihf
+          rustup default "${RUST_TOOLCHAIN_VERSION}"
 
-      - name: Install Pinned Rust Toolchain + ARMv7 Target + Clippy
-        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
-        with:
-          toolchain: ${{ env.RUST_TOOLCHAIN_VERSION }}
-          components: clippy
-          targets: armv7-unknown-linux-gnueabihf
-
-      - name: Cache Cargo Build Artifacts
+      - name: Cache Cargo Build Artifacts & mzd-check
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          key: armv7-cross
-          workspaces: greenlight -> target
+          key: armv7-bullseye-abi-${{ env.MZD_TOOLS_VERSION }}
+          cache-directories: /opt/mzd-tools/bin
 
-      - name: Install ARMv7 Cross-Linker & C Library
+      - name: Install Pinned mzd-check (${{ env.MZD_TOOLS_VERSION }})
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends gcc-arm-linux-gnueabihf libc6-dev-armhf-cross
+          mkdir -p /opt/mzd-tools/bin
+          echo "/opt/mzd-tools/bin" >> "$GITHUB_PATH"
+          export PATH="/opt/mzd-tools/bin:$PATH"
+          if [ "$(mzd-check --version 2>/dev/null || true)" != "mzd-check ${MZD_TOOLS_VERSION}" ]; then
+            cargo install --locked mzd-check --version "${MZD_TOOLS_VERSION}" --root /opt/mzd-tools --force
+          fi
+          mzd-check --version
 
       - name: Check Full Workspace (armv7-unknown-linux-gnueabihf, --all-features)
         run: cargo check --locked --target armv7-unknown-linux-gnueabihf --workspace --all-features
@@ -140,12 +127,32 @@ jobs:
       - name: Clippy Full Workspace (armv7-unknown-linux-gnueabihf, --all-features)
         run: cargo clippy --locked --target armv7-unknown-linux-gnueabihf --workspace --all-features --all-targets -- -D warnings
 
-      - name: Link ARMv7 greenlightd Guest Binary (i.MX6Q Target)
+      - name: Build Stripped ARMv7 Release greenlightd & Enforce mzd-check ABI/GLSL/Manifest/Package Gates
         env:
           CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_LINKER: arm-linux-gnueabihf-gcc
+          RUSTFLAGS: "-C target-cpu=cortex-a9"
         run: |
-          cargo build --locked --target armv7-unknown-linux-gnueabihf -p greenlight-daemon --bin greenlightd
-          arm-linux-gnueabihf-readelf -h target/armv7-unknown-linux-gnueabihf/debug/greenlightd | grep -Eq 'Machine:[[:space:]]+ARM$'
+          cargo build --locked --release --target armv7-unknown-linux-gnueabihf -p greenlight-daemon --bin greenlightd
+          BIN="target/armv7-unknown-linux-gnueabihf/release/greenlightd"
+          arm-linux-gnueabihf-readelf -h "$BIN" | grep -Eq 'Machine:[[:space:]]+ARM$'
+
+          mzd-check elf "$BIN" --max-glibc 2.34
+          mzd-check glsl crates/greenlight-kodo/src/renderer/shaders.rs
+          mzd-check manifest mzd-guest.toml
+          PKG_OUT="$(mzd-check package mzd-guest.toml --lock mzd-kit.lock --binary "$BIN" --max-glibc 2.34 2>&1)"
+          printf '%s\n' "$PKG_OUT"
+          if printf '%s\n' "$PKG_OUT" | grep -q 'MZD_COMPAT_WARN'; then
+            echo "ERROR: unexpected MZD_COMPAT_WARN from mzd-check package" >&2
+            exit 1
+          fi
+
+          BIN_BYTES="$(wc -c < "$BIN" | tr -d '[:space:]')"
+          BIN_MIB="$(awk -v b="$BIN_BYTES" 'BEGIN { printf "%.2f", b / 1048576.0 }')"
+          echo "ARMv7 stripped release greenlightd: ${BIN_BYTES} bytes (${BIN_MIB} MiB, cap 4194304 bytes / 4.00 MiB)"
+          if [ "$BIN_BYTES" -gt 4194304 ]; then
+            echo "ERROR: stripped greenlightd (${BIN_BYTES} B) exceeds 4.0 MiB size cap (4194304 B)" >&2
+            exit 1
+          fi
 
   cpp-strict:
     name: C/C++ Asset Bakers & ARMv7 Bench Probes (-Werror)

@@ -48,7 +48,10 @@ fn load_signing_key_from_file(path: &Path) -> Result<Ed25519SigningKey, String> 
         .metadata()
         .map_err(|e| format!("stat seed file {}: {e}", path.display()))?;
     if !meta.file_type().is_file() {
-        return Err(format!("seed file {} is not a regular file", path.display()));
+        return Err(format!(
+            "seed file {} is not a regular file",
+            path.display()
+        ));
     }
     let mode = meta.mode() & 0o777;
     if (mode & 0o077) != 0 {
@@ -261,9 +264,7 @@ fn cmd_sign_manifest(args: &[String]) -> i32 {
         i += 1;
     }
     let (Some(key_id), Some(in_path), Some(out_path)) = (key_id, in_path, out_path) else {
-        eprintln!(
-            "error: --key-id, (--seed-file or --seed-stdin), --in, and --out are required"
-        );
+        eprintln!("error: --key-id, (--seed-file or --seed-stdin), --in, and --out are required");
         return 1;
     };
 

@@ -9,14 +9,38 @@ use crate::{SCREEN_H, SCREEN_W};
 pub fn fill_demo_carplay_rgba(dst: &mut [u8], is_day: bool) {
     let w = SCREEN_W as usize;
     let h = SCREEN_H as usize;
-    let bg = if is_day { [236, 234, 226] } else { [21, 25, 33] };
-    let park = if is_day { [205, 232, 196] } else { [21, 43, 35] };
-    let ocean = if is_day { [169, 213, 245] } else { [18, 36, 58] };
-    let road = if is_day { [255, 255, 255] } else { [37, 44, 58] };
-    let dock = if is_day { [244, 245, 247] } else { [20, 22, 28] };
+    let bg = if is_day {
+        [236, 234, 226]
+    } else {
+        [21, 25, 33]
+    };
+    let park = if is_day {
+        [205, 232, 196]
+    } else {
+        [21, 43, 35]
+    };
+    let ocean = if is_day {
+        [169, 213, 245]
+    } else {
+        [18, 36, 58]
+    };
+    let road = if is_day {
+        [255, 255, 255]
+    } else {
+        [37, 44, 58]
+    };
+    let dock = if is_day {
+        [244, 245, 247]
+    } else {
+        [20, 22, 28]
+    };
     let route = [10u8, 132, 255];
     let nav_card = [24u8, 128, 64];
-    let mus_card = if is_day { [250, 250, 252] } else { [28, 32, 40] };
+    let mus_card = if is_day {
+        [250, 250, 252]
+    } else {
+        [28, 32, 40]
+    };
 
     for y in 0..h {
         for x in 0..w {
@@ -24,7 +48,11 @@ pub fn fill_demo_carplay_rgba(dst: &mut [u8], is_day: bool) {
             if x < 84 {
                 c = dock;
                 if x == 83 {
-                    c = if is_day { [215, 218, 224] } else { [42, 46, 56] };
+                    c = if is_day {
+                        [215, 218, 224]
+                    } else {
+                        [42, 46, 56]
+                    };
                 }
                 // 3 dock app icons
                 for &(ic, iy) in &[
@@ -141,7 +169,11 @@ pub fn fill_demo_reverse_rgba(dst: &mut [u8], is_day: bool) {
             }
             // Horizon curb
             if y == 174 {
-                c = [c[0].saturating_add(28), c[1].saturating_add(28), c[2].saturating_add(30)];
+                c = [
+                    c[0].saturating_add(28),
+                    c[1].saturating_add(28),
+                    c[2].saturating_add(30),
+                ];
             }
             // Rear bumper silhouette curve at very bottom
             let bumper_y = 480.0 - 17.0 * ((xf / 800.0) * PI).sin();

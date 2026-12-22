@@ -2,18 +2,18 @@
 
 use core::fmt::Write;
 
-use super::{day_mix, format_mm_ss, KodoRenderer};
-use crate::layout::{usb_track_center_x, AUDIO_WAVE_X0};
+use super::{KodoRenderer, day_mix, format_mm_ss};
+use crate::layout::{AUDIO_WAVE_X0, usb_track_center_x};
 use crate::msdf::{FontWeight, TextAlign};
-use crate::renderer::geometry::{smoothstep, RibbonBatcher};
+use crate::renderer::geometry::{RibbonBatcher, smoothstep};
 use crate::state::{
-    freq_to_x, preset_center_x, AudioSource, FmMode, KodoEngine, KodoFrameState, UsbDriveState,
+    AudioSource, FmMode, KodoEngine, KodoFrameState, UsbDriveState, freq_to_x, preset_center_x,
 };
 use crate::tokens::{
-    rgba, EDGE_MARGIN_LEFT_X, EDGE_MARGIN_RIGHT_X, FONT_ACTION, FONT_BODY, FONT_BODY_LG,
-    FONT_CAPTION, FONT_CTA, FONT_HEADING, FONT_MICRO, FONT_TITLE, HINGE_HOME_Y, RGB_MINT_BRIGHT,
-    RGB_MINT_GLOW, RGB_SILVER_COOL, RGB_TEXT_BODY, RGB_TEXT_HINT, RGB_TEXT_MUTED, RGB_WHITE,
-    SCREEN_CENTER_X, SUB_HORIZON_Y,
+    EDGE_MARGIN_LEFT_X, EDGE_MARGIN_RIGHT_X, FONT_ACTION, FONT_BODY, FONT_BODY_LG, FONT_CAPTION,
+    FONT_CTA, FONT_HEADING, FONT_MICRO, FONT_TITLE, HINGE_HOME_Y, RGB_MINT_BRIGHT, RGB_MINT_GLOW,
+    RGB_SILVER_COOL, RGB_TEXT_BODY, RGB_TEXT_HINT, RGB_TEXT_MUTED, RGB_WHITE, SCREEN_CENTER_X,
+    SUB_HORIZON_Y, rgba,
 };
 
 impl KodoRenderer {
@@ -108,11 +108,14 @@ impl KodoRenderer {
         if fm_only > 0.02 {
             let node_xs = [70.7f32, 119.2, 174.7, 230.1, 313.3, 562.9];
             for (idx, &nx) in node_xs.iter().enumerate() {
-                let actual_x = presets
-                    .get(idx)
-                    .map(|p| freq_to_x(p.freq))
-                    .unwrap_or(nx);
-                let ny = RibbonBatcher::silk_wave_y(actual_x, HINGE_HOME_Y, f.fm_needle_x, live_amp, f.time_s);
+                let actual_x = presets.get(idx).map(|p| freq_to_x(p.freq)).unwrap_or(nx);
+                let ny = RibbonBatcher::silk_wave_y(
+                    actual_x,
+                    HINGE_HOME_Y,
+                    f.fm_needle_x,
+                    live_amp,
+                    f.time_s,
+                );
                 let boost = (-(f.fm_needle_x - actual_x).abs() * 0.12).exp();
                 let a_base = fm_only * fm_vis * day_boost * 0.92;
                 self.ribbons.push_radial_glow(
@@ -120,7 +123,12 @@ impl KodoRenderer {
                     ny,
                     22.0,
                     0.14,
-                    [fm_rgb[0], fm_rgb[1], fm_rgb[2], (0.14 + 0.22 * boost) * a_base],
+                    [
+                        fm_rgb[0],
+                        fm_rgb[1],
+                        fm_rgb[2],
+                        (0.14 + 0.22 * boost) * a_base,
+                    ],
                 );
                 self.ribbons.push_radial_glow(
                     actual_x,
@@ -175,7 +183,12 @@ impl KodoRenderer {
                 );
                 self.str_buf.clear();
                 if !trk.artist.is_empty() && !trk.album.is_empty() {
-                    let _ = write!(self.str_buf, "{}  ·  {}", trk.artist.as_str(), trk.album.as_str());
+                    let _ = write!(
+                        self.str_buf,
+                        "{}  ·  {}",
+                        trk.artist.as_str(),
+                        trk.album.as_str()
+                    );
                 } else if !trk.artist.is_empty() {
                     let _ = write!(self.str_buf, "{}", trk.artist.as_str());
                 } else if !trk.album.is_empty() {
@@ -190,13 +203,23 @@ impl KodoRenderer {
                         FontWeight::Regular,
                         26.0,
                         TextAlign::Left,
-                        [0.840, 0.878, 0.925, day_mix(0.84, 0.95, f.day_w) * plane_alpha],
+                        [
+                            0.840,
+                            0.878,
+                            0.925,
+                            day_mix(0.84, 0.95, f.day_w) * plane_alpha,
+                        ],
                     );
                 }
                 let play_col = if f.usb_playing {
                     rgba(RGB_MINT_GLOW, plane_alpha)
                 } else {
-                    [0.820, 0.858, 0.906, day_mix(0.76, 0.90, f.day_w) * plane_alpha]
+                    [
+                        0.820,
+                        0.858,
+                        0.906,
+                        day_mix(0.76, 0.90, f.day_w) * plane_alpha,
+                    ]
                 };
                 self.text.push_text(
                     if f.usb_playing { "Playing" } else { "Paused" },
@@ -209,7 +232,12 @@ impl KodoRenderer {
                 );
 
                 // Elapsed / Total MM:SS
-                let tcol = [0.820, 0.858, 0.906, day_mix(0.76, 0.90, f.day_w) * plane_alpha];
+                let tcol = [
+                    0.820,
+                    0.858,
+                    0.906,
+                    day_mix(0.76, 0.90, f.day_w) * plane_alpha,
+                ];
                 format_mm_ss(&mut self.str_buf, f.usb_pos_s);
                 self.text.push_text(
                     self.str_buf.as_str(),
@@ -235,12 +263,21 @@ impl KodoRenderer {
                     let cx = usb_track_center_x(i);
                     let is_cur = i == f.usb_idx;
                     let (tw, tsz, tc) = if is_cur {
-                        (FontWeight::Medium, FONT_BODY_LG, rgba(RGB_WHITE, plane_alpha))
+                        (
+                            FontWeight::Medium,
+                            FONT_BODY_LG,
+                            rgba(RGB_WHITE, plane_alpha),
+                        )
                     } else {
                         (
                             FontWeight::Regular,
                             FONT_MICRO,
-                            [0.820, 0.863, 0.910, day_mix(0.58, 0.78, f.day_w) * plane_alpha],
+                            [
+                                0.820,
+                                0.863,
+                                0.910,
+                                day_mix(0.58, 0.78, f.day_w) * plane_alpha,
+                            ],
                         )
                     };
                     self.text.push_truncated(
@@ -255,9 +292,19 @@ impl KodoRenderer {
                     );
                     if !t_item.artist.is_empty() {
                         let ac = if is_cur {
-                            [0.886, 0.918, 0.957, day_mix(0.86, 0.96, f.day_w) * plane_alpha]
+                            [
+                                0.886,
+                                0.918,
+                                0.957,
+                                day_mix(0.86, 0.96, f.day_w) * plane_alpha,
+                            ]
                         } else {
-                            [0.720, 0.772, 0.835, day_mix(0.54, 0.74, f.day_w) * plane_alpha]
+                            [
+                                0.720,
+                                0.772,
+                                0.835,
+                                day_mix(0.54, 0.74, f.day_w) * plane_alpha,
+                            ]
                         };
                         self.text.push_truncated(
                             t_item.artist.as_str(),
@@ -306,7 +353,9 @@ impl KodoRenderer {
             // FM Radio Hero & Honest Live RDS (never fabricates LA station names!)
             self.str_buf.clear();
             let _ = write!(self.str_buf, "{:.1}", f.tuned_freq);
-            let freq_w = self.text.measure_width(self.str_buf.as_str(), FontWeight::Medium, 76.0);
+            let freq_w = self
+                .text
+                .measure_width(self.str_buf.as_str(), FontWeight::Medium, 76.0);
             self.text.push_text(
                 self.str_buf.as_str(),
                 EDGE_MARGIN_LEFT_X,
@@ -462,12 +511,22 @@ impl KodoRenderer {
                     )
                 };
                 let freq_y = if p.ps.is_empty() { 398.0 } else { 384.0 };
-                self.text
-                    .push_text(self.str_buf.as_str(), cx, freq_y, fw, fsz, TextAlign::Center, fcol);
+                self.text.push_text(
+                    self.str_buf.as_str(),
+                    cx,
+                    freq_y,
+                    fw,
+                    fsz,
+                    TextAlign::Center,
+                    fcol,
+                );
 
                 if !p.ps.is_empty() {
                     let (pw, pcol) = if is_foc {
-                        (FontWeight::Medium, rgba(RGB_WHITE, day_mix(0.92, 0.98, f.day_w) * a))
+                        (
+                            FontWeight::Medium,
+                            rgba(RGB_WHITE, day_mix(0.92, 0.98, f.day_w) * a),
+                        )
                     } else {
                         (
                             FontWeight::Regular,

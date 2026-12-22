@@ -10,7 +10,7 @@
 //! - Strictly bounded traversal (`max_depth`, `max_dirs_visited`, `max_tracks`, `max_file_bytes`)
 //!   with deterministic ordering for 1 GiB embedded RAM safety.
 
-use crate::metadata::{parse_metadata_from_reader, AudioFormat, TrackMetadata};
+use crate::metadata::{AudioFormat, TrackMetadata, parse_metadata_from_reader};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
 use std::fs::{self, File, OpenOptions};
@@ -42,26 +42,12 @@ pub const MAX_TRACKS_HARD_CAP: usize = 10_000;
 pub const MAX_FILE_BYTES_HARD_CAP: u64 = 2 * 1024 * 1024 * 1024;
 
 /// Default allowed removable USB mount prefixes on Mazda Gen-1 / Greenlight OS.
-pub const DEFAULT_ALLOWED_MOUNT_PREFIXES: &[&str] = &[
-    "/mnt/usb",
-    "/mnt/usb0",
-    "/mnt/usb1",
-    "/media",
-    "/run/media",
-];
+pub const DEFAULT_ALLOWED_MOUNT_PREFIXES: &[&str] =
+    &["/mnt/usb", "/mnt/usb0", "/mnt/usb1", "/media", "/run/media"];
 
 /// Removable USB filesystem types allowed for read-only music indexing.
 const ALLOWED_USB_FS_TYPES: &[&str] = &[
-    "vfat",
-    "exfat",
-    "ntfs",
-    "ntfs3",
-    "fuseblk",
-    "ext2",
-    "ext3",
-    "ext4",
-    "iso9660",
-    "udf",
+    "vfat", "exfat", "ntfs", "ntfs3", "fuseblk", "ext2", "ext3", "ext4", "iso9660", "udf",
 ];
 
 /// OS junk directories skipped automatically on removable drives.
@@ -302,8 +288,7 @@ fn is_usb_sd_block_device(device: &str) -> bool {
 }
 
 fn path_has_parent_traversal(path: &Path) -> bool {
-    path.components()
-        .any(|c| matches!(c, Component::ParentDir))
+    path.components().any(|c| matches!(c, Component::ParentDir))
 }
 
 fn is_path_under_allowed_prefix(path: &Path, prefixes: &[PathBuf]) -> bool {
@@ -401,7 +386,10 @@ impl UsbMountWatcher {
 
     /// Reconcile `/proc/mounts` fail-closed: rejects oversized or line-truncated snapshots so
     /// trailing over-mounts can never be silently dropped.
-    pub fn reconcile_proc_mounts_strict(&mut self, proc_mounts_content: &str) -> io::Result<MountDelta> {
+    pub fn reconcile_proc_mounts_strict(
+        &mut self,
+        proc_mounts_content: &str,
+    ) -> io::Result<MountDelta> {
         if proc_mounts_content.len() > MAX_PROC_MOUNTS_BYTES {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -523,7 +511,10 @@ fn verify_dir_nofollow_get_dev(path: &Path) -> Result<Result<u64, OpenRejectReas
 }
 
 #[cfg(unix)]
-fn verify_dir_nofollow(path: &Path, expected_dev: u64) -> Result<Result<(), OpenRejectReason>, io::Error> {
+fn verify_dir_nofollow(
+    path: &Path,
+    expected_dev: u64,
+) -> Result<Result<(), OpenRejectReason>, io::Error> {
     match verify_dir_nofollow_get_dev(path)? {
         Ok(dev) if dev == expected_dev => Ok(Ok(())),
         Ok(_) => Ok(Err(OpenRejectReason::CrossDevice)),
@@ -640,7 +631,10 @@ pub fn open_audio_file_within_config(
             cur_path.push(seg);
             let is_last = idx + 1 == segments.len();
             let c_seg = CString::new(seg.as_bytes()).map_err(|_| {
-                io::Error::new(io::ErrorKind::InvalidInput, "audio path segment contains NUL")
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "audio path segment contains NUL",
+                )
             })?;
             let flags = if is_last {
                 libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC
@@ -843,7 +837,11 @@ pub fn scan_mount_root(root: &Path, cfg: &ScannerConfig) -> io::Result<ScanRepor
                     report.skipped_cross_device += 1;
                     continue;
                 }
-                Ok(Err(OpenRejectReason::NonRegular | OpenRejectReason::Empty | OpenRejectReason::Oversized)) => {
+                Ok(Err(
+                    OpenRejectReason::NonRegular
+                    | OpenRejectReason::Empty
+                    | OpenRejectReason::Oversized,
+                )) => {
                     report.skipped_non_regular += 1;
                     continue;
                 }

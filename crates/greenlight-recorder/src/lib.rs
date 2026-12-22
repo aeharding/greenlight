@@ -241,7 +241,10 @@ impl FlightRecord {
                     || msg.contains("RX flood")
                     || msg.contains("ELP wakeup") =>
             {
-                Some((format!("kmsg:{}", msg.chars().take(48).collect::<String>()), false))
+                Some((
+                    format!("kmsg:{}", msg.chars().take(48).collect::<String>()),
+                    false,
+                ))
             }
             _ => None,
         }
@@ -402,13 +405,19 @@ pub fn read_glvid<R: Read>(mut r: R) -> io::Result<GlvidClip> {
     let mut hdr = [0u8; 16];
     r.read_exact(&mut hdr)?;
     if hdr[0..8] != GLVID_FILE_MAGIC {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "bad GLVID magic"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "bad GLVID magic",
+        ));
     }
     let width = u16::from_le_bytes([hdr[8], hdr[9]]);
     let height = u16::from_le_bytes([hdr[10], hdr[11]]);
     let sps_len = u32::from_le_bytes([hdr[12], hdr[13], hdr[14], hdr[15]]) as usize;
     if sps_len > 65536 {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "oversized SPS/PPS"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "oversized SPS/PPS",
+        ));
     }
     let mut sps_pps = vec![0u8; sps_len];
     r.read_exact(&mut sps_pps)?;
@@ -814,7 +823,11 @@ mod tests {
         // Simulate abrupt IGN-OFF cutting the last 10 bytes off block #3!
         let truncated = &raw[..raw.len() - 10];
         let (recs, skipped) = read_glrec(truncated);
-        assert_eq!(recs.len(), 2, "first two CRC-verified blocks must survive power loss");
+        assert_eq!(
+            recs.len(),
+            2,
+            "first two CRC-verified blocks must survive power loss"
+        );
         assert_eq!(skipped, 1);
         assert_eq!(recs[0].ts_us, 1000);
         assert_eq!(recs[1].ts_us, 2000);
@@ -835,20 +848,27 @@ mod tests {
         buf[48..48 + sps.len()].copy_from_slice(&sps);
 
         let mut pos = 0usize;
-        let write_frame = |buf: &mut [u8], pos: &mut usize, seq: u32, flags: u32, payload: &[u8]| {
-            let off = H264_RING_HEADER_BYTES + *pos;
-            buf[off..off + 4].copy_from_slice(&H264_ENTRY_MAGIC.to_le_bytes());
-            buf[off + 4..off + 8].copy_from_slice(&(payload.len() as u32).to_le_bytes());
-            buf[off + 8..off + 16].copy_from_slice(&(u64::from(seq) * 16_667).to_le_bytes());
-            buf[off + 16..off + 20].copy_from_slice(&seq.to_le_bytes());
-            buf[off + 20..off + 24].copy_from_slice(&flags.to_le_bytes());
-            buf[off + 24..off + 24 + payload.len()].copy_from_slice(payload);
-            *pos += (24 + payload.len() + 7) & !7;
-        };
+        let write_frame =
+            |buf: &mut [u8], pos: &mut usize, seq: u32, flags: u32, payload: &[u8]| {
+                let off = H264_RING_HEADER_BYTES + *pos;
+                buf[off..off + 4].copy_from_slice(&H264_ENTRY_MAGIC.to_le_bytes());
+                buf[off + 4..off + 8].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+                buf[off + 8..off + 16].copy_from_slice(&(u64::from(seq) * 16_667).to_le_bytes());
+                buf[off + 16..off + 20].copy_from_slice(&seq.to_le_bytes());
+                buf[off + 20..off + 24].copy_from_slice(&flags.to_le_bytes());
+                buf[off + 24..off + 24 + payload.len()].copy_from_slice(payload);
+                *pos += (24 + payload.len() + 7) & !7;
+            };
         // Frame 1: non-IDR P-frame (should be trimmed!)
         write_frame(&mut buf, &mut pos, 1, 0, &[0, 0, 0, 1, 0x41, 0x11]);
         // Frame 2: IDR keyframe (snapshot must start here!)
-        write_frame(&mut buf, &mut pos, 2, H264_FLAG_IDR, &[0, 0, 0, 1, 0x65, 0x22, 0x33]);
+        write_frame(
+            &mut buf,
+            &mut pos,
+            2,
+            H264_FLAG_IDR,
+            &[0, 0, 0, 1, 0x65, 0x22, 0x33],
+        );
         // Frame 3: P-frame following IDR
         write_frame(&mut buf, &mut pos, 3, 0, &[0, 0, 0, 1, 0x41, 0x44]);
         buf[12..16].copy_from_slice(&(pos as u32).to_le_bytes());
@@ -863,7 +883,14 @@ mod tests {
         assert_eq!(clip.frames[1].seq, 3);
 
         let mut encoded = Vec::new();
-        write_glvid(&mut encoded, clip.width, clip.height, &clip.sps_pps, &clip.frames).unwrap();
+        write_glvid(
+            &mut encoded,
+            clip.width,
+            clip.height,
+            &clip.sps_pps,
+            &clip.frames,
+        )
+        .unwrap();
         let decoded = read_glvid(encoded.as_slice()).unwrap();
         assert_eq!(decoded, clip);
     }
@@ -980,7 +1007,10 @@ mod tests {
         let buf = build_synthetic_ring(64 * 1024, &frames);
         let clip = snapshot_h264_ring_bytes(&buf).expect("snapshot");
         assert_eq!(clip.frames.first().unwrap().mono_us, 94_000_000);
-        assert_eq!(clip.frames.first().unwrap().flags & H264_FLAG_IDR, H264_FLAG_IDR);
+        assert_eq!(
+            clip.frames.first().unwrap().flags & H264_FLAG_IDR,
+            H264_FLAG_IDR
+        );
         assert_eq!(clip.frames.last().unwrap().mono_us, 120_000_000);
 
         // IDR at t=89s (11s before 100s cutoff, OUTSIDE 10s lookback) -> stays capped at t=100s!
@@ -1056,7 +1086,14 @@ mod tests {
         buf[48..48 + sps.len()].copy_from_slice(&sps);
 
         let write_at = |buf: &mut [u8], pos: &mut usize, seq: u32, mono_us: u64, flags: u32| {
-            let payload = [0, 0, 0, 1, if flags != 0 { 0x65 } else { 0x41 }, (seq & 0xff) as u8];
+            let payload = [
+                0,
+                0,
+                0,
+                1,
+                if flags != 0 { 0x65 } else { 0x41 },
+                (seq & 0xff) as u8,
+            ];
             let off = H264_RING_HEADER_BYTES + *pos;
             buf[off..off + 4].copy_from_slice(&H264_ENTRY_MAGIC.to_le_bytes());
             buf[off + 4..off + 8].copy_from_slice(&(payload.len() as u32).to_le_bytes());

@@ -1,0 +1,466 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: Greenlight OS Reproducible ARMv7 & Live-USB Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Dry-run version string (e.g. 2.0.0-rc1; never publishes a GitHub Release)"
+        required: false
+        default: "0.0.0-dryrun"
+        type: string
+      verify_reproducibility:
+        description: "Run two independent clean builds and assert byte-for-byte identical outputs (always true on v* tags)"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_TOOLCHAIN_VERSION: "1.100.1"
+  MZD_TOOLS_VERSION: "0.4.0"
+  MAX_BINARY_BYTES: "4194304"
+
+jobs:
+  verify-workspace:
+    name: Safety Gate (9/9), HIL (6/6), Format, Clippy & Full Workspace Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run 9/9 Strict Guest Safety Gate & 6/6 HIL Harness Gate
+        run: |
+          ./scripts/check-safety-invariants.sh --strict
+          ./scripts/test-hil-harness.sh
+
+      - name: Install Pinned Rust Toolchain (rustfmt, clippy)
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN_VERSION }}
+          components: rustfmt, clippy
+
+      - name: Cache Cargo Build Artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Verify Formatting, Clippy & Full Workspace Tests
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --locked --workspace --all-features --all-targets -- -D warnings
+          cargo test --locked --workspace --all-features
+
+  build-reproducible:
+    name: Reproducible ARMv7 Build, mzd-check 4/4, mzd-pack Live-USB & Double-Build Verify
+    runs-on: ubuntu-latest
+    needs: [verify-workspace]
+    container:
+      image: mirror.gcr.io/library/rust:1-bullseye
+    timeout-minutes: 30
+    outputs:
+      release_tag: ${{ steps.meta.outputs.release_tag }}
+      release_version: ${{ steps.meta.outputs.release_version }}
+      kit_version: ${{ steps.lock.outputs.kit_version }}
+      cprxd_version: ${{ steps.lock.outputs.cprxd_version }}
+      repro_verified: ${{ steps.meta.outputs.verify_repro }}
+    steps:
+      - name: Validate Release Tag / Version & Policy Guards
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_VERIFY_REPRO: ${{ inputs.verify_reproducibility }}
+        run: |
+          if [ "$EVENT_NAME" = "push" ]; then
+            if ! printf '%s' "$REF_NAME" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+              echo "ERROR: release tag '$REF_NAME' does not match vX.Y.Z[-prerelease] format" >&2
+              exit 1
+            fi
+            REL_TAG="$REF_NAME"
+            REL_VER="${REF_NAME#v}"
+            VERIFY_REPRO="true"
+          else
+            if ! printf '%s' "$INPUT_VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+              echo "ERROR: dry-run version '$INPUT_VERSION' does not match X.Y.Z[-prerelease] format" >&2
+              exit 1
+            fi
+            REL_TAG="v${INPUT_VERSION}"
+            REL_VER="$INPUT_VERSION"
+            VERIFY_REPRO="${INPUT_VERIFY_REPRO:-true}"
+          fi
+          printf 'release_tag=%s\n' "$REL_TAG" >> "$GITHUB_OUTPUT"
+          printf 'release_version=%s\n' "$REL_VER" >> "$GITHUB_OUTPUT"
+          printf 'verify_repro=%s\n' "$VERIFY_REPRO" >> "$GITHUB_OUTPUT"
+          echo "Resolved release_tag=$REL_TAG release_version=$REL_VER verify_repro=$VERIFY_REPRO"
+
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Pinned Rust Toolchain, ARMv7 Cross-Linker & Packaging Tools (Debian 11 / glibc 2.31)
+        run: |
+          apt-get update -qq
+          apt-get install -y -qq --no-install-recommends \
+            ca-certificates \
+            curl \
+            gcc-arm-linux-gnueabihf \
+            libc6-dev-armhf-cross \
+            python3 \
+            zstd
+          rustup toolchain install "${RUST_TOOLCHAIN_VERSION}" \
+            --profile minimal \
+            --target armv7-unknown-linux-gnueabihf
+          rustup default "${RUST_TOOLCHAIN_VERSION}"
+
+      - name: Cache Cargo Registry & mzd-kit Packaging Tools
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: release-bullseye-${{ env.MZD_TOOLS_VERSION }}
+          cache-targets: false
+          cache-directories: /opt/mzd-tools/bin
+
+      - name: Install Pinned mzd-check & mzd-pack (${{ env.MZD_TOOLS_VERSION }})
+        run: |
+          mkdir -p /opt/mzd-tools/bin
+          echo "/opt/mzd-tools/bin" >> "$GITHUB_PATH"
+          export PATH="/opt/mzd-tools/bin:$PATH"
+          if [ "$(mzd-check --version 2>/dev/null || true)" != "mzd-check ${MZD_TOOLS_VERSION}" ]; then
+            cargo install --locked mzd-check --version "${MZD_TOOLS_VERSION}" --root /opt/mzd-tools --force
+          fi
+          if [ "$(mzd-pack --version 2>/dev/null || true)" != "mzd-pack ${MZD_TOOLS_VERSION}" ]; then
+            cargo install --locked mzd-pack --version "${MZD_TOOLS_VERSION}" --root /opt/mzd-tools --force
+          fi
+          mzd-check --version
+          mzd-pack --version
+
+      - name: Download & Fail-Closed Verify Pinned mzd-kit Base & cprxd Layer From mzd-kit.lock
+        id: lock
+        run: |
+          set -euo pipefail
+          BUNDLE_DIR="${RUNNER_TEMP}/greenlight-release-bundles"
+          mkdir -p "$BUNDLE_DIR"
+
+          eval "$(python3 - mzd-kit.lock <<'PYEOF'
+          import re
+          import shlex
+          import sys
+
+          path = sys.argv[1]
+          top = {}
+          layers = []
+          cur = None
+          with open(path, "r", encoding="utf-8") as fh:
+              for lineno, raw in enumerate(fh, 1):
+                  line = raw.split("#", 1)[0].strip()
+                  if not line:
+                      continue
+                  if line == "[[layers]]":
+                      cur = {}
+                      layers.append(cur)
+                      continue
+                  m = re.match(r'^([A-Za-z0-9_]+)\s*=\s*(.+)$', line)
+                  if not m:
+                      raise SystemExit(f"mzd-kit.lock:{lineno}: malformed entry: {line}")
+                  k, v = m.group(1), m.group(2).strip()
+                  if v.startswith('"') and v.endswith('"') and len(v) >= 2:
+                      val = v[1:-1]
+                  else:
+                      val = v
+                  (cur if cur is not None else top)[k] = val
+
+          if top.get("schema") != "1":
+              raise SystemExit(f"unsupported mzd-kit.lock schema: {top.get('schema')!r}")
+          kit_ver = top.get("kit_version", "")
+          base_bundle = top.get("base_bundle", "")
+          base_sha = top.get("base_sha256", "")
+          if not re.match(r'^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$', kit_ver):
+              raise SystemExit(f"invalid kit_version: {kit_ver!r}")
+          if base_bundle != f"mzd-kit-base-{kit_ver}.tar.zst":
+              raise SystemExit(f"unexpected base_bundle {base_bundle!r} for kit_version {kit_ver!r}")
+          if not re.match(r'^[0-9a-f]{64}$', base_sha):
+              raise SystemExit(f"invalid base_sha256: {base_sha!r}")
+
+          cprxd = [l for l in layers if l.get("id") == "cprxd"]
+          if len(cprxd) != 1:
+              raise SystemExit(f"expected exactly 1 cprxd layer in mzd-kit.lock, found {len(cprxd)}")
+          cprxd_bundle = cprxd[0].get("bundle", "")
+          cprxd_sha = cprxd[0].get("sha256", "")
+          cm = re.match(r'^cprxd-layer-([0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?)\.tar\.zst$', cprxd_bundle)
+          if not cm:
+              raise SystemExit(f"unexpected cprxd layer bundle name: {cprxd_bundle!r}")
+          cprxd_ver = cm.group(1)
+          if not re.match(r'^[0-9a-f]{64}$', cprxd_sha):
+              raise SystemExit(f"invalid cprxd sha256: {cprxd_sha!r}")
+
+          for name, value in [
+              ("KIT_VERSION", kit_ver),
+              ("BASE_BUNDLE", base_bundle),
+              ("BASE_SHA256", base_sha),
+              ("CPRXD_VERSION", cprxd_ver),
+              ("CPRXD_BUNDLE", cprxd_bundle),
+              ("CPRXD_SHA256", cprxd_sha),
+          ]:
+              print(f"{name}={shlex.quote(value)}")
+          PYEOF
+          )"
+
+          BASE_URL="https://github.com/aeharding/mzd-kit/releases/download/v${KIT_VERSION}/${BASE_BUNDLE}"
+          CPRXD_URL="https://github.com/aeharding/cprxd/releases/download/v${CPRXD_VERSION}/${CPRXD_BUNDLE}"
+          BASE_PATH="${BUNDLE_DIR}/${BASE_BUNDLE}"
+          CPRXD_PATH="${BUNDLE_DIR}/${CPRXD_BUNDLE}"
+
+          curl -fsSL --proto '=https' --tlsv1.2 --retry 3 --retry-delay 2 -o "$BASE_PATH" "$BASE_URL"
+          ACTUAL_BASE_SHA="$(sha256sum "$BASE_PATH" | awk '{print $1}')"
+          if [ "$ACTUAL_BASE_SHA" != "$BASE_SHA256" ]; then
+            echo "ERROR: ${BASE_BUNDLE} SHA-256 mismatch: expected ${BASE_SHA256}, got ${ACTUAL_BASE_SHA}" >&2
+            exit 1
+          fi
+
+          curl -fsSL --proto '=https' --tlsv1.2 --retry 3 --retry-delay 2 -o "$CPRXD_PATH" "$CPRXD_URL"
+          ACTUAL_CPRXD_SHA="$(sha256sum "$CPRXD_PATH" | awk '{print $1}')"
+          if [ "$ACTUAL_CPRXD_SHA" != "$CPRXD_SHA256" ]; then
+            echo "ERROR: ${CPRXD_BUNDLE} SHA-256 mismatch: expected ${CPRXD_SHA256}, got ${ACTUAL_CPRXD_SHA}" >&2
+            exit 1
+          fi
+
+          echo "Verified ${BASE_BUNDLE} (sha256=${ACTUAL_BASE_SHA})"
+          echo "Verified ${CPRXD_BUNDLE} (sha256=${ACTUAL_CPRXD_SHA})"
+          printf 'kit_version=%s\n' "$KIT_VERSION" >> "$GITHUB_OUTPUT"
+          printf 'cprxd_version=%s\n' "$CPRXD_VERSION" >> "$GITHUB_OUTPUT"
+          printf 'base_path=%s\n' "$BASE_PATH" >> "$GITHUB_OUTPUT"
+          printf 'cprxd_path=%s\n' "$CPRXD_PATH" >> "$GITHUB_OUTPUT"
+
+      - name: Run Reproducible ARMv7 Build, mzd-check 4/4, mzd-pack Live-USB & Double-Build Verify
+        env:
+          RELEASE_VERSION: ${{ steps.meta.outputs.release_version }}
+          VERIFY_REPRO: ${{ steps.meta.outputs.verify_repro }}
+          BASE_PATH: ${{ steps.lock.outputs.base_path }}
+          CPRXD_PATH: ${{ steps.lock.outputs.cprxd_path }}
+        run: |
+          set -euo pipefail
+          export TZ=UTC
+          export LC_ALL=C
+          export SOURCE_DATE_EPOCH=0
+          export CARGO_INCREMENTAL=0
+
+          CARGO_HOME_EFF="${CARGO_HOME:-/usr/local/cargo}"
+          RUSTUP_HOME_EFF="${RUSTUP_HOME:-/usr/local/rustup}"
+
+          # Prefetch all locked crates once so both independent build passes execute 100% --offline
+          cargo fetch --locked
+
+          WORK_ROOT="${RUNNER_TEMP}/greenlight-repro-work"
+          rm -rf "$WORK_ROOT" release-assets
+          mkdir -p "$WORK_ROOT" release-assets
+
+          run_build_pass() {
+            local label="$1"
+            local src_dir="$2"
+            local tgt_dir="$3"
+            local out_dir="$4"
+            local run_checks="$5"
+
+            echo "================================================================="
+            echo "=== Reproducible Build Pass: ${label} (src=${src_dir}) ==="
+            echo "================================================================="
+            rm -rf "$src_dir" "$tgt_dir" "$out_dir"
+            mkdir -p "$src_dir" "$tgt_dir" "$out_dir"
+
+            tar -C "${GITHUB_WORKSPACE}" \
+              --exclude=./.git --exclude=./target --exclude=./release-assets \
+              -cf - . | tar -C "$src_dir" -xf -
+
+            (
+              cd "$src_dir"
+              export CARGO_TARGET_DIR="$tgt_dir"
+              export CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_LINKER="arm-linux-gnueabihf-gcc"
+              export RUSTFLAGS="-C target-cpu=cortex-a9 --remap-path-prefix=${src_dir}=/greenlight --remap-path-prefix=${CARGO_HOME_EFF}=/cargo --remap-path-prefix=${RUSTUP_HOME_EFF}=/rustup --remap-path-prefix=/usr/local/cargo=/cargo --remap-path-prefix=/usr/local/rustup=/rustup"
+
+              cargo build --locked --offline --release \
+                --target armv7-unknown-linux-gnueabihf \
+                -p greenlight-daemon \
+                --bin greenlightd
+
+              cp "${tgt_dir}/armv7-unknown-linux-gnueabihf/release/greenlightd" "${out_dir}/greenlightd-armhf"
+              chmod 0755 "${out_dir}/greenlightd-armhf"
+
+              if [ "$run_checks" = "1" ]; then
+                echo "=== Enforcing mzd-check 4/4 Gates + Binary Size Cap ==="
+                arm-linux-gnueabihf-readelf -h "${out_dir}/greenlightd-armhf" | grep -Eq 'Machine:[[:space:]]+ARM$'
+                mzd-check elf "${out_dir}/greenlightd-armhf" --max-glibc 2.34
+                mzd-check glsl crates/greenlight-kodo/src/renderer/shaders.rs
+                mzd-check manifest mzd-guest.toml
+                PKG_OUT="$(mzd-check package mzd-guest.toml --lock mzd-kit.lock --binary "${out_dir}/greenlightd-armhf" --max-glibc 2.34 2>&1)"
+                printf '%s\n' "$PKG_OUT"
+                if printf '%s\n' "$PKG_OUT" | grep -q 'MZD_COMPAT_WARN'; then
+                  echo "ERROR: unexpected MZD_COMPAT_WARN from mzd-check package" >&2
+                  exit 1
+                fi
+
+                BIN_BYTES="$(wc -c < "${out_dir}/greenlightd-armhf" | tr -d '[:space:]')"
+                BIN_MIB="$(awk -v b="$BIN_BYTES" 'BEGIN { printf "%.2f", b / 1048576.0 }')"
+                echo "Verified greenlightd-armhf: ${BIN_BYTES} bytes (${BIN_MIB} MiB, cap ${MAX_BINARY_BYTES} bytes)"
+                if [ "$BIN_BYTES" -gt "$MAX_BINARY_BYTES" ]; then
+                  echo "ERROR: greenlightd-armhf (${BIN_BYTES} B) exceeds ${MAX_BINARY_BYTES} B cap" >&2
+                  exit 1
+                fi
+              fi
+
+              PACK_OUT="$(mzd-pack pack \
+                --format live-usb \
+                --guest mzd-guest.toml \
+                --lock mzd-kit.lock \
+                --base "$BASE_PATH" \
+                --layer "cprxd=${CPRXD_PATH}" \
+                --binary "${out_dir}/greenlightd-armhf" \
+                --out "${out_dir}/live-usb" 2>&1)"
+              printf '%s\n' "$PACK_OUT"
+              if printf '%s\n' "$PACK_OUT" | grep -q 'MZD_COMPAT_WARN'; then
+                echo "ERROR: unexpected MZD_COMPAT_WARN from mzd-pack pack" >&2
+                exit 1
+              fi
+
+              mzd-pack verify --dir "${out_dir}/live-usb"
+
+              if [ "$run_checks" = "1" ]; then
+                for req in cmu-boot.toml zImage mzd-stage1.bin stage2-overlay.cpio.gz slot-initramfs-hw11.cpio.lz4 SHA256SUMS; do
+                  [ -s "${out_dir}/live-usb/${req}" ] || { echo "ERROR: missing required Live-USB/Two-Stage payload: ${req}" >&2; exit 1; }
+                done
+              fi
+
+              (
+                cd "${out_dir}/live-usb"
+                LC_ALL=C ls -A1 | LC_ALL=C sort \
+                  | tar --format=ustar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner -T - -cf - \
+                  | zstd -19 -T1 --no-progress -o "${out_dir}/greenlight-${RELEASE_VERSION}-live-usb.tar.zst"
+              )
+              chmod 0644 "${out_dir}/greenlight-${RELEASE_VERSION}-live-usb.tar.zst"
+            )
+
+            rm -rf "$src_dir" "$tgt_dir" "${out_dir}/live-usb"
+          }
+
+          run_build_pass "build-1" "${WORK_ROOT}/repro-alpha/greenlight" "${WORK_ROOT}/tgt-alpha" "${WORK_ROOT}/dist-1" "1"
+
+          if [ "$VERIFY_REPRO" = "true" ]; then
+            run_build_pass "build-2" "${WORK_ROOT}/repro-beta-independent-verify/greenlight" "${WORK_ROOT}/tgt-beta" "${WORK_ROOT}/dist-2" "0"
+
+            echo "=== Reproducibility Verification (Build 1 vs Build 2) ==="
+            for artifact in \
+              "greenlightd-armhf" \
+              "greenlight-${RELEASE_VERSION}-live-usb.tar.zst"; do
+              sha256sum "${WORK_ROOT}/dist-1/${artifact}" "${WORK_ROOT}/dist-2/${artifact}"
+              cmp "${WORK_ROOT}/dist-1/${artifact}" "${WORK_ROOT}/dist-2/${artifact}"
+            done
+            echo "REPRODUCIBILITY GATE: PASS (byte-for-byte identical ARMv7 binary and Live-USB bundle)"
+          fi
+
+          cp -f "${WORK_ROOT}/dist-1/greenlightd-armhf" release-assets/greenlightd-armhf
+          cp -f "${WORK_ROOT}/dist-1/greenlight-${RELEASE_VERSION}-live-usb.tar.zst" "release-assets/greenlight-${RELEASE_VERSION}-live-usb.tar.zst"
+          chmod 0755 release-assets/greenlightd-armhf
+          chmod 0644 "release-assets/greenlight-${RELEASE_VERSION}-live-usb.tar.zst"
+
+          (
+            cd release-assets
+            LC_ALL=C sha256sum \
+              greenlightd-armhf \
+              "greenlight-${RELEASE_VERSION}-live-usb.tar.zst" \
+              > greenlight-SHA256SUMS.txt
+            sha256sum -c greenlight-SHA256SUMS.txt
+          )
+          chmod 0644 release-assets/greenlight-SHA256SUMS.txt
+          ls -lh release-assets/
+          cat release-assets/greenlight-SHA256SUMS.txt
+
+      - name: Upload Verified Release Assets
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: greenlight-release-assets
+          path: release-assets/
+          if-no-files-found: error
+          retention-days: 14
+
+  publish-release:
+    name: Publish GitHub Release
+    runs-on: ubuntu-latest
+    needs: [build-reproducible]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write
+    timeout-minutes: 10
+    steps:
+      - name: Download Verified Release Assets
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: greenlight-release-assets
+          path: release-assets
+          digest-mismatch: error
+
+      - name: Verify Checksums & Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ needs.build-reproducible.outputs.release_tag }}
+          RELEASE_VERSION: ${{ needs.build-reproducible.outputs.release_version }}
+          KIT_VERSION: ${{ needs.build-reproducible.outputs.kit_version }}
+          CPRXD_VERSION: ${{ needs.build-reproducible.outputs.cprxd_version }}
+        run: |
+          cd release-assets
+          sha256sum -c greenlight-SHA256SUMS.txt
+
+          if gh release view "$RELEASE_TAG" --repo "$GH_REPO" >/dev/null 2>&1; then
+            echo "ERROR: GitHub Release $RELEASE_TAG already exists in $GH_REPO; refusing to overwrite" >&2
+            exit 1
+          fi
+
+          USB_NAME="greenlight-${RELEASE_VERSION}-live-usb.tar.zst"
+          BIN_BYTES="$(wc -c < greenlightd-armhf | tr -d '[:space:]')"
+          USB_BYTES="$(wc -c < "$USB_NAME" | tr -d '[:space:]')"
+
+          cat > ../release-notes.md <<EOF
+          Reproducible, GPL-3.0-or-later **Greenlight OS ${RELEASE_TAG}** release for **Gen-1 Mazda Connect** (i.MX6Q, Vivante GC2000).
+
+          ### Verified Release Assets
+          - \`${USB_NAME}\` (${USB_BYTES} bytes — verified \`mzd-pack\` \`live-usb\` + Two-Stage bundle built on \`mzd-kit v${KIT_VERSION}\` and \`cprxd v${CPRXD_VERSION}\`; extract directly to the root of a FAT32 USB drive for **both** zero-install Live-USB Try and on-car Two-Stage Install)
+          - \`greenlightd-armhf\` (${BIN_BYTES} bytes — stripped ARMv7-A Cortex-A9 hard-float Layer-2 guest binary, \`GLIBC <= 2.34\`, \`0 libatomic\`, \`0\` X11, \`<= 4.0 MiB\`)
+          - \`greenlight-SHA256SUMS.txt\`
+
+          ### Reproducibility & Conformance Attestation
+          - Built twice from independent clean directory paths inside \`mirror.gcr.io/library/rust:1-bullseye\` (Rust \`${RUST_TOOLCHAIN_VERSION}\`, \`--locked --offline\`, \`SOURCE_DATE_EPOCH=0\`, \`--remap-path-prefix\`, deterministic USTAR + \`zstd -19 -T1\`) and verified byte-for-byte identical via \`cmp\`.
+          - Passed \`mzd-check ${MZD_TOOLS_VERSION}\` \`elf --max-glibc 2.34\`, \`glsl\`, \`manifest\`, and \`package\` gates (zero \`MZD_COMPAT_WARN\`), plus \`mzd-pack ${MZD_TOOLS_VERSION} verify\`.
+
+          \`\`\`text
+          $(cat greenlight-SHA256SUMS.txt)
+          \`\`\`
+          EOF
+
+          GH_REL_ARGS=(
+            "$RELEASE_TAG"
+            --repo "$GH_REPO"
+            --verify-tag
+            --title "Greenlight OS ${RELEASE_TAG}"
+            --notes-file ../release-notes.md
+          )
+          case "$RELEASE_VERSION" in
+            *-*) GH_REL_ARGS+=(--prerelease) ;;
+          esac
+
+          gh release create \
+            "${GH_REL_ARGS[@]}" \
+            "$USB_NAME" \
+            greenlightd-armhf \
+            greenlight-SHA256SUMS.txt

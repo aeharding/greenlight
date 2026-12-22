@@ -29,6 +29,7 @@ fn shaders_are_strict_gles2_without_standard_derivatives_or_pow_ub() {
         shaders::KAWASE_EXT_FRAG,
         shaders::COMPOSITE_FRAG,
         shaders::UNBLUR_EXT_FRAG,
+        shaders::BLIT_2D_FRAG,
         shaders::REVERSE_EXT_FRAG,
         shaders::RIBBON_VERT,
         shaders::RIBBON_FRAG,
@@ -36,6 +37,8 @@ fn shaders_are_strict_gles2_without_standard_derivatives_or_pow_ub() {
         shaders::MERCURY_FRAG,
         shaders::VOL_VEIL_VERT,
         shaders::VOL_VEIL_FRAG,
+        shaders::CREST_VEIL_VERT,
+        shaders::CREST_VEIL_FRAG,
     ];
     for src in all {
         assert!(!src.contains("fwidth("), "GC2000 forbids fwidth()");

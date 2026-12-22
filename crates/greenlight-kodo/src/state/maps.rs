@@ -1,10 +1,10 @@
 //! Offline Vector Maps camera, 1:1 Web Mercator pan/zoom, orientation, and recenter controls.
 
 use greenlight_maps::{
-    fractional_tile_to_geo, geo_to_fractional_tile, GeoCoord, ViewportCamera, PIXELS_PER_TILE,
+    GeoCoord, PIXELS_PER_TILE, ViewportCamera, fractional_tile_to_geo, geo_to_fractional_tile,
 };
 
-use super::{KodoEngine, MapOrientation, MAP_ZOOM_MAX, MAP_ZOOM_MIN};
+use super::{KodoEngine, MAP_ZOOM_MAX, MAP_ZOOM_MIN, MapOrientation};
 
 impl KodoEngine {
     #[inline]

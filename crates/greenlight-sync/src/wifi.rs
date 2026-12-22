@@ -764,7 +764,8 @@ impl WifiPlatform for LinuxWifiPlatform {
 
     fn switch_to_managed_mode(&mut self, iface: &str) -> Result<(), WifiError> {
         // Keep link DOWN until firewall & IPv6 disable are installed!
-        Self::run_cmd("ip", &["link", "set", iface, "down"]).map_err(WifiError::ModeSwitchFailed)?;
+        Self::run_cmd("ip", &["link", "set", iface, "down"])
+            .map_err(WifiError::ModeSwitchFailed)?;
         Self::run_cmd("iw", &["dev", iface, "set", "type", "managed"])
             .map_err(WifiError::ModeSwitchFailed)?;
         Ok(())
@@ -833,17 +834,44 @@ impl WifiPlatform for LinuxWifiPlatform {
         .map_err(WifiError::FirewallFailed)?;
         Self::run_cmd(
             "iptables",
-            &["-A", CHAIN_STA_OUT, "-p", "udp", "--dport", "53", "-j", "ACCEPT"],
+            &[
+                "-A",
+                CHAIN_STA_OUT,
+                "-p",
+                "udp",
+                "--dport",
+                "53",
+                "-j",
+                "ACCEPT",
+            ],
         )
         .map_err(WifiError::FirewallFailed)?;
         Self::run_cmd(
             "iptables",
-            &["-A", CHAIN_STA_OUT, "-p", "tcp", "--dport", "53", "-j", "ACCEPT"],
+            &[
+                "-A",
+                CHAIN_STA_OUT,
+                "-p",
+                "tcp",
+                "--dport",
+                "53",
+                "-j",
+                "ACCEPT",
+            ],
         )
         .map_err(WifiError::FirewallFailed)?;
         Self::run_cmd(
             "iptables",
-            &["-A", CHAIN_STA_OUT, "-p", "tcp", "--dport", "443", "-j", "ACCEPT"],
+            &[
+                "-A",
+                CHAIN_STA_OUT,
+                "-p",
+                "tcp",
+                "--dport",
+                "443",
+                "-j",
+                "ACCEPT",
+            ],
         )
         .map_err(WifiError::FirewallFailed)?;
         Self::run_cmd("iptables", &["-A", CHAIN_STA_OUT, "-j", "DROP"])
@@ -894,16 +922,7 @@ impl WifiPlatform for LinuxWifiPlatform {
         let pid_arg = pid_path.to_string_lossy();
         Self::run_cmd(
             "wpa_supplicant",
-            &[
-                "-B",
-                "-Dnl80211",
-                "-i",
-                iface,
-                "-c",
-                &conf,
-                "-P",
-                &pid_arg,
-            ],
+            &["-B", "-Dnl80211", "-i", iface, "-c", &conf, "-P", &pid_arg],
         )
         .map_err(WifiError::WpaStartFailed)?;
         Ok(())

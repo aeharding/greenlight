@@ -5,6 +5,7 @@
 //! and Rule 06 (zero runtime glyph rasterization, zero heap allocations per frame,
 //! zero `OES_standard_derivatives` dependency on Vivante GC2000).
 
+#[rustfmt::skip]
 mod atlas_data;
 
 pub const FALLBACK_CODEPOINT: u32 = 0xFFFD;

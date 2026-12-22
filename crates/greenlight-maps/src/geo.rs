@@ -44,8 +44,12 @@ impl GeoCoord {
 
     pub fn to_e7(self) -> (i32, i32) {
         (
-            (self.lat_deg * 1e7).round().clamp(-900_000_000.0, 900_000_000.0) as i32,
-            (self.lon_deg * 1e7).round().clamp(-1_800_000_000.0, 1_800_000_000.0) as i32,
+            (self.lat_deg * 1e7)
+                .round()
+                .clamp(-900_000_000.0, 900_000_000.0) as i32,
+            (self.lon_deg * 1e7)
+                .round()
+                .clamp(-1_800_000_000.0, 1_800_000_000.0) as i32,
         )
     }
 }
@@ -134,8 +138,16 @@ pub fn geo_to_fractional_tile(coord: GeoCoord, zoom: u8) -> (f64, f64) {
     let fx = ((lon_deg + 180.0) / 360.0) * n;
     let fy = (1.0 - (lat_rad.tan() + (1.0 / lat_rad.cos())).ln() / PI) * 0.5 * n;
     (
-        if fx.is_finite() { fx.clamp(0.0, n) } else { 0.0 },
-        if fy.is_finite() { fy.clamp(0.0, n) } else { 0.0 },
+        if fx.is_finite() {
+            fx.clamp(0.0, n)
+        } else {
+            0.0
+        },
+        if fy.is_finite() {
+            fy.clamp(0.0, n)
+        } else {
+            0.0
+        },
     )
 }
 

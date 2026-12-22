@@ -9,8 +9,8 @@
 //! - Back-to-front layer ordering (`Water -> Park -> Road -> Arterial -> RouteOverlay -> Label`)
 //!   uses in-place allocation-free `sort_unstable_by_key`.
 
-use crate::format::{FeatureLayer, GeometryKind, MapError, VectorTile, MAX_LABEL_BYTES};
-use crate::geo::{geo_to_fractional_tile, GeoCoord, TileId, MAX_TILE_ZOOM, TILE_EXTENT};
+use crate::format::{FeatureLayer, GeometryKind, MAX_LABEL_BYTES, MapError, VectorTile};
+use crate::geo::{GeoCoord, MAX_TILE_ZOOM, TILE_EXTENT, TileId, geo_to_fractional_tile};
 use crate::store::TileStore;
 use serde::{Deserialize, Serialize};
 
@@ -322,7 +322,11 @@ pub fn enumerate_visible_tiles(
         if out_tiles.len() >= MAX_VISIBLE_TILES_PER_FRAME {
             return false;
         }
-        out_tiles.push(TileId { z: tz, x: tx, y: ty });
+        out_tiles.push(TileId {
+            z: tz,
+            x: tx,
+            y: ty,
+        });
         out_tiles.len() < MAX_VISIBLE_TILES_PER_FRAME
     };
 
@@ -351,7 +355,10 @@ pub fn enumerate_visible_tiles(
             }
         }
         // Bottom horizontal edge of ring `r`
-        if center_ty.checked_add(r).is_some_and(|b| b == bottom) && bottom >= min_y && bottom <= max_y {
+        if center_ty.checked_add(r).is_some_and(|b| b == bottom)
+            && bottom >= min_y
+            && bottom <= max_y
+        {
             for tx in x_lo..=x_hi {
                 if !push_if_room(tx, bottom) {
                     return;
@@ -369,7 +376,10 @@ pub fn enumerate_visible_tiles(
                     }
                 }
             }
-            if center_tx.checked_add(r).is_some_and(|rt| rt == right) && right >= min_x && right <= max_x {
+            if center_tx.checked_add(r).is_some_and(|rt| rt == right)
+                && right >= min_x
+                && right <= max_x
+            {
                 for ty in inner_y_lo..=inner_y_hi {
                     if !push_if_room(right, ty) {
                         return;
@@ -514,7 +524,10 @@ fn project_route_overlay(route_pts: &[GeoCoord], proj: &Projector, out: &mut Vie
     }
 
     let vstart = out.vertices.len() as u32;
-    let take_n = route_pts.len().min(remaining_verts).min(usize::from(u16::MAX));
+    let take_n = route_pts
+        .len()
+        .min(remaining_verts)
+        .min(usize::from(u16::MAX));
     let mut min_x = f32::INFINITY;
     let mut max_x = f32::NEG_INFINITY;
     let mut min_y = f32::INFINITY;

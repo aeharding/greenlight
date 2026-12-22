@@ -21,6 +21,7 @@ pub static BUILTIN_ATLAS: MsdfAtlas = MsdfAtlas {
 };
 
 /// Strictly sorted by `(weight, codepoint)` for O(log N) `binary_search_by_key`.
+#[rustfmt::skip]
 pub static GLYPHS: [GlyphMetric; 642] = [
     GlyphMetric { codepoint: 0x0020, weight: 0, advance: 0.2812500, plane_left: 0.0000000, plane_top: 0.0000000, plane_right: 0.0000000, plane_bottom: 0.0000000, uv_left: 0.0000000, uv_top: 0.0000000, uv_right: 0.0000000, uv_bottom: 0.0000000 },
     GlyphMetric { codepoint: 0x0021, weight: 0, advance: 0.2875977, plane_left: -0.0124512, plane_top: -0.8137207, plane_right: 0.3000488, plane_bottom: 0.0925293, uv_left: 0.2456055, uv_top: 0.6865234, uv_right: 0.2553711, uv_bottom: 0.7431641 },

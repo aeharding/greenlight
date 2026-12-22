@@ -199,19 +199,45 @@ pub enum OtaError {
     UntrustedKeyId(String),
     Crypto(CryptoError),
     Json(String),
-    UnsupportedSchema { got: u32, expected: u32 },
-    InvalidManifestField { field: String, reason: String },
-    BoardMismatch { got: String, expected: String },
-    RollbackRejected { incoming: u64, current: u64 },
+    UnsupportedSchema {
+        got: u32,
+        expected: u32,
+    },
+    InvalidManifestField {
+        field: String,
+        reason: String,
+    },
+    BoardMismatch {
+        got: String,
+        expected: String,
+    },
+    RollbackRejected {
+        incoming: u64,
+        current: u64,
+    },
     UnverifiedClock,
-    ManifestExpired { expires: u64, now: u64 },
+    ManifestExpired {
+        expires: u64,
+        now: u64,
+    },
     InsecureUrl(String),
     UnsafePath(String),
     DuplicateAsset(String),
     EmptyAssets,
-    BudgetExceeded { total_bytes: u64, limit: u64 },
-    SizeMismatch { rel_path: String, expected: u64, actual: u64 },
-    HashMismatch { rel_path: String, expected: String, actual: String },
+    BudgetExceeded {
+        total_bytes: u64,
+        limit: u64,
+    },
+    SizeMismatch {
+        rel_path: String,
+        expected: u64,
+        actual: u64,
+    },
+    HashMismatch {
+        rel_path: String,
+        expected: String,
+        actual: String,
+    },
     IncompleteBootBundle(String),
     Transport(String),
     Io(String),
@@ -244,7 +270,10 @@ impl fmt::Display for OtaError {
                 write!(f, "OTA manifest expired at {expires} (now={now})")
             }
             Self::InsecureUrl(u) => {
-                write!(f, "OTA URL must be a valid https:// URL with host (got {u:?})")
+                write!(
+                    f,
+                    "OTA URL must be a valid https:// URL with host (got {u:?})"
+                )
             }
             Self::UnsafePath(p) => write!(f, "unsafe OTA asset relative path {p:?}"),
             Self::DuplicateAsset(s) => write!(f, "duplicate or colliding OTA asset: {s}"),
@@ -284,7 +313,11 @@ impl From<CryptoError> for OtaError {
     }
 }
 
-fn validate_no_control_chars(field: &str, value: &str, require_non_empty: bool) -> Result<(), OtaError> {
+fn validate_no_control_chars(
+    field: &str,
+    value: &str,
+    require_non_empty: bool,
+) -> Result<(), OtaError> {
     if require_non_empty && value.trim().is_empty() {
         return Err(OtaError::InvalidManifestField {
             field: field.to_string(),
@@ -1040,7 +1073,8 @@ pub fn atomic_write_sync(dir: &Path, filename: &str, bytes: &[u8]) -> Result<(),
             .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(&tmp)
             .map_err(|e| OtaError::Io(e.to_string()))?;
-        f.write_all(bytes).map_err(|e| OtaError::Io(e.to_string()))?;
+        f.write_all(bytes)
+            .map_err(|e| OtaError::Io(e.to_string()))?;
         f.flush().map_err(|e| OtaError::Io(e.to_string()))?;
         fsync_file(&f).map_err(|e| OtaError::Io(e.to_string()))?;
     }
@@ -1265,9 +1299,9 @@ fn validate_ca_bundle_path(path: &Path) -> Result<&str, OtaError> {
         .map_err(|e| {
             OtaError::Transport(format!("open CA bundle {} failed: {e}", path.display()))
         })?;
-    let meta = f
-        .metadata()
-        .map_err(|e| OtaError::Transport(format!("stat CA bundle {} failed: {e}", path.display())))?;
+    let meta = f.metadata().map_err(|e| {
+        OtaError::Transport(format!("stat CA bundle {} failed: {e}", path.display()))
+    })?;
     if !meta.file_type().is_file() || meta.len() == 0 {
         return Err(OtaError::Transport(format!(
             "CA bundle {} must be a non-empty regular file",
@@ -1354,10 +1388,7 @@ impl CurlOtaTransport {
             .config
             .connect_timeout_secs
             .clamp(1, MAX_CURL_CONNECT_TIMEOUT_SECS);
-        let max_time_s = self
-            .config
-            .max_time_secs
-            .clamp(1, MAX_CURL_MAX_TIME_SECS);
+        let max_time_s = self.config.max_time_secs.clamp(1, MAX_CURL_MAX_TIME_SECS);
         let max_redirs = self.config.max_redirs.min(MAX_CURL_MAX_REDIRS);
         // Older libcurl treats `--max-filesize 0` as unlimited; pass `>= 1` to curl while the
         // Rust streaming loop still enforces the exact `max_bytes` bound (including `0`).

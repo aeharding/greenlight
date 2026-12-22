@@ -108,13 +108,23 @@ impl fmt::Display for LocationError {
         match self {
             Self::FrameTooShort(n) => write!(f, "iAP2 location frame too short ({n} bytes)"),
             Self::InvalidStartSentinel(b) => {
-                write!(f, "invalid iAP2 start sentinel: [{:#04x}, {:#04x}]", b[0], b[1])
+                write!(
+                    f,
+                    "invalid iAP2 start sentinel: [{:#04x}, {:#04x}]",
+                    b[0], b[1]
+                )
             }
             Self::LengthMismatch { declared, actual } => {
-                write!(f, "iAP2 length mismatch: header={declared}, actual={actual}")
+                write!(
+                    f,
+                    "iAP2 length mismatch: header={declared}, actual={actual}"
+                )
             }
             Self::UnexpectedMessageId { expected, actual } => {
-                write!(f, "unexpected iAP2 message id: expected {expected:#06x}, got {actual:#06x}")
+                write!(
+                    f,
+                    "unexpected iAP2 message id: expected {expected:#06x}, got {actual:#06x}"
+                )
             }
             Self::InvalidParamLength { offset, len } => {
                 write!(f, "invalid iAP2 TLV param length {len} at offset {offset}")
