@@ -68,6 +68,9 @@ jobs:
     needs: [verify-workspace]
     container:
       image: mirror.gcr.io/library/rust:1-bullseye
+    defaults:
+      run:
+        shell: bash
     timeout-minutes: 30
     outputs:
       release_tag: ${{ steps.meta.outputs.release_tag }}
