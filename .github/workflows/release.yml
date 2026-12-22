@@ -154,7 +154,7 @@ jobs:
           BUNDLE_DIR="${RUNNER_TEMP}/greenlight-release-bundles"
           mkdir -p "$BUNDLE_DIR"
 
-          eval "$(python3 - mzd-kit.lock <<'PYEOF'
+          LOCK_ENV="$(python3 - mzd-kit.lock <<'PYEOF'
           import re
           import shlex
           import sys
@@ -217,6 +217,7 @@ jobs:
               print(f"{name}={shlex.quote(value)}")
           PYEOF
           )"
+          eval "$LOCK_ENV"
 
           BASE_URL="https://github.com/aeharding/mzd-kit/releases/download/v${KIT_VERSION}/${BASE_BUNDLE}"
           CPRXD_URL="https://github.com/aeharding/cprxd/releases/download/v${CPRXD_VERSION}/${CPRXD_BUNDLE}"
