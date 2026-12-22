@@ -11,18 +11,18 @@
 //! - FMVSS 111 safety rule: touch NEVER dismisses Reverse while hardware reverse is engaged.
 
 use super::data::{
-    FM_PRESETS, HOME_ITEMS, HOME_STOP_CARPLAY, SettingRowId, preset_center_x,
+    FM_PRESETS, HOME_ITEMS, HOME_STOP_CARPLAY, SettingRowId, VehicleSettingsGroup, preset_center_x,
     settings_cat_index_at_x,
 };
 use super::nav::NavRoute;
-use super::settings::settings_row_screen_y;
+use super::settings::{SettingsRowTarget, settings_row_screen_y_with_layout};
 use super::springs::rubber_band;
 use super::{
     AudioSource, AudioStream, BootVeilPhase, FmMode, KodoAction, KodoEngine, LifecycleOpState,
-    MaintenanceEditRowKind, MaintenanceServiceId, SET_ROW_PITCH, SET_ROW_TOP, SET_VISIBLE_ROWS,
-    STANDBY_ROW_PITCH, STANDBY_ROW_TOP, Screen, SettingKind, SettingsRowAction, SettingsZone,
-    StandbyMode, TouchEventKind, VOL_TOUCH_Y_BOT, VOL_TOUCH_Y_TOP, VehicleTab, VehicleZone,
-    VolHudPhase, ease_out_cubic_01, inverse_perceptual_volume_taper,
+    MaintenanceEditRowKind, MaintenanceServiceId, STANDBY_ROW_PITCH, STANDBY_ROW_TOP, Screen,
+    SettingKind, SettingsRowAction, SettingsZone, StandbyMode, TouchEventKind, VOL_TOUCH_Y_BOT,
+    VOL_TOUCH_Y_TOP, VehicleTab, VehicleZone, VolHudPhase, ease_out_cubic_01,
+    inverse_perceptual_volume_taper,
 };
 use crate::layout::{
     AUDIO_BOTTOM_SHELF_TOP_Y, DEV_HORIZON_LEFT_MAX_X, DEV_HORIZON_RIGHT_MIN_X, FM_FREQ_MIN,
@@ -31,9 +31,9 @@ use crate::layout::{
     HIT_MAPS_CARPLAY_STATUS, HIT_MAPS_COMPASS, HIT_MAPS_RECENTER, HIT_MAPS_ZOOM_MINUS,
     HIT_MAPS_ZOOM_PLUS, HIT_MID_CALL_TIMER, HIT_OVERLAY_ACTION_BAND, HIT_PAIRING_HORIZON_CTA,
     HIT_SETTINGS_RAIL, HIT_STANDBY_DEVICE_LIST, HIT_STANDBY_FAULT_CTA, HIT_STANDBY_PAIRING_CTA,
-    HIT_SUB_CARPLAY_STATUS, HIT_TOP_BACK, HIT_USB_TAB, HIT_VEHICLE_ECO_CHART_TOGGLE,
-    HIT_VEHICLE_ECO_RESET, HIT_VEHICLE_TABS, HIT_VOL_CRESCENT, HOME_TAP_LEFT_MAX_X,
-    HOME_TAP_RIGHT_MIN_X, PHONE_INLINE_DISMISS_BELOW_DY, SETTINGS_PANE_TOP_Y,
+    HIT_SUB_CARPLAY_STATUS, HIT_TOP_BACK, HIT_TOP_BACK_GROUP_TITLE, HIT_USB_TAB,
+    HIT_VEHICLE_ECO_CHART_TOGGLE, HIT_VEHICLE_ECO_RESET, HIT_VEHICLE_TABS, HIT_VOL_CRESCENT,
+    HOME_TAP_LEFT_MAX_X, HOME_TAP_RIGHT_MIN_X, PHONE_INLINE_DISMISS_BELOW_DY,
     SETTINGS_ROW_HALF_HIT_H, SLIDER_REST_HIT_X0, SLIDER_REST_HIT_X1, VEHICLE_MAINT_SLIDER_HIT_X0,
     VEHICLE_MAINT_SLIDER_HIT_X1, audio_wave_x_to_frac, confirm_touch_action_idx,
     device_dot_index_at, home_bead_index_at_x, phone_inline_action_band, slider_expand_x_to_norm,
@@ -100,6 +100,7 @@ pub(crate) struct TouchDrag {
     pub home_start_scroll: f32,
     pub dive_start: f32,
     pub scroll_start_y: f32,
+    pub slider_group: Option<VehicleSettingsGroup>,
     pub slider_cat_idx: usize,
     pub slider_row_idx: usize,
     pub started_on_lifecycle_failed: bool,
@@ -226,7 +227,7 @@ impl KodoEngine {
             self.springs.dev_pos_s.vel = 0.0;
             self.springs.dive_s.vel = 0.0;
         }
-        if self.screen == Screen::Settings && y >= SETTINGS_PANE_TOP_Y {
+        if self.screen == Screen::Settings && y >= self.settings_list_layout().pane_top_y {
             self.springs.set_scroll_y.vel = 0.0;
             self.set_scroll_inertia_vy = 0.0;
         }
@@ -258,6 +259,7 @@ impl KodoEngine {
             },
             dive_start: self.springs.dive_s.v,
             scroll_start_y: self.springs.set_scroll_y.v,
+            slider_group: None,
             slider_cat_idx: 0,
             slider_row_idx: 0,
             started_on_lifecycle_failed: self.screen != Screen::Reverse
@@ -307,14 +309,17 @@ impl KodoEngine {
 
         // Priority 2: Direct horizontal drag on active inline Settings slider
         if self.screen == Screen::Settings && self.has_active_slider_row() {
-            let y_row = SET_ROW_TOP + (self.set_row_idx as f32) * SET_ROW_PITCH
+            let layout = self.settings_list_layout();
+            let y_row = layout.row_top + (self.set_row_idx as f32) * layout.row_pitch
                 - self.springs.set_scroll_y.v;
             if slider_expanded_hit_rect(y_row).contains(x, y) {
+                let target = self.active_settings_target();
                 drag.mode = DragMode::SetSlider;
+                drag.slider_group = self.active_settings_group();
                 drag.slider_cat_idx = self.set_cat_idx;
                 drag.slider_row_idx = self.set_row_idx;
                 self.drag = Some(drag);
-                self.apply_slider_touch_x(self.set_cat_idx, self.set_row_idx, x);
+                self.apply_slider_touch_x(target, self.set_row_idx, x);
                 return;
             }
         }
@@ -394,10 +399,13 @@ impl KodoEngine {
             if dx.abs() > 4.0 {
                 drag.moved = true;
             }
-            let cat_i = drag.slider_cat_idx;
+            let target = match drag.slider_group {
+                Some(g) => SettingsRowTarget::VehicleGroup(g),
+                None => SettingsRowTarget::Category(drag.slider_cat_idx),
+            };
             let row_i = drag.slider_row_idx;
             self.drag = Some(drag);
-            self.apply_slider_touch_x(cat_i, row_i, x);
+            self.apply_slider_touch_x(target, row_i, x);
             return;
         }
 
@@ -474,14 +482,17 @@ impl KodoEngine {
                     self.home_dragging = true;
                 }
             } else if self.screen == Screen::Settings
-                && drag.y0 >= 142.0
+                && drag.y0 >= self.settings_list_layout().pane_top_y
                 && self.expanded_phone_idx.is_none()
             {
-                let hit_i = ((drag.y0 + self.springs.set_scroll_y.v - SET_ROW_TOP) / SET_ROW_PITCH)
+                let layout = self.settings_list_layout();
+                let hit_i = ((drag.y0 + self.springs.set_scroll_y.v - layout.row_top)
+                    / layout.row_pitch)
                     .round() as isize;
-                let row_len = self.settings[self.set_cat_idx].rows.len() as isize;
+                let active_rows = self.active_settings_rows();
+                let row_len = active_rows.len() as isize;
                 let hit_is_slider = if hit_i >= 0 && hit_i < row_len {
-                    let hit_row = self.settings[self.set_cat_idx].rows[hit_i as usize];
+                    let hit_row = active_rows[hit_i as usize];
                     matches!(hit_row.kind, SettingKind::Slider { .. })
                         && self.setting_row_disabled_badge(hit_row.id).is_none()
                 } else {
@@ -490,16 +501,17 @@ impl KodoEngine {
 
                 if hit_is_slider && dx.abs() > dy.abs() * 1.2 && drag.x0 >= 260.0 {
                     let row_i = hit_i as usize;
-                    let cat_i = self.set_cat_idx;
+                    let target = self.active_settings_target();
                     self.set_zone = SettingsZone::Adjust;
                     self.set_row_idx = row_i;
                     self.sync_settings_scroll(false);
                     drag.mode = DragMode::SetSlider;
-                    drag.slider_cat_idx = cat_i;
+                    drag.slider_group = self.active_settings_group();
+                    drag.slider_cat_idx = self.set_cat_idx;
                     drag.slider_row_idx = row_i;
                     drag.moved = true;
                     self.drag = Some(drag);
-                    self.apply_slider_touch_x(cat_i, row_i, x);
+                    self.apply_slider_touch_x(target, row_i, x);
                     return;
                 }
                 drag.mode = DragMode::SetScroll;
@@ -574,8 +586,9 @@ impl KodoEngine {
         }
 
         if drag.mode == DragMode::SetScroll {
-            let row_len = self.settings[self.set_cat_idx].rows.len();
-            let max_px = (row_len.saturating_sub(SET_VISIBLE_ROWS) as f32) * SET_ROW_PITCH;
+            let layout = self.settings_list_layout();
+            let row_len = self.active_settings_rows().len();
+            let max_px = (row_len.saturating_sub(layout.visible_rows) as f32) * layout.row_pitch;
             let mut next_y = drag.scroll_start_y - dy;
             if next_y < 0.0 {
                 next_y = rubber_band(next_y, 220.0);
@@ -659,9 +672,10 @@ impl KodoEngine {
             DragMode::SetScroll => {
                 // True iOS exponential decay coast (`v0` capped at `1,200 px/s`, `exp(-6.5 * dt)`):
                 // leaves `set_zone` and `set_row_idx` untouched and cushions overscroll via spring.
-                let row_len = self.settings[self.set_cat_idx].rows.len();
-                let max_top = row_len.saturating_sub(SET_VISIBLE_ROWS);
-                let max_px = (max_top as f32) * SET_ROW_PITCH;
+                let layout = self.settings_list_layout();
+                let row_len = self.active_settings_rows().len();
+                let max_top = row_len.saturating_sub(layout.visible_rows);
+                let max_px = (max_top as f32) * layout.row_pitch;
                 let cur_y = self.springs.set_scroll_y.v;
                 let vel_y = (-rel_vy).clamp(-MAX_SET_FLING_VY, MAX_SET_FLING_VY);
                 if cur_y < 0.0 || cur_y > max_px {
@@ -675,7 +689,7 @@ impl KodoEngine {
                     self.springs.set_scroll_y.vel = 0.0;
                     self.set_scroll_inertia_vy = vel_y;
                 } else {
-                    self.set_scroll_idx = ((cur_y / SET_ROW_PITCH).round() as isize)
+                    self.set_scroll_idx = ((cur_y / layout.row_pitch).round() as isize)
                         .clamp(0, max_top as isize)
                         as usize;
                     self.springs.set_scroll_y.target = cur_y;
@@ -965,6 +979,15 @@ impl KodoEngine {
                 }
             }
             Screen::Settings => {
+                // Inside a SettingsGroup sub-page, tapping the flush-left `< <Group Name>` header
+                // also routes straight into the single `navigate_back()` SSOT (clear of mid-call timer).
+                if self.active_settings_group().is_some()
+                    && HIT_TOP_BACK_GROUP_TITLE.contains_half_open(d.x0, d.y0)
+                    && HIT_TOP_BACK_GROUP_TITLE.contains_half_open(x, y)
+                {
+                    self.navigate_back();
+                    return;
+                }
                 // Mid-call top-center timer tap target (140x64 centered at 400,34) jumps straight to CarPlay
                 if self.frame.active_call_secs.is_some()
                     && self.carplay_live
@@ -984,21 +1007,23 @@ impl KodoEngine {
                     self.go_screen(Screen::CarPlay);
                     return;
                 }
+                let layout = self.settings_list_layout();
                 // Settings -> Phones Inline Expanded Row touch parity (x < 400 left action, x >= 400 instant Forget, outside collapses)
                 if let Some(exp_dev) = self.expanded_phone_idx {
-                    let rows = &self.settings[self.set_cat_idx].rows;
+                    let rows = self.active_settings_rows();
                     if let Some(exp_row_i) = rows
                         .iter()
                         .position(|r| r.id == SettingRowId::CarPlayPairedDevice(exp_dev))
                     {
                         let exp_e =
                             ease_out_cubic_01(self.springs.phone_expand_s.v.clamp(0.0, 1.0));
-                        let exp_y = settings_row_screen_y(
+                        let exp_y = settings_row_screen_y_with_layout(
                             rows,
                             exp_row_i,
                             Some(exp_dev),
                             exp_e,
                             self.springs.set_scroll_y.v,
+                            layout,
                         );
                         if phone_inline_action_band(exp_y).contains(x, y) {
                             self.phone_inline_action = if x < SCREEN_CENTER_X { 0 } else { 1 };
@@ -1020,47 +1045,50 @@ impl KodoEngine {
                 }
                 // If adjusting an inline slider, tapping outside its row commits cleanly
                 if self.has_active_slider_row() {
-                    let y_row = SET_ROW_TOP + (self.set_row_idx as f32) * SET_ROW_PITCH
+                    let y_row = layout.row_top + (self.set_row_idx as f32) * layout.row_pitch
                         - self.springs.set_scroll_y.v;
                     if slider_expanded_hit_rect(y_row).contains(x, y) {
-                        self.apply_slider_touch_x(self.set_cat_idx, self.set_row_idx, x);
+                        let target = self.active_settings_target();
+                        self.apply_slider_touch_x(target, self.set_row_idx, x);
                     } else {
                         self.set_zone = SettingsZone::Pane;
                     }
                     return;
                 }
-                if HIT_SETTINGS_RAIL.contains_x_incl_y_excl(x, y) {
+                if self.active_settings_group().is_none()
+                    && HIT_SETTINGS_RAIL.contains_x_incl_y_excl(x, y)
+                {
                     if let Some(i) = settings_cat_index_at_x(x, self.settings.len()) {
                         self.collapse_expanded_phone(true);
                         self.set_cat_idx = i;
                         self.set_row_idx = 0;
                         self.set_scroll_idx = 0;
                         self.set_zone = SettingsZone::Rail;
-                        self.sync_settings_scroll(true);
                         self.nav_stack
                             .reset_to(NavRoute::Settings(self.current_settings_cat_id()));
+                        self.sync_settings_scroll(true);
                     }
-                } else if y >= SETTINGS_PANE_TOP_Y {
-                    let i = ((y + self.springs.set_scroll_y.v - SET_ROW_TOP) / SET_ROW_PITCH)
+                } else if y >= layout.pane_top_y {
+                    let i = ((y + self.springs.set_scroll_y.v - layout.row_top) / layout.row_pitch)
                         .round() as isize;
-                    let row_len = self.settings[self.set_cat_idx].rows.len() as isize;
+                    let row_len = self.active_settings_rows().len() as isize;
                     if i >= 0 && i < row_len {
-                        let cat_i = self.set_cat_idx;
+                        let target = self.active_settings_target();
                         let row_i = i as usize;
                         self.set_zone = SettingsZone::Pane;
                         self.set_row_idx = row_i;
                         self.sync_settings_scroll(false);
 
-                        let row = self.settings[cat_i].rows[row_i];
+                        let row = self.active_settings_rows()[row_i];
                         match row.kind {
                             SettingKind::Toggle { on } => {
                                 let new_on = !on;
-                                self.set_setting_toggle(cat_i, row_i, new_on);
+                                self.set_row_toggle_in(target, row_i, new_on);
                             }
                             SettingKind::Cycle { options, idx } => {
                                 // 1-tap touch cycle — zero modal trap!
                                 let new_idx = (idx + 1) % options.len();
-                                self.set_setting_cycle(cat_i, row_i, new_idx);
+                                self.set_row_cycle_in(target, row_i, new_idx);
                             }
                             SettingKind::Slider { min, max, step, .. } => {
                                 if let Some(badge) = self.setting_row_disabled_badge(row.id) {
@@ -1075,7 +1103,7 @@ impl KodoEngine {
                                         let raw = (min as f32) + norm * ((max - min) as f32);
                                         let snapped = ((raw / (step as f32)).round() as i32 * step)
                                             .clamp(min, max);
-                                        self.set_setting_slider(cat_i, row_i, snapped);
+                                        self.set_row_slider_in(target, row_i, snapped);
                                     }
                                 }
                             }
@@ -1174,18 +1202,25 @@ impl KodoEngine {
         }
     }
 
-    fn apply_slider_touch_x(&mut self, cat_idx: usize, row_idx: usize, x: f32) {
-        let Some(cat) = self.settings.get(cat_idx) else {
-            return;
+    fn apply_slider_touch_x(&mut self, target: SettingsRowTarget, row_idx: usize, x: f32) {
+        let row = match target {
+            SettingsRowTarget::Category(cat_idx) => self
+                .settings
+                .get(cat_idx)
+                .and_then(|cat| cat.rows.get(row_idx))
+                .copied(),
+            SettingsRowTarget::VehicleGroup(group) => {
+                self.vehicle_group_rows[group.index()].get(row_idx).copied()
+            }
         };
-        let Some(row) = cat.rows.get(row_idx) else {
+        let Some(row) = row else {
             return;
         };
         if let SettingKind::Slider { min, max, step, .. } = row.kind {
             let norm = slider_expand_x_to_norm(x);
             let raw = (min as f32) + norm * ((max - min) as f32);
             let snapped = ((raw / (step as f32)).round() as i32 * step).clamp(min, max);
-            self.set_setting_slider(cat_idx, row_idx, snapped);
+            self.set_row_slider_in(target, row_idx, snapped);
         }
     }
 

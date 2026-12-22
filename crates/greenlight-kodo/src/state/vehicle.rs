@@ -3,13 +3,11 @@
 //! history ring, and Mazda3 Maintenance schedules + cluster sync planner.
 
 use mzd_protocol::{
-    EEM_VALID_CLUSTER_AVG, EEM_VALID_IELOOP_BARS, EEM_VALID_IELOOP_FLOW, EEM_VALID_IELOOP_TOTALS,
-    EEM_VALID_IELOOP_WARN, EEM_VALID_ISTOP_READINESS, EEM_VALID_ISTOP_STATE, EEM_VALID_PULSES,
-    EEM_VALID_UNITS, EnergyEconomyEvent, ISTOP_FLAG_DENY_AC, ISTOP_FLAG_DENY_BATT,
-    ISTOP_FLAG_LAMP_AMBER, ISTOP_FLAG_LAMP_GREEN, ISTOP_FLAG_PT_READY, ISTOP_FLAG_READY,
-    IgnitionState, MAINT_ACTION_RESET_OIL_CHANGE, MAINT_ACTION_RESET_SCHEDULED_MAINT,
-    MAINT_ACTION_RESET_TIRE_ROTATION, MAINT_SCHED_DIST_MAX, MAINT_VALID_MAINT_WRENCH,
-    MAINT_VALID_OIL_DTR_ACTIVE, MAINT_VALID_OIL_DTR_PCT, MAINT_VALID_OIL_DTR_WARN,
+    EEM_VALID_IELOOP_BARS, EEM_VALID_IELOOP_FLOW, EEM_VALID_IELOOP_TOTALS,
+    EEM_VALID_ISTOP_READINESS, EEM_VALID_ISTOP_STATE, EEM_VALID_PULSES, EEM_VALID_UNITS,
+    EnergyEconomyEvent, ISTOP_FLAG_DENY_AC, ISTOP_FLAG_DENY_BATT, ISTOP_FLAG_LAMP_AMBER,
+    ISTOP_FLAG_LAMP_GREEN, ISTOP_FLAG_PT_READY, ISTOP_FLAG_READY, IgnitionState,
+    MAINT_SCHED_DIST_MAX, MAINT_VALID_MAINT_WRENCH, MAINT_VALID_OIL_DTR_ACTIVE,
     MAINT_VALID_OIL_LEVEL_MONITOR, MAINT_VALID_OIL_LEVEL_SENS_WARN, MAINT_VALID_OLS_VARIANT,
     MaintenanceAction, MaintenanceEvent, PowertrainTelemetry, VehicleGear, VehicleSettingKey,
 };
@@ -857,50 +855,30 @@ impl MaintenanceClusterSyncPlan {
         [
             MaintenanceAction::set_scheduled_dist(self.sched_dist_km),
             MaintenanceAction::set_scheduled_period(self.sched_period_u8),
-            MaintenanceAction {
-                action: MAINT_ACTION_RESET_SCHEDULED_MAINT,
-                value_u8: self.sched_due,
-                distance_u32: 0,
+            if self.sched_due != 0 {
+                MaintenanceAction::set_scheduled_maint_due()
+            } else {
+                MaintenanceAction::clear_scheduled_maint()
             },
-            MaintenanceAction {
-                action: MAINT_ACTION_RESET_TIRE_ROTATION,
-                value_u8: self.tire_due,
-                distance_u32: 0,
+            if self.tire_due != 0 {
+                MaintenanceAction::set_tire_rotation_due()
+            } else {
+                MaintenanceAction::clear_tire_rotation()
             },
-            MaintenanceAction {
-                action: MAINT_ACTION_RESET_OIL_CHANGE,
-                value_u8: self.oil_due,
-                distance_u32: 0,
+            if self.oil_due != 0 {
+                MaintenanceAction::set_oil_change_due()
+            } else {
+                MaintenanceAction::clear_oil_change()
             },
         ]
     }
 }
 
 /// Encode shortest remaining maintenance days into Mazda `0x0145 [D9 31 period_u8]` wire byte
-/// verbatim from Stock `svcjcivwm.so :: VWM_ShortestRemainingDistanceAndTime @ 0x18a7c..0x18bfd`:
-/// - `None` or `> 1080` days -> `67` (inactive sentinel)
-/// - `<= 0` days -> `0` (due now)
-/// - `1..=30` days -> literal `1..=30`
-/// - `31..=1080` days -> `ceil(days / 30).clamp(2, 36) + 30` (`32..=66`; NEVER `31`!)
+/// via the canonical `mzd_protocol::MaintenanceAction::encode_scheduled_period_days` helper.
 #[inline]
 pub const fn encode_mazda_maint_period_days(rem_days: Option<i32>) -> u8 {
-    match rem_days {
-        None => 67,
-        Some(d) if d <= 0 => 0,
-        Some(d) if d > 1080 => 67,
-        Some(d) if d <= 30 => d as u8,
-        Some(d) => {
-            let months = (d + 29) / 30;
-            let clamped = if months < 2 {
-                2
-            } else if months > 36 {
-                36
-            } else {
-                months
-            };
-            (clamped + 30) as u8
-        }
-    }
+    MaintenanceAction::encode_scheduled_period_days(rem_days)
 }
 
 impl KodoMaintenanceSchedules {
@@ -1052,15 +1030,8 @@ impl KodoMaintenanceSchedules {
         }
 
         if flex {
-            let pct = if (maint.valid_mask & MAINT_VALID_OIL_DTR_PCT) != 0
-                && maint.oil_deterioration_pct <= 100
-            {
-                Some(maint.oil_deterioration_pct)
-            } else {
-                None
-            };
-            let warn_flag = (maint.valid_mask & MAINT_VALID_OIL_DTR_WARN) != 0
-                && maint.oil_deterioration_warn != 0;
+            let pct = maint.oil_life_pct();
+            let warn_flag = maint.is_oil_warning_active();
             let health = match pct {
                 Some(0) => MaintenanceHealth::Overdue,
                 Some(p) if p <= 5 && warn_flag => MaintenanceHealth::Overdue,
@@ -1288,19 +1259,15 @@ impl KodoVehicleTelemetry {
     }
 
     /// Canonical fuel economy unit matching Stock `svcjcieem.so :: EEM_GET_FuelEconomyUnit`
-    /// (`@ 0xfe94..0xff9c`) + `EEM_GET_FuelEconomyUnit_KM` (`@ 0x10044..0x1009c`):
-    /// - When distance is Miles (`is_imperial_units == true`): always returns `MPG` without
-    ///   consulting `0x0134 b11` (`AVGFUELUNITCNFG_D_INIT`).
-    /// - When distance is Metric (`km`): `fuel_unit_cfg == 2` selects `km/L`, while `0 | 1` (and
-    ///   default) select `L/100km`.
+    /// via `mzd_protocol::EnergyEconomyEvent::fuel_unit`.
     pub fn fuel_unit(&self, vehicle_state: &KodoVehicleState) -> FuelEconomyUnit {
-        if self.is_imperial_units(vehicle_state) {
-            return FuelEconomyUnit::MpgUs;
-        }
-        if (self.eco.valid_mask & EEM_VALID_UNITS) != 0 && self.eco.fuel_unit_cfg == 2 {
-            FuelEconomyUnit::KmPerL
-        } else {
-            FuelEconomyUnit::LPer100Km
+        match self
+            .eco
+            .fuel_unit(Some(self.is_imperial_units(vehicle_state)))
+        {
+            mzd_protocol::FuelEconomyUnit::MpgUs => FuelEconomyUnit::MpgUs,
+            mzd_protocol::FuelEconomyUnit::LPer100Km => FuelEconomyUnit::LPer100Km,
+            mzd_protocol::FuelEconomyUnit::KmPerL => FuelEconomyUnit::KmPerL,
         }
     }
 
@@ -1355,13 +1322,7 @@ impl KodoVehicleTelemetry {
 
     /// Cluster average fuel consumption in canonical `L/100km`, or `None` when unobserved / SNA.
     pub fn cluster_avg_l_per_100km(&self) -> Option<f32> {
-        if (self.eco.valid_mask & EEM_VALID_CLUSTER_AVG) == 0 {
-            return None;
-        }
-        let raw = self.eco.cluster_avg_fuel_raw;
-        if raw == 0 || raw >= 0xFFFD {
-            return None;
-        }
+        let raw = self.eco.cluster_avg_fuel_l_per_100km_x100()?;
         let l100 = f32::from(raw) * 0.01;
         (l100 > 0.01).then_some(l100)
     }
@@ -1374,14 +1335,25 @@ impl KodoVehicleTelemetry {
         } else {
             FuelEconomyUnit::LPer100Km
         };
-        self.cluster_avg_l_per_100km()
-            .and_then(|l100| unit.from_l_per_100km(l100))
+        self.cluster_avg_in_unit(unit)
     }
 
-    /// Cluster average fuel economy formatted into `unit`.
+    /// Cluster average fuel economy formatted into `unit` using canonical `mzd_protocol` integer
+    /// formulas for `US MPG` and `km/L`.
     pub fn cluster_avg_in_unit(&self, unit: FuelEconomyUnit) -> Option<f32> {
-        self.cluster_avg_l_per_100km()
-            .and_then(|l100| unit.from_l_per_100km(l100))
+        let l100 = self.cluster_avg_l_per_100km()?;
+        match unit {
+            FuelEconomyUnit::MpgUs => self
+                .eco
+                .cluster_avg_fuel_us_mpg_x10()
+                .map(|x10| f32::from(x10) * 0.1),
+            FuelEconomyUnit::KmPerL => self
+                .eco
+                .cluster_avg_fuel_km_per_l_x10()
+                .map(|x10| f32::from(x10) * 0.1),
+            FuelEconomyUnit::LPer100Km => Some(l100),
+            FuelEconomyUnit::MpgUk => unit.from_l_per_100km(l100),
+        }
     }
 
     /// Current-drive accumulated distance in kilometers (`0.20 m` per unwrapped `0x0107` pulse).
@@ -1456,27 +1428,13 @@ impl KodoVehicleTelemetry {
     /// Raw validated `0x0112` `cap_soc_pct_warn` (`0..=100`, where Mazda3 real-car span is `[36..=94]`).
     #[inline]
     pub const fn cap_soc_raw_valid(&self) -> Option<u8> {
-        if (self.eco.valid_mask & EEM_VALID_IELOOP_WARN) != 0 && self.eco.cap_soc_pct_warn <= 100 {
-            Some(self.eco.cap_soc_pct_warn)
-        } else {
-            None
-        }
+        self.eco.cap_soc_pct()
     }
 
-    /// Capacitor charge bar count (`0..=6`), checking authoritative `0x0147` (`cap_charge_bar_lvl`)
-    /// FIRST and falling back to `0x0179` (`cap_soc_level in 1..=6`, strictly ignoring `0 = NOTAPPLY`
-    /// and `8 = KEEP_PRIOR`) only when `0x0147` is absent.
+    /// Capacitor charge bar count (`0..=6`), delegating to `EnergyEconomyEvent::cap_charge_bars`.
+    #[inline]
     pub const fn cap_charge_bars(&self) -> Option<u8> {
-        if (self.eco.valid_mask & EEM_VALID_IELOOP_BARS) != 0 && self.eco.cap_charge_bar_lvl <= 6 {
-            Some(self.eco.cap_charge_bar_lvl)
-        } else if (self.eco.valid_mask & EEM_VALID_IELOOP_FLOW) != 0
-            && self.eco.cap_soc_level >= 1
-            && self.eco.cap_soc_level <= 6
-        {
-            Some(self.eco.cap_soc_level)
-        } else {
-            None
-        }
+        self.eco.cap_charge_bars()
     }
 
     /// Normalized usable EDLC capacitor charge fraction (`0.0..=1.0`), rescaling Mazda3 `0x0112`
@@ -1543,30 +1501,20 @@ impl KodoVehicleTelemetry {
             return IeloopElectricalState::EngineOff;
         }
 
-        // 1. Active deceleration regeneration:
-        //    - When `0x0149` (`EEM_VALID_IELOOP_TOTALS`) is live and not `0xFFFF` SNA, gate
-        //      `Regenerating` STRICTLY on `regen_power_iel_raw > 0`! Real-car Drive 30 corpus
-        //      proved `0x0147 regen_bar_lvl` stays latched at `6` for 29 s after `0x0149` drops
-        //      to `0 W` — NEVER let stale `0x0147` force `Regenerating` while live `0x0149 == 0 W`.
-        //    - Only fall back to `regen_ctl_stat == 2 || (1..=10).contains(&regen_bar_lvl)` when
-        //      `EEM_VALID_IELOOP_TOTALS` is absent or `regen_power_iel_raw == 0xFFFF` SNA.
-        //    - Only fall back to `0x0179` when `0x0153`, `0x0147`, and `0x0149` are ALL absent so
-        //      boot-time `0x0179 = [01, 00, 00]` never fakes active regen!
-        let totals_live = (self.eco.valid_mask & EEM_VALID_IELOOP_TOTALS) != 0
-            && self.eco.regen_power_iel_raw != 0xFFFF;
+        // 1. Active deceleration regeneration via canonical `EnergyEconomyEvent::is_regen_active()`
+        //    (strictly prioritizes live `0x0149` Watts over stale `0x0147` bars), with legacy
+        //    `0x0179` fallback only when `0x0153`, `0x0147`, and `0x0149` are ALL absent so
+        //    boot-time `0x0179 = [01, 00, 00]` never fakes active regen!
+        let totals_live = self.eco.regen_watts().is_some();
         let is_regen_live = if totals_live {
-            self.eco.regen_power_iel_raw > 0
+            self.eco.is_regen_active()
         } else {
-            let has_regen_bars = (self.eco.valid_mask & EEM_VALID_IELOOP_BARS) != 0
-                && (1..=10).contains(&self.eco.regen_bar_lvl);
-            let has_regen_ctl =
-                (self.eco.valid_mask & EEM_VALID_IELOOP_WARN) != 0 && self.eco.regen_ctl_stat == 2;
             let legacy_flow_only = !self.eco.dcdc_valid()
                 && (self.eco.valid_mask & (EEM_VALID_IELOOP_BARS | EEM_VALID_IELOOP_TOTALS)) == 0;
             let has_legacy_regen = legacy_flow_only
                 && (self.eco.valid_mask & EEM_VALID_IELOOP_FLOW) != 0
                 && (self.eco.energy_flow_state == 1 || self.eco.energy_flow_state == 3);
-            has_regen_bars || has_regen_ctl || has_legacy_regen
+            self.eco.is_regen_active() || has_legacy_regen
         };
         if is_regen_live {
             return IeloopElectricalState::Regenerating;
@@ -1621,24 +1569,14 @@ impl KodoVehicleTelemetry {
         self.electrical_state() == IeloopElectricalState::CapacitorSupply
     }
 
+    #[inline]
     pub const fn regen_watts(&self) -> Option<u16> {
-        if (self.eco.valid_mask & EEM_VALID_IELOOP_TOTALS) != 0
-            && self.eco.regen_power_iel_raw != 0xFFFF
-        {
-            Some(self.eco.regen_power_iel_raw)
-        } else {
-            None
-        }
+        self.eco.regen_watts()
     }
 
+    #[inline]
     pub const fn elec_load_watts(&self) -> Option<u16> {
-        if (self.eco.valid_mask & EEM_VALID_IELOOP_TOTALS) != 0
-            && self.eco.elec_load_iel_raw != 0xFFFF
-        {
-            Some(self.eco.elec_load_iel_raw)
-        } else {
-            None
-        }
+        self.eco.elec_load_watts()
     }
 
     /// i-stop Engine readiness (`Some(true)` = ready, `Some(false)` = not ready, `None` = unobserved).
@@ -1690,14 +1628,9 @@ impl KodoVehicleTelemetry {
     }
 
     /// Flexible oil life remaining percentage (`0..=100`), or `None` if fixed-interval / unobserved.
+    #[inline]
     pub const fn oil_life_pct(&self) -> Option<u8> {
-        if (self.maint.valid_mask & MAINT_VALID_OIL_DTR_PCT) != 0
-            && self.maint.oil_deterioration_pct <= 100
-        {
-            Some(self.maint.oil_deterioration_pct)
-        } else {
-            None
-        }
+        self.maint.oil_life_pct()
     }
 
     pub const fn is_oil_life_fixed_mode(&self) -> bool {
@@ -1706,10 +1639,7 @@ impl KodoVehicleTelemetry {
     }
 
     pub const fn is_oil_life_warn(&self) -> bool {
-        ((self.maint.valid_mask & MAINT_VALID_OIL_DTR_WARN) != 0
-            && self.maint.oil_deterioration_warn != 0)
-            || ((self.maint.valid_mask & MAINT_VALID_OIL_DTR_PCT) != 0
-                && self.maint.oil_deterioration_pct < 20)
+        self.maint.is_oil_warning_active() || matches!(self.maint.oil_life_pct(), Some(p) if p < 20)
     }
 
     /// Decoded Mazda engine oil level monitor status & semantic tone (`0x011E`).
@@ -1739,7 +1669,7 @@ impl KodoVehicleTelemetry {
         if (self.maint.valid_mask & MAINT_VALID_MAINT_WRENCH) == 0 {
             return ("--", OilLevelTone::Muted);
         }
-        if self.maint.maint_wrench_active != 0 {
+        if self.maint.is_wrench_active() {
             ("Service Due", OilLevelTone::Warn)
         } else {
             ("All Clear", OilLevelTone::Good)

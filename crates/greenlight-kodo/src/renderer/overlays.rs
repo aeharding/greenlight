@@ -15,9 +15,9 @@ use crate::msdf::{FontWeight, TextAlign, TextBatcher};
 use crate::renderer::gl::*;
 use crate::state::{
     AudioSource, CarPlayLinkStatus, ConfirmKind, KodoEngine, KodoFrameState, LifecycleOpKind,
-    LifecycleOpState, Screen, UsbKeyKind, UsbOsBundleUi, VOL_ARC_CX, VOL_ARC_CY,
-    VOL_ARC_HALF_ANGLE, VOL_ARC_RADIUS, VehicleTab, VehicleZone, format_ssp_passkey,
-    perceptual_volume_taper,
+    LifecycleOpState, NavRoute, Screen, UsbKeyKind, UsbOsBundleUi, VOL_ARC_CX, VOL_ARC_CY,
+    VOL_ARC_HALF_ANGLE, VOL_ARC_RADIUS, VehicleSettingsGroup, VehicleTab, VehicleZone,
+    format_ssp_passkey, perceptual_volume_taper,
 };
 use crate::tokens::{
     CONFIRM_ACTION_Y, CONFIRM_B3_ACTION_MAX_W, CONFIRM_B3_ACTION_TEXT_X, CONFIRM_B3_AURA_CX,
@@ -982,6 +982,29 @@ impl KodoRenderer {
                     rgba(RGB_MINT_GLOW, a),
                 );
             }
+        }
+
+        // 3c. Wave 32B single flush-left `< <Group Name>` header for drilled-in Vehicle Settings sub-pages
+        if sw > 0.02
+            && let NavRoute::SettingsGroup(raw) = f.nav_route
+            && let Some(group) = VehicleSettingsGroup::from_u8(raw)
+        {
+            let a = vis * sw;
+            let max_w = if f.active_call_secs.is_some() {
+                246.0
+            } else {
+                (sub_dot_x - FM_TAB_TEXT_X - 20.0).max(240.0)
+            };
+            self.text.push_truncated(
+                group.title(),
+                max_w,
+                FM_TAB_TEXT_X,
+                TOP_BAR_Y,
+                FontWeight::Medium,
+                FONT_BODY_LG,
+                TextAlign::Left,
+                rgba(RGB_WHITE, a),
+            );
         }
 
         // 4. FM / USB source switch header

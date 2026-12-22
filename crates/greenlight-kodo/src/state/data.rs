@@ -266,6 +266,153 @@ impl SettingCategoryId {
     }
 }
 
+/// OEM-aligned Mazda3 `Settings -> Vehicle` sub-groups mapped 1:1 onto `NavRoute::SettingsGroup(u8)`.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum VehicleSettingsGroup {
+    ActiveDrivingDisplay = 0,
+    Safety = 1,
+    DoorLocks = 2,
+    Lighting = 3,
+    TurnSignalsAndWipers = 4,
+}
+
+impl VehicleSettingsGroup {
+    pub const COUNT: usize = 5;
+    pub const ALL: [Self; Self::COUNT] = [
+        Self::ActiveDrivingDisplay,
+        Self::Safety,
+        Self::DoorLocks,
+        Self::Lighting,
+        Self::TurnSignalsAndWipers,
+    ];
+
+    #[inline]
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    #[inline]
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+
+    #[inline]
+    pub const fn from_u8(raw: u8) -> Option<Self> {
+        match raw {
+            0 => Some(Self::ActiveDrivingDisplay),
+            1 => Some(Self::Safety),
+            2 => Some(Self::DoorLocks),
+            3 => Some(Self::Lighting),
+            4 => Some(Self::TurnSignalsAndWipers),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub const fn title(self) -> &'static str {
+        match self {
+            Self::ActiveDrivingDisplay => "Active Driving Display",
+            Self::Safety => "Safety",
+            Self::DoorLocks => "Door Locks",
+            Self::Lighting => "Lighting",
+            Self::TurnSignalsAndWipers => "Turn Signals & Wipers",
+        }
+    }
+
+    /// Ordered canonical Mazda OEM [`VehicleSettingKey`] members belonging to this sub-group.
+    #[inline]
+    pub const fn keys(self) -> &'static [VehicleSettingKey] {
+        match self {
+            Self::ActiveDrivingDisplay => &[
+                VehicleSettingKey::HudActive,
+                VehicleSettingKey::HudHeight,
+                VehicleSettingKey::HudBrightness,
+                VehicleSettingKey::HudAutoBrightness,
+                VehicleSettingKey::HudCalibration,
+                VehicleSettingKey::HudTilt,
+            ],
+            Self::Safety => &[
+                VehicleSettingKey::BsmEnabled,
+                VehicleSettingKey::BsmVolume,
+                VehicleSettingKey::LdwsAlertSound,
+                VehicleSettingKey::LdwsVolume,
+            ],
+            Self::DoorLocks => &[
+                VehicleSettingKey::WalkAwayLock,
+                VehicleSettingKey::DoorLockMode,
+                VehicleSettingKey::AutoRelockTimeSec,
+                VehicleSettingKey::KeylessUnlockMode,
+                VehicleSettingKey::KeylessBeepVolume,
+            ],
+            Self::Lighting => &[
+                VehicleSettingKey::AutoHeadlightSensitivity,
+                VehicleSettingKey::HeadlightOffTimerSec,
+                VehicleSettingKey::HighBeamControl,
+                VehicleSettingKey::AfsEnabled,
+                VehicleSettingKey::DrlEnabled,
+                VehicleSettingKey::ComingHomeLightSec,
+                VehicleSettingKey::LeavingHomeLight,
+                VehicleSettingKey::HeadlightOnWarningVol,
+                VehicleSettingKey::InteriorLightTimeoutSec,
+                VehicleSettingKey::InteriorLightDoorOpenMin,
+            ],
+            Self::TurnSignalsAndWipers => &[
+                VehicleSettingKey::ThreeBlinkTurnSignal,
+                VehicleSettingKey::TurnSignalVolume,
+                VehicleSettingKey::RainSensingWipers,
+            ],
+        }
+    }
+
+    /// Returns the OEM [`VehicleSettingsGroup`] owning `key`, or `None` if `key` lives in `System`
+    /// (`DistanceUnitMiles`, `TempUnitFahrenheit`, `FuelTripASync`) or is `Custom`.
+    #[inline]
+    pub const fn for_key(key: VehicleSettingKey) -> Option<Self> {
+        match key {
+            VehicleSettingKey::HudActive
+            | VehicleSettingKey::HudHeight
+            | VehicleSettingKey::HudBrightness
+            | VehicleSettingKey::HudAutoBrightness
+            | VehicleSettingKey::HudCalibration
+            | VehicleSettingKey::HudTilt => Some(Self::ActiveDrivingDisplay),
+            VehicleSettingKey::BsmEnabled
+            | VehicleSettingKey::BsmVolume
+            | VehicleSettingKey::LdwsAlertSound
+            | VehicleSettingKey::LdwsVolume => Some(Self::Safety),
+            VehicleSettingKey::WalkAwayLock
+            | VehicleSettingKey::DoorLockMode
+            | VehicleSettingKey::AutoRelockTimeSec
+            | VehicleSettingKey::KeylessUnlockMode
+            | VehicleSettingKey::KeylessBeepVolume => Some(Self::DoorLocks),
+            VehicleSettingKey::AutoHeadlightSensitivity
+            | VehicleSettingKey::HeadlightOffTimerSec
+            | VehicleSettingKey::HighBeamControl
+            | VehicleSettingKey::AfsEnabled
+            | VehicleSettingKey::DrlEnabled
+            | VehicleSettingKey::ComingHomeLightSec
+            | VehicleSettingKey::LeavingHomeLight
+            | VehicleSettingKey::HeadlightOnWarningVol
+            | VehicleSettingKey::InteriorLightTimeoutSec
+            | VehicleSettingKey::InteriorLightDoorOpenMin => Some(Self::Lighting),
+            VehicleSettingKey::ThreeBlinkTurnSignal
+            | VehicleSettingKey::TurnSignalVolume
+            | VehicleSettingKey::RainSensingWipers => Some(Self::TurnSignalsAndWipers),
+            VehicleSettingKey::DistanceUnitMiles
+            | VehicleSettingKey::TempUnitFahrenheit
+            | VehicleSettingKey::FuelTripASync
+            | VehicleSettingKey::Custom => None,
+        }
+    }
+}
+
+/// OEM regional/cluster settings placed cleanly at the top of `Settings -> System` (Wave 32B).
+pub const SYSTEM_BCM_UI_ORDER: [VehicleSettingKey; 3] = [
+    VehicleSettingKey::DistanceUnitMiles,
+    VehicleSettingKey::TempUnitFahrenheit,
+    VehicleSettingKey::FuelTripASync,
+];
+
 /// Stable semantic identity for every static and capability-gated Settings row (`#29`, `#31`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SettingRowId {
@@ -274,7 +421,9 @@ pub enum SettingRowId {
     AudioStartupVolCap,
     // Audio (capability-gated verified VBS_AM EQ)
     AudioEq(AudioEqParam),
-    // Vehicle (capability-gated verified ADD HUD & BCM)
+    // Vehicle (OEM group entry row on grouped Vehicle root, Wave 32B)
+    VehicleGroup(VehicleSettingsGroup),
+    // Vehicle / System regional (capability-gated verified ADD HUD & BCM)
     VehicleSetting(VehicleSettingKey),
     VehicleHudBrightnessPercent,
     // Display (core v1.0)
@@ -597,7 +746,7 @@ pub const fn vehicle_setting_ui_label(key: VehicleSettingKey) -> &'static str {
         VehicleSettingKey::BsmVolume => "Blind Spot Vol.",
         VehicleSettingKey::LdwsAlertSound => "Lane Warn. Sound",
         VehicleSettingKey::LdwsVolume => "Lane Warn. Vol.",
-        VehicleSettingKey::FuelTripASync => "Sync Avg & Trip A",
+        VehicleSettingKey::FuelTripASync => "Sync Avg Fuel & Trip A",
         VehicleSettingKey::DistanceUnitMiles => "Distance Units",
         VehicleSettingKey::TempUnitFahrenheit => "Temperature Units",
         VehicleSettingKey::Custom => "Custom",
@@ -617,30 +766,22 @@ fn nearest_bucket_index(val: i32, table: &[i32]) -> usize {
     best_i
 }
 
-/// Convert a Kodo Cycle option index back to its wire [`VehicleSettingValue`].
+/// Convert a Kodo Cycle option index back to its wire [`VehicleSettingValue`], using canonical
+/// [`VehicleSettingKey::discrete_values`] from `mzd-protocol` for non-contiguous BCM timers.
 pub fn vehicle_setting_cycle_to_value(
     key: VehicleSettingKey,
     idx: usize,
 ) -> Option<VehicleSettingValue> {
+    if let Some(vals) = key.discrete_values() {
+        return Some(VehicleSettingValue::Int(
+            vals[idx.min(vals.len().saturating_sub(1))],
+        ));
+    }
     match key {
         VehicleSettingKey::AutoHeadlightSensitivity => {
             Some(VehicleSettingValue::Int((idx.min(4) as i32) + 1))
         }
         VehicleSettingKey::DoorLockMode => Some(VehicleSettingValue::Int(idx.min(5) as i32)),
-        VehicleSettingKey::AutoRelockTimeSec => Some(VehicleSettingValue::Int(
-            BCM_AUTO_RELOCK_VALUES[idx.min(BCM_AUTO_RELOCK_VALUES.len() - 1)],
-        )),
-        VehicleSettingKey::InteriorLightTimeoutSec => Some(VehicleSettingValue::Int(
-            BCM_INTERIOR_LIGHT_VALUES[idx.min(BCM_INTERIOR_LIGHT_VALUES.len() - 1)],
-        )),
-        VehicleSettingKey::InteriorLightDoorOpenMin => Some(VehicleSettingValue::Int(
-            BCM_INTERIOR_DOOR_OPEN_VALUES[idx.min(BCM_INTERIOR_DOOR_OPEN_VALUES.len() - 1)],
-        )),
-        VehicleSettingKey::HeadlightOffTimerSec | VehicleSettingKey::ComingHomeLightSec => {
-            Some(VehicleSettingValue::Int(
-                BCM_HEADLIGHT_TIMER_VALUES[idx.min(BCM_HEADLIGHT_TIMER_VALUES.len() - 1)],
-            ))
-        }
         VehicleSettingKey::KeylessUnlockMode | VehicleSettingKey::TurnSignalVolume => {
             Some(VehicleSettingValue::Int(idx.min(1) as i32))
         }
@@ -712,20 +853,31 @@ impl KodoVehicleState {
             hud_brightness_percent: hud_brightness_percent.min(100),
             ..Self::default()
         };
-        for desc in &hello.audio_eq {
-            if desc.support == CapabilitySupport::Verified && desc.live_tx {
-                let slot = audio_eq_param_slot(desc.param);
+        for &param in &AUDIO_EQ_UI_ORDER {
+            if hello.is_eq_live(param) {
+                let slot = audio_eq_param_slot(param);
                 st.eq_verified[slot] = true;
-                st.eq_values[slot] = audio_eq_clamp(desc.param, eq_value(desc.param));
+                st.eq_values[slot] = audio_eq_clamp(param, eq_value(param));
+            }
+        }
+        for &key in &VEHICLE_BCM_UI_ORDER {
+            if hello.is_setting_live(key)
+                && let Some(slot) = vehicle_setting_key_slot(key)
+            {
+                st.bcm_verified[slot] = true;
+                let v = bcm_value(key);
+                st.bcm_values[slot] = match v {
+                    VehicleSettingValue::Bool(b) => i32::from(b),
+                    VehicleSettingValue::Int(n) => n,
+                };
             }
         }
         for desc in &hello.vehicle_settings {
-            if desc.support == CapabilitySupport::Verified && desc.live_tx {
-                let key = if desc.key_id != VehicleSettingKey::Custom {
-                    desc.key_id
-                } else {
-                    VehicleSettingKey::from_key_str(&desc.key)
-                };
+            if desc.key_id == VehicleSettingKey::Custom
+                && desc.support == CapabilitySupport::Verified
+                && desc.live_tx
+            {
+                let key = VehicleSettingKey::from_key_str(&desc.key);
                 if let Some(slot) = vehicle_setting_key_slot(key) {
                     st.bcm_verified[slot] = true;
                     let v = bcm_value(key);
@@ -743,8 +895,29 @@ impl KodoVehicleState {
         self.eq_verified.iter().any(|&v| v)
     }
 
+    /// True strictly when >= 1 verified item belongs to the 5 OEM `Settings -> Vehicle` groups
+    /// (`Active Driving Display`, `Safety`, `Door Locks`, `Lighting`, `Turn Signals & Wipers`).
+    /// Regional/cluster items (`DistanceUnitMiles`, `TempUnitFahrenheit`, `FuelTripASync`) live
+    /// in `Settings -> System` and NEVER force an empty `Vehicle` tab to appear!
     pub fn has_any_vehicle(&self) -> bool {
-        self.hud_verified || self.bcm_verified.iter().any(|&v| v)
+        if self.hud_verified {
+            return true;
+        }
+        for group in VehicleSettingsGroup::ALL {
+            for &key in group.keys() {
+                if vehicle_setting_key_slot(key).is_some_and(|slot| self.bcm_verified[slot]) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// True when >= 1 verified regional/cluster BCM item lives at the top of `Settings -> System`.
+    pub fn has_any_system_vehicle_units(&self) -> bool {
+        SYSTEM_BCM_UI_ORDER
+            .iter()
+            .any(|&key| vehicle_setting_key_slot(key).is_some_and(|slot| self.bcm_verified[slot]))
     }
 
     pub fn eq_value(&self, param: AudioEqParam) -> i8 {
@@ -879,20 +1052,33 @@ impl KodoVehicleState {
             }
             VehicleSettingKey::AutoRelockTimeSec => SettingKind::Cycle {
                 options: BCM_AUTO_RELOCK_OPTIONS,
-                idx: nearest_bucket_index(raw, &BCM_AUTO_RELOCK_VALUES),
+                idx: nearest_bucket_index(
+                    raw,
+                    key.discrete_values().unwrap_or(&BCM_AUTO_RELOCK_VALUES),
+                ),
             },
             VehicleSettingKey::InteriorLightTimeoutSec => SettingKind::Cycle {
                 options: BCM_INTERIOR_LIGHT_OPTIONS,
-                idx: nearest_bucket_index(raw, &BCM_INTERIOR_LIGHT_VALUES),
+                idx: nearest_bucket_index(
+                    raw,
+                    key.discrete_values().unwrap_or(&BCM_INTERIOR_LIGHT_VALUES),
+                ),
             },
             VehicleSettingKey::InteriorLightDoorOpenMin => SettingKind::Cycle {
                 options: BCM_INTERIOR_DOOR_OPEN_OPTIONS,
-                idx: nearest_bucket_index(raw, &BCM_INTERIOR_DOOR_OPEN_VALUES),
+                idx: nearest_bucket_index(
+                    raw,
+                    key.discrete_values()
+                        .unwrap_or(&BCM_INTERIOR_DOOR_OPEN_VALUES),
+                ),
             },
             VehicleSettingKey::HeadlightOffTimerSec | VehicleSettingKey::ComingHomeLightSec => {
                 SettingKind::Cycle {
                     options: BCM_HEADLIGHT_TIMER_OPTIONS,
-                    idx: nearest_bucket_index(raw, &BCM_HEADLIGHT_TIMER_VALUES),
+                    idx: nearest_bucket_index(
+                        raw,
+                        key.discrete_values().unwrap_or(&BCM_HEADLIGHT_TIMER_VALUES),
+                    ),
                 }
             }
             VehicleSettingKey::KeylessUnlockMode => SettingKind::Cycle {

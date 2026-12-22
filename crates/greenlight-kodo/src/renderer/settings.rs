@@ -9,8 +9,9 @@ use crate::layout::{
 use crate::msdf::{FontWeight, TextAlign};
 use crate::renderer::geometry::smoothstep;
 use crate::state::{
-    KodoEngine, KodoFrameState, SettingKind, SettingRowId, SettingsZone, ease_out_cubic_01,
-    settings_cat_x, settings_cat_y, settings_row_screen_y,
+    KodoEngine, KodoFrameState, NavRoute, SettingKind, SettingRowId, SettingsZone,
+    VehicleSettingsGroup, ease_out_cubic_01, settings_cat_x, settings_cat_y,
+    settings_row_screen_y_with_layout,
 };
 use crate::tokens::{
     ALPHA_NEIGHBOR_DIM, ALPHA_SECONDARY_MIN, FONT_BODY, FONT_BODY_LG, FONT_CAPTION, FONT_CTA,
@@ -80,14 +81,19 @@ impl KodoRenderer {
         let browse_alpha = ui_vis * smoothstep(0.50, 0.90, f.screen_w[1]);
         let adj_w = f.adjust_w.clamp(0.0, 1.0);
         let inline_s = f.takeover_w.clamp(0.0, 1.0);
-        let in_rail = f.set_zone == SettingsZone::Rail;
+        let active_group = match f.nav_route {
+            NavRoute::SettingsGroup(raw) => VehicleSettingsGroup::from_u8(raw),
+            _ => None,
+        };
+        let in_rail = active_group.is_none() && f.set_zone == SettingsZone::Rail;
 
         // ------------------------------------------------------------------
         // Plane 6a: Settings Horizon Ridge (y=126) + Category Headers
+        // (Cleanly suppressed while inside a drilled-in `NavRoute::SettingsGroup` sub-page!)
         // ------------------------------------------------------------------
         let ridge_mvp = f.pose_set_rail.to_mvp_800x480();
         let ridge_alpha = browse_alpha * (1.0 - 0.36 * adj_w);
-        if ridge_alpha > 0.015 {
+        if active_group.is_none() && ridge_alpha > 0.015 {
             self.ribbons.clear();
             self.text.clear();
 
@@ -136,13 +142,20 @@ impl KodoRenderer {
         }
 
         // ------------------------------------------------------------------
-        // Plane 6b: Settings Valley Rows (hinged at y=126, optical feather mask!)
+        // Plane 6b: Settings Valley Rows (standard tab, 5-group Vehicle root, or group sub-page)
         // ------------------------------------------------------------------
         let pane_mvp = f.pose_set_pane.to_mvp_800x480();
-        let cat = &cats[f.set_cat_idx.min(cats.len() - 1)];
-        let pane_active = 1.0 - f.rail_act;
+        let rows = engine.active_settings_rows();
+        let layout = engine.settings_list_layout();
+        let pane_active = if active_group.is_some() {
+            1.0
+        } else {
+            1.0 - f.rail_act
+        };
         let exp_e = ease_out_cubic_01(f.phone_expand_s.clamp(0.0, 1.0));
-        let has_exp = f.expanded_phone_idx.is_some() && exp_e > 0.02;
+        let has_exp = active_group.is_none() && f.expanded_phone_idx.is_some() && exp_e > 0.02;
+        let vis_min_y = layout.feather_top0 - 18.0;
+        let vis_max_y = layout.feather_bot_end + 18.0;
 
         self.ribbons.clear();
         self.text.clear();
@@ -150,16 +163,27 @@ impl KodoRenderer {
         // 1. Scrolling horizon depth hairlines between rows (following inline expansion geometry)
         let hair_a =
             (0.042 + (0.090 - 0.042) * f.rail_act) * (1.0 - 0.55 * adj_w) * set_vis * day_boost;
-        for i in 0..cat.rows.len().saturating_sub(1) {
-            let is_exp = f.expanded_phone_idx.is_some()
-                && matches!(cat.rows[i].id, SettingRowId::CarPlayPairedDevice(di) if Some(di) == f.expanded_phone_idx);
+        for i in 0..rows.len().saturating_sub(1) {
+            let is_exp = active_group.is_none()
+                && f.expanded_phone_idx.is_some()
+                && matches!(rows[i].id, SettingRowId::CarPlayPairedDevice(di) if Some(di) == f.expanded_phone_idx);
             if is_exp && has_exp {
                 continue;
             }
-            let y_row =
-                settings_row_screen_y(&cat.rows, i, f.expanded_phone_idx, exp_e, f.set_scroll_y);
-            let y_sep = y_row + crate::state::SET_ROW_PITCH * 0.5;
-            if (130.0..=476.0).contains(&y_sep) {
+            let y_row = settings_row_screen_y_with_layout(
+                rows,
+                i,
+                if active_group.is_some() {
+                    None
+                } else {
+                    f.expanded_phone_idx
+                },
+                exp_e,
+                f.set_scroll_y,
+                layout,
+            );
+            let y_sep = y_row + layout.row_pitch * 0.5;
+            if (layout.feather_top0..=layout.feather_bot_end).contains(&y_sep) {
                 let dim_mul = if has_exp {
                     1.0 - (1.0 - ALPHA_NEIGHBOR_DIM) * exp_e
                 } else {
@@ -180,9 +204,8 @@ impl KodoRenderer {
 
         // 2. Full-width active row focus beam + soft aura (suppressed cleanly while a phone row is
         //    expanded inline OR when touch-scroll has moved the highlighted row off-screen!)
-        if pane_active > 0.01 && !has_exp && (112.0..=494.0).contains(&f.row_screen_y) {
-            let focus_dim = if cat
-                .rows
+        if pane_active > 0.01 && !has_exp && (vis_min_y..=vis_max_y).contains(&f.row_screen_y) {
+            let focus_dim = if rows
                 .get(f.set_row_idx)
                 .and_then(|r| engine.setting_row_disabled_badge(r.id))
                 .is_some()
@@ -215,7 +238,7 @@ impl KodoRenderer {
             );
             self.ribbons.push_tapered_h_beam(
                 SCREEN_CENTER_X,
-                f.row_screen_y + 30.0,
+                f.row_screen_y + layout.focus_beam_dy,
                 332.0,
                 1.35,
                 4.8,
@@ -230,16 +253,16 @@ impl KodoRenderer {
             );
         }
 
-        // 3. Right-edge whisper-fine scroll filament (`x=774, y=166..414`)
+        // 3. Right-edge whisper-fine scroll filament (`x=774`)
         // Whisper-subtle on Horizon Ridge (~0.16), rises smoothly once pivoted into Valley rows.
         if f.scroll_vis > 0.01 {
             let ridge_damp = 0.16 + 0.84 * pane_active;
             let sv = f.scroll_vis * ridge_damp * set_vis * day_boost;
             self.ribbons.push_segment(
                 SCROLL_TRACK_X,
-                166.0,
+                layout.scroll_track_top,
                 SCROLL_TRACK_X,
-                414.0,
+                layout.scroll_track_bot,
                 STROKE_HAIRLINE,
                 rgba(RGB_FILAMENT_ICE, 0.06 * sv),
                 true,
@@ -257,16 +280,27 @@ impl KodoRenderer {
             );
         }
 
-        // 4. Settings rows (labels + toggles + resting/inline-silk sliders + cycles + info)
+        // 4. Settings rows (labels + toggles + resting/inline-silk sliders + cycles + actions + info)
         // Calibrated for Mazda 7" TN-LVDS panel: avoid double-dimming left labels when browsing
         // the top Horizon Ridge (`in_rail`) or when a safety-inhibited row shows `"Park Required"`.
-        for (i, row) in cat.rows.iter().enumerate() {
-            let y =
-                settings_row_screen_y(&cat.rows, i, f.expanded_phone_idx, exp_e, f.set_scroll_y);
-            if !(112.0..=494.0).contains(&y) {
+        for (i, row) in rows.iter().enumerate() {
+            let y = settings_row_screen_y_with_layout(
+                rows,
+                i,
+                if active_group.is_some() {
+                    None
+                } else {
+                    f.expanded_phone_idx
+                },
+                exp_e,
+                f.set_scroll_y,
+                layout,
+            );
+            if !(vis_min_y..=vis_max_y).contains(&y) {
                 continue;
             }
-            let is_exp = f.expanded_phone_idx.is_some()
+            let is_exp = active_group.is_none()
+                && f.expanded_phone_idx.is_some()
                 && matches!(row.id, SettingRowId::CarPlayPairedDevice(di) if Some(di) == f.expanded_phone_idx);
             let is_foc = !in_rail && i == f.set_row_idx;
             let is_adj = f.set_zone == SettingsZone::Adjust && i == f.set_row_idx;
@@ -692,6 +726,26 @@ impl KodoRenderer {
                             TextAlign::Right,
                             rgba(RGB_ICE_CYAN, row_alpha),
                         );
+                    } else if matches!(row.id, SettingRowId::VehicleGroup(_)) {
+                        // Quiet right-aligned group item count + chevron (`6  ›`), pure Kodo open space.
+                        let hcol = if is_foc {
+                            rgba(RGB_WHITE, row_alpha)
+                        } else {
+                            rgba(RGB_TEXT_HINT, day_mix(0.76, 0.90, f.day_w) * row_alpha)
+                        };
+                        self.text.push_text(
+                            hint.as_str(),
+                            ROW_VALUE_RIGHT_X,
+                            y,
+                            if is_foc {
+                                FontWeight::Medium
+                            } else {
+                                FontWeight::Regular
+                            },
+                            FONT_CAPTION,
+                            TextAlign::Right,
+                            hcol,
+                        );
                     } else {
                         let hcol = if is_foc {
                             rgba(RGB_WHITE, row_alpha)
@@ -733,7 +787,8 @@ impl KodoRenderer {
             }
         }
 
-        self.flush_ribbons(&pane_mvp, true);
-        self.flush_text(&pane_mvp, true);
+        let feather = Some(layout.feather());
+        self.flush_ribbons_with_feather(&pane_mvp, feather);
+        self.flush_text_with_feather(&pane_mvp, feather);
     }
 }

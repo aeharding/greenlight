@@ -8,7 +8,7 @@ use mzd_protocol::{
 
 use super::data::{
     KodoVehicleState, SETTINGS_CATS, SettingCategoryId, SettingRowId, SliderFormat, StackStr,
-    settings_cat_x,
+    VehicleSettingsGroup, settings_cat_x,
 };
 use super::nav::NavRoute;
 use super::pose::{pose_to_mvp_800x480, project_plane_point_800x480};
@@ -849,6 +849,7 @@ impl RowText {
 /// Action triggered when activating a `SettingKind::Action` row via Commander Push or 1-tap Touch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsRowAction {
+    OpenVehicleGroup(VehicleSettingsGroup),
     PairNewIphone,
     ConnectPairedDevice(usize),
     UsbKey,

@@ -112,6 +112,9 @@ pub const BACK_CHEVRON_X: f32 = 36.0;
 pub const BACK_CHEVRON_Y: f32 = TOP_BAR_Y;
 /// Standard sub-screen top-left Back hit-rect (`Settings`, `CarPlayStandby`).
 pub const HIT_TOP_BACK: HitRect = HitRect::from_bounds(0.0, 0.0, 72.0, 64.0);
+/// Extended flush-left `< <Group Name>` top-bar Back hit-rect inside a `SettingsGroup` sub-page
+/// (`x = 0..324, y = 0..64`, strictly clear of `HIT_MID_CALL_TIMER` `330..470`).
+pub const HIT_TOP_BACK_GROUP_TITLE: HitRect = HitRect::from_bounds(0.0, 0.0, 324.0, 64.0);
 /// Slightly taller Maps top-left Back hit-rect (`68 px` tall).
 pub const HIT_TOP_BACK_MAPS: HitRect = HitRect::from_bounds(0.0, 0.0, 72.0, 68.0);
 /// FM/USB top-left Back hit-rect (abuts [`HIT_FM_TAB`] cleanly at `x = 64`).
@@ -252,6 +255,99 @@ pub const SET_ROW_PITCH: f32 = 70.0;
 pub const SET_VISIBLE_ROWS: usize = 4;
 /// Top boundary of the scrollable Settings Valley pane (`y >= 142`).
 pub const SETTINGS_PANE_TOP_Y: f32 = 142.0;
+
+/// Grouped `Settings -> Vehicle` root vertical layout (`5` OEM groups visible with zero scroll).
+pub const SET_VEHICLE_GROUPS_ROW_TOP: f32 = 172.0;
+pub const SET_VEHICLE_GROUPS_ROW_PITCH: f32 = 60.0;
+pub const SET_VEHICLE_GROUPS_VISIBLE_ROWS: usize = 5;
+
+/// Drilled-in `NavRoute::SettingsGroup` sub-page vertical layout (no Horizon Ridge rail;
+/// `5` full-pitch `70 px` rows visible directly below the `< <Group Name>` top bar).
+pub const SET_GROUP_ROW_TOP: f32 = 114.0;
+pub const SET_GROUP_VISIBLE_ROWS: usize = 5;
+pub const SET_GROUP_PANE_TOP_Y: f32 = 64.0;
+
+/// Single source of truth for vertical Settings row metrics shared identically by
+/// `renderer/settings.rs`, `state/touch.rs`, `state/controls.rs`, `state/step.rs`,
+/// `state/frame_sync.rs`, and `state/settings.rs`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SettingsListLayout {
+    pub row_top: f32,
+    pub row_pitch: f32,
+    pub visible_rows: usize,
+    pub pane_top_y: f32,
+    pub scroll_track_top: f32,
+    pub scroll_track_bot: f32,
+    pub focus_beam_dy: f32,
+    pub feather_top0: f32,
+    pub feather_top1: f32,
+    pub feather_bot0: f32,
+    pub feather_bot_mid: f32,
+    pub feather_bot_end: f32,
+}
+
+impl SettingsListLayout {
+    /// Optical feather uniform parameters `[top0, top1, bot0, bot_mid, bot_end]` matching
+    /// `uFeather` / `uFeatherBot` in `shaders.rs`.
+    #[inline]
+    pub const fn feather(&self) -> [f32; 5] {
+        [
+            self.feather_top0,
+            self.feather_top1,
+            self.feather_bot0,
+            self.feather_bot_mid,
+            self.feather_bot_end,
+        ]
+    }
+}
+
+/// Standard Settings tab layout (`Audio`, `Display`, `Phones`, `System`, single-group `Vehicle`).
+pub const SETTINGS_LIST_STANDARD: SettingsListLayout = SettingsListLayout {
+    row_top: SET_ROW_TOP,
+    row_pitch: SET_ROW_PITCH,
+    visible_rows: SET_VISIBLE_ROWS,
+    pane_top_y: SETTINGS_PANE_TOP_Y,
+    scroll_track_top: 166.0,
+    scroll_track_bot: 414.0,
+    focus_beam_dy: 30.0,
+    feather_top0: 130.0,
+    feather_top1: 161.0,
+    feather_bot0: 424.0,
+    feather_bot_mid: 458.0,
+    feather_bot_end: 476.0,
+};
+
+/// Grouped `Settings -> Vehicle` root layout (fits all 5 OEM groups at `172..412` with zero scroll).
+pub const SETTINGS_LIST_VEHICLE_GROUPS: SettingsListLayout = SettingsListLayout {
+    row_top: SET_VEHICLE_GROUPS_ROW_TOP,
+    row_pitch: SET_VEHICLE_GROUPS_ROW_PITCH,
+    visible_rows: SET_VEHICLE_GROUPS_VISIBLE_ROWS,
+    pane_top_y: SETTINGS_PANE_TOP_Y,
+    scroll_track_top: 166.0,
+    scroll_track_bot: 414.0,
+    focus_beam_dy: 26.0,
+    feather_top0: 130.0,
+    feather_top1: 152.0,
+    feather_bot0: 446.0,
+    feather_bot_mid: 468.0,
+    feather_bot_end: 480.0,
+};
+
+/// Drilled-in `NavRoute::SettingsGroup` sub-page layout (Horizon Ridge hidden; top `< <Group Name>`).
+pub const SETTINGS_LIST_GROUP_SUBPAGE: SettingsListLayout = SettingsListLayout {
+    row_top: SET_GROUP_ROW_TOP,
+    row_pitch: SET_ROW_PITCH,
+    visible_rows: SET_GROUP_VISIBLE_ROWS,
+    pane_top_y: SET_GROUP_PANE_TOP_Y,
+    scroll_track_top: 92.0,
+    scroll_track_bot: 414.0,
+    focus_beam_dy: 30.0,
+    feather_top0: 66.0,
+    feather_top1: 86.0,
+    feather_bot0: 424.0,
+    feather_bot_mid: 458.0,
+    feather_bot_end: 476.0,
+};
 /// Settings top category Horizon Ridge band (`y in 64..142`).
 pub const HIT_SETTINGS_RAIL: HitRect =
     HitRect::from_bounds(0.0, 64.0, SCREEN_W_F, SETTINGS_PANE_TOP_Y);
@@ -671,8 +767,9 @@ mod tests {
     fn all_hit_rects_fit_800x480_and_meet_automotive_min_target_size() {
         // Every interactive touch hit-rect on the 7" 133-PPI LVDS dash must fit inside 800x480
         // and satisfy ISO 15008 comfortable finger-target dimensions (>= 48 px in both axes).
-        let rects: [(&str, HitRect); 28] = [
+        let rects: [(&str, HitRect); 29] = [
             ("HIT_TOP_BACK", HIT_TOP_BACK),
+            ("HIT_TOP_BACK_GROUP_TITLE", HIT_TOP_BACK_GROUP_TITLE),
             ("HIT_TOP_BACK_MAPS", HIT_TOP_BACK_MAPS),
             ("HIT_TOP_BACK_FM", HIT_TOP_BACK_FM),
             ("HIT_HOME_CARPLAY_STATUS", HIT_HOME_CARPLAY_STATUS),
@@ -753,7 +850,19 @@ mod tests {
         assert_eq!(HIT_MAPS_ZOOM_PLUS.y1, HIT_MAPS_ZOOM_MINUS.y0);
         const {
             assert!(SET_ROW_PITCH >= TOUCH_TARGET_MIN);
+            assert!(SET_VEHICLE_GROUPS_ROW_PITCH >= TOUCH_TARGET_MIN);
             assert!(STANDBY_ROW_PITCH >= TOUCH_TARGET_MIN);
+            assert!(HIT_TOP_BACK_GROUP_TITLE.x1 < HIT_MID_CALL_TIMER.x0);
+        }
+        for layout in [
+            SETTINGS_LIST_STANDARD,
+            SETTINGS_LIST_VEHICLE_GROUPS,
+            SETTINGS_LIST_GROUP_SUBPAGE,
+        ] {
+            assert!(layout.row_pitch >= TOUCH_TARGET_MIN);
+            assert!(layout.pane_top_y >= HIT_TOP_BACK.y1);
+            let last_row_y = layout.row_top + ((layout.visible_rows - 1) as f32) * layout.row_pitch;
+            assert!(last_row_y + layout.focus_beam_dy < SCREEN_H_F);
         }
     }
 

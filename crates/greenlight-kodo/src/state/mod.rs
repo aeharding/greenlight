@@ -36,16 +36,16 @@ pub use data::{
     DISPLAY_ROW_ILLUMINATION, DISPLAY_ROW_NIGHT_TRIM, DISPLAY_ROW_TIME_FORMAT,
     DISPLAY_ROW_TIMEZONE, DISPLAY_ROW_WAKE_FOR_NAV, FM_PRESETS, HOME_ITEMS, HOME_STOP_CARPLAY,
     HOME_STOP_FM, HOME_STOP_MAPS, HOME_STOP_SETTINGS, HOME_STOP_VEHICLE, KodoVehicleState,
-    SETTINGS_CATS, SYSTEM_ROW_BOOT_OPTIONS, SYSTEM_ROW_OS_VERSION, SYSTEM_ROW_REBOOT_STOCK,
-    SYSTEM_ROW_STORAGE, SYSTEM_ROW_VIP_LINK, SettingCategoryId, SettingCategorySpec, SettingRowId,
-    SliderFormat, StackStr, TONE_OBSIDIAN, TONE_TAKUMI, TONES, TonePalette, USB_AUDIO_PALETTE,
-    USB_TRACKS, UsbTrackSpec, VEHICLE_BCM_COUNT, VEHICLE_BCM_UI_ORDER, audio_eq_bounds,
-    audio_eq_param_slot, audio_eq_ui_label, compute_map_scale_bar, default_settings_cats,
-    format_map_distance_imperial, format_mm_ss, format_slider_row, format_slider_val,
-    format_slider_value, format_ssp_passkey, freq_to_x, get_vol_stream_colors, preset_center_x,
-    settings_cat_index_at_x, settings_cat_span, settings_cat_x, settings_cat_y, station_for_freq,
-    tone_palette, vehicle_setting_cycle_to_value, vehicle_setting_default_i32,
-    vehicle_setting_key_slot, vehicle_setting_ui_label,
+    SETTINGS_CATS, SYSTEM_BCM_UI_ORDER, SYSTEM_ROW_BOOT_OPTIONS, SYSTEM_ROW_OS_VERSION,
+    SYSTEM_ROW_REBOOT_STOCK, SYSTEM_ROW_STORAGE, SYSTEM_ROW_VIP_LINK, SettingCategoryId,
+    SettingCategorySpec, SettingRowId, SliderFormat, StackStr, TONE_OBSIDIAN, TONE_TAKUMI, TONES,
+    TonePalette, USB_AUDIO_PALETTE, USB_TRACKS, UsbTrackSpec, VEHICLE_BCM_COUNT,
+    VEHICLE_BCM_UI_ORDER, VehicleSettingsGroup, audio_eq_bounds, audio_eq_param_slot,
+    audio_eq_ui_label, compute_map_scale_bar, default_settings_cats, format_map_distance_imperial,
+    format_mm_ss, format_slider_row, format_slider_val, format_slider_value, format_ssp_passkey,
+    freq_to_x, get_vol_stream_colors, preset_center_x, settings_cat_index_at_x, settings_cat_span,
+    settings_cat_x, settings_cat_y, station_for_freq, tone_palette, vehicle_setting_cycle_to_value,
+    vehicle_setting_default_i32, vehicle_setting_key_slot, vehicle_setting_ui_label,
 };
 pub use glyph::{GlyphShape, morph_glyph_into, sample_all_glyphs, sample_glyph};
 pub use greenlight_compositor::HudManeuver;
@@ -63,7 +63,7 @@ pub use pose::{
     compute_3d_poses_with_recede, compute_3d_poses_with_transitions, hinge_pose_x,
     pose_to_mvp_800x480, proj_plane_3d, project_plane_point_800x480,
 };
-pub use settings::settings_row_screen_y;
+pub use settings::{settings_row_screen_y, settings_row_screen_y_with_layout};
 pub use springs::{
     KodoSprings, Spring, WAKE_REVEAL_D, WAKE_REVEAL_K, WAKE_SLEEP_D, WAKE_SLEEP_K, rubber_band,
     smoothstep, step_spring,
@@ -209,6 +209,13 @@ pub struct KodoEngine {
     system_vip_text: StackStr<48>,
     vehicle_state: KodoVehicleState,
     vehicle_rows_scratch: Vec<SettingRow>,
+    /// Pre-allocated per-group rows for OEM-aligned `Settings -> Vehicle` sub-pages (Wave 32B).
+    /// Strict invariant: rows live here ONLY when `vehicle_group_mode == true` (`>= 2` non-empty
+    /// groups); in single-group bypass (`vehicle_group_mode == false`), rows live directly in
+    /// `self.settings[Vehicle].rows` and all 5 arrays here stay empty so zero duplicates exist.
+    pub(crate) vehicle_group_rows: [Vec<SettingRow>; VehicleSettingsGroup::COUNT],
+    /// True when `>= 2` OEM `Vehicle` groups are non-empty (`Vehicle` root shows group rows).
+    pub(crate) vehicle_group_mode: bool,
 
     // Native Kodo Obsidian Vehicle App v3.0 (i-ELOOP / Economy / Maintenance)
     pub(crate) vehicle_tab: VehicleTab,
@@ -409,6 +416,14 @@ impl KodoEngine {
             system_vip_text: StackStr::from_str_trunc("Offline"),
             vehicle_state: KodoVehicleState::default(),
             vehicle_rows_scratch: Vec::with_capacity(32),
+            vehicle_group_rows: [
+                Vec::with_capacity(12),
+                Vec::with_capacity(12),
+                Vec::with_capacity(12),
+                Vec::with_capacity(12),
+                Vec::with_capacity(12),
+            ],
+            vehicle_group_mode: false,
             vehicle_tab: VehicleTab::Economy,
             vehicle_zone: VehicleZone::Tabs,
             vehicle_action_idx: 0,

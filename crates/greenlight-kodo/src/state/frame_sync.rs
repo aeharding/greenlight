@@ -9,8 +9,8 @@ use super::{
     BOOT_VEIL_EXIT_SCALE_END, BOOT_VEIL_EXIT_SECS, BootVeilPhase, CARPLAY_ENTER_DISSOLVE_END,
     CARPLAY_UNBLUR_SECS, KodoEngine, LifecycleOpState, MAP_ZOOM_MAX, MAP_ZOOM_MIN, MapFrameState,
     MapOrientation, REVERSE_EXIT_CARPLAY_UNBLUR_SECS, REVERSE_EXIT_NATIVE_DISSOLVE_SECS,
-    REVERSE_WARMUP_TIMEOUT_SECS, ReverseExitPhase, SET_ROW_PITCH, SET_VISIBLE_ROWS, Screen,
-    ease_out_cubic, ease_out_cubic_01, reverse_fade_ease_out, smoothstep,
+    REVERSE_WARMUP_TIMEOUT_SECS, ReverseExitPhase, Screen, ease_out_cubic, ease_out_cubic_01,
+    reverse_fade_ease_out, smoothstep,
 };
 
 impl KodoEngine {
@@ -476,17 +476,20 @@ impl KodoEngine {
         );
 
         // Settings scroll metadata
-        let row_count = self.settings[self.set_cat_idx].rows.len();
-        let max_scroll_px =
-            ((row_count.saturating_sub(SET_VISIBLE_ROWS) as f32) * SET_ROW_PITCH).max(1.0);
+        let set_layout = self.settings_list_layout();
+        let row_count = self.active_settings_rows().len();
+        let max_scroll_px = ((row_count.saturating_sub(set_layout.visible_rows) as f32)
+            * set_layout.row_pitch)
+            .max(1.0);
         let scroll_frac = (self.springs.set_scroll_y.v / max_scroll_px).clamp(0.0, 1.0);
-        let track_top = 166.0_f32;
-        let track_span = 248.0_f32;
+        let track_top = set_layout.scroll_track_top;
+        let track_span = (set_layout.scroll_track_bot - set_layout.scroll_track_top).max(40.0);
         let thumb_len = (track_span
-            * ((SET_VISIBLE_ROWS as f32) / (row_count.max(1) as f32)).min(1.0))
+            * ((set_layout.visible_rows as f32) / (row_count.max(1) as f32)).min(1.0))
         .max(40.0);
         let thumb_top = track_top + scroll_frac * (track_span - thumb_len);
-        let last_sep_max_y = (((row_count as isize - 1) as f32) * SET_ROW_PITCH - 14.0).max(0.0);
+        let last_sep_max_y =
+            (((row_count as isize - 1) as f32) * set_layout.row_pitch - 14.0).max(0.0);
 
         self.frame.cat_x = self.springs.cat_x.v;
         self.frame.set_scroll_meta = [

@@ -295,6 +295,25 @@ impl KodoEngine {
         if scr != prev_screen {
             self.set_scroll_inertia_vy = 0.0;
             self.collapse_expanded_phone(true);
+            if prev_screen == Screen::Settings
+                && scr != Screen::Reverse
+                && let Some(group) = self.active_settings_group()
+            {
+                if self.set_zone == SettingsZone::Adjust {
+                    self.set_zone = SettingsZone::Pane;
+                }
+                if let Some(v_idx) = self.category_index(super::SettingCategoryId::Vehicle) {
+                    self.set_cat_idx = v_idx;
+                    self.set_row_idx = self.settings[v_idx]
+                        .rows
+                        .iter()
+                        .position(|r| r.id == SettingRowId::VehicleGroup(group))
+                        .unwrap_or(0);
+                } else {
+                    self.set_row_idx = 0;
+                }
+                self.set_scroll_idx = 0;
+            }
             if scr != Screen::Home && scr != Screen::Reverse {
                 self.stop_pairing_if_active();
                 self.close_device_horizon(true);
@@ -494,6 +513,9 @@ impl KodoEngine {
             Screen::Settings => {
                 let cat_id = self.current_settings_cat_id();
                 self.nav_stack.reset_to(NavRoute::Settings(cat_id));
+                let row_len = self.active_settings_rows().len();
+                self.set_row_idx = self.set_row_idx.min(row_len.saturating_sub(1));
+                self.sync_settings_scroll(true);
             }
             Screen::CarPlayStandby => {
                 if self.standby_mode == StandbyMode::Pairing
@@ -523,8 +545,9 @@ impl KodoEngine {
         self.springs.cam_yaw.snap(0.0);
         self.springs.cam_pitch.snap(dest_pitch);
 
-        let cur_row_screen_y =
-            (self.springs.row_y.v - self.springs.set_scroll_y.v).clamp(150.0, 440.0);
+        let set_layout = self.settings_list_layout();
+        let cur_row_screen_y = (self.springs.row_y.v - self.springs.set_scroll_y.v)
+            .clamp((set_layout.row_top - 34.0).max(80.0), 440.0);
         let (fx, fy) = match scr {
             Screen::Home => (400.0, 236.0),
             Screen::Maps => (400.0, if self.map_pack_loaded { 326.0 } else { 266.0 }),

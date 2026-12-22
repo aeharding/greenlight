@@ -287,7 +287,6 @@ impl KodoEngine {
                     self.set_row_idx = 0;
                     self.set_scroll_idx = 0;
                     self.set_zone = SettingsZone::Rail;
-                    self.sync_settings_scroll(true);
                     if self.screen == Screen::Settings
                         || matches!(
                             self.nav_stack.top(),
@@ -296,6 +295,7 @@ impl KodoEngine {
                     {
                         self.nav_stack.reset_to(super::NavRoute::Settings(cat_id));
                     }
+                    self.sync_settings_scroll(true);
                 }
             }
             KodoInput::SystemLifecycleUpdated(state) => {
@@ -468,10 +468,7 @@ impl KodoEngine {
                     // Drive or rolled forward, exit Adjust cleanly!
                     if self.screen == Screen::Settings
                         && self.set_zone == SettingsZone::Adjust
-                        && let Some(row) = self
-                            .settings
-                            .get(self.set_cat_idx)
-                            .and_then(|c| c.rows.get(self.set_row_idx))
+                        && let Some(row) = self.active_settings_rows().get(self.set_row_idx)
                         && self.setting_row_disabled_badge(row.id).is_some()
                     {
                         self.set_zone = SettingsZone::Pane;
@@ -491,10 +488,7 @@ impl KodoEngine {
                 if ignition != IgnitionState::Run
                     && self.screen == Screen::Settings
                     && self.set_zone == SettingsZone::Adjust
-                    && let Some(row) = self
-                        .settings
-                        .get(self.set_cat_idx)
-                        .and_then(|c| c.rows.get(self.set_row_idx))
+                    && let Some(row) = self.active_settings_rows().get(self.set_row_idx)
                     && self.setting_row_disabled_badge(row.id).is_some()
                 {
                     self.set_zone = SettingsZone::Pane;

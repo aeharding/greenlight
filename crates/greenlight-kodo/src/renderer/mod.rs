@@ -2466,6 +2466,17 @@ impl KodoRenderer {
     }
 
     fn flush_ribbons(&mut self, mvp: &[f32; 16], feather: bool) {
+        self.flush_ribbons_with_feather(
+            mvp,
+            feather.then_some(crate::layout::SETTINGS_LIST_STANDARD.feather()),
+        );
+    }
+
+    pub(super) fn flush_ribbons_with_feather(
+        &mut self,
+        mvp: &[f32; 16],
+        feather: Option<[f32; 5]>,
+    ) {
         let req_count = self.ribbons.vertices().len();
         if req_count == 0 {
             return;
@@ -2492,9 +2503,9 @@ impl KodoRenderer {
             (gl.blend_func)(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
             (gl.use_program)(ribbon_prog.prog);
             (gl.uniform_matrix_4fv)(ribbon_prog.u_mvp, 1, GL_FALSE, mvp.as_ptr());
-            if feather {
-                (gl.uniform_4f)(ribbon_prog.u_feather, 1.0, 130.0, 161.0, 424.0);
-                (gl.uniform_2f)(ribbon_prog.u_feather_bot, 458.0, 476.0);
+            if let Some([top0, top1, bot0, bot_mid, bot_end]) = feather {
+                (gl.uniform_4f)(ribbon_prog.u_feather, 1.0, top0, top1, bot0);
+                (gl.uniform_2f)(ribbon_prog.u_feather_bot, bot_mid, bot_end);
             } else {
                 (gl.uniform_4f)(ribbon_prog.u_feather, 0.0, 0.0, 0.0, 0.0);
                 (gl.uniform_2f)(ribbon_prog.u_feather_bot, 0.0, 0.0);
@@ -2546,6 +2557,13 @@ impl KodoRenderer {
     }
 
     fn flush_text(&mut self, mvp: &[f32; 16], feather: bool) {
+        self.flush_text_with_feather(
+            mvp,
+            feather.then_some(crate::layout::SETTINGS_LIST_STANDARD.feather()),
+        );
+    }
+
+    pub(super) fn flush_text_with_feather(&mut self, mvp: &[f32; 16], feather: Option<[f32; 5]>) {
         let req_count = self.text.vertices().len();
         if req_count == 0 {
             return;
@@ -2578,9 +2596,9 @@ impl KodoRenderer {
             (gl.active_texture)(GL_TEXTURE0);
             (gl.bind_texture)(GL_TEXTURE_2D, tex_msdf);
             (gl.uniform_1i)(msdf_prog.u_atlas, 0);
-            if feather {
-                (gl.uniform_4f)(msdf_prog.u_feather, 1.0, 130.0, 161.0, 424.0);
-                (gl.uniform_2f)(msdf_prog.u_feather_bot, 458.0, 476.0);
+            if let Some([top0, top1, bot0, bot_mid, bot_end]) = feather {
+                (gl.uniform_4f)(msdf_prog.u_feather, 1.0, top0, top1, bot0);
+                (gl.uniform_2f)(msdf_prog.u_feather_bot, bot_mid, bot_end);
             } else {
                 (gl.uniform_4f)(msdf_prog.u_feather, 0.0, 0.0, 0.0, 0.0);
                 (gl.uniform_2f)(msdf_prog.u_feather_bot, 0.0, 0.0);

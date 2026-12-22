@@ -7,12 +7,11 @@ use super::{
     CARPLAY_UNBLUR_SECS, FmMode, HOME_STOP_CARPLAY, KodoAction, KodoEngine, KodoFrameState,
     MapOrientation, REVERSE_ENTRY_TRANSITION_SECS, REVERSE_EXIT_CARPLAY_UNBLUR_SECS,
     REVERSE_EXIT_HOLD_TIMEOUT_SECS, REVERSE_EXIT_NATIVE_DISSOLVE_SECS, REVERSE_WARMUP_TIMEOUT_SECS,
-    ReverseExitPhase, SET_ROW_PITCH, SET_ROW_TOP, SET_VISIBLE_ROWS, STANDBY_ROW_PITCH,
-    STANDBY_ROW_TOP, Screen, SettingsZone, StandbyMode, VOL_ENTER_SECS, VOL_EXIT_SECS,
-    VOL_HOLD_ACTIVE_SECS, VOL_HOLD_MUTED_SECS, VOL_PEARL_OFF_LUMA, VOL_PEARL_ON_LUMA, VehicleZone,
-    VolHudPhase, WAKE_REVEAL_SECS, acc_off_exhale_wake, compute_3d_poses_with_transitions,
-    ease_out_cubic, ease_out_cubic_01, freq_to_x, get_vol_stream_colors, preset_center_x,
-    settings_cat_x, station_for_freq,
+    ReverseExitPhase, STANDBY_ROW_PITCH, STANDBY_ROW_TOP, Screen, SettingsZone, StandbyMode,
+    VOL_ENTER_SECS, VOL_EXIT_SECS, VOL_HOLD_ACTIVE_SECS, VOL_HOLD_MUTED_SECS, VOL_PEARL_OFF_LUMA,
+    VOL_PEARL_ON_LUMA, VehicleZone, VolHudPhase, WAKE_REVEAL_SECS, acc_off_exhale_wake,
+    compute_3d_poses_with_transitions, ease_out_cubic, ease_out_cubic_01, freq_to_x,
+    get_vol_stream_colors, preset_center_x, settings_cat_x, station_for_freq,
 };
 
 impl KodoEngine {
@@ -359,14 +358,15 @@ impl KodoEngine {
         // `set_scroll_y` rubber-band spring if coasting past top (`0`) or bottom (`max_px`).
         const SET_SCROLL_DECAY: f32 = 6.5;
         const SET_SCROLL_STOP_VY: f32 = 12.0;
+        let set_layout = self.settings_list_layout();
         let set_dragging = self.drag.is_some_and(|d| d.mode == DragMode::SetScroll);
         if self.screen == Screen::Settings
             && !set_dragging
             && self.set_scroll_inertia_vy.abs() >= SET_SCROLL_STOP_VY
         {
-            let row_len = self.settings[self.set_cat_idx].rows.len();
-            let max_top = row_len.saturating_sub(SET_VISIBLE_ROWS);
-            let max_px = (max_top as f32) * SET_ROW_PITCH;
+            let row_len = self.active_settings_rows().len();
+            let max_top = row_len.saturating_sub(set_layout.visible_rows);
+            let max_px = (max_top as f32) * set_layout.row_pitch;
             let next_y = self.springs.set_scroll_y.v + self.set_scroll_inertia_vy * dt;
             if next_y < 0.0 || next_y > max_px {
                 let edge_y = next_y.clamp(0.0, max_px);
@@ -377,8 +377,8 @@ impl KodoEngine {
                 self.set_scroll_inertia_vy = 0.0;
             } else {
                 self.springs.set_scroll_y.snap(next_y);
-                self.set_scroll_idx =
-                    ((next_y / SET_ROW_PITCH).round() as isize).clamp(0, max_top as isize) as usize;
+                self.set_scroll_idx = ((next_y / set_layout.row_pitch).round() as isize)
+                    .clamp(0, max_top as isize) as usize;
                 self.set_scroll_inertia_vy *= (-SET_SCROLL_DECAY * dt).exp();
                 if self.set_scroll_inertia_vy.abs() < SET_SCROLL_STOP_VY {
                     self.set_scroll_inertia_vy = 0.0;
@@ -545,9 +545,10 @@ impl KodoEngine {
         self.springs.vehicle_regen_glow.target = if regen_active { 1.0 } else { 0.0 };
         self.springs.vehicle_supply_glow.target = if supply_active { 1.0 } else { 0.0 };
 
-        self.springs.row_y.target = SET_ROW_TOP + (self.set_row_idx as f32) * SET_ROW_PITCH;
-        let set_row_len = self.settings[self.set_cat_idx].rows.len();
-        let is_scrollable = set_row_len > SET_VISIBLE_ROWS;
+        self.springs.row_y.target =
+            set_layout.row_top + (self.set_row_idx as f32) * set_layout.row_pitch;
+        let set_row_len = self.active_settings_rows().len();
+        let is_scrollable = set_row_len > set_layout.visible_rows;
         let scroll_vel_eff = self
             .springs
             .set_scroll_y
@@ -742,8 +743,8 @@ impl KodoEngine {
         self.update_vol_pearl_target();
 
         // Ambient focus aura target
-        let cur_row_screen_y =
-            (self.springs.row_y.v - self.springs.set_scroll_y.v).clamp(150.0, 440.0);
+        let cur_row_screen_y = (self.springs.row_y.v - self.springs.set_scroll_y.v)
+            .clamp((set_layout.row_top - 34.0).max(80.0), 440.0);
         match base_screen {
             Screen::CarPlay | Screen::Reverse => {}
             Screen::Home => {

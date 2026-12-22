@@ -448,38 +448,24 @@ pub fn mzd_hello_to_kodo_vehicle_state(
     st.eq_verified = [false; 7];
     st.bcm_verified = [false; VEHICLE_BCM_COUNT];
 
-    for desc in &hello.audio_eq {
-        if desc.support == CapabilitySupport::Verified && desc.live_tx {
-            st.eq_verified[audio_eq_param_slot(desc.param)] = true;
-        }
-    }
-    if hello.audio_eq.is_empty() && hello.verified_eq_mask != 0 {
-        for &mzd_p in &AUDIO_EQ_UI_ORDER {
-            if (hello.verified_eq_mask & mzd_p.mask_bit()) != 0 {
-                st.eq_verified[audio_eq_param_slot(mzd_p)] = true;
-            }
-        }
+    for &param in &AUDIO_EQ_UI_ORDER {
+        st.eq_verified[audio_eq_param_slot(param)] = hello.is_eq_live(param);
     }
 
-    for desc in &hello.vehicle_settings {
-        if desc.support == CapabilitySupport::Verified && desc.live_tx {
-            let resolved = if desc.key_id != MzdVehicleSettingKey::Custom {
-                desc.key_id
-            } else {
-                MzdVehicleSettingKey::from_key_str(&desc.key)
-            };
-            if let Some(slot) = vehicle_setting_key_slot(resolved) {
-                st.bcm_verified[slot] = true;
-            }
+    for &key in &VEHICLE_BCM_UI_ORDER {
+        if let Some(slot) = vehicle_setting_key_slot(key) {
+            st.bcm_verified[slot] = hello.is_setting_live(key);
         }
     }
-    if hello.vehicle_settings.is_empty() && hello.verified_bcm_mask != 0 {
-        for &key in &VEHICLE_BCM_UI_ORDER {
-            if (hello.verified_bcm_mask & key.mask_bit()) != 0
-                && let Some(slot) = vehicle_setting_key_slot(key)
-            {
-                st.bcm_verified[slot] = true;
-            }
+    // Preserve string-key descriptor compatibility if a Layer-1 server sends `key_id == Custom`.
+    for desc in &hello.vehicle_settings {
+        if desc.key_id == MzdVehicleSettingKey::Custom
+            && desc.support == CapabilitySupport::Verified
+            && desc.live_tx
+            && let Some(slot) =
+                vehicle_setting_key_slot(MzdVehicleSettingKey::from_key_str(&desc.key))
+        {
+            st.bcm_verified[slot] = true;
         }
     }
     st

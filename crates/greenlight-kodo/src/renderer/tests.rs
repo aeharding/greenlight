@@ -6821,3 +6821,144 @@ fn wave30_vehicle_v3_all_4_ieloop_states_skyline_recent_drives_and_drilldown_zer
     );
     check_frames(&mut eng, &mut now, "W30/2Tab Non-iELOOP", 10);
 }
+
+#[test]
+fn wave32b_grouped_vehicle_settings_subpages_and_system_units_zero_vbo_grow() {
+    use crate::state::{
+        CapabilitySupport, HalHello, HardKey, IgnitionState, KodoInput, KodoVehicleState, NavRoute,
+        Screen, SettingCategoryId, VEHICLE_BCM_UI_ORDER, VehicleGear, VehicleSettingDescriptor,
+        VehicleSettingValue, VehicleSettingsGroup, vehicle_setting_default_i32,
+    };
+    use mzd_protocol::{GuestStorageBacking, GuestStorageInfo, VehicleRegion};
+
+    let _guard = mock_gl::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    mock_gl::reset_counters();
+    let mut ren = KodoRenderer::new(
+        mock_gl::make_gl(mock_gl::MODE_GLES2_GC2000),
+        MsdfAtlas::builtin(),
+    )
+    .expect("GLES2 GC2000 renderer");
+    let mut eng = KodoEngine::new_live();
+    let mut now = 1.0f64;
+    eng.handle_input(KodoInput::WakeSleep { awake: true }, now);
+    eng.handle_input(KodoInput::IgnitionStateChanged(IgnitionState::Run), now);
+    eng.handle_input(
+        KodoInput::VehicleMotionUpdated {
+            speed_kph_x10: 0,
+            gear: VehicleGear::Park,
+            parking_brake: true,
+        },
+        now,
+    );
+    eng.handle_input(KodoInput::GoScreen(Screen::Home), now);
+    for _ in 0..60 {
+        now += 1.0 / 60.0;
+        eng.step(1.0 / 60.0, now);
+        ren.render_frame(&eng, 0);
+    }
+    assert!(ren.is_deferred_warm_allowed());
+    while ren.warm_next_deferred() {}
+    assert!(ren.is_all_warmed());
+    mock_gl::reset_counters();
+    let hello = HalHello {
+        board_id: "mazda-gen1-imx6q".into(),
+        display: [800, 480],
+        has_backup_camera: true,
+        has_carplay: true,
+        has_tuner: true,
+        has_hud: true,
+        hud_support: CapabilitySupport::Verified,
+        hud_live_tx_enabled: true,
+        bose_amp: true,
+        max_volume: 63,
+        region: VehicleRegion::NorthAmerica,
+        boot1_bytes: 0,
+        verified_eq_mask: 0,
+        verified_bcm_mask: VEHICLE_BCM_UI_ORDER
+            .iter()
+            .fold(0u32, |acc, &k| acc | k.mask_bit()),
+        audio_eq: Vec::new(),
+        vehicle_settings: VEHICLE_BCM_UI_ORDER
+            .iter()
+            .map(|&k| VehicleSettingDescriptor {
+                key_id: k,
+                key: k.as_str().into(),
+                support: CapabilitySupport::Verified,
+                value_kind: u8::from(!k.is_bool()),
+                live_tx: true,
+            })
+            .collect(),
+        guest_storage: GuestStorageInfo {
+            path: "/var/lib/mzd/guest/greenlight".into(),
+            backing: GuestStorageBacking::Memory,
+            quota_bytes: 0,
+        },
+    };
+    let veh_st = KodoVehicleState::from_hal_hello(
+        &hello,
+        75,
+        |_| 0,
+        |k| {
+            if k.is_bool() {
+                VehicleSettingValue::Bool(vehicle_setting_default_i32(k) != 0)
+            } else {
+                VehicleSettingValue::Int(vehicle_setting_default_i32(k))
+            }
+        },
+    );
+    eng.handle_input(KodoInput::VehicleCapabilitiesUpdated(veh_st), now);
+    eng.handle_input(KodoInput::GoScreen(Screen::Settings), now);
+    eng.handle_input(
+        KodoInput::FocusSettingsCategory(SettingCategoryId::Vehicle),
+        now,
+    );
+    for _ in 0..20 {
+        now += 1.0 / 60.0;
+        eng.step(1.0 / 60.0, now);
+    }
+
+    let mut check = |eng: &mut KodoEngine, now: &mut f64, tag: &str| {
+        for _ in 0..8 {
+            *now += 1.0 / 60.0;
+            eng.step(1.0 / 60.0, *now);
+            ren.render_frame(eng, 0);
+            let st = ren.last_stats();
+            assert_eq!(st.vbo_grow_count, 0, "[{tag}] unexpected VBO grow");
+            assert!(st.draw_calls > 0, "[{tag}] expected active draw calls");
+        }
+    };
+
+    // 1. Grouped Vehicle root (5 groups)
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), now);
+    check(&mut eng, &mut now, "W32B/VehicleGroupsRoot");
+
+    // 2. Drill into Door Locks & Lighting sub-pages (single flush-left `< <Group Name>` header)
+    eng.handle_input(
+        KodoInput::CommanderRotate(VehicleSettingsGroup::DoorLocks.index() as i8),
+        now,
+    );
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), now);
+    assert_eq!(
+        eng.nav_route(),
+        NavRoute::SettingsGroup(VehicleSettingsGroup::DoorLocks.as_u8())
+    );
+    check(&mut eng, &mut now, "W32B/GroupDoorLocks");
+
+    eng.handle_input(KodoInput::KeyPress(HardKey::Back), now);
+    eng.handle_input(KodoInput::CommanderRotate(1), now); // Lighting
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), now);
+    assert_eq!(
+        eng.nav_route(),
+        NavRoute::SettingsGroup(VehicleSettingsGroup::Lighting.as_u8())
+    );
+    check(&mut eng, &mut now, "W32B/GroupLighting");
+
+    // 3. System tab with 3 regional units at top
+    eng.handle_input(KodoInput::KeyPress(HardKey::Back), now);
+    eng.handle_input(
+        KodoInput::FocusSettingsCategory(SettingCategoryId::System),
+        now,
+    );
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), now);
+    check(&mut eng, &mut now, "W32B/SystemUnits");
+}

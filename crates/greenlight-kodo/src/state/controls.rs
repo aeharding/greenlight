@@ -6,8 +6,8 @@ use super::{
     HOME_STOP_CARPLAY, HOME_STOP_FM, HOME_STOP_MAPS, HOME_STOP_SETTINGS, HOME_STOP_VEHICLE,
     HardKey, KM_PER_MILE, KodoAction, KodoEngine, KodoMaintenanceSchedules, LifecycleOpState,
     MaintenanceAction, MaintenanceEditRowKind, MaintenanceServiceId, MapGuidanceUiState,
-    PAIRING_WINDOW_SECS, SET_ROW_PITCH, SET_ROW_TOP, Screen, SettingKind, SettingsRowAction,
-    SettingsZone, StandbyMode, VehicleTab, VehicleZone,
+    PAIRING_WINDOW_SECS, Screen, SettingKind, SettingsRowAction, SettingsZone, StandbyMode,
+    VehicleTab, VehicleZone,
 };
 
 impl KodoEngine {
@@ -184,21 +184,23 @@ impl KodoEngine {
                                 ((self.phone_inline_action as i32) + delta).clamp(0, 1) as usize;
                             return;
                         }
-                        let row_len = self.settings[self.set_cat_idx].rows.len();
+                        let row_len = self.active_settings_rows().len();
                         if row_len == 0 {
                             return;
                         }
                         self.ripple_energy = 1.0;
+                        let layout = self.settings_list_layout();
                         let max_row = (row_len - 1) as i32;
                         let clamped =
                             ((self.set_row_idx as i32) + delta).clamp(0, max_row) as usize;
                         if clamped == self.set_row_idx {
-                            let cur_row_y = SET_ROW_TOP + (self.set_row_idx as f32) * SET_ROW_PITCH
+                            let cur_row_y = layout.row_top
+                                + (self.set_row_idx as f32) * layout.row_pitch
                                 - self.springs.set_scroll_y.v;
-                            let target_row_y = SET_ROW_TOP
-                                + (self.set_row_idx as f32) * SET_ROW_PITCH
+                            let target_row_y = layout.row_top
+                                + (self.set_row_idx as f32) * layout.row_pitch
                                 - self.springs.set_scroll_y.target;
-                            let visible_band = (SET_ROW_TOP - 28.0)..=444.0;
+                            let visible_band = (layout.row_top - 28.0)..=444.0;
                             if !visible_band.contains(&cur_row_y)
                                 && !visible_band.contains(&target_row_y)
                             {
@@ -212,10 +214,13 @@ impl KodoEngine {
                         }
                     }
                     SettingsZone::Adjust => {
-                        let cat_i = self.set_cat_idx;
+                        let target = self.active_settings_target();
                         let row_i = self.set_row_idx;
-                        let kind = self.settings[cat_i].rows[row_i].kind;
-                        match kind {
+                        let Some(row) = self.active_settings_rows().get(row_i).copied() else {
+                            self.set_zone = SettingsZone::Pane;
+                            return;
+                        };
+                        match row.kind {
                             SettingKind::Slider {
                                 val,
                                 step,
@@ -225,13 +230,13 @@ impl KodoEngine {
                             } => {
                                 self.ripple_energy = 1.0;
                                 let new_val = (val + delta * step).clamp(min, max);
-                                self.set_setting_slider(cat_i, row_i, new_val);
+                                self.set_row_slider_in(target, row_i, new_val);
                             }
                             SettingKind::Cycle { options, idx } => {
                                 self.ripple_energy = 1.0;
                                 let len = options.len() as i32;
                                 let new_idx = ((idx as i32) + delta).rem_euclid(len) as usize;
-                                self.set_setting_cycle(cat_i, row_i, new_idx);
+                                self.set_row_cycle_in(target, row_i, new_idx);
                             }
                             _ => {}
                         }
@@ -482,11 +487,14 @@ impl KodoEngine {
                             self.execute_expanded_phone_action();
                             return;
                         }
-                        let cur_row_y = SET_ROW_TOP + (self.set_row_idx as f32) * SET_ROW_PITCH
+                        let layout = self.settings_list_layout();
+                        let cur_row_y = layout.row_top
+                            + (self.set_row_idx as f32) * layout.row_pitch
                             - self.springs.set_scroll_y.v;
-                        let target_row_y = SET_ROW_TOP + (self.set_row_idx as f32) * SET_ROW_PITCH
+                        let target_row_y = layout.row_top
+                            + (self.set_row_idx as f32) * layout.row_pitch
                             - self.springs.set_scroll_y.target;
-                        let visible_band = (SET_ROW_TOP - 28.0)..=444.0;
+                        let visible_band = (layout.row_top - 28.0)..=444.0;
                         // If the driver touch-scrolled the highlighted row off-screen (and no scroll
                         // animation is already bringing it back), Commander Push brings it into view
                         // rather than blindly toggling an invisible setting!
@@ -496,12 +504,14 @@ impl KodoEngine {
                             self.sync_settings_scroll(false);
                             return;
                         }
-                        let cat_i = self.set_cat_idx;
+                        let target = self.active_settings_target();
                         let row_i = self.set_row_idx;
-                        let row = self.settings[cat_i].rows[row_i];
+                        let Some(row) = self.active_settings_rows().get(row_i).copied() else {
+                            return;
+                        };
                         match row.kind {
                             SettingKind::Toggle { on } => {
-                                self.set_setting_toggle(cat_i, row_i, !on);
+                                self.set_row_toggle_in(target, row_i, !on);
                             }
                             SettingKind::Slider { .. } | SettingKind::Cycle { .. } => {
                                 if let Some(badge) = self.setting_row_disabled_badge(row.id) {
@@ -607,7 +617,7 @@ impl KodoEngine {
                 if self.set_zone == SettingsZone::Adjust {
                     self.set_zone = SettingsZone::Pane;
                 } else {
-                    let _ = self.nav_stack.pop();
+                    self.close_vehicle_settings_group();
                 }
             }
             NavRoute::Settings(_) => {
@@ -918,6 +928,7 @@ impl KodoEngine {
                 } else if self.screen == Screen::Settings && self.expanded_phone_idx.is_some() {
                     self.collapse_expanded_phone(false);
                 } else if self.screen == Screen::Settings
+                    && self.active_settings_group().is_none()
                     && self.set_zone == SettingsZone::Pane
                     && self.set_row_idx == 0
                 {
@@ -971,7 +982,13 @@ impl KodoEngine {
                         self.apply_map_pan_screen_delta(85.0, 0.0);
                     }
                 } else if self.screen == Screen::Settings {
-                    self.step_settings_category(-1);
+                    if self.active_settings_group().is_some() {
+                        if self.set_zone == SettingsZone::Adjust {
+                            self.cmd_rotate(-1);
+                        }
+                    } else {
+                        self.step_settings_category(-1);
+                    }
                 } else if self.screen == Screen::Vehicle {
                     self.step_vehicle_tab(-1);
                 } else {
@@ -999,7 +1016,13 @@ impl KodoEngine {
                         self.apply_map_pan_screen_delta(-85.0, 0.0);
                     }
                 } else if self.screen == Screen::Settings {
-                    self.step_settings_category(1);
+                    if self.active_settings_group().is_some() {
+                        if self.set_zone == SettingsZone::Adjust {
+                            self.cmd_rotate(1);
+                        }
+                    } else {
+                        self.step_settings_category(1);
+                    }
                 } else if self.screen == Screen::Vehicle {
                     self.step_vehicle_tab(1);
                 } else {
@@ -1070,9 +1093,11 @@ impl KodoEngine {
                 self.vehicle_maint_adjusting = false;
                 // Wait for `mzdd` `AckStatus::Ok` before persisting `oil_flexible` into
                 // `settings.json` (and roll back cleanly via `OilMonitorModeReverted` on rejection).
-                self.push_action(KodoAction::MaintenanceAction(
-                    MaintenanceAction::set_oil_monitor_mode(if next_flex { 2 } else { 1 }),
-                ));
+                self.push_action(KodoAction::MaintenanceAction(if next_flex {
+                    MaintenanceAction::set_oil_monitor_flexible()
+                } else {
+                    MaintenanceAction::set_oil_monitor_fixed()
+                }));
             }
             MaintenanceEditRowKind::DistanceSlider | MaintenanceEditRowKind::TimeSlider => {
                 self.vehicle_maint_adjusting = !self.vehicle_maint_adjusting;
@@ -1209,7 +1234,7 @@ impl KodoEngine {
     /// `Rail`/`Pane`/`Adjust` zone (clamped at ends, zero wrap-around, auto-exits `Adjust` and
     /// collapses any inline-expanded phone row while preserving `Rail` vs `Pane` browse context).
     fn step_settings_category(&mut self, delta: i32) {
-        if self.settings.is_empty() || delta == 0 {
+        if self.settings.is_empty() || delta == 0 || self.active_settings_group().is_some() {
             return;
         }
         self.ripple_energy = 1.0;

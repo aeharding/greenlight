@@ -10391,7 +10391,7 @@ mod tests {
         // 1. User toggles Flexible -> Fixed (value_u8 = 1), mzdd rejects with BlockedByInterlock:
         //    both KodoEngine AND GuestStorage stay Flexible + show oil-mode-specific notice!
         engine.vehicle_telemetry_mut().maint_schedules.oil_flexible = false;
-        let act_to_fixed = MaintenanceAction::set_oil_monitor_mode(1);
+        let act_to_fixed = MaintenanceAction::set_oil_monitor_fixed();
         let ack_blocked = mzd_protocol::HalAck {
             status: AckStatus::BlockedByInterlock,
             detail: String::new(),

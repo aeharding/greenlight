@@ -1,10 +1,6 @@
 //! Zero-SD dual-boot lifecycle state, safety interlocks, and reusable Zero-Box Confirm Overlays (#28, #29, #54, #55).
 
-use mzd_protocol::{
-    IgnitionState, MAINT_ACTION_RESET_AVG_FUEL, MAINT_ACTION_RESET_OIL_CHANGE,
-    MAINT_ACTION_RESET_SCHEDULED_MAINT, MAINT_ACTION_RESET_TIRE_ROTATION, MaintenanceAction,
-    VehicleGear,
-};
+use mzd_protocol::{IgnitionState, MAINT_ACTION_RESET_AVG_FUEL, MaintenanceAction, VehicleGear};
 
 use super::{
     ConfirmKind, InterlockBlockReason, KodoAction, KodoEngine, LifecycleOpKind, LifecycleOpState,
@@ -241,29 +237,17 @@ impl KodoEngine {
                 "Resets flexible engine oil life monitor to 100%.",
             ),
             MaintenanceServiceId::Oil => (
-                MaintenanceAction {
-                    action: MAINT_ACTION_RESET_OIL_CHANGE,
-                    value_u8: 0,
-                    distance_u32: 0,
-                },
+                MaintenanceAction::clear_oil_change(),
                 "Reset Oil Change?",
                 "Resets oil change reminder & clears cluster wrench.",
             ),
             MaintenanceServiceId::Tires => (
-                MaintenanceAction {
-                    action: MAINT_ACTION_RESET_TIRE_ROTATION,
-                    value_u8: 0,
-                    distance_u32: 0,
-                },
+                MaintenanceAction::clear_tire_rotation(),
                 "Reset Tire Rotation?",
                 "Resets tire rotation reminder & clears cluster wrench.",
             ),
             MaintenanceServiceId::Scheduled => (
-                MaintenanceAction {
-                    action: MAINT_ACTION_RESET_SCHEDULED_MAINT,
-                    value_u8: 0,
-                    distance_u32: 0,
-                },
+                MaintenanceAction::clear_scheduled_maint(),
                 "Reset Scheduled Service?",
                 "Resets scheduled maintenance reminder & clears cluster wrench.",
             ),
@@ -277,11 +261,7 @@ impl KodoEngine {
     ) -> Option<(MaintenanceAction, &'static str, &'static str)> {
         match (tab, idx) {
             (VehicleTab::Economy, 0) => Some((
-                MaintenanceAction {
-                    action: MAINT_ACTION_RESET_AVG_FUEL,
-                    value_u8: 1,
-                    distance_u32: 0,
-                },
+                MaintenanceAction::reset_avg_fuel(),
                 "Reset Average Fuel?",
                 "Clears cluster average fuel economy & trip baseline.",
             )),

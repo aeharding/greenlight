@@ -280,9 +280,12 @@ mod macos_preview {
         let wave29_only = args.get(1).map(String::as_str) == Some("--wave29");
         let wave30_only = args.get(1).map(String::as_str) == Some("--wave30");
         let wave32_only = args.get(1).map(String::as_str) == Some("--wave32");
-        let out_dir = if wave29_only || wave30_only || wave32_only {
+        let wave32b_only = args.get(1).map(String::as_str) == Some("--wave32b");
+        let out_dir = if wave29_only || wave30_only || wave32_only || wave32b_only {
             args.get(2).map(PathBuf::from).unwrap_or_else(|| {
-                PathBuf::from(if wave32_only {
+                PathBuf::from(if wave32b_only {
+                    "/tmp/kodo-preview-wave32b"
+                } else if wave32_only {
                     "/tmp/kodo-preview-wave32"
                 } else if wave30_only {
                     "/tmp/kodo-preview-wave30"
@@ -1275,6 +1278,218 @@ mod macos_preview {
                 NavRoute::VehicleMaintDetail(MaintenanceServiceId::Oil)
             );
             shot("01-maint-detail-single-back", &e, &mut renderer)?;
+            return Ok(());
+        }
+
+        if wave32b_only {
+            use greenlight_kodo::state::{
+                AUDIO_EQ_UI_ORDER, CapabilitySupport, HalHello, KodoVehicleState, NavRoute,
+                SettingCategoryId, VEHICLE_BCM_UI_ORDER, VehicleSettingDescriptor,
+                VehicleSettingKey, VehicleSettingValue, VehicleSettingsGroup, audio_eq_bounds,
+                vehicle_setting_default_i32,
+            };
+            use mzd_protocol::{
+                AudioEqDescriptor, GuestStorageBacking, GuestStorageInfo, IgnitionState,
+                VehicleGear, VehicleRegion,
+            };
+
+            let mut wt = 10.0f64;
+            let hello_w32b = HalHello {
+                board_id: "mazda-gen1-imx6q".into(),
+                display: [800, 480],
+                has_backup_camera: true,
+                has_carplay: true,
+                has_tuner: true,
+                has_hud: true,
+                hud_support: CapabilitySupport::Verified,
+                hud_live_tx_enabled: true,
+                bose_amp: true,
+                max_volume: 63,
+                region: VehicleRegion::NorthAmerica,
+                boot1_bytes: 0,
+                verified_eq_mask: 0x7f,
+                verified_bcm_mask: VEHICLE_BCM_UI_ORDER
+                    .iter()
+                    .fold(0u32, |acc, &k| acc | k.mask_bit()),
+                audio_eq: AUDIO_EQ_UI_ORDER
+                    .iter()
+                    .map(|&p| {
+                        let (min, max) = audio_eq_bounds(p);
+                        AudioEqDescriptor {
+                            param: p,
+                            support: CapabilitySupport::Verified,
+                            min,
+                            max,
+                            default: 0,
+                            live_tx: true,
+                        }
+                    })
+                    .collect(),
+                vehicle_settings: VEHICLE_BCM_UI_ORDER
+                    .iter()
+                    .map(|&k| VehicleSettingDescriptor {
+                        key_id: k,
+                        key: k.as_str().to_string(),
+                        support: CapabilitySupport::Verified,
+                        value_kind: u8::from(!k.is_bool()),
+                        live_tx: true,
+                    })
+                    .collect(),
+                guest_storage: GuestStorageInfo {
+                    path: "/var/lib/mzd/guest/greenlight".into(),
+                    backing: GuestStorageBacking::Memory,
+                    quota_bytes: 0,
+                },
+            };
+            let st_w32b = KodoVehicleState::from_hal_hello(
+                &hello_w32b,
+                75,
+                |_| 0,
+                |k| match k {
+                    VehicleSettingKey::HudActive => VehicleSettingValue::Bool(true),
+                    VehicleSettingKey::HudHeight => VehicleSettingValue::Int(4),
+                    VehicleSettingKey::HudBrightness => VehicleSettingValue::Int(6),
+                    VehicleSettingKey::HudAutoBrightness => VehicleSettingValue::Bool(true),
+                    VehicleSettingKey::HudCalibration => VehicleSettingValue::Int(0),
+                    VehicleSettingKey::HudTilt => VehicleSettingValue::Int(0),
+                    VehicleSettingKey::BsmEnabled => VehicleSettingValue::Bool(true),
+                    VehicleSettingKey::BsmVolume => VehicleSettingValue::Int(2),
+                    VehicleSettingKey::LdwsAlertSound => VehicleSettingValue::Int(1),
+                    VehicleSettingKey::LdwsVolume => VehicleSettingValue::Int(2),
+                    VehicleSettingKey::WalkAwayLock => VehicleSettingValue::Bool(true),
+                    VehicleSettingKey::DoorLockMode => VehicleSettingValue::Int(2),
+                    VehicleSettingKey::AutoRelockTimeSec => VehicleSettingValue::Int(60),
+                    VehicleSettingKey::KeylessUnlockMode => VehicleSettingValue::Int(1),
+                    VehicleSettingKey::KeylessBeepVolume => VehicleSettingValue::Int(2),
+                    VehicleSettingKey::AutoHeadlightSensitivity => VehicleSettingValue::Int(3),
+                    VehicleSettingKey::HeadlightOffTimerSec => VehicleSettingValue::Int(30),
+                    VehicleSettingKey::HighBeamControl => VehicleSettingValue::Bool(true),
+                    VehicleSettingKey::AfsEnabled => VehicleSettingValue::Bool(true),
+                    VehicleSettingKey::DrlEnabled => VehicleSettingValue::Bool(true),
+                    VehicleSettingKey::ComingHomeLightSec => VehicleSettingValue::Int(30),
+                    VehicleSettingKey::LeavingHomeLight => VehicleSettingValue::Bool(true),
+                    VehicleSettingKey::HeadlightOnWarningVol => VehicleSettingValue::Int(1),
+                    VehicleSettingKey::InteriorLightTimeoutSec => VehicleSettingValue::Int(15),
+                    VehicleSettingKey::InteriorLightDoorOpenMin => VehicleSettingValue::Int(10),
+                    VehicleSettingKey::ThreeBlinkTurnSignal => VehicleSettingValue::Bool(true),
+                    VehicleSettingKey::TurnSignalVolume => VehicleSettingValue::Int(1),
+                    VehicleSettingKey::RainSensingWipers => VehicleSettingValue::Bool(true),
+                    VehicleSettingKey::DistanceUnitMiles => VehicleSettingValue::Bool(true),
+                    VehicleSettingKey::TempUnitFahrenheit => VehicleSettingValue::Bool(true),
+                    VehicleSettingKey::FuelTripASync => VehicleSettingValue::Bool(true),
+                    _ if k.is_bool() => {
+                        VehicleSettingValue::Bool(vehicle_setting_default_i32(k) != 0)
+                    }
+                    _ => VehicleSettingValue::Int(vehicle_setting_default_i32(k)),
+                },
+            );
+
+            let make_w32b_engine = |wt_ref: &mut f64| -> KodoEngine {
+                let mut e = KodoEngine::new_live();
+                e.handle_input(KodoInput::WakeSleep { awake: true }, *wt_ref);
+                e.handle_input(
+                    KodoInput::ClockSync {
+                        hour_24: 10,
+                        minute: 42,
+                        date_label: StackStr::from_str_trunc("MON · DEC 21"),
+                        clock_valid: true,
+                        outside_temp_f: Some(68),
+                    },
+                    *wt_ref,
+                );
+                e.handle_input(
+                    KodoInput::CarPlayDeviceName(StackStr::from_str_trunc("Alexander's iPhone")),
+                    *wt_ref,
+                );
+                e.set_paired_devices(&[PairedDeviceUi::new("Alexander's iPhone", true, false)]);
+                e.handle_input(KodoInput::CarPlayConnected(true), *wt_ref);
+                e.handle_input(KodoInput::IgnitionStateChanged(IgnitionState::Run), *wt_ref);
+                e.handle_input(
+                    KodoInput::VehicleMotionUpdated {
+                        speed_kph_x10: 0,
+                        gear: VehicleGear::Park,
+                        parking_brake: true,
+                    },
+                    *wt_ref,
+                );
+                e.handle_input(KodoInput::VehicleCapabilitiesUpdated(st_w32b), *wt_ref);
+                e.handle_input(KodoInput::GoScreen(Screen::Settings), *wt_ref);
+                step_settled(&mut e, 25, wt_ref);
+                e
+            };
+
+            // 01. Settings -> Vehicle root (all 5 OEM groups fit cleanly with zero scroll)
+            let mut e1 = make_w32b_engine(&mut wt);
+            e1.handle_input(
+                KodoInput::FocusSettingsCategory(SettingCategoryId::Vehicle),
+                wt,
+            );
+            e1.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), wt); // Enter Pane (row 0)
+            e1.handle_input(KodoInput::CommanderRotate(2), wt); // Highlight Door Locks
+            step_settled(&mut e1, 55, &mut wt);
+            assert_eq!(
+                e1.nav_route(),
+                NavRoute::Settings(SettingCategoryId::Vehicle)
+            );
+            assert_eq!(e1.active_settings_rows().len(), 5);
+            shot("01-settings-vehicle-groups", &e1, &mut renderer)?;
+
+            // 02. Settings -> Vehicle -> Door Locks sub-page (single flush-left `< Door Locks`, 5 rows zero scroll)
+            let mut e2 = make_w32b_engine(&mut wt);
+            e2.handle_input(
+                KodoInput::FocusSettingsCategory(SettingCategoryId::Vehicle),
+                wt,
+            );
+            e2.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), wt);
+            e2.handle_input(
+                KodoInput::CommanderRotate(VehicleSettingsGroup::DoorLocks.index() as i8),
+                wt,
+            );
+            e2.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), wt); // Open Door Locks!
+            e2.handle_input(KodoInput::CommanderRotate(1), wt); // Highlight Door Lock Mode
+            step_settled(&mut e2, 55, &mut wt);
+            assert_eq!(
+                e2.nav_route(),
+                NavRoute::SettingsGroup(VehicleSettingsGroup::DoorLocks.as_u8())
+            );
+            assert_eq!(e2.active_settings_rows().len(), 5);
+            shot("02-settings-group-locks", &e2, &mut renderer)?;
+
+            // 03. Settings -> Vehicle -> Lighting sub-page (single flush-left `< Lighting`, 10 rows + scroll filament)
+            let mut e3 = make_w32b_engine(&mut wt);
+            e3.handle_input(
+                KodoInput::FocusSettingsCategory(SettingCategoryId::Vehicle),
+                wt,
+            );
+            e3.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), wt);
+            e3.handle_input(
+                KodoInput::CommanderRotate(VehicleSettingsGroup::Lighting.index() as i8),
+                wt,
+            );
+            e3.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), wt); // Open Lighting!
+            e3.handle_input(KodoInput::CommanderRotate(2), wt); // Highlight High Beam Control
+            step_settled(&mut e3, 55, &mut wt);
+            assert_eq!(
+                e3.nav_route(),
+                NavRoute::SettingsGroup(VehicleSettingsGroup::Lighting.as_u8())
+            );
+            assert_eq!(e3.active_settings_rows().len(), 10);
+            shot("03-settings-group-lighting", &e3, &mut renderer)?;
+
+            // 04. Settings -> System tab (3 regional units cleanly at top above Amplifier / Storage)
+            let mut e4 = make_w32b_engine(&mut wt);
+            e4.handle_input(
+                KodoInput::FocusSettingsCategory(SettingCategoryId::System),
+                wt,
+            );
+            e4.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), wt); // Enter System Pane
+            step_settled(&mut e4, 55, &mut wt);
+            assert_eq!(
+                e4.nav_route(),
+                NavRoute::Settings(SettingCategoryId::System)
+            );
+            shot("04-settings-system-units", &e4, &mut renderer)?;
+
             return Ok(());
         }
 
