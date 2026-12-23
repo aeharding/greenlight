@@ -7,13 +7,13 @@ use core::fmt::Write as _;
 use mzd_protocol::{
     ADAS_FAULT_ACC_FAIL, ADAS_FAULT_CAM_OVERTEMP, ADAS_FAULT_DRSS_FAIL, ADAS_FAULT_PCS_FAIL,
     ADAS_FAULT_RADAR_BLOCKED, ADAS_FAULT_SCBS_BLOCKED, ADAS_FAULT_SCBS_UNAVAIL, BODY_VALID_FBCM,
-    BODY_VALID_LIGHTS_WIPERS, BODY_VALID_STOP_HAZARD, BSM_RCTA_BSM_OFF, BSM_RCTA_BUZZER,
-    BSM_RCTA_LEFT, BSM_RCTA_RIGHT, BodyLightingWipersEvent, DOOR_AJAR_DRIVER, DOOR_AJAR_PASSENGER,
-    DOOR_AJAR_REAR_LEFT, DOOR_AJAR_REAR_RIGHT, EEM_VALID_IELOOP_BARS, EEM_VALID_IELOOP_FLOW,
-    EEM_VALID_IELOOP_TOTALS, EEM_VALID_ISTOP_READINESS, EEM_VALID_ISTOP_STATE, EEM_VALID_PULSES,
-    EEM_VALID_UNITS, EXT_LAMP_HEADLIGHT_FAULT, EXT_LAMP_PARK, EnergyEconomyEvent,
-    ISTOP_FLAG_DENY_AC, ISTOP_FLAG_DENY_BATT, ISTOP_FLAG_LAMP_AMBER, ISTOP_FLAG_LAMP_GREEN,
-    ISTOP_FLAG_PT_READY, ISTOP_FLAG_READY, IgnitionState, KEYLESS_VALID_STATUS, KeylessDriverEvent,
+    BODY_VALID_LIGHTS_WIPERS, BSM_RCTA_BSM_OFF, BSM_RCTA_BUZZER, BSM_RCTA_LEFT, BSM_RCTA_RIGHT,
+    BodyLightingWipersEvent, DOOR_AJAR_DRIVER, DOOR_AJAR_PASSENGER, DOOR_AJAR_REAR_LEFT,
+    DOOR_AJAR_REAR_RIGHT, EEM_VALID_IELOOP_BARS, EEM_VALID_IELOOP_FLOW, EEM_VALID_IELOOP_TOTALS,
+    EEM_VALID_ISTOP_READINESS, EEM_VALID_ISTOP_STATE, EEM_VALID_PULSES, EEM_VALID_UNITS,
+    EXT_LAMP_HEADLIGHT_FAULT, EXT_LAMP_PARK, EnergyEconomyEvent, ISTOP_FLAG_DENY_AC,
+    ISTOP_FLAG_DENY_BATT, ISTOP_FLAG_LAMP_AMBER, ISTOP_FLAG_LAMP_GREEN, ISTOP_FLAG_PT_READY,
+    ISTOP_FLAG_READY, IgnitionState, KEYLESS_VALID_STATUS, KeylessDriverEvent,
     MAINT_SCHED_DIST_MAX, MAINT_VALID_MAINT_WRENCH, MAINT_VALID_OIL_DTR_ACTIVE,
     MAINT_VALID_OIL_LEVEL_MONITOR, MAINT_VALID_OIL_LEVEL_SENS_WARN, MAINT_VALID_OLS_VARIANT,
     MaintenanceAction, MaintenanceEvent, OCCUPANT_CRASH_FUEL_CUTOFF, PowertrainTelemetry,
@@ -1394,11 +1394,51 @@ impl VehicleStatusModel {
             && (self.safety.bsm_rcta_flags & BSM_RCTA_BSM_OFF) != 0
     }
 
-    /// True when keyless status or exterior lighting groups have been observed.
+    /// True when keyless status (`0x0105`) or exterior lighting (`0x0101`) has been observed.
     #[inline]
     pub const fn key_or_lights_observed(&self) -> bool {
         (self.keyless.valid_mask & KEYLESS_VALID_STATUS) != 0
-            || (self.body.valid_mask & (BODY_VALID_LIGHTS_WIPERS | BODY_VALID_STOP_HAZARD)) != 0
+            || (self.body.valid_mask & BODY_VALID_LIGHTS_WIPERS) != 0
+    }
+
+    /// Format the calm-mode `Key & Lights` summary strictly from observed `KEYLESS_VALID_STATUS`
+    /// (`0x0105`) and `BODY_VALID_LIGHTS_WIPERS` (`0x0101`) bits. Returns `None` when neither
+    /// group has been observed (never fabricating `"Active"` from unrelated `0x0120` stop/hazard
+    /// frames, and keeping concise `"Key OK"` semantics in Calm Mode without inverting
+    /// `Key_Green_Cntrl`).
+    pub fn calm_key_lights_label(&self) -> Option<StackStr<32>> {
+        let has_key = (self.keyless.valid_mask & KEYLESS_VALID_STATUS) != 0;
+        let has_lights = (self.body.valid_mask & BODY_VALID_LIGHTS_WIPERS) != 0;
+        let key_str = has_key.then_some("Key OK");
+        let light_str = if has_lights {
+            Some(if self.high_beams_on() {
+                "High Beams"
+            } else if self.low_beams_on() {
+                "Low Beams"
+            } else if self.park_lamps_on() {
+                "Park Lamps"
+            } else {
+                "Lights Off"
+            })
+        } else {
+            None
+        };
+        let mut out = StackStr::<32>::new();
+        match (key_str, light_str) {
+            (Some(k), Some(l)) => {
+                let _ = write!(out, "{k} · {l}");
+                Some(out)
+            }
+            (Some(k), None) => {
+                let _ = write!(out, "{k}");
+                Some(out)
+            }
+            (None, Some(l)) => {
+                let _ = write!(out, "{l}");
+                Some(out)
+            }
+            (None, None) => None,
+        }
     }
 
     /// Build the exact single- or multi-door cabin-door ajar warning item (strictly 4 cabin doors,

@@ -314,19 +314,22 @@ pub fn write_wpa_config_secure(path: &Path, content: &str) -> Result<(), WifiErr
 }
 
 /// Sync a file cleanly across Linux ext4/tmpfs and macOS APFS without silently ignoring real I/O
-/// errors (falls back from macOS `F_FULLFSYNC` to `libc::fsync` only on `EINVAL`/`ENOTSUP`).
+/// errors (falls back from macOS `F_FULLFSYNC` to `libc::fsync` only on `EINVAL`/`ENOTSUP`,
+/// retrying on `EINTR`).
 fn sync_file_strict(file: &File) -> io::Result<()> {
     match file.sync_all() {
         Ok(()) => Ok(()),
-        Err(e) if is_fullfsync_unsupported(&e) => {
+        Err(e) if is_fullfsync_unsupported(&e) => loop {
             // SAFETY: `file.as_raw_fd()` is a valid open descriptor owned by `file`.
             let rc = unsafe { libc::fsync(file.as_raw_fd()) };
             if rc == 0 {
-                Ok(())
-            } else {
-                Err(io::Error::last_os_error())
+                return Ok(());
             }
-        }
+            let err = io::Error::last_os_error();
+            if err.kind() != io::ErrorKind::Interrupted {
+                return Err(err);
+            }
+        },
         Err(e) => Err(e),
     }
 }
@@ -342,7 +345,7 @@ fn is_fullfsync_unsupported(err: &io::Error) -> bool {
 /// Overwrite `wpa_supplicant.conf` contents with zeros and `fsync` BEFORE unlinking.
 /// Never follows symlinks (`O_NOFOLLOW`).
 pub fn remove_wpa_config_secure(path: &Path) -> Result<(), WifiError> {
-    let mut flush_or_sync_err: Option<WifiError> = None;
+    let mut teardown_err: Option<WifiError> = None;
     match OpenOptions::new()
         .write(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
@@ -356,21 +359,27 @@ pub fn remove_wpa_config_secure(path: &Path) -> Result<(), WifiError> {
                 let zeros = [0u8; 4096];
                 while remaining > 0 {
                     let chunk = remaining.min(zeros.len() as u64) as usize;
-                    f.write_all(&zeros[..chunk]).map_err(|e| {
-                        WifiError::TeardownFailed(format!("zeroize {}: {e}", path.display()))
-                    })?;
+                    if let Err(e) = f.write_all(&zeros[..chunk]) {
+                        teardown_err = Some(WifiError::TeardownFailed(format!(
+                            "zeroize {}: {e}",
+                            path.display()
+                        )));
+                        break;
+                    }
                     remaining -= chunk as u64;
                 }
-                if let Err(e) = f.flush() {
-                    flush_or_sync_err = Some(WifiError::TeardownFailed(format!(
-                        "flush zeroized {}: {e}",
-                        path.display()
-                    )));
-                } else if let Err(e) = sync_file_strict(&f) {
-                    flush_or_sync_err = Some(WifiError::TeardownFailed(format!(
-                        "fsync zeroized {}: {e}",
-                        path.display()
-                    )));
+                if teardown_err.is_none() {
+                    if let Err(e) = f.flush() {
+                        teardown_err = Some(WifiError::TeardownFailed(format!(
+                            "flush zeroized {}: {e}",
+                            path.display()
+                        )));
+                    } else if let Err(e) = sync_file_strict(&f) {
+                        teardown_err = Some(WifiError::TeardownFailed(format!(
+                            "fsync zeroized {}: {e}",
+                            path.display()
+                        )));
+                    }
                 }
             }
             drop(f);
@@ -387,7 +396,7 @@ pub fn remove_wpa_config_secure(path: &Path) -> Result<(), WifiError> {
         }
     }
 
-    // Always attempt unlink even if flush/fsync failed so secret credentials are never stranded.
+    // Always attempt unlink even if zeroize/flush/fsync failed so secret credentials are never stranded.
     match fs::remove_file(path) {
         Ok(()) => {}
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -399,7 +408,7 @@ pub fn remove_wpa_config_secure(path: &Path) -> Result<(), WifiError> {
         }
     }
 
-    if let Some(err) = flush_or_sync_err {
+    if let Some(err) = teardown_err {
         return Err(err);
     }
     Ok(())

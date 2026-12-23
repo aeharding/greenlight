@@ -127,6 +127,17 @@ impl AlsaPipeSink {
         &self.config
     }
 
+    fn is_already_exited_kill_err(err: &io::Error) -> bool {
+        if err.kind() == io::ErrorKind::InvalidInput {
+            return true;
+        }
+        #[cfg(unix)]
+        if err.raw_os_error() == Some(libc::ESRCH) {
+            return true;
+        }
+        false
+    }
+
     fn terminate_child(&mut self, force_kill: bool) -> io::Result<()> {
         // Close stdin first so `aplay` sees EOF immediately.
         drop(self.stdin.take());
@@ -146,7 +157,7 @@ impl AlsaPipeSink {
             };
             if needs_kill
                 && let Err(err) = child.kill()
-                && err.kind() != io::ErrorKind::InvalidInput
+                && !Self::is_already_exited_kill_err(&err)
                 && kill_err.is_none()
             {
                 kill_err = Some(err);
@@ -228,7 +239,7 @@ impl AudioOutSink for AlsaPipeSink {
         let mut child = self.spawn_aplay(sample_rate_hz, channels)?;
         let stdin = child.stdin.take().ok_or_else(|| {
             if let Err(err) = child.kill()
-                && err.kind() != io::ErrorKind::InvalidInput
+                && !Self::is_already_exited_kill_err(&err)
             {
                 eprintln!(
                     "[greenlight-media] AlsaPipeSink kill warning after stdin missing: {err}"

@@ -11239,6 +11239,70 @@ fn extended_telemetry_status_model_valid_mask_gating_priority_and_doors() {
     full.ingest_safety(SafetyAdasEvent::default());
     assert!(!full.has_any_telemetry());
     assert_eq!(full.active_warning_count(500), 0);
+
+    // 6. Calm `Key & Lights` honesty: `BODY_VALID_STOP_HAZARD`-only idle telemetry must NEVER
+    //    claim `key_or_lights_observed()` or fabricate `"Active"`; valid keyless/lights combinations
+    //    never invert `Key_Green_Cntrl` and stay concise (`<= 19` chars).
+    let mut stop_only = VehicleStatusModel::default();
+    stop_only.ingest_body(BodyLightingWipersEvent {
+        valid_mask: BODY_VALID_STOP_HAZARD,
+        exterior_lamp_mask: 0,
+        turn_hazard_mask: 0,
+        ..BodyLightingWipersEvent::default()
+    });
+    assert!(stop_only.has_any_telemetry());
+    assert!(!stop_only.key_or_lights_observed());
+    assert_eq!(stop_only.calm_key_lights_label(), None);
+
+    let mut driving_key = VehicleStatusModel::default();
+    driving_key.ingest_keyless(KeylessDriverEvent {
+        valid_mask: KEYLESS_VALID_STATUS,
+        key_flags: 0, // normal running steady state (Key_Green_Cntrl == 0)
+        ..KeylessDriverEvent::default()
+    });
+    assert!(driving_key.key_or_lights_observed());
+    assert_eq!(
+        driving_key.calm_key_lights_label().as_deref(),
+        Some("Key OK")
+    );
+    driving_key.ingest_body(BodyLightingWipersEvent {
+        valid_mask: BODY_VALID_LIGHTS_WIPERS,
+        headlight_mode: 2,
+        exterior_lamp_mask: EXT_LAMP_HIGH_BEAM,
+        ..BodyLightingWipersEvent::default()
+    });
+    let combined = driving_key.calm_key_lights_label().unwrap();
+    assert_eq!(combined.as_str(), "Key OK · High Beams");
+    assert!(combined.as_str().chars().count() <= 19);
+
+    let mut lights_only = VehicleStatusModel::default();
+    lights_only.ingest_body(BodyLightingWipersEvent {
+        valid_mask: BODY_VALID_LIGHTS_WIPERS,
+        headlight_mode: 0,
+        ..BodyLightingWipersEvent::default()
+    });
+    assert_eq!(
+        lights_only.calm_key_lights_label().as_deref(),
+        Some("Lights Off")
+    );
+    lights_only.ingest_body(BodyLightingWipersEvent {
+        valid_mask: BODY_VALID_LIGHTS_WIPERS,
+        headlight_mode: 1,
+        ..BodyLightingWipersEvent::default()
+    });
+    assert_eq!(
+        lights_only.calm_key_lights_label().as_deref(),
+        Some("Park Lamps")
+    );
+    lights_only.ingest_body(BodyLightingWipersEvent {
+        valid_mask: BODY_VALID_LIGHTS_WIPERS,
+        headlight_mode: 2,
+        ..BodyLightingWipersEvent::default()
+    });
+    assert_eq!(
+        lights_only.calm_key_lights_label().as_deref(),
+        Some("Low Beams")
+    );
 }
 
 #[test]

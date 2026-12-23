@@ -22,9 +22,7 @@
 use core::fmt::Write;
 use std::f32::consts::{PI, TAU};
 
-use mzd_protocol::{
-    BODY_VALID_DOORS, BODY_VALID_LIGHTS_WIPERS, KEYLESS_VALID_STATUS, SAFETY_VALID_TPMS,
-};
+use mzd_protocol::{BODY_VALID_DOORS, SAFETY_VALID_TPMS};
 
 use super::KodoRenderer;
 use crate::layout::{
@@ -3497,51 +3495,9 @@ impl KodoRenderer {
             let doors_obs = (status.body.valid_mask & BODY_VALID_DOORS) != 0;
             let tpms_obs = (status.safety.valid_mask & SAFETY_VALID_TPMS) != 0;
             let adas_obs = status.safety_adas_observed();
-            let key_lights_obs = status.key_or_lights_observed();
-
-            let mut key_lights_val = StackStr::<32>::new();
-            if key_lights_obs {
-                let has_key = (status.keyless.valid_mask & KEYLESS_VALID_STATUS) != 0;
-                let has_lights = (status.body.valid_mask & BODY_VALID_LIGHTS_WIPERS) != 0;
-                let light_str = if has_lights {
-                    if status.high_beams_on() {
-                        Some("High Beams")
-                    } else if status.low_beams_on() {
-                        Some("Low Beams")
-                    } else if status.park_lamps_on() {
-                        Some("Park Lamps")
-                    } else {
-                        Some("Lights Off")
-                    }
-                } else {
-                    None
-                };
-                let key_str = if has_key {
-                    if status.keyless.is_key_green() {
-                        Some("Key OK")
-                    } else {
-                        Some("Key Ready")
-                    }
-                } else {
-                    None
-                };
-                match (key_str, light_str) {
-                    (Some(k), Some(l)) => {
-                        let _ = write!(key_lights_val, "{k} · {l}");
-                    }
-                    (Some(k), None) => {
-                        let _ = write!(key_lights_val, "{k}");
-                    }
-                    (None, Some(l)) => {
-                        let _ = write!(key_lights_val, "{l}");
-                    }
-                    (None, None) => {
-                        let _ = write!(key_lights_val, "Active");
-                    }
-                }
-            } else {
-                let _ = write!(key_lights_val, "—");
-            }
+            let key_lights_opt = status.calm_key_lights_label();
+            let key_lights_obs = key_lights_opt.is_some();
+            let key_lights_str = key_lights_opt.as_ref().map_or("—", |s| s.as_str());
 
             let rows: [(&str, &str, bool, [f32; 3]); 4] = [
                 (
@@ -3574,7 +3530,7 @@ impl KodoRenderer {
                 ),
                 (
                     "Key & Lights",
-                    key_lights_val.as_str(),
+                    key_lights_str,
                     key_lights_obs,
                     if status.low_beams_on() || status.high_beams_on() {
                         RGB_ICE_LIGHT
@@ -3672,21 +3628,14 @@ impl KodoRenderer {
                     (RGB_AMBER_FOCUS, RGB_AMBER_MID, 0.10, RGB_AMBER_WARM)
                 };
 
-                // Borderless vertical-feathered Kodo tint wash (`y = card_y ± 30`)
+                // Borderless horizontal Kodo spine-outward fade into pure obsidian (`x = 368 -> 754`,
+                // eliminating any right-edge seam while saving 6 vertices per card).
                 let wa = (wash_a * vis * day_boost).min(1.0);
-                self.ribbons.push_gradient_rect(
-                    368.0,
-                    card_y - 30.0,
-                    754.0,
-                    card_y,
-                    [wash_rgb[0], wash_rgb[1], wash_rgb[2], 0.0],
-                    rgba(wash_rgb, wa),
-                );
-                self.ribbons.push_gradient_rect(
-                    368.0,
-                    card_y,
-                    754.0,
-                    card_y + 30.0,
+                self.ribbons.push_trapezoid_grad(
+                    (368.0, card_y + 26.0),
+                    (368.0, card_y - 26.0),
+                    (754.0, card_y + 26.0),
+                    (754.0, card_y - 26.0),
                     rgba(wash_rgb, wa),
                     [wash_rgb[0], wash_rgb[1], wash_rgb[2], 0.0],
                 );
