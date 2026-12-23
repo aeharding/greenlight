@@ -10931,11 +10931,11 @@ fn extended_telemetry_status_model_valid_mask_gating_priority_and_doors() {
         BSM_RCTA_BSM_OFF, BSM_RCTA_BUZZER, BSM_RCTA_LEFT, BSM_RCTA_RIGHT, BodyLightingWipersEvent,
         DOOR_AJAR_DRIVER, DOOR_AJAR_PASSENGER, DOOR_AJAR_REAR_LEFT, DOOR_AJAR_REAR_RIGHT,
         EXT_LAMP_HEADLIGHT_FAULT, EXT_LAMP_HIGH_BEAM, EXT_LAMP_PARK, EXT_LAMP_STOP,
-        KEY_FLAG_BATTERY_LOW, KEY_FLAG_GREEN, KEY_FLAG_NOT_FOUND, KEYLESS_VALID_START_KEY,
-        KEYLESS_VALID_STATUS, KeylessDriverEvent, OCCUPANT_AIRBAG_WARN, OCCUPANT_CRASH_FUEL_CUTOFF,
-        SAFETY_VALID_BSM, SAFETY_VALID_CCM, SAFETY_VALID_DSC, SAFETY_VALID_RCM, SAFETY_VALID_SCBS,
-        SAFETY_VALID_SMARTBRAKE, SAFETY_VALID_TPMS, SafetyAdasEvent, TURN_HAZARD_HAZARD,
-        TURN_HAZARD_LEFT, TURN_HAZARD_RIGHT,
+        KEY_FLAG_BATTERY_LOW, KEY_FLAG_GREEN, KEY_FLAG_NOT_FOUND, KEYLESS_VALID_DSM_MEMORY,
+        KEYLESS_VALID_START_KEY, KEYLESS_VALID_STATUS, KeylessDriverEvent, OCCUPANT_AIRBAG_WARN,
+        OCCUPANT_CRASH_FUEL_CUTOFF, SAFETY_VALID_BSM, SAFETY_VALID_CCM, SAFETY_VALID_DSC,
+        SAFETY_VALID_RCM, SAFETY_VALID_SCBS, SAFETY_VALID_SMARTBRAKE, SAFETY_VALID_TPMS,
+        SafetyAdasEvent, TURN_HAZARD_HAZARD, TURN_HAZARD_LEFT, TURN_HAZARD_RIGHT,
     };
 
     // 1. Unobserved (`valid_mask == 0`) NEVER fabricates warnings or active lamps, even when raw
@@ -11240,9 +11240,37 @@ fn extended_telemetry_status_model_valid_mask_gating_priority_and_doors() {
     assert!(!full.has_any_telemetry());
     assert_eq!(full.active_warning_count(500), 0);
 
-    // 6. Calm `Key & Lights` honesty: `BODY_VALID_STOP_HAZARD`-only idle telemetry must NEVER
-    //    claim `key_or_lights_observed()` or fabricate `"Active"`; valid keyless/lights combinations
-    //    never invert `Key_Green_Cntrl` and stay concise (`<= 19` chars).
+    // 6. Calm `Key & Lights` & `has_calm_summary_telemetry()` honesty: non-summary groups
+    //    (`KEYLESS_VALID_START_KEY`, `KEYLESS_VALID_DSM_MEMORY`, `BODY_VALID_STOP_HAZARD`, idle
+    //    `BODY_VALID_FBCM`) must NEVER claim `has_calm_summary_telemetry()` or fabricate `"Active"`;
+    //    any observed summary group flips `has_calm_summary_telemetry()` to `true`.
+    let mut start_key_only = VehicleStatusModel::default();
+    start_key_only.ingest_keyless(KeylessDriverEvent {
+        valid_mask: KEYLESS_VALID_START_KEY,
+        engine_start_key: 1,
+        ..KeylessDriverEvent::default()
+    });
+    assert!(start_key_only.has_any_telemetry());
+    assert!(!start_key_only.has_calm_summary_telemetry());
+    assert_eq!(start_key_only.calm_key_lights_label(), None);
+
+    let mut dsm_only = VehicleStatusModel::default();
+    dsm_only.ingest_keyless(KeylessDriverEvent {
+        valid_mask: KEYLESS_VALID_DSM_MEMORY,
+        ..KeylessDriverEvent::default()
+    });
+    assert!(dsm_only.has_any_telemetry());
+    assert!(!dsm_only.has_calm_summary_telemetry());
+
+    let mut fbcm_idle_only = VehicleStatusModel::default();
+    fbcm_idle_only.ingest_body(BodyLightingWipersEvent {
+        valid_mask: BODY_VALID_FBCM,
+        ..BodyLightingWipersEvent::default()
+    });
+    assert!(fbcm_idle_only.has_any_telemetry());
+    assert!(!fbcm_idle_only.has_calm_summary_telemetry());
+    assert_eq!(fbcm_idle_only.active_warning_count(0), 0);
+
     let mut stop_only = VehicleStatusModel::default();
     stop_only.ingest_body(BodyLightingWipersEvent {
         valid_mask: BODY_VALID_STOP_HAZARD,
@@ -11251,8 +11279,31 @@ fn extended_telemetry_status_model_valid_mask_gating_priority_and_doors() {
         ..BodyLightingWipersEvent::default()
     });
     assert!(stop_only.has_any_telemetry());
+    assert!(!stop_only.has_calm_summary_telemetry());
     assert!(!stop_only.key_or_lights_observed());
     assert_eq!(stop_only.calm_key_lights_label(), None);
+
+    // Every one of the 4 summary-row backing groups activates `has_calm_summary_telemetry()`.
+    let mut doors_obs = VehicleStatusModel::default();
+    doors_obs.ingest_body(BodyLightingWipersEvent {
+        valid_mask: BODY_VALID_DOORS,
+        ..BodyLightingWipersEvent::default()
+    });
+    assert!(doors_obs.has_calm_summary_telemetry());
+
+    let mut tpms_obs = VehicleStatusModel::default();
+    tpms_obs.ingest_safety(SafetyAdasEvent {
+        valid_mask: SAFETY_VALID_TPMS,
+        ..SafetyAdasEvent::default()
+    });
+    assert!(tpms_obs.has_calm_summary_telemetry());
+
+    let mut adas_obs = VehicleStatusModel::default();
+    adas_obs.ingest_safety(SafetyAdasEvent {
+        valid_mask: SAFETY_VALID_RCM,
+        ..SafetyAdasEvent::default()
+    });
+    assert!(adas_obs.has_calm_summary_telemetry());
 
     let mut driving_key = VehicleStatusModel::default();
     driving_key.ingest_keyless(KeylessDriverEvent {
@@ -11260,6 +11311,7 @@ fn extended_telemetry_status_model_valid_mask_gating_priority_and_doors() {
         key_flags: 0, // normal running steady state (Key_Green_Cntrl == 0)
         ..KeylessDriverEvent::default()
     });
+    assert!(driving_key.has_calm_summary_telemetry());
     assert!(driving_key.key_or_lights_observed());
     assert_eq!(
         driving_key.calm_key_lights_label().as_deref(),

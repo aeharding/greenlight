@@ -3010,6 +3010,7 @@ impl KodoRenderer {
         let (warnings, warn_count) = tel.status_warnings();
         let highest_sev = (warn_count > 0).then_some(warnings[0].severity);
         let has_tel = status.has_any_telemetry();
+        let has_calm_summary = status.has_calm_summary_telemetry();
         let tpms_warn = status.tpms_warning_active();
         let moving = tel.speed_kph_x10 >= DOOR_AJAR_MOVING_KPH_X10;
         let pulse_slow = 0.5 + 0.5 * (f.time_s * 2.4).sin();
@@ -3025,7 +3026,7 @@ impl KodoRenderer {
         let (aura_rgb, aura_a) = match highest_sev {
             Some(VehicleWarningSeverity::Critical) => (RGB_CRIMSON_SOFT, 0.17 + 0.06 * pulse_fast),
             Some(VehicleWarningSeverity::Amber) => (RGB_AMBER_MID, 0.14 + 0.04 * pulse_slow),
-            None if has_tel => (RGB_EMERALD, 0.11),
+            None if has_calm_summary => (RGB_EMERALD, 0.11),
             None => (RGB_SLATE_DIM, 0.07),
         };
         self.ribbons.push_radial_glow(
@@ -3417,10 +3418,10 @@ impl KodoRenderer {
 
         // ── 3. Right Stage (`x = 368.0..754.0`, strictly `>= 22.0 px` ISO 15008 typography) ─
         if warn_count == 0 {
-            // Calm Mode: "All Systems Normal" (when any valid_mask != 0) or "Waiting for Telemetry"
+            // Calm Mode: "All Systems Normal" (when >= 1 summary row observed) or "Waiting for Telemetry"
             let hdr_y = 132.0;
             let ring_cx = 386.0;
-            if has_tel {
+            if has_calm_summary {
                 self.ribbons.push_radial_glow(
                     ring_cx,
                     hdr_y,

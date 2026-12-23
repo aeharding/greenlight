@@ -6,20 +6,20 @@ use core::fmt::Write as _;
 
 use mzd_protocol::{
     ADAS_FAULT_ACC_FAIL, ADAS_FAULT_CAM_OVERTEMP, ADAS_FAULT_DRSS_FAIL, ADAS_FAULT_PCS_FAIL,
-    ADAS_FAULT_RADAR_BLOCKED, ADAS_FAULT_SCBS_BLOCKED, ADAS_FAULT_SCBS_UNAVAIL, BODY_VALID_FBCM,
-    BODY_VALID_LIGHTS_WIPERS, BSM_RCTA_BSM_OFF, BSM_RCTA_BUZZER, BSM_RCTA_LEFT, BSM_RCTA_RIGHT,
-    BodyLightingWipersEvent, DOOR_AJAR_DRIVER, DOOR_AJAR_PASSENGER, DOOR_AJAR_REAR_LEFT,
-    DOOR_AJAR_REAR_RIGHT, EEM_VALID_IELOOP_BARS, EEM_VALID_IELOOP_FLOW, EEM_VALID_IELOOP_TOTALS,
-    EEM_VALID_ISTOP_READINESS, EEM_VALID_ISTOP_STATE, EEM_VALID_PULSES, EEM_VALID_UNITS,
-    EXT_LAMP_HEADLIGHT_FAULT, EXT_LAMP_PARK, EnergyEconomyEvent, ISTOP_FLAG_DENY_AC,
-    ISTOP_FLAG_DENY_BATT, ISTOP_FLAG_LAMP_AMBER, ISTOP_FLAG_LAMP_GREEN, ISTOP_FLAG_PT_READY,
-    ISTOP_FLAG_READY, IgnitionState, KEYLESS_VALID_STATUS, KeylessDriverEvent,
+    ADAS_FAULT_RADAR_BLOCKED, ADAS_FAULT_SCBS_BLOCKED, ADAS_FAULT_SCBS_UNAVAIL, BODY_VALID_DOORS,
+    BODY_VALID_FBCM, BODY_VALID_LIGHTS_WIPERS, BSM_RCTA_BSM_OFF, BSM_RCTA_BUZZER, BSM_RCTA_LEFT,
+    BSM_RCTA_RIGHT, BodyLightingWipersEvent, DOOR_AJAR_DRIVER, DOOR_AJAR_PASSENGER,
+    DOOR_AJAR_REAR_LEFT, DOOR_AJAR_REAR_RIGHT, EEM_VALID_IELOOP_BARS, EEM_VALID_IELOOP_FLOW,
+    EEM_VALID_IELOOP_TOTALS, EEM_VALID_ISTOP_READINESS, EEM_VALID_ISTOP_STATE, EEM_VALID_PULSES,
+    EEM_VALID_UNITS, EXT_LAMP_HEADLIGHT_FAULT, EXT_LAMP_PARK, EnergyEconomyEvent,
+    ISTOP_FLAG_DENY_AC, ISTOP_FLAG_DENY_BATT, ISTOP_FLAG_LAMP_AMBER, ISTOP_FLAG_LAMP_GREEN,
+    ISTOP_FLAG_PT_READY, ISTOP_FLAG_READY, IgnitionState, KEYLESS_VALID_STATUS, KeylessDriverEvent,
     MAINT_SCHED_DIST_MAX, MAINT_VALID_MAINT_WRENCH, MAINT_VALID_OIL_DTR_ACTIVE,
     MAINT_VALID_OIL_LEVEL_MONITOR, MAINT_VALID_OIL_LEVEL_SENS_WARN, MAINT_VALID_OLS_VARIANT,
     MaintenanceAction, MaintenanceEvent, OCCUPANT_CRASH_FUEL_CUTOFF, PowertrainTelemetry,
     SAFETY_VALID_BSM, SAFETY_VALID_CCM, SAFETY_VALID_DSC, SAFETY_VALID_RCM, SAFETY_VALID_SCBS,
-    SAFETY_VALID_SMARTBRAKE, SafetyAdasEvent, TURN_HAZARD_LEFT, TURN_HAZARD_RIGHT, VehicleGear,
-    VehicleSettingKey,
+    SAFETY_VALID_SMARTBRAKE, SAFETY_VALID_TPMS, SafetyAdasEvent, TURN_HAZARD_LEFT,
+    TURN_HAZARD_RIGHT, VehicleGear, VehicleSettingKey,
 };
 
 use super::data::{KodoVehicleState, StackStr};
@@ -1300,6 +1300,19 @@ impl VehicleStatusModel {
     #[inline]
     pub const fn has_any_telemetry(&self) -> bool {
         self.keyless.valid_mask != 0 || self.body.valid_mask != 0 || self.safety.valid_mask != 0
+    }
+
+    /// True when at least one of the 4 Calm Mode summary rows (`Doors`, `Tires (ABS)`,
+    /// `Safety / ADAS`, `Key & Lights`) has observed telemetry. Strictly excludes non-summary
+    /// metadata-only groups (`KEYLESS_VALID_START_KEY`, `KEYLESS_VALID_DSM_MEMORY`,
+    /// `BODY_VALID_STOP_HAZARD`, idle `BODY_VALID_FBCM`) so Calm Mode never displays an emerald
+    /// `"All Systems Normal"` checkmark directly above four `"—"` rows.
+    #[inline]
+    pub const fn has_calm_summary_telemetry(&self) -> bool {
+        (self.body.valid_mask & BODY_VALID_DOORS) != 0
+            || (self.safety.valid_mask & SAFETY_VALID_TPMS) != 0
+            || self.safety_adas_observed()
+            || self.key_or_lights_observed()
     }
 
     /// True when low-beam headlamps are actively illuminated (`0x0101`).
