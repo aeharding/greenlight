@@ -294,8 +294,12 @@ pub fn button_router_config_from_env() -> ButtonRouterConfig {
     cfg
 }
 
-/// Resolve [`LazyTakeScreenConfig`] from `GREENLIGHT_LAZY_TAKE_SCREEN_SECS` (`0` = disabled/hot
-/// Screen TCP default; `1..=3600` = lazy `Take(Accessory)` after continuous away idle).
+/// Resolve [`LazyTakeScreenConfig`] from `GREENLIGHT_LAZY_TAKE_SCREEN_SECS`:
+/// - `0` (default): disabled / legacy immediate `Take(Accessory)` on host-side away switches
+///   (while Mazda OEM Return icon taps stay hot via `cprxd`'s `CPRX_OEM_RETURN_TAKE_SCREEN=0`).
+/// - `1..=3600`: defer `Take(Accessory)` until continuous away idle `>= N s` and gate return on a
+///   fresh post-IDR frame.
+///
 /// Emits a fail-loud warning and falls back safely to `0` on invalid or out-of-range values.
 pub fn lazy_take_screen_config_from_env() -> LazyTakeScreenConfig {
     let raw = std::env::var(LAZY_TAKE_SCREEN_ENV_VAR).ok();
@@ -312,7 +316,7 @@ pub fn lazy_take_screen_config_from_env() -> LazyTakeScreenConfig {
         }
         Err(err) => {
             gl_warn!(
-                "CARPLAY_LAZY_TAKE_SCREEN_CONFIG_ERR: {LAZY_TAKE_SCREEN_ENV_VAR}={} invalid ({err}) — falling back to 0 (hot Screen TCP)",
+                "CARPLAY_LAZY_TAKE_SCREEN_CONFIG_ERR: {LAZY_TAKE_SCREEN_ENV_VAR}={} invalid ({err}) — falling back to 0 (lazy Take Screen disabled)",
                 raw.as_deref().unwrap_or("")
             );
             LazyTakeScreenConfig::disabled()
@@ -1440,6 +1444,7 @@ impl GuestSubsystems {
                     };
                     self.push_continuity(ContinuityCommand::ChangeModes { request: req });
                     if dest_screen == Screen::CarPlay {
+                        self.lazy_take.reset();
                         self.push_continuity(ContinuityCommand::RequestKeyframe);
                     } else if matches!(self.carplay_focus, CarPlayFocus::Foreground { .. }) {
                         let target_sync = if dest_screen == Screen::CarPlayStandby {
@@ -1457,6 +1462,7 @@ impl GuestSubsystems {
                 // plus an IDR keyframe and `StopNativeUsbAudio`!
                 self.suppress_call_borrow = false;
                 self.suppress_speech_borrow = false;
+                self.lazy_take.reset();
                 let ios_already_controller =
                     self.last_remote_screen_owner == Some(Entity::Controller);
                 self.carplay_focus = CarPlayFocus::Foreground {
@@ -2222,6 +2228,7 @@ impl GuestSubsystems {
                                 ..Default::default()
                             });
                         }
+                        self.lazy_take.reset();
                         self.pending_carplay_foreground_since_ms = None;
                         engine.clear_pending_carplay_foreground();
                         engine.handle_input(KodoInput::GoScreen(Screen::CarPlay), now_s);
@@ -2243,10 +2250,19 @@ impl GuestSubsystems {
                             if engine.frame().screen == Screen::CarPlay {
                                 engine.handle_input(KodoInput::GoScreen(prev_screen), now_s);
                             }
+                            if snapshot.screen_permanent_owner == Entity::Accessory {
+                                self.lazy_take.mark_screen_taken_by_accessory();
+                            } else if self.lazy_take.is_enabled()
+                                && engine.frame().awake
+                                && Self::is_lazy_take_away_screen(engine.frame().screen)
+                            {
+                                self.lazy_take.note_away_from_carplay(now_ms);
+                            }
                             if was_backgrounded && snapshot.screen_owner == Entity::Controller {
                                 self.reassert_accessory_screen_if_due(now_ms);
                             }
                         } else {
+                            self.lazy_take.reset();
                             self.carplay_focus = CarPlayFocus::Foreground {
                                 entering_until_ms: 0,
                             };
@@ -2281,6 +2297,7 @@ impl GuestSubsystems {
                             // fail-safe timeout elapses.
                             self.set_local_mode_screen_owner(Entity::Controller);
                         } else if engine.frame().awake {
+                            self.lazy_take.reset();
                             self.carplay_focus = CarPlayFocus::Foreground {
                                 entering_until_ms: 0,
                             };
@@ -2526,23 +2543,32 @@ impl GuestSubsystems {
                 };
                 return;
             }
-            let reclaim = self
-                .lazy_take
-                .on_reclaim_carplay(now_ms, self.latest_video_frame_gen);
-            let grace_ms = match reclaim {
-                LazyReclaimAction::ImmediateHot => {
-                    engine.clear_pending_carplay_foreground();
-                    CARPLAY_FOCUS_GRACE_MS
-                }
-                LazyReclaimAction::WaitForFreshIdr {
-                    baseline_frame_gen,
-                    timeout_ms,
-                } => {
-                    gl_log!(
-                        "CARPLAY_POST_IDR_REVEAL: status=armed baseline_gen={baseline_frame_gen} timeout_ms={timeout_ms}"
-                    );
-                    engine.arm_pending_carplay_foreground();
-                    CARPLAY_FOCUS_GRACE_MS.max(timeout_ms)
+            let grace_ms = if engine.frame().screen == Screen::CarPlay {
+                // Caller already moved `engine` onto `Screen::CarPlay` — never arm
+                // `AwaitingPostIdrReveal` + `pending_carplay_foreground` while already on
+                // `Screen::CarPlay` (where direct overlay scanout defers `bind_pending_dmabuf`).
+                self.lazy_take.reset();
+                engine.clear_pending_carplay_foreground();
+                CARPLAY_FOCUS_GRACE_MS
+            } else {
+                match self
+                    .lazy_take
+                    .on_reclaim_carplay(now_ms, self.latest_video_frame_gen)
+                {
+                    LazyReclaimAction::ImmediateHot => {
+                        engine.clear_pending_carplay_foreground();
+                        CARPLAY_FOCUS_GRACE_MS
+                    }
+                    LazyReclaimAction::WaitForFreshIdr {
+                        baseline_frame_gen,
+                        timeout_ms,
+                    } => {
+                        gl_log!(
+                            "CARPLAY_POST_IDR_REVEAL: status=armed baseline_gen={baseline_frame_gen} timeout_ms={timeout_ms}"
+                        );
+                        engine.arm_pending_carplay_foreground();
+                        CARPLAY_FOCUS_GRACE_MS.max(timeout_ms)
+                    }
                 }
             };
             self.carplay_focus = CarPlayFocus::Foreground {
@@ -2611,6 +2637,7 @@ impl GuestSubsystems {
         if screen == Screen::CarPlay || pending_fg {
             self.suppress_call_borrow = false;
             self.suppress_speech_borrow = false;
+            self.lazy_take.reset();
             let ios_already_controller = self.last_remote_screen_owner == Some(Entity::Controller);
             self.carplay_focus = CarPlayFocus::Foreground {
                 entering_until_ms: now_ms.saturating_add(CARPLAY_FOCUS_GRACE_MS),
@@ -2674,9 +2701,15 @@ impl GuestSubsystems {
         {
             return;
         }
-        let reclaim = self
-            .lazy_take
-            .on_reclaim_carplay(now_ms, self.latest_video_frame_gen);
+        let reclaim = if engine.frame().screen == Screen::CarPlay {
+            // Caller already moved `engine` onto `Screen::CarPlay` — reset `lazy_take` cleanly
+            // instead of arming `AwaitingPostIdrReveal` + `pending_carplay_foreground` on CarPlay.
+            self.lazy_take.reset();
+            LazyReclaimAction::ImmediateHot
+        } else {
+            self.lazy_take
+                .on_reclaim_carplay(now_ms, self.latest_video_frame_gen)
+        };
         let grace_ms = match reclaim {
             LazyReclaimAction::ImmediateHot => CARPLAY_FOCUS_GRACE_MS,
             LazyReclaimAction::WaitForFreshIdr { timeout_ms, .. } => {
@@ -2903,14 +2936,33 @@ impl GuestSubsystems {
                     NativeDestination::Settings => Screen::Settings,
                 };
                 if target == Screen::Home && engine.frame().confirm_active.is_none() {
-                    // Preserves Pairing/Device Horizon dismissal, wake, Home-stop matching, and
-                    // short-press Home -> CarPlay jump when settled on a non-Settings Home stop!
-                    engine.handle_input(KodoInput::KeyPress(HardKey::Home), now_s);
-                    let resulting = engine.frame().screen;
-                    if resulting == Screen::CarPlay {
+                    let ef = engine.frame();
+                    let short_home_jumps_to_carplay = ef.screen == Screen::Home
+                        && ef.awake
+                        && ef.carplay_live
+                        && !ef.pairing_horizon_open
+                        && !ef.device_horizon_open
+                        && ef.boot_veil_phase != greenlight_kodo::state::BootVeilPhase::Active
+                        && matches!(ef.lifecycle_op_visible, LifecycleOpState::Idle)
+                        && ef.home_idx != greenlight_kodo::state::HOME_STOP_SETTINGS;
+                    if short_home_jumps_to_carplay
+                        && (self.lazy_take.is_screen_taken_by_accessory()
+                            || self.lazy_take.is_awaiting_post_idr_reveal())
+                    {
+                        // Hold Home crisp at 1.0 alpha while awaiting the fresh post-IDR frame
+                        // instead of jumping onto `Screen::CarPlay` and flashing the stale buffer.
+                        engine.disarm_boot_auto_launch();
                         self.focus_carplay(false, now_ms, engine, now_s);
                     } else {
-                        self.sync_local_screen_owner(resulting, now_ms, engine, now_s);
+                        // Preserves Pairing/Device Horizon dismissal, wake, Home-stop matching, and
+                        // short-press Home -> CarPlay jump when settled on a non-Settings Home stop!
+                        engine.handle_input(KodoInput::KeyPress(HardKey::Home), now_s);
+                        let resulting = engine.frame().screen;
+                        if resulting == Screen::CarPlay {
+                            self.focus_carplay(false, now_ms, engine, now_s);
+                        } else {
+                            self.sync_local_screen_owner(resulting, now_ms, engine, now_s);
+                        }
                     }
                 } else {
                     engine.handle_input(KodoInput::GoScreen(target), now_s);
@@ -2969,11 +3021,13 @@ impl GuestSubsystems {
                         && (!self.carplay_focus.is_backgrounded()
                             || self.carplay_focus.is_borrowed_by_controller())
                     {
-                        if self.pending_carplay_foreground_since_ms.is_some()
-                            && !engine.frame().carplay_video_ready
+                        if self.lazy_take.is_awaiting_post_idr_reveal()
+                            || (self.pending_carplay_foreground_since_ms.is_some()
+                                && !engine.frame().carplay_video_ready)
                         {
                             self.push_continuity(ContinuityCommand::RequestKeyframe);
                         } else {
+                            self.lazy_take.reset();
                             self.pending_carplay_foreground_since_ms = None;
                             engine.clear_pending_carplay_foreground();
                             engine.handle_input(KodoInput::GoScreen(Screen::CarPlay), now_s);
@@ -7267,5 +7321,243 @@ mod tests {
         );
         assert!(!subsys.is_screen_taken_by_accessory());
         assert!(!subsys.is_awaiting_post_idr_reveal());
+    }
+
+    #[test]
+    fn lazy_take_screen_borrow_reverse_unborrow_wake_and_reverse_exit_never_wedge() {
+        let mut eng = KodoEngine::new_live();
+        let mut subsys = GuestSubsystems::new_with_lazy_take(
+            ButtonRouterConfig::default(),
+            None,
+            LazyTakeScreenConfig {
+                idle_timeout_secs: 2,
+                post_idr_reveal_timeout_ms: 1_500,
+            },
+        );
+        subsys.on_continuity_connected();
+        eng.handle_input(KodoInput::CarPlayVideoReady(true), 0.1);
+        let _ = subsys.on_carplay_video_frame(1, 100, &mut eng, 0.1);
+        subsys.on_continuity_event(
+            ContinuityEvent::SessionState {
+                connected: true,
+                device_name: Some("Driver iPhone".into()),
+                wireless: true,
+            },
+            100,
+            &mut eng,
+            0.1,
+        );
+        assert_eq!(eng.frame().screen, Screen::CarPlay);
+
+        // Settle away on Home >= 2 s -> ScreenTakenByAccessory.
+        eng.handle_input(KodoInput::GoScreen(Screen::Home), 1.0);
+        subsys.sync_local_screen_owner(Screen::Home, 1_000, &mut eng, 1.0);
+        subsys.tick(3_000, &mut eng, 3.0);
+        assert!(subsys.is_screen_taken_by_accessory());
+
+        // 1. Incoming Phone Call / Siri Borrow while in ScreenTakenByAccessory MUST reset
+        //    lazy_take so engaging hardware Reverse during the call emits Borrow(Accessory)!
+        subsys.outbox_continuity.clear();
+        let mut call_borrow = mode_snapshot(Entity::Controller, Entity::Accessory, true);
+        call_borrow.phone_call = Some(Entity::Controller);
+        subsys.on_continuity_event(
+            ContinuityEvent::ModesChanged {
+                snapshot: call_borrow,
+            },
+            3_500,
+            &mut eng,
+            3.5,
+        );
+        assert_eq!(eng.frame().screen, Screen::CarPlay);
+        assert!(!subsys.is_screen_taken_by_accessory());
+
+        subsys.outbox_continuity.clear();
+        subsys.sync_reverse_state(true, 3_600, &mut eng, 3.6);
+        assert_eq!(eng.frame().screen, Screen::Reverse);
+        assert!(
+            subsys.outbox_continuity.iter().any(|c| matches!(
+                c,
+                ContinuityCommand::ChangeModes { request }
+                    if request.screen.is_some_and(|s| s.transfer == ModeTransferType::Borrow && s.entity == Entity::Accessory)
+            )),
+            "Reverse during BorrowedByController must emit Borrow(Accessory)"
+        );
+        subsys.sync_reverse_state(false, 3_900, &mut eng, 3.9);
+        assert_eq!(eng.frame().screen, Screen::CarPlay);
+        assert!(!subsys.is_screen_taken_by_accessory());
+
+        // 2. Borrow -> Unborrow back to Home with permanent Accessory owner re-enters
+        //    ScreenTakenByAccessory cleanly (so returning later still gates on fresh IDR).
+        let unborrow_acc = mode_snapshot(Entity::Accessory, Entity::Accessory, false);
+        subsys.on_continuity_event(
+            ContinuityEvent::ModesChanged {
+                snapshot: unborrow_acc,
+            },
+            4_100,
+            &mut eng,
+            4.1,
+        );
+        assert_eq!(eng.frame().screen, Screen::Home);
+        assert!(subsys.is_screen_taken_by_accessory());
+
+        // 3. Borrow -> Unborrow back to Home when permanent owner is Controller restarts idle count
+        //    and eventually triggers Take(Accessory) again after >= 2 s.
+        let mut siri_borrow = mode_snapshot(Entity::Controller, Entity::Controller, true);
+        siri_borrow.speech = Some(greenlight_carplay::SpeechState {
+            entity: Entity::Controller,
+            mode: greenlight_carplay::SpeechMode::Speaking,
+        });
+        subsys.on_continuity_event(
+            ContinuityEvent::ModesChanged {
+                snapshot: siri_borrow,
+            },
+            4_300,
+            &mut eng,
+            4.3,
+        );
+        assert_eq!(eng.frame().screen, Screen::CarPlay);
+        assert!(!subsys.is_screen_taken_by_accessory());
+
+        subsys.outbox_continuity.clear();
+        let unborrow_ctrl = mode_snapshot(Entity::Controller, Entity::Controller, false);
+        subsys.on_continuity_event(
+            ContinuityEvent::ModesChanged {
+                snapshot: unborrow_ctrl,
+            },
+            4_500,
+            &mut eng,
+            4.5,
+        );
+        assert_eq!(eng.frame().screen, Screen::Home);
+        assert!(!subsys.is_screen_taken_by_accessory());
+        subsys.tick(6_500, &mut eng, 6.5);
+        assert!(
+            subsys.is_screen_taken_by_accessory(),
+            "away idle timer must resume after Borrow->Unborrow when permanent owner is Controller"
+        );
+
+        // 4. Wake from sleep straight into CarPlay after ScreenTakenByAccessory MUST reset
+        //    lazy_take so future away visits still arm the idle timer.
+        subsys.on_sleep_or_dark();
+        assert!(subsys.is_screen_taken_by_accessory());
+        eng.handle_input(KodoInput::GoScreen(Screen::CarPlay), 7.0);
+        subsys.on_wake_from_sleep(7_000, &mut eng, 7.0);
+        assert!(
+            !subsys.is_screen_taken_by_accessory(),
+            "on_wake_from_sleep into CarPlay must reset ScreenTakenByAccessory"
+        );
+        eng.handle_input(KodoInput::GoScreen(Screen::Fm), 7.1);
+        subsys.sync_local_screen_owner(Screen::Fm, 7_100, &mut eng, 7.1);
+        assert!(!subsys.is_screen_taken_by_accessory());
+        subsys.tick(9_100, &mut eng, 9.1);
+        assert!(
+            subsys.is_screen_taken_by_accessory(),
+            "leaving CarPlay after wake must trigger Take(Accessory) again"
+        );
+
+        // 5. Hardware Reverse exit landing on Screen::CarPlay without prior Borrow MUST reset
+        //    lazy_take as well.
+        subsys.sync_reverse_state(true, 9_200, &mut eng, 9.2);
+        assert_eq!(eng.frame().screen, Screen::Reverse);
+        // Simulate cold/veil Reverse exit landing directly on CarPlay.
+        eng.handle_input(KodoInput::ReverseChanged { engaged: false }, 9.3);
+        eng.handle_input(KodoInput::GoScreen(Screen::CarPlay), 9.3);
+        eng.handle_input(KodoInput::ReverseChanged { engaged: true }, 9.35);
+        subsys.sync_reverse_state(false, 9_400, &mut eng, 9.4);
+        assert_eq!(eng.frame().screen, Screen::CarPlay);
+        assert!(
+            !subsys.is_screen_taken_by_accessory(),
+            "Reverse exit landing on CarPlay must reset ScreenTakenByAccessory"
+        );
+    }
+
+    #[test]
+    fn lazy_take_screen_short_home_and_sync_local_screen_owner_post_idr_gating() {
+        let mut eng = KodoEngine::new_live();
+        let mut subsys = GuestSubsystems::new_with_lazy_take(
+            ButtonRouterConfig::default(),
+            None,
+            LazyTakeScreenConfig {
+                idle_timeout_secs: 2,
+                post_idr_reveal_timeout_ms: 1_500,
+            },
+        );
+        subsys.on_continuity_connected();
+        eng.handle_input(KodoInput::CarPlayVideoReady(true), 0.1);
+        let _ = subsys.on_carplay_video_frame(1, 100, &mut eng, 0.1);
+        subsys.on_continuity_event(
+            ContinuityEvent::SessionState {
+                connected: true,
+                device_name: Some("Driver iPhone".into()),
+                wireless: true,
+            },
+            100,
+            &mut eng,
+            0.1,
+        );
+
+        // Settle on Home Stop 0 past the 2 s lazy threshold -> ScreenTakenByAccessory.
+        eng.handle_input(KodoInput::GoScreen(Screen::Home), 1.0);
+        subsys.sync_local_screen_owner(Screen::Home, 1_000, &mut eng, 1.0);
+        subsys.tick(3_000, &mut eng, 3.0);
+        assert!(subsys.is_screen_taken_by_accessory());
+        assert_eq!(eng.frame().screen, Screen::Home);
+
+        // 1. Short-press physical Home on Home Stop 0 MUST hold Home crisp at 1.0 alpha while
+        //    waiting for a fresh post-IDR frame (never flash stale CarPlay buffer first!).
+        subsys.outbox_continuity.clear();
+        subsys.handle_button(CarKey::Home, true, 3_500, &mut eng, 3.5);
+        subsys.handle_button(CarKey::Home, false, 3_550, &mut eng, 3.55);
+        assert_eq!(
+            eng.frame().screen,
+            Screen::Home,
+            "short-press Home must hold Home crisp until fresh IDR lands"
+        );
+        assert!(subsys.is_awaiting_post_idr_reveal());
+        assert!(eng.is_pending_carplay_foreground());
+        assert!(subsys.outbox_continuity.iter().any(|c| matches!(
+            c,
+            ContinuityCommand::ChangeModes { request }
+                if request.screen.is_some_and(|s| s.transfer == ModeTransferType::Take && s.entity == Entity::Controller)
+        )));
+        assert!(
+            subsys
+                .outbox_continuity
+                .iter()
+                .any(|c| matches!(c, ContinuityCommand::RequestKeyframe))
+        );
+
+        // Stale frame_gen=1 does not release gate; fresh frame_gen=2 switches to CarPlay cleanly!
+        assert!(!subsys.on_carplay_video_frame(1, 3_600, &mut eng, 3.6));
+        assert_eq!(eng.frame().screen, Screen::Home);
+        assert!(subsys.on_carplay_video_frame(2, 3_720, &mut eng, 3.72));
+        assert_eq!(eng.frame().screen, Screen::CarPlay);
+        assert!(!subsys.is_awaiting_post_idr_reveal());
+        assert!(!eng.is_pending_carplay_foreground());
+
+        // 2. If a caller ALREADY moved `engine` onto Screen::CarPlay before calling
+        //    `sync_local_screen_owner(Screen::CarPlay)` or `focus_carplay(...)`, neither may arm
+        //    `AwaitingPostIdrReveal` / `pending_carplay_foreground` while already on CarPlay!
+        eng.handle_input(KodoInput::GoScreen(Screen::Fm), 10.0);
+        subsys.sync_local_screen_owner(Screen::Fm, 10_000, &mut eng, 10.0);
+        subsys.tick(12_000, &mut eng, 12.0);
+        assert!(subsys.is_screen_taken_by_accessory());
+
+        eng.handle_input(KodoInput::GoScreen(Screen::CarPlay), 12.5);
+        subsys.sync_local_screen_owner(Screen::CarPlay, 12_500, &mut eng, 12.5);
+        assert!(!subsys.is_screen_taken_by_accessory());
+        assert!(!subsys.is_awaiting_post_idr_reveal());
+        assert!(!eng.is_pending_carplay_foreground());
+
+        // Same invariant for `focus_carplay` when caller already moved `engine` onto Screen::CarPlay.
+        eng.handle_input(KodoInput::GoScreen(Screen::Fm), 15.0);
+        subsys.sync_local_screen_owner(Screen::Fm, 15_000, &mut eng, 15.0);
+        subsys.tick(17_000, &mut eng, 17.0);
+        assert!(subsys.is_screen_taken_by_accessory());
+        eng.handle_input(KodoInput::GoScreen(Screen::CarPlay), 17.5);
+        subsys.focus_carplay(false, 17_500, &mut eng, 17.5);
+        assert!(!subsys.is_screen_taken_by_accessory());
+        assert!(!subsys.is_awaiting_post_idr_reveal());
+        assert!(!eng.is_pending_carplay_foreground());
     }
 }

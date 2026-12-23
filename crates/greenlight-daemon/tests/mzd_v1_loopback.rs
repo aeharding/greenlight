@@ -2542,7 +2542,7 @@ fn mzd_vm_cprxd_sim_greenlightd_three_process_e2e_loopback() {
         "lazy Take Screen fired prematurely before 1 s threshold:\n{gl_early}"
     );
 
-    // After >= 1 s continuous idle on FM, greenlightd emits Take(Accessory) and real cprxd --sim
+    // After >= 1 s continuous idle on Home, greenlightd emits Take(Accessory) and real cprxd --sim
     // broadcasts ModesChanged { screen_owner: Accessory, screen_permanent_owner: Accessory }!
     wait_file_contains(
         &gl_log_path,

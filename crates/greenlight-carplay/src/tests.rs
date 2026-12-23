@@ -2166,13 +2166,15 @@ fn lazy_take_screen_config_parser_validates_bounds_and_fails_loudly() {
 }
 
 #[test]
-fn lazy_take_screen_default_zero_preserves_hot_tcp() {
+fn lazy_take_screen_default_zero_is_disabled() {
     use crate::lazy_screen::*;
 
     let mut m = LazyTakeScreenMachine::new(LazyTakeScreenConfig::disabled());
     assert!(!m.is_enabled());
     m.note_away_from_carplay(1_000);
     assert_eq!(m.phase(), LazyTakeScreenPhase::Hot);
+    m.mark_screen_taken_by_accessory();
+    assert!(!m.is_screen_taken_by_accessory());
     assert_eq!(
         m.tick(600_000, true, true, true, false),
         LazyTakeTickAction::None
@@ -2181,6 +2183,19 @@ fn lazy_take_screen_default_zero_preserves_hot_tcp() {
     assert_eq!(
         m.on_reclaim_carplay(600_100, 10),
         LazyReclaimAction::ImmediateHot
+    );
+
+    // When enabled, `mark_screen_taken_by_accessory()` transitions directly to
+    // `ScreenTakenByAccessory` so a subsequent reclaim arms post-IDR gating.
+    let mut enabled = LazyTakeScreenMachine::new(LazyTakeScreenConfig::with_idle_secs(5));
+    enabled.mark_screen_taken_by_accessory();
+    assert!(enabled.is_screen_taken_by_accessory());
+    assert_eq!(
+        enabled.on_reclaim_carplay(1_000, 7),
+        LazyReclaimAction::WaitForFreshIdr {
+            baseline_frame_gen: 7,
+            timeout_ms: DEFAULT_POST_IDR_REVEAL_TIMEOUT_MS,
+        }
     );
 }
 

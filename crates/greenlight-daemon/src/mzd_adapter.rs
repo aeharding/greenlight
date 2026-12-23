@@ -395,17 +395,25 @@ impl MzdGuestClient {
         self.guest_ready_sent
     }
 
-    /// Notify `mzdd` that Frame 0 rendered (`CmdGuestReady { caps }`).
+    /// Notify `mzdd` that Frame 0 rendered (`CmdGuestReady { caps }`) and return the sent HAL
+    /// command ID so callers can track its `HalAck`.
     ///
     /// Under Fork A, `mzdd` itself owns `/run/mzd/healthy` and sets `MzdFlags::GUEST_READY`
     /// upon receiving `CmdGuestReady`; Guests never write into `/run/mzd/`.
     #[must_use]
-    pub fn signal_guest_ready(&mut self, caps: u32) -> bool {
-        if !self.guest_ready_sent && self.send_cmd_ack(HalCommand::GuestReady { caps }).is_some() {
-            self.guest_ready_sent = true;
-            return true;
+    pub fn signal_guest_ready_id(&mut self, caps: u32) -> Option<u32> {
+        if self.guest_ready_sent {
+            return None;
         }
-        false
+        let id = self.send_cmd_ack(HalCommand::GuestReady { caps })?;
+        self.guest_ready_sent = true;
+        Some(id)
+    }
+
+    /// Notify `mzdd` that Frame 0 rendered (`CmdGuestReady { caps }`).
+    #[must_use]
+    pub fn signal_guest_ready(&mut self, caps: u32) -> bool {
+        self.signal_guest_ready_id(caps).is_some()
     }
 
     /// Emit 1 Hz `CmdGuestHeartbeat` liveness pulse (zero `Instant - Duration`!).

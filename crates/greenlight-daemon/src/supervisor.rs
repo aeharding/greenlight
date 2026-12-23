@@ -1246,8 +1246,22 @@ fn send_hal_cmd_tracked(
     Some(id)
 }
 
+fn signal_guest_ready_tracked(
+    mzd: &mut MzdGuestClient,
+    tracker: &mut PendingHalAckTracker,
+    caps: u32,
+) -> bool {
+    if let Some(id) = mzd.signal_guest_ready_id(caps) {
+        tracker.track(id, "GuestReady");
+        true
+    } else {
+        false
+    }
+}
+
 fn handle_hal_hello_guest_ready(
     mzd: &mut MzdGuestClient,
+    tracker: &mut PendingHalAckTracker,
     backlight_scale: &mut BacklightScaleSync,
     ef: &KodoFrameState,
     rev_hw: bool,
@@ -1256,13 +1270,36 @@ fn handle_hal_hello_guest_ready(
 ) {
     if !mzd.is_guest_ready_sent() {
         if let Some(cmd) = backlight_scale.on_hal_reconnect(ef, rev_hw, night_mode)
-            && mzd.send_cmd_ack(cmd).is_none()
+            && send_hal_cmd_tracked(mzd, tracker, cmd).is_none()
         {
             gl_warn!("MZD_BACKLIGHT_SCALE_RECONNECT_SEND_ERR: hal disconnected");
         }
-        if !mzd.signal_guest_ready(caps) {
+        if !signal_guest_ready_tracked(mzd, tracker, caps) {
             gl_warn!("MZD_GUEST_READY_RECONNECT_SEND_ERR: caps=0x{caps:x}");
         }
+    }
+}
+
+/// Apply a `UiEvent::SetView` request while preserving lazy `Take Screen` post-IDR reveal gating
+/// when switching onto CarPlay after `Take(Accessory)` (and respecting FMVSS 111 hardware Reverse).
+fn apply_ui_set_view(
+    view: greenlight_compositor::ui::ActiveView,
+    rev_hw: bool,
+    now_ms: u64,
+    elapsed_s: f64,
+    engine: &mut KodoEngine,
+    subsys: &mut GuestSubsystems,
+) {
+    if matches!(view, greenlight_compositor::ui::ActiveView::CarPlay)
+        && !rev_hw
+        && engine.frame().screen != Screen::CarPlay
+        && engine.frame().screen != Screen::Reverse
+        && (subsys.is_screen_taken_by_accessory() || subsys.is_awaiting_post_idr_reveal())
+    {
+        subsys.focus_carplay(false, now_ms, engine, elapsed_s);
+    } else {
+        apply_daemon_view_to_kodo(engine, view, elapsed_s);
+        subsys.sync_local_screen_owner(engine.frame().screen, now_ms, engine, elapsed_s);
     }
 }
 
@@ -3610,7 +3647,7 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
     // a live display surface (`DrmKms` on Mazda Linux OR `SimShm` under `mzd-vm`); truly headless
     // runs without a display surface send `caps = 0` so safe-by-default failover stays active.
     let init_caps = backend.as_ref().map_or(0, DisplayBackend::guest_ready_caps);
-    if !mzd.signal_guest_ready(init_caps) {
+    if !signal_guest_ready_tracked(&mut mzd, &mut hal_ack_tracker, init_caps) {
         gl_warn!("MZD_GUEST_READY_INIT_SEND_ERR: caps=0x{init_caps:x}");
     }
     let reveal_bl = mzd
@@ -4068,6 +4105,7 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                     let caps = backend.as_ref().map_or(0, DisplayBackend::guest_ready_caps);
                     handle_hal_hello_guest_ready(
                         &mut mzd,
+                        &mut hal_ack_tracker,
                         &mut backlight_scale,
                         engine.frame(),
                         rev_hw,
@@ -5146,13 +5184,7 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                     }
                 }
                 UiEvent::SetView(v) => {
-                    apply_daemon_view_to_kodo(&mut engine, v, elapsed_s);
-                    subsys.sync_local_screen_owner(
-                        engine.frame().screen,
-                        now_ms,
-                        &mut engine,
-                        elapsed_s,
-                    );
+                    apply_ui_set_view(v, rev_hw, now_ms, elapsed_s, &mut engine, &mut subsys);
                     in_live_carplay = compute_in_live_carplay(&engine);
                     sync_carplay_hid_live(
                         in_live_carplay,
@@ -9686,12 +9718,20 @@ mod tests {
         ));
 
         let mut bl = BacklightScaleSync::new();
+        let mut tracker = PendingHalAckTracker::default();
         let init_cmd = bl
             .initial_cold_boot_cmd(eng.is_boot_veil_active(), false, false, false)
             .expect("cold-boot Veil ramp cmd");
-        assert!(mzd.send_cmd(init_cmd).is_some());
-        assert!(mzd.signal_guest_ready(GUEST_CAP_REVERSE_RENDER));
+        let init_bl_id = send_hal_cmd_tracked(&mut mzd, &mut tracker, init_cmd)
+            .expect("tracked cold-boot SetBacklightScale");
+        assert_eq!(tracker.take(init_bl_id), Some("SetBacklightScale"));
+        assert!(signal_guest_ready_tracked(
+            &mut mzd,
+            &mut tracker,
+            GUEST_CAP_REVERSE_RENDER
+        ));
         assert!(mzd.is_guest_ready_sent());
+        assert_eq!(tracker.take(init_bl_id + 1), Some("GuestReady"));
 
         let cold_cmds = drain_server_cmds(&mut srv_conn);
         assert_eq!(
@@ -9714,6 +9754,7 @@ mod tests {
         assert!(matches!(frames.as_slice(), [HalFrame::Hello(_)]));
         handle_hal_hello_guest_ready(
             &mut mzd,
+            &mut tracker,
             &mut bl,
             eng.frame(),
             false,
@@ -9726,7 +9767,8 @@ mod tests {
         );
 
         // Genuine `mzdd` disconnect + reconnect resets `guest_ready_sent = false`, so the new
-        // `HalFrame::Hello` MUST re-sync `SetBacklightScale(28, 0)` strictly before `GuestReady`!
+        // `HalFrame::Hello` MUST re-sync `SetBacklightScale(50, 0)` strictly before `GuestReady`
+        // AND track both command IDs in `PendingHalAckTracker`!
         drop(srv_conn);
         mzd.drain_hal(&mut frames);
         assert!(!mzd.is_connected());
@@ -9741,8 +9783,10 @@ mod tests {
         srv_conn2.send_hello(make_hello(&guest_dir)).unwrap();
         mzd.drain_hal(&mut frames);
         assert!(matches!(frames.as_slice(), [HalFrame::Hello(_)]));
+        tracker.clear();
         handle_hal_hello_guest_ready(
             &mut mzd,
+            &mut tracker,
             &mut bl,
             eng.frame(),
             false,
@@ -9750,6 +9794,9 @@ mod tests {
             GUEST_CAP_REVERSE_RENDER,
         );
         assert!(mzd.is_guest_ready_sent());
+        assert_eq!(tracker.entries.len(), 2);
+        assert_eq!(tracker.entries[0].1, "SetBacklightScale");
+        assert_eq!(tracker.entries[1].1, "GuestReady");
         let reconnect_cmds = drain_server_cmds(&mut srv_conn2);
         assert_eq!(
             reconnect_cmds,
@@ -9810,8 +9857,10 @@ mod tests {
 
         mzd_pw.drain_hal(&mut frames);
         assert!(matches!(frames.as_slice(), [HalFrame::Hello(_)]));
+        let mut tracker_pw = PendingHalAckTracker::default();
         handle_hal_hello_guest_ready(
             &mut mzd_pw,
+            &mut tracker_pw,
             &mut bl_pw,
             eng_pw.frame(),
             false,
@@ -10744,5 +10793,105 @@ mod tests {
 
         tracker.clear();
         assert!(tracker.entries.is_empty());
+    }
+
+    #[test]
+    fn ui_set_view_carplay_preserves_post_idr_reveal_gate_and_reverse_priority() {
+        use greenlight_carplay::{
+            ButtonRouterConfig, ContinuityCommand, ContinuityEvent, Entity, LazyTakeScreenConfig,
+            ModeTransferType,
+        };
+        use greenlight_compositor::ui::ActiveView;
+
+        let mut engine = KodoEngine::new_live();
+        let mut subsys = GuestSubsystems::new_with_lazy_take(
+            ButtonRouterConfig::default(),
+            None,
+            LazyTakeScreenConfig {
+                idle_timeout_secs: 2,
+                post_idr_reveal_timeout_ms: 1_500,
+            },
+        );
+        subsys.on_continuity_connected();
+        engine.handle_input(KodoInput::CarPlayVideoReady(true), 0.1);
+        let _ = subsys.on_carplay_video_frame(1, 100, &mut engine, 0.1);
+        subsys.on_continuity_event(
+            ContinuityEvent::SessionState {
+                connected: true,
+                device_name: Some("Driver iPhone".into()),
+                wireless: true,
+            },
+            100,
+            &mut engine,
+            0.1,
+        );
+
+        // Settle away on FM >= 2 s -> ScreenTakenByAccessory.
+        apply_ui_set_view(
+            ActiveView::Entertainment,
+            false,
+            1_000,
+            1.0,
+            &mut engine,
+            &mut subsys,
+        );
+        assert_eq!(engine.frame().screen, Screen::Fm);
+        subsys.tick(3_000, &mut engine, 3.0);
+        assert!(subsys.is_screen_taken_by_accessory());
+
+        // 1. UiEvent::SetView(CarPlay) must arm post-IDR reveal gating while holding FM crisp
+        //    (never prematurely moving engine to Screen::CarPlay before fresh IDR!).
+        subsys.outbox_continuity.clear();
+        apply_ui_set_view(
+            ActiveView::CarPlay,
+            false,
+            3_500,
+            3.5,
+            &mut engine,
+            &mut subsys,
+        );
+        assert_eq!(
+            engine.frame().screen,
+            Screen::Fm,
+            "SetView(CarPlay) must hold outgoing FM screen crisp until fresh IDR lands"
+        );
+        assert!(subsys.is_awaiting_post_idr_reveal());
+        assert!(engine.is_pending_carplay_foreground());
+        assert!(subsys.outbox_continuity.iter().any(|c| matches!(
+            c,
+            ContinuityCommand::ChangeModes { request }
+                if request.screen.is_some_and(|s| s.transfer == ModeTransferType::Take && s.entity == Entity::Controller)
+        )));
+
+        // Fresh IDR frame_gen=2 reveals CarPlay cleanly!
+        assert!(subsys.on_carplay_video_frame(2, 3_650, &mut engine, 3.65));
+        assert_eq!(engine.frame().screen, Screen::CarPlay);
+        assert!(!subsys.is_awaiting_post_idr_reveal());
+        assert!(!engine.is_pending_carplay_foreground());
+
+        // 2. Hardware Reverse priority: SetView(CarPlay) while rev_hw == true on Screen::Reverse
+        //    MUST NEVER disturb Reverse even when ScreenTakenByAccessory!
+        apply_ui_set_view(
+            ActiveView::Entertainment,
+            false,
+            10_000,
+            10.0,
+            &mut engine,
+            &mut subsys,
+        );
+        subsys.tick(12_000, &mut engine, 12.0);
+        assert!(subsys.is_screen_taken_by_accessory());
+        subsys.sync_reverse_state(true, 12_500, &mut engine, 12.5);
+        assert_eq!(engine.frame().screen, Screen::Reverse);
+        apply_ui_set_view(
+            ActiveView::CarPlay,
+            true,
+            12_600,
+            12.6,
+            &mut engine,
+            &mut subsys,
+        );
+        assert_eq!(engine.frame().screen, Screen::Reverse);
+        assert!(!subsys.is_awaiting_post_idr_reveal());
     }
 }

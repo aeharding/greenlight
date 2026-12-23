@@ -2,12 +2,14 @@
 //! Configurable Lazy `Take Screen` Idle Timeout & Post-IDR Reveal Gate (`aeharding/greenlight#61`).
 //!
 //! Pure, deterministic, zero-allocation state machine governing:
-//! 1. **Hot Screen TCP default (`GREENLIGHT_LAZY_TAKE_SCREEN_SECS = 0`):** preserves instant `< 16 ms`
-//!    view switching without idle `Take(Accessory)` teardown.
-//! 2. **Lazy `Take Screen` (`1..=3600` seconds):** keeps Screen TCP hot for quick native visits
-//!    (Settings/FM/Home/Maps/Vehicle) and emits `ChangeModes { screen: Take(Accessory) }` once the
-//!    driver remains continuously away from CarPlay (while awake and NEVER during Reverse) for at
-//!    least the configured idle threshold, allowing iOS to pause H.264 screen encoding.
+//! 1. **Disabled default (`GREENLIGHT_LAZY_TAKE_SCREEN_SECS = 0`):** preserves legacy immediate
+//!    `ChangeModes { screen: Take(Accessory) }` on host-initiated away switches (while Mazda OEM
+//!    Return icon taps stay hot via `cprxd`'s `CPRX_OEM_RETURN_TAKE_SCREEN=0` policy).
+//! 2. **Lazy `Take Screen` (`1..=3600` seconds):** keeps Screen TCP hot for short host-initiated
+//!    native visits (`< N s`: Settings/FM/Home/Maps/Vehicle) so returning to CarPlay stays instant
+//!    (`< 16 ms`), and emits `ChangeModes { screen: Take(Accessory) }` only once the driver remains
+//!    continuously away from CarPlay (while awake and NEVER during Reverse) for at least the
+//!    configured idle threshold, allowing iOS to pause H.264 screen encoding.
 //! 3. **Post-IDR Reveal Gating:** when returning to CarPlay after `Take(Accessory)`, emits
 //!    `Take(Controller)` + `RequestKeyframe` and holds the reveal smoothly until the first fresh
 //!    decoded CarPlay video frame arrives (`frame_gen > baseline_frame_gen`), bounded by a
@@ -91,7 +93,7 @@ impl LazyTakeScreenConfig {
 /// Current phase of [`LazyTakeScreenMachine`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LazyTakeScreenPhase {
-    /// Screen TCP is hot (in CarPlay, disconnected, or feature disabled).
+    /// Idle timer inactive (in CarPlay, disconnected, or lazy `Take Screen` disabled).
     Hot,
     /// Driver is away from CarPlay on a native screen while Screen TCP remains hot; counting
     /// continuous idle time since `since_ms`.
@@ -183,9 +185,21 @@ impl LazyTakeScreenMachine {
         )
     }
 
-    /// Reset all lazy-take & post-IDR reveal state on CarPlay disconnect, reconnect, or IPC drop.
+    /// Reset all lazy-take & post-IDR reveal state on CarPlay disconnect, reconnect, reclaim, or
+    /// IPC drop.
     pub fn reset(&mut self) {
         self.phase = LazyTakeScreenPhase::Hot;
+    }
+
+    /// Record that iOS already holds permanent `Entity::Accessory` screen ownership while on a
+    /// native screen (for example, when a transient `BorrowedByController` Phone Call / Siri
+    /// Unborrows back to native UI while `screen_permanent_owner == Entity::Accessory`).
+    pub fn mark_screen_taken_by_accessory(&mut self) {
+        if self.cfg.is_enabled() {
+            self.phase = LazyTakeScreenPhase::ScreenTakenByAccessory;
+        } else {
+            self.phase = LazyTakeScreenPhase::Hot;
+        }
     }
 
     /// FMVSS 111 Reverse preemption (`0 ms`):
