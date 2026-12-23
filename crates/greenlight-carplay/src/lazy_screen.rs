@@ -237,8 +237,11 @@ impl LazyTakeScreenMachine {
             LazyTakeScreenPhase::AwayCounting { .. }
             | LazyTakeScreenPhase::ScreenTakenByAccessory => {}
             LazyTakeScreenPhase::AwaitingPostIdrReveal { .. } => {
-                // Driver navigated away before the reclaimed IDR landed; resume fresh idle count.
-                self.phase = LazyTakeScreenPhase::AwayCounting { since_ms: now_ms };
+                // Cancelling an in-flight post-IDR reclaim before any fresh frame arrived:
+                // no fresh IDR replaced the stale pre-take surface, so stay in
+                // `ScreenTakenByAccessory` (never downgrade to `AwayCounting`!) so stale-frame
+                // reveal protection cannot be bypassed on a subsequent re-entry.
+                self.phase = LazyTakeScreenPhase::ScreenTakenByAccessory;
             }
         }
     }

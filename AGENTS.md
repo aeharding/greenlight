@@ -87,8 +87,14 @@ MZD_REQUIRE_REAL_3PROC_TEST=1 \
 docker run --rm --cpus=2 \
   -v "$(pwd):/work:ro" \
   -w /work mirror.gcr.io/library/rust:1-bullseye \
-  bash -lc 'CARGO_TARGET_DIR=/tmp/t cargo clippy --locked --target armv7-unknown-linux-gnueabihf --workspace --all-features --all-targets -- -D warnings && \
-            CARGO_TARGET_DIR=/tmp/t cargo build --locked --release --target armv7-unknown-linux-gnueabihf -p greenlight-daemon --bin greenlightd'
+  bash -euo pipefail -c '
+    apt-get update -qq && apt-get install -y -qq --no-install-recommends gcc-arm-linux-gnueabihf libc6-dev-armhf-cross
+    rustup toolchain install 1.100.1 --profile minimal --component clippy --target armv7-unknown-linux-gnueabihf
+    rustup default 1.100.1
+    export CARGO_TARGET_DIR=/tmp/t CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_LINKER=arm-linux-gnueabihf-gcc RUSTFLAGS="-C target-cpu=cortex-a9"
+    cargo clippy --locked --target armv7-unknown-linux-gnueabihf --workspace --all-features --all-targets -- -D warnings
+    cargo build --locked --release --target armv7-unknown-linux-gnueabihf -p greenlight-daemon --bin greenlightd
+  '
 ```
 
 - **ARMv7 binary contract:** Release `greenlightd` must stay `ELF32 ARMv7-A` (`VFPv3-D16`), `max_glibc <= 2.34`, `0 libatomic`, `0 __atomic_*_8`, `0 X11`, and pass `mzd-check manifest` / `mzd-check elf --max-glibc 2.34` / `mzd-check package`.

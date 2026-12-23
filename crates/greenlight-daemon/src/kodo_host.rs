@@ -125,6 +125,19 @@ impl PacedDmabufClient {
     }
 }
 
+/// Returns `true` when GL DMABUF rebinding can safely be skipped on a settled native screen
+/// (`has_bound_frame && renderer_skip_bg_bind`), EXCEPT when `force_bind` is requested (e.g.,
+/// while awaiting a fresh post-IDR CarPlay frame or once `engine.frame().screen == Screen::CarPlay`,
+/// where `renderer.should_skip_bg_carplay_bind()` still reflects the previous native frame).
+#[inline]
+pub const fn should_skip_dmabuf_rebind(
+    has_bound_frame: bool,
+    renderer_skip_bg_bind: bool,
+    force_bind: bool,
+) -> bool {
+    has_bound_frame && renderer_skip_bg_bind && !force_bind
+}
+
 /// Apply a `glctl` / UDP `UiEvent::SetView(ActiveView)` command directly onto `KodoEngine`.
 ///
 /// Strictly bounded and guarded against FMVSS 111 hardware Reverse preemption:
@@ -977,10 +990,23 @@ pub mod linux_gles {
         /// Bind the latest pending CODA960 DMABUF frame to `GL_TEXTURE_EXTERNAL_OES` before rendering.
         /// Two-phase commit: mutates ring ownership ONLY after `bind_frame()` returns `Ok(_)`;
         /// on `Err`, preserves the displayed frame and releases the bad slot immediately.
-        pub fn bind_pending_dmabuf(&mut self, ipc: Option<&PacedDmabufClient>) -> Option<u32> {
+        ///
+        /// Pass `force_bind = true` whenever post-IDR reveal gating is waiting for a fresh CarPlay
+        /// frame or `engine.frame().screen == Screen::CarPlay` so a settled native screen's cached
+        /// `should_skip_bg_carplay_bind()` never starves the reveal gate or renders a stale slot.
+        pub fn bind_pending_dmabuf(
+            &mut self,
+            ipc: Option<&PacedDmabufClient>,
+            force_bind: bool,
+        ) -> Option<u32> {
             // Settled Home with a valid frozen bokeh snapshot never samples `tex_carplay_ext`:
-            // skip redundant GL DMABUF rebinds while keeping the newest frame queued in `ring`.
-            if self.dmabuf_ring.has_bound_frame() && self.renderer.should_skip_bg_carplay_bind() {
+            // skip redundant GL DMABUF rebinds while keeping the newest frame queued in `ring`,
+            // unless `force_bind` requires the fresh post-IDR slot immediately.
+            if super::should_skip_dmabuf_rebind(
+                self.dmabuf_ring.has_bound_frame(),
+                self.renderer.should_skip_bg_carplay_bind(),
+                force_bind,
+            ) {
                 return None;
             }
             let importer = self.dmabuf_importer.as_mut()?;
@@ -1711,6 +1737,26 @@ mod tests {
         assert_eq!(p0.slot_index, 0);
         ring.commit_bound(0);
         assert!(ring.has_bound_frame());
+
+        // Settled Home with frozen bokeh skips redundant rebinds when `force_bind == false`,
+        // but MUST bind immediately when `force_bind == true` (e.g., `AwaitingPostIdrReveal` or
+        // Frame 0 of `Screen::CarPlay` before `renderer.render()` clears `skip_bg_cp_bind`).
+        assert!(should_skip_dmabuf_rebind(
+            ring.has_bound_frame(),
+            true,
+            false
+        ));
+        assert!(!should_skip_dmabuf_rebind(
+            ring.has_bound_frame(),
+            true,
+            true
+        ));
+        assert!(!should_skip_dmabuf_rebind(false, true, false));
+        assert!(!should_skip_dmabuf_rebind(
+            ring.has_bound_frame(),
+            false,
+            false
+        ));
 
         // Settled Home skips bind while draining 20 incoming background CarPlay frames:
         // every superseded pending frame must release immediately (zero CODA960 starvation).

@@ -287,6 +287,25 @@ impl KodoEngine {
         if !self.awake {
             self.set_awake(true);
         }
+        if emit_focus_actions
+            && scr == Screen::CarPlay
+            && self.screen != Screen::CarPlay
+            && self.carplay_post_idr_gate
+        {
+            // Lazy `Take Screen` post-IDR reveal gate is active: hold the outgoing native screen
+            // crisp at 1.0 alpha while `greenlight-daemon` reclaims `Take(Controller)` + requests
+            // a fresh IDR, instead of immediately flashing the stale pre-take buffer.
+            self.disarm_boot_auto_launch();
+            if self.confirm.is_some() {
+                self.confirm = None;
+            }
+            self.pending_carplay_foreground = true;
+            self.push_action(KodoAction::FocusCarPlay {
+                deep_link_maps: false,
+            });
+            self.sync_frame_immediate();
+            return;
+        }
         let prev_screen = self.screen;
         let was_carplay = prev_screen == Screen::CarPlay;
         let was_standby = prev_screen == Screen::CarPlayStandby;

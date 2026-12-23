@@ -1053,9 +1053,14 @@ pub enum KodoInput {
     /// Wave 30: Authoritative `AckStatus::Ok` from `mzdd` on a user Maintenance reset, triggering
     /// the emerald chassis reset-wave sweep animation.
     MaintenanceResetConfirmed,
-    /// Wave 30: Roll back optimistic `oil_flexible` toggle in `KodoEngine` when `mzdd` rejects
+    /// Roll back optimistic `oil_flexible` toggle in `KodoEngine` when `mzdd` rejects
     /// `MAINT_ACTION_SET_OIL_MONITOR_MODE` or HAL is disconnected.
     OilMonitorModeReverted(bool),
+    /// Synchronize lazy `Take Screen` post-IDR reveal gate (`true` while iOS owns `Take(Accessory)`
+    /// or while awaiting a fresh post-IDR frame) so user-initiated CarPlay re-entries in Kodo
+    /// hold the outgoing native screen crisp and emit `KodoAction::FocusCarPlay` instead of
+    /// flashing the stale pre-take texture.
+    SetCarPlayPostIdrGate(bool),
 }
 
 /// Zero-allocation `Copy` payload mirroring `mzd_protocol::VehicleSettingValue` for [`KodoAction`].

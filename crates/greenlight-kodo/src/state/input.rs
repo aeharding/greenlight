@@ -494,6 +494,9 @@ impl KodoEngine {
                     self.set_zone = SettingsZone::Pane;
                 }
             }
+            KodoInput::SetCarPlayPostIdrGate(active) => {
+                self.carplay_post_idr_gate = active;
+            }
         }
 
         // Keep discrete & immediate fields (especially 0ms Reverse rev_w and 1:1 touch drag) live right away.

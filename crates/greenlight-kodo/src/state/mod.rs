@@ -130,6 +130,10 @@ pub struct KodoEngine {
     /// Set `true` when live CarPlay should foreground cleanly upon first bound video IDR frame
     /// (`CarPlayVideoReady(true)`), keeping Settings/Home crisp at `1.0` alpha with zero blank/dim pause.
     pub(crate) pending_carplay_foreground: bool,
+    /// True while lazy `Take Screen` has yielded `Take(Accessory)` (or is awaiting a fresh
+    /// post-IDR frame), instructing user-initiated CarPlay re-entries to hold the active native
+    /// screen crisp and emit `KodoAction::FocusCarPlay` rather than switching onto the stale frame.
+    pub(crate) carplay_post_idr_gate: bool,
     /// Wave 22B: Sculpted Low-Profile Mazda Crest Boot Veil phase.
     pub(crate) boot_veil_phase: BootVeilPhase,
     /// Strict one-shot latch: once Boot Veil has activated/exited, OR normal cold-boot Home/Reverse/
@@ -365,6 +369,7 @@ impl KodoEngine {
             boot_auto_launch_armed: true,
             explicit_launch_pending: false,
             pending_carplay_foreground: false,
+            carplay_post_idr_gate: false,
             boot_veil_phase: BootVeilPhase::Inactive,
             boot_veil_consumed: false,
             boot_veil_armed_for_wake: false,
@@ -740,6 +745,15 @@ impl KodoEngine {
 
     pub fn is_pending_carplay_foreground(&self) -> bool {
         self.pending_carplay_foreground
+    }
+
+    /// Synchronize lazy `Take Screen` post-IDR reveal gate state from `greenlight-daemon`.
+    pub fn set_carplay_post_idr_gate(&mut self, active: bool) {
+        self.carplay_post_idr_gate = active;
+    }
+
+    pub fn carplay_post_idr_gate(&self) -> bool {
+        self.carplay_post_idr_gate
     }
 
     /// Returns the currently latched Volume HUD stream while the slider is visible

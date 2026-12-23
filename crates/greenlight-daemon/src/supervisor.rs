@@ -1695,8 +1695,11 @@ fn apply_power_wake_sleep(
 ) {
     let was_awake = engine.frame().awake;
     engine.handle_input(KodoInput::WakeSleep { awake }, elapsed_s);
-    if !awake {
+    if awake {
+        subsys.set_audio_output_ready(true);
+    } else {
         subsys.on_sleep_or_dark();
+        subsys.sync_post_idr_gate_to_engine(engine);
     }
     if awake && !was_awake {
         subsys.on_wake_from_sleep(now_ms, engine, elapsed_s);
@@ -1819,7 +1822,11 @@ impl DisplayPowerSync {
         } else {
             snap.is_acc_on() && (snap.flags & MzdFlags::STEALTH_DARK) == 0
         };
-        woke && power_awake
+        if woke && power_awake {
+            self.last_power_awake = true;
+            return true;
+        }
+        false
     }
 
     fn on_power_event(
@@ -4209,6 +4216,7 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                         );
                         subsys.set_audio_output_ready(false);
                         subsys.on_sleep_or_dark();
+                        subsys.sync_post_idr_gate_to_engine(&mut engine);
                         engine.handle_input(KodoInput::WakeSleep { awake: false }, elapsed_s);
                         if let Some(cmd) = backlight_scale.on_shutdown_reset() {
                             let _ = send_hal_cmd_tracked(&mut mzd, &mut hal_ack_tracker, cmd);
@@ -4838,7 +4846,10 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                 ef_pre,
             );
             if !defer_bind_for_direct_overlay {
-                bound_dmabuf_idx = host.bind_pending_dmabuf(video_ipc.as_ref());
+                let force_cp_dmabuf_bind =
+                    subsys.is_awaiting_post_idr_reveal() || ef_pre.screen == Screen::CarPlay;
+                bound_dmabuf_idx =
+                    host.bind_pending_dmabuf(video_ipc.as_ref(), force_cp_dmabuf_bind);
                 if bound_dmabuf_idx.is_some() {
                     bound_present_rx_us = demand_flip.take_present_rx();
                 }
@@ -5044,6 +5055,9 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
         // Flush button directives inline after each button event so a button press (e.g. Dismiss
         // Cancel / Back on a modal) and a rotary spin arriving in the same 16 ms frame execute in
         // strict chronological arrival order!
+        // Keep KodoEngine's post-IDR reveal gate synchronized before handling native UI inputs.
+        subsys.sync_post_idr_gate_to_engine(&mut engine);
+
         if let Some(ref bridge) = input_bridge {
             bridge.drain_for_ui(&mut input_batch);
         } else {
@@ -5068,6 +5082,9 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
             &compute_in_live_carplay,
         );
         input_batch.clear();
+
+        // Keep KodoEngine's post-IDR reveal gate synchronized before handling native UI inputs.
+        subsys.sync_post_idr_gate_to_engine(&mut engine);
 
         // 5h. Drain local UDP bench/HIL `glctl` events (`127.0.0.1:49875`).
         udp_batch.clear();
@@ -6302,10 +6319,21 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                         let _ = host.bind_pending_camera_dmabuf(camera_ipc.as_ref());
                     }
                     if bound_dmabuf_idx.is_none()
-                        && let Some(idx) = host.bind_pending_dmabuf(video_ipc.as_ref())
+                        && let Some(idx) = host.bind_pending_dmabuf(
+                            video_ipc.as_ref(),
+                            subsys.is_awaiting_post_idr_reveal()
+                                || engine.frame().screen == Screen::CarPlay,
+                        )
                     {
                         bound_dmabuf_idx = Some(idx);
                         bound_present_rx_us = demand_flip.take_present_rx();
+                        carplay_video_frame_gen = carplay_video_frame_gen.wrapping_add(1);
+                        let _ = subsys.on_carplay_video_frame(
+                            carplay_video_frame_gen,
+                            now_ms,
+                            &mut engine,
+                            elapsed_s,
+                        );
                     }
                 }
             }
@@ -6407,7 +6435,11 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                             }
                             if !submitted_direct {
                                 if bound_dmabuf_idx.is_none()
-                                    && let Some(idx) = host.bind_pending_dmabuf(video_ipc.as_ref())
+                                    && let Some(idx) = host.bind_pending_dmabuf(
+                                        video_ipc.as_ref(),
+                                        subsys.is_awaiting_post_idr_reveal()
+                                            || engine.frame().screen == Screen::CarPlay,
+                                    )
                                 {
                                     bound_dmabuf_idx = Some(idx);
                                     if bound_present_rx_us.is_none() {
@@ -6494,14 +6526,25 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                         // Home, modal, or transition): bind any deferred pending CarPlay DMABUF
                         // first so Frame 0 composites against the freshest frame, then atomically
                         // flip Primary + disable DP-FG in one tear-free commit!
+                        let rendered_scrim = ef.night_scrim_alpha;
                         if bound_dmabuf_idx.is_none()
-                            && let Some(idx) = host.bind_pending_dmabuf(video_ipc.as_ref())
+                            && let Some(idx) = host.bind_pending_dmabuf(
+                                video_ipc.as_ref(),
+                                subsys.is_awaiting_post_idr_reveal()
+                                    || engine.frame().screen == Screen::CarPlay,
+                            )
                         {
                             bound_dmabuf_idx = Some(idx);
                             let _ = demand_flip.take_present_rx();
+                            carplay_video_frame_gen = carplay_video_frame_gen.wrapping_add(1);
+                            let _ = subsys.on_carplay_video_frame(
+                                carplay_video_frame_gen,
+                                now_ms,
+                                &mut engine,
+                                elapsed_s,
+                            );
                         }
                         let flip_t0 = Instant::now();
-                        let rendered_scrim = ef.night_scrim_alpha;
                         match host.render_and_swap_with_camera(
                             &engine,
                             rev_hw,
@@ -7076,10 +7119,13 @@ mod tests {
         snap.flags |= MzdFlags::SCREEN_OFF;
         assert!(!sync.on_screen_off_observed(true, &snap));
 
-        // Case A: Layer 1 already cleared SCREEN_OFF in state.shm on ACC On.
+        // Case A: Layer 1 already cleared SCREEN_OFF in state.shm on ACC On ->
+        // on_screen_off_observed wakes immediately and synchronizes last_power_awake=true
+        // so the subsequent HalEvent::Power(acc_on=true) is a clean no-op.
         snap.flags = MzdFlags::ACC_ON;
         assert!(sync.on_screen_off_observed(false, &snap));
-        assert_eq!(sync.on_power_event(true, false, &snap), (Some(true), false));
+        assert!(sync.is_power_awake());
+        assert_eq!(sync.on_power_event(true, false, &snap), (None, false));
 
         // Case B: Layer 1 still had SCREEN_OFF=1 when HalEvent::Power(acc_on=true) arrived ->
         // wakes Kodo AND emits defense-in-depth SetScreenOff(false).
@@ -10893,5 +10939,59 @@ mod tests {
         );
         assert_eq!(engine.frame().screen, Screen::Reverse);
         assert!(!subsys.is_awaiting_post_idr_reveal());
+    }
+
+    #[test]
+    fn display_power_sync_screen_off_wake_recovers_audio_output_ready() {
+        use greenlight_carplay::{ButtonRouterConfig, ContinuityCommand};
+
+        // Start in Door-Open Stealth Pre-Wake (`ACC_ON = 0`, `STEALTH_DARK = 1`, `SCREEN_OFF = 1`).
+        let mut snap = StateSnapshot {
+            seq: 1,
+            flags: MzdFlags::STEALTH_DARK | MzdFlags::SCREEN_OFF,
+            ..Default::default()
+        };
+        let mut sync = DisplayPowerSync::from_initial_snapshot(&snap);
+        assert!(!sync.is_power_awake());
+        assert!(sync.initial_should_sleep());
+
+        let mut engine = KodoEngine::new_live();
+        engine.handle_input(KodoInput::WakeSleep { awake: false }, 0.0);
+        let mut subsys = GuestSubsystems::new(ButtonRouterConfig::default(), None);
+        subsys.set_audio_output_ready(sync.is_power_awake());
+        subsys.on_continuity_connected();
+        subsys.outbox_continuity.clear();
+
+        // Simulate missed `HalEvent::Power` across HAL reconnect: `state.shm` observes ACC ON +
+        // `STEALTH_DARK=0` + `SCREEN_OFF=0` clearing -> `on_screen_off_observed` must wake, update
+        // `sync.is_power_awake() == true`, and `apply_power_wake_sleep` must emit
+        // `SetAudioOutputReady { ready: true }`!
+        snap.seq = 2;
+        snap.flags = MzdFlags::ACC_ON;
+        assert!(sync.on_screen_off_observed(false, &snap));
+        assert!(sync.is_power_awake());
+
+        let wf = BootWaterfall::new(FlightEmitter::new("screen-off-wake-test"));
+        let mut acc_emitted = false;
+        apply_power_wake_sleep(
+            true,
+            false,
+            false,
+            2_500,
+            2.5,
+            &snap,
+            70,
+            &mut acc_emitted,
+            &wf,
+            &mut engine,
+            &mut subsys,
+        );
+        assert!(subsys.is_audio_output_ready());
+        assert!(
+            subsys
+                .outbox_continuity
+                .iter()
+                .any(|c| matches!(c, ContinuityCommand::SetAudioOutputReady { ready: true }))
+        );
     }
 }

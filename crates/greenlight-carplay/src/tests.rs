@@ -2253,11 +2253,24 @@ fn lazy_take_screen_idle_trigger_post_idr_reveal_stale_immunity_and_failsafe() {
     assert_eq!(m.on_fresh_video_frame(42, 12_200), PostIdrFrameAction::None);
     assert!(m.is_awaiting_post_idr_reveal());
 
+    // Cancelling AwaitingPostIdrReveal before any fresh frame arrives MUST return to
+    // ScreenTakenByAccessory (never downgrade to AwayCounting / ImmediateHot!).
+    m.note_away_from_carplay(12_250);
+    assert!(m.is_screen_taken_by_accessory());
+    assert_eq!(
+        m.on_reclaim_carplay(12_300, 42),
+        LazyReclaimAction::WaitForFreshIdr {
+            baseline_frame_gen: 42,
+            timeout_ms: 1_500,
+        }
+    );
+    assert!(m.is_awaiting_post_idr_reveal());
+
     // Fresh decoded frame_gen = 43 immediately releases the reveal gate!
     assert_eq!(
         m.on_fresh_video_frame(43, 12_380),
         PostIdrFrameAction::RevealFreshFrame {
-            waited_ms: 280,
+            waited_ms: 80,
             frame_gen: 43,
         }
     );

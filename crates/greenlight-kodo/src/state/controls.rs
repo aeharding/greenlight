@@ -800,7 +800,13 @@ impl KodoEngine {
                     MapGuidanceUiState::Navigating | MapGuidanceUiState::OffRoute
                 );
                 if self.carplay_live && !native_tbt_active {
-                    if self.screen == Screen::Reverse {
+                    if self.screen != Screen::CarPlay && self.carplay_post_idr_gate {
+                        if self.screen == Screen::Reverse {
+                            let target = self.prev_screen;
+                            self.exit_reverse_to(target);
+                        }
+                        self.pending_carplay_foreground = true;
+                    } else if self.screen == Screen::Reverse {
                         self.exit_reverse_to(Screen::CarPlay);
                     } else {
                         self.go_screen_silent(Screen::CarPlay);

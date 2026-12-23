@@ -10689,3 +10689,105 @@ fn wave32b_exhaustive_reverse_interrupt_state_machine_matrix() {
         }
     }
 }
+
+#[test]
+fn carplay_post_idr_gate_holds_native_screen_across_commander_touch_back_and_nav() {
+    use crate::layout::{HIT_HOME_CARPLAY_STATUS, HIT_SUB_CARPLAY_STATUS};
+
+    let mut eng = KodoEngine::new_live();
+    eng.handle_input(KodoInput::CarPlayConnected(true), 0.1);
+    eng.handle_input(KodoInput::CarPlayVideoReady(true), 0.15);
+    eng.handle_input(KodoInput::GoScreen(Screen::Home), 0.2);
+    eng.handle_input(KodoInput::SetCarPlayPostIdrGate(true), 0.25);
+    assert!(eng.carplay_post_idr_gate());
+    let _ = eng.drain_actions().count();
+
+    // 1. CommanderPush on Home Stop 0 holds Home crisp & emits FocusCarPlay { deep_link_maps: false }.
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), 0.3);
+    assert_eq!(eng.frame().screen, Screen::Home);
+    assert!(eng.is_pending_carplay_foreground());
+    assert!(eng.drain_actions().any(|a| a
+        == KodoAction::FocusCarPlay {
+            deep_link_maps: false
+        }));
+
+    // 2. Back from Home holds Home crisp & emits FocusCarPlay.
+    eng.clear_pending_carplay_foreground();
+    eng.handle_input(KodoInput::KeyPress(HardKey::Back), 0.4);
+    assert_eq!(eng.frame().screen, Screen::Home);
+    assert!(eng.is_pending_carplay_foreground());
+    assert!(eng.drain_actions().any(|a| a
+        == KodoAction::FocusCarPlay {
+            deep_link_maps: false
+        }));
+
+    // 3. Touch tap on Home top-left CarPlay pill holds Home crisp & emits FocusCarPlay.
+    eng.clear_pending_carplay_foreground();
+    let (hx, hy) = HIT_HOME_CARPLAY_STATUS.center();
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Down,
+            x: hx,
+            y: hy,
+        },
+        0.5,
+    );
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Up,
+            x: hx,
+            y: hy,
+        },
+        0.52,
+    );
+    assert_eq!(eng.frame().screen, Screen::Home);
+    assert!(eng.is_pending_carplay_foreground());
+    assert!(eng.drain_actions().any(|a| a
+        == KodoAction::FocusCarPlay {
+            deep_link_maps: false
+        }));
+
+    // 4. Touch tap on Settings & FM top-right CarPlay pill holds native screen crisp & emits FocusCarPlay.
+    let (sx, sy) = HIT_SUB_CARPLAY_STATUS.center();
+    for scr in [Screen::Settings, Screen::Fm] {
+        eng.handle_input(KodoInput::GoScreen(scr), 0.6);
+        let _ = eng.drain_actions().count();
+        eng.handle_input(
+            KodoInput::Touch {
+                kind: TouchEventKind::Down,
+                x: sx,
+                y: sy,
+            },
+            0.7,
+        );
+        eng.handle_input(
+            KodoInput::Touch {
+                kind: TouchEventKind::Up,
+                x: sx,
+                y: sy,
+            },
+            0.72,
+        );
+        assert_eq!(eng.frame().screen, scr);
+        assert!(eng.is_pending_carplay_foreground());
+        assert!(eng.drain_actions().any(|a| a
+            == KodoAction::FocusCarPlay {
+                deep_link_maps: false
+            }));
+    }
+
+    // 5. HardKey::Nav holds FM crisp & emits FocusCarPlay { deep_link_maps: true }.
+    eng.clear_pending_carplay_foreground();
+    eng.handle_input(KodoInput::KeyPress(HardKey::Nav), 0.8);
+    assert_eq!(eng.frame().screen, Screen::Fm);
+    assert!(eng.is_pending_carplay_foreground());
+    assert!(eng.drain_actions().any(|a| a
+        == KodoAction::FocusCarPlay {
+            deep_link_maps: true
+        }));
+
+    // 6. Programmatic GoScreen(Screen::CarPlay) (fresh IDR reveal) STILL transitions immediately!
+    eng.handle_input(KodoInput::GoScreen(Screen::CarPlay), 0.9);
+    assert_eq!(eng.frame().screen, Screen::CarPlay);
+    assert!(!eng.is_pending_carplay_foreground());
+}
