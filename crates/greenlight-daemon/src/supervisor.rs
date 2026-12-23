@@ -4898,6 +4898,7 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                 elapsed_s,
             );
         }
+        let was_awaiting_post_idr_pre_input = subsys.is_awaiting_post_idr_reveal();
         let cp_video_ready = dmabuf_live || shm_has_frame;
         if cp_video_ready != last_cp_video_ready {
             last_cp_video_ready = cp_video_ready;
@@ -6282,6 +6283,19 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
         } else {
             let mut enter_demand_poll: Option<Option<RawFd>> = None;
             let mut needs_settle_before_sync_swap = false;
+            // Flush any stale pre-take DMABUF frames buffered while `should_skip_bg_carplay_bind()`
+            // was active on the rising edge of `AwaitingPostIdrReveal`, so neither Step 6 nor the
+            // next tick's Step 5e can pop a pre-take frame at `waited_ms = 0`.
+            if !was_awaiting_post_idr_pre_input && subsys.is_awaiting_post_idr_reveal() {
+                if let Some(DisplayBackend::KodoGles(ref mut host)) = backend {
+                    let flushed = host.discard_pending_dmabufs(video_ipc.as_ref());
+                    if flushed > 0 {
+                        gl_log!("CARPLAY_POST_IDR_REVEAL: flushed_stale_dmabufs={flushed}");
+                    }
+                }
+                let _ = demand_flip.take_present_rx();
+            }
+
             if let Some(DisplayBackend::KodoGles(ref host)) = backend {
                 let ef = engine.frame();
                 let in_transition = frame_in_transition(ef, prev_set_scroll_sample);

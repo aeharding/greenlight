@@ -138,6 +138,25 @@ pub const fn should_skip_dmabuf_rebind(
     has_bound_frame && renderer_skip_bg_bind && !force_bind
 }
 
+/// Discard and release all queued unpresented DMABUF slots from `ring` while leaving the pinned
+/// displayed slot untouched. Used on the rising edge of `AwaitingPostIdrReveal` so stale pre-take
+/// frames buffered while `should_skip_bg_carplay_bind()` was active can never satisfy post-IDR
+/// reveal gating at `waited_ms = 0`.
+pub fn discard_pending_dmabufs_ring(
+    ring: &mut mzd_dmabuf_egl::DmabufSlotRing,
+    mut on_release: impl FnMut(u32),
+) -> usize {
+    let mut discarded = 0usize;
+    while let Some(pending) = ring.peek_pending() {
+        let slot_idx = pending.slot_index;
+        if let Some(release_idx) = ring.reject_pending(slot_idx) {
+            on_release(release_idx);
+        }
+        discarded += 1;
+    }
+    discarded
+}
+
 /// Apply a `glctl` / UDP `UiEvent::SetView(ActiveView)` command directly onto `KodoEngine`.
 ///
 /// Strictly bounded and guarded against FMVSS 111 hardware Reverse preemption:
@@ -987,6 +1006,17 @@ pub mod linux_gles {
             }
         }
 
+        /// Flush any stale pre-take DMABUF frames queued in `dmabuf_ring.pending` back to
+        /// `mzd-vpu`, keeping the pinned displayed slot untouched so post-IDR reveal gating waits
+        /// strictly for a genuinely new post-reclaim `Present`.
+        pub fn discard_pending_dmabufs(&mut self, ipc: Option<&PacedDmabufClient>) -> usize {
+            super::discard_pending_dmabufs_ring(&mut self.dmabuf_ring, |slot_idx| {
+                if let Some(ipc) = ipc {
+                    ipc.send_release(slot_idx);
+                }
+            })
+        }
+
         /// Bind the latest pending CODA960 DMABUF frame to `GL_TEXTURE_EXTERNAL_OES` before rendering.
         /// Two-phase commit: mutates ring ownership ONLY after `bind_frame()` returns `Ok(_)`;
         /// on `Err`, preserves the displayed frame and releases the bad slot immediately.
@@ -1780,6 +1810,82 @@ mod tests {
         let latest = ring.peek_pending().unwrap();
         assert_eq!(latest.slot_index, 7);
         ring.commit_bound(latest.slot_index);
+        let (retired, n) = ring.on_post_vsync_swap();
+        assert_eq!(&retired[..n], &[0]);
+    }
+
+    #[test]
+    fn discard_pending_dmabufs_flushes_pre_take_queue_without_disturbing_displayed_slot() {
+        use mzd_dmabuf_egl::{DmabufGeometry, DmabufSlotRing};
+        use mzd_protocol::DmabufPresent;
+        use mzd_protocol::dmabuf::DMABUF_CMD_PRESENT;
+        use std::fs::File;
+        use std::os::fd::OwnedFd;
+
+        // Exercise the exact CarPlay depth-2 elastic FIFO configuration used on real silicon.
+        let mut ring = DmabufSlotRing::with_max_pending(2);
+        let fds: Vec<OwnedFd> = (0..8)
+            .map(|_| File::open("/dev/null").unwrap().into())
+            .collect();
+        let geom = DmabufGeometry::nv12(800, 480, 800, 800 * 480, 800);
+        assert!(ring.register(geom, fds).old_fds.is_empty());
+
+        // Bind displayed pre-take slot 0.
+        assert_eq!(
+            ring.enqueue_present(DmabufPresent {
+                cmd: DMABUF_CMD_PRESENT,
+                buf_idx: 0,
+                seq: 1,
+                fps_x10: 600,
+                meta_word: 0,
+            }),
+            None
+        );
+        ring.commit_bound(0);
+        assert!(ring.has_bound_frame());
+
+        // Simulate 20 skipped background frames arriving during `AwayCounting` while settled on
+        // native Home (`should_skip_bg_carplay_bind() == true`), leaving 2 stale pre-take slots
+        // queued in `ring.pending`.
+        for step in 1u32..=20 {
+            let buf_idx = 1 + (step % 7);
+            let _ = ring.enqueue_present(DmabufPresent {
+                cmd: DMABUF_CMD_PRESENT,
+                buf_idx,
+                seq: step + 1,
+                fps_x10: 600,
+                meta_word: 0,
+            });
+        }
+        assert!(ring.peek_pending().is_some());
+
+        // Arming `AwaitingPostIdrReveal` flushes every stale pre-take slot cleanly back to
+        // `mzd-vpu` while preserving the pinned displayed slot (slot 0) untouched.
+        let mut released = Vec::new();
+        let discarded = discard_pending_dmabufs_ring(&mut ring, |idx| released.push(idx));
+        assert_eq!(discarded, 2);
+        assert_eq!(released.len(), 2);
+        assert!(
+            !released.contains(&0),
+            "pinned displayed slot 0 must never be released"
+        );
+        assert!(ring.has_bound_frame());
+        assert!(ring.peek_pending().is_none());
+
+        // Only a genuinely new post-reclaim `Present` (slot 3) is queued and bound afterwards.
+        assert_eq!(
+            ring.enqueue_present(DmabufPresent {
+                cmd: DMABUF_CMD_PRESENT,
+                buf_idx: 3,
+                seq: 22,
+                fps_x10: 600,
+                meta_word: 0,
+            }),
+            None
+        );
+        let fresh = ring.peek_pending().expect("fresh post-IDR frame pending");
+        assert_eq!(fresh.slot_index, 3);
+        ring.commit_bound(3);
         let (retired, n) = ring.on_post_vsync_swap();
         assert_eq!(&retired[..n], &[0]);
     }
