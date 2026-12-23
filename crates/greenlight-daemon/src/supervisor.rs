@@ -2467,6 +2467,7 @@ fn hydrate_kodo_and_subsys_from_settings(
 #[allow(clippy::too_many_arguments)]
 fn maybe_sync_maint_cluster_plan(
     mzd: &mut MzdGuestClient,
+    hal_ack_tracker: &mut PendingHalAckTracker,
     engine: &KodoEngine,
     rev_hw: bool,
     ignition: IgnitionState,
@@ -2496,7 +2497,9 @@ fn maybe_sync_maint_cluster_plan(
     }
     let mut all_sent = true;
     for action in plan.to_actions() {
-        if let Some(id) = mzd.send_cmd_ack(HalCommand::MaintenanceAction(action)) {
+        if let Some(id) =
+            send_hal_cmd_tracked(mzd, hal_ack_tracker, HalCommand::MaintenanceAction(action))
+        {
             if pending_maint_cmds.len() >= 32 {
                 pending_maint_cmds.clear();
             }
@@ -3097,6 +3100,12 @@ impl DemandFlipState {
         self.pending_present_rx_us[last] = 0;
         self.pending_present_rx_len = last;
         Some(rx)
+    }
+
+    #[inline]
+    fn clear_pending_present_rx(&mut self) {
+        self.pending_present_rx_us = [0; mzd_dmabuf_egl::MAX_PENDING_DMABUFS];
+        self.pending_present_rx_len = 0;
     }
 
     #[inline]
@@ -4010,25 +4019,26 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                 elapsed_s,
             );
         }
-        if power_sync.on_screen_off_observed((snap.flags & MzdFlags::SCREEN_OFF) != 0, &snap)
-            && !engine.frame().awake
-        {
-            let dmabuf_now = backend
-                .as_ref()
-                .is_some_and(DisplayBackend::dmabuf_stream_live);
-            apply_power_wake_sleep(
-                true,
-                rev_hw,
-                dmabuf_now,
-                now_ms,
-                elapsed_s,
-                &snap,
-                storage.settings().day_brightness_pct,
-                &mut acc_on_reveal_emitted,
-                &waterfall,
-                &mut engine,
-                &mut subsys,
-            );
+        if power_sync.on_screen_off_observed((snap.flags & MzdFlags::SCREEN_OFF) != 0, &snap) {
+            subsys.set_audio_output_ready(power_sync.is_power_awake());
+            if !engine.frame().awake {
+                let dmabuf_now = backend
+                    .as_ref()
+                    .is_some_and(DisplayBackend::dmabuf_stream_live);
+                apply_power_wake_sleep(
+                    true,
+                    rev_hw,
+                    dmabuf_now,
+                    now_ms,
+                    elapsed_s,
+                    &snap,
+                    storage.settings().day_brightness_pct,
+                    &mut acc_on_reveal_emitted,
+                    &waterfall,
+                    &mut engine,
+                    &mut subsys,
+                );
+            }
         }
         if snap.steering_deg_x10 != last_steer_x10 {
             last_steer_x10 = snap.steering_deg_x10;
@@ -4260,25 +4270,26 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                                 elapsed_s,
                             );
                         }
-                        if power_sync.on_screen_off_observed(screen_off, &snap)
-                            && !engine.frame().awake
-                        {
-                            let dmabuf_now = backend
-                                .as_ref()
-                                .is_some_and(DisplayBackend::dmabuf_stream_live);
-                            apply_power_wake_sleep(
-                                true,
-                                rev_hw,
-                                dmabuf_now,
-                                now_ms,
-                                elapsed_s,
-                                &snap,
-                                storage.settings().day_brightness_pct,
-                                &mut acc_on_reveal_emitted,
-                                &waterfall,
-                                &mut engine,
-                                &mut subsys,
-                            );
+                        if power_sync.on_screen_off_observed(screen_off, &snap) {
+                            subsys.set_audio_output_ready(power_sync.is_power_awake());
+                            if !engine.frame().awake {
+                                let dmabuf_now = backend
+                                    .as_ref()
+                                    .is_some_and(DisplayBackend::dmabuf_stream_live);
+                                apply_power_wake_sleep(
+                                    true,
+                                    rev_hw,
+                                    dmabuf_now,
+                                    now_ms,
+                                    elapsed_s,
+                                    &snap,
+                                    storage.settings().day_brightness_pct,
+                                    &mut acc_on_reveal_emitted,
+                                    &waterfall,
+                                    &mut engine,
+                                    &mut subsys,
+                                );
+                            }
                         }
                     }
                     HalEvent::Power {
@@ -4301,6 +4312,7 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                                 .handle_input(KodoInput::IgnitionStateChanged(ignition), elapsed_s);
                             maybe_sync_maint_cluster_plan(
                                 &mut mzd,
+                                &mut hal_ack_tracker,
                                 &engine,
                                 rev_hw,
                                 last_ignition,
@@ -4475,6 +4487,7 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                             );
                             maybe_sync_maint_cluster_plan(
                                 &mut mzd,
+                                &mut hal_ack_tracker,
                                 &engine,
                                 rev_hw,
                                 last_ignition,
@@ -4492,6 +4505,7 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                         engine.handle_input(KodoInput::MaintenanceUpdated(ev), elapsed_s);
                         maybe_sync_maint_cluster_plan(
                             &mut mzd,
+                            &mut hal_ack_tracker,
                             &engine,
                             rev_hw,
                             last_ignition,
@@ -4507,6 +4521,7 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                         if has_odo {
                             maybe_sync_maint_cluster_plan(
                                 &mut mzd,
+                                &mut hal_ack_tracker,
                                 &engine,
                                 rev_hw,
                                 last_ignition,
@@ -4605,6 +4620,7 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                         {
                             maybe_sync_maint_cluster_plan(
                                 &mut mzd,
+                                &mut hal_ack_tracker,
                                 &engine,
                                 rev_hw,
                                 last_ignition,
@@ -5961,6 +5977,7 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                     let _ = storage.set_maintenance_schedules(sched);
                     maybe_sync_maint_cluster_plan(
                         &mut mzd,
+                        &mut hal_ack_tracker,
                         &engine,
                         rev_hw,
                         last_ignition,
@@ -6201,6 +6218,7 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                 if last_utc_day.is_some() {
                     maybe_sync_maint_cluster_plan(
                         &mut mzd,
+                        &mut hal_ack_tracker,
                         &engine,
                         rev_hw,
                         last_ignition,
@@ -6293,7 +6311,7 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                         gl_log!("CARPLAY_POST_IDR_REVEAL: flushed_stale_dmabufs={flushed}");
                     }
                 }
-                let _ = demand_flip.take_present_rx();
+                demand_flip.clear_pending_present_rx();
             }
 
             if let Some(DisplayBackend::KodoGles(ref host)) = backend {
@@ -11007,5 +11025,45 @@ mod tests {
                 .iter()
                 .any(|c| matches!(c, ContinuityCommand::SetAudioOutputReady { ready: true }))
         );
+
+        // Also verify already-awake Kodo case: if `engine.frame().awake` is already `true`
+        // (e.g., Reverse/button woke Kodo during Stealth Pre-Wake), `on_screen_off_observed`
+        // clearing with `ACC_ON=1` still synchronizes `set_audio_output_ready(true)`!
+        let mut snap2 = StateSnapshot {
+            seq: 1,
+            flags: MzdFlags::STEALTH_DARK | MzdFlags::SCREEN_OFF,
+            ..Default::default()
+        };
+        let mut sync2 = DisplayPowerSync::from_initial_snapshot(&snap2);
+        let mut subsys2 = GuestSubsystems::new(ButtonRouterConfig::default(), None);
+        subsys2.set_audio_output_ready(sync2.is_power_awake());
+        subsys2.on_continuity_connected();
+        subsys2.outbox_continuity.clear();
+        snap2.seq = 2;
+        snap2.flags = MzdFlags::ACC_ON;
+        assert!(sync2.on_screen_off_observed(false, &snap2));
+        assert!(sync2.is_power_awake());
+        subsys2.set_audio_output_ready(sync2.is_power_awake());
+        assert!(subsys2.is_audio_output_ready());
+        assert!(
+            subsys2
+                .outbox_continuity
+                .iter()
+                .any(|c| matches!(c, ContinuityCommand::SetAudioOutputReady { ready: true }))
+        );
+    }
+
+    #[test]
+    fn demand_flip_clear_pending_present_rx_drains_both_depth2_slots() {
+        let mut df = DemandFlipState::new(0.0);
+        df.note_present_rx(100_000);
+        df.note_present_rx(116_667);
+        df.clear_pending_present_rx();
+        assert_eq!(df.take_present_rx(), None);
+
+        // Fresh post-IDR arrival queues cleanly at slot 0 with zero stale offset.
+        df.note_present_rx(500_000);
+        assert_eq!(df.take_present_rx(), Some(500_000));
+        assert_eq!(df.take_present_rx(), None);
     }
 }

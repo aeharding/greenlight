@@ -204,6 +204,27 @@ impl KodoEngine {
         }
     }
 
+    fn is_carplay_return_touch_target(&self, x: f32, y: f32) -> bool {
+        if !self.carplay_live || self.confirm.is_some() || self.is_lifecycle_op_blocking_input() {
+            return false;
+        }
+        match self.screen {
+            Screen::Home if !self.device_horizon_open && !self.pairing_horizon_open => {
+                HIT_HOME_CARPLAY_STATUS.contains_half_open(x, y)
+            }
+            Screen::Settings | Screen::Fm => {
+                HIT_SUB_CARPLAY_STATUS.contains_x_incl_y_excl(x, y)
+                    || (self.frame.active_call_secs.is_some() && HIT_MID_CALL_TIMER.contains(x, y))
+            }
+            Screen::Maps => {
+                HIT_MAPS_CARPLAY_STATUS.contains_x_incl_y_excl(x, y)
+                    || (self.frame.active_call_secs.is_some() && HIT_MID_CALL_TIMER.contains(x, y))
+            }
+            Screen::Vehicle => HIT_SUB_CARPLAY_STATUS.contains_x_incl_y_excl(x, y),
+            _ => false,
+        }
+    }
+
     fn touch_down(&mut self, x: f32, y: f32, now_s: f64) {
         if !self.awake {
             self.set_awake(true);
@@ -211,8 +232,11 @@ impl KodoEngine {
         }
         // Any touch on a non-CarPlay native screen (Settings, FM, Maps, Home stops 1..3, or
         // Device/Pairing Horizons) cancels a pending CarPlay auto-foreground so the driver stays
-        // cleanly in control of the visible screen.
+        // cleanly in control of the visible screen — EXCEPT when landing directly on a CarPlay
+        // return pill / mid-call pill, so re-tapping CarPlay during post-IDR reveal never aborts
+        // the in-flight reclaim between `Touch::Down` and `Touch::Up`.
         if self.pending_carplay_foreground
+            && !self.is_carplay_return_touch_target(x, y)
             && (self.screen != Screen::Home
                 || self.home_idx != HOME_STOP_CARPLAY
                 || self.device_horizon_open

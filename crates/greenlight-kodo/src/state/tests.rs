@@ -10791,3 +10791,123 @@ fn carplay_post_idr_gate_holds_native_screen_across_commander_touch_back_and_nav
     assert_eq!(eng.frame().screen, Screen::CarPlay);
     assert!(!eng.is_pending_carplay_foreground());
 }
+
+#[test]
+fn touch_down_on_carplay_return_pills_preserves_pending_carplay_foreground_while_other_touches_cancel()
+ {
+    use crate::layout::{
+        HIT_HOME_CARPLAY_STATUS, HIT_MAPS_CARPLAY_STATUS, HIT_MID_CALL_TIMER,
+        HIT_SUB_CARPLAY_STATUS,
+    };
+
+    let mut eng = KodoEngine::new_live();
+    eng.handle_input(KodoInput::CarPlayConnected(true), 0.1);
+    eng.handle_input(KodoInput::CarPlayVideoReady(true), 0.15);
+    eng.handle_input(KodoInput::CallTimerSync(Some(42)), 0.18);
+    eng.handle_input(KodoInput::SetCarPlayPostIdrGate(true), 0.2);
+
+    let cases = [
+        (
+            Screen::Settings,
+            HIT_SUB_CARPLAY_STATUS.center(),
+            (400.0, 240.0),
+        ),
+        (
+            Screen::Settings,
+            HIT_MID_CALL_TIMER.center(),
+            (400.0, 240.0),
+        ),
+        (Screen::Fm, HIT_SUB_CARPLAY_STATUS.center(), (400.0, 240.0)),
+        (Screen::Fm, HIT_MID_CALL_TIMER.center(), (400.0, 240.0)),
+        (
+            Screen::Maps,
+            HIT_MAPS_CARPLAY_STATUS.center(),
+            (400.0, 240.0),
+        ),
+        (Screen::Maps, HIT_MID_CALL_TIMER.center(), (400.0, 240.0)),
+        (
+            Screen::Vehicle,
+            HIT_SUB_CARPLAY_STATUS.center(),
+            (400.0, 240.0),
+        ),
+    ];
+
+    for (idx, &(scr, pill_pt, other_pt)) in cases.iter().enumerate() {
+        let t = 1.0 + (idx as f64) * 0.5;
+        eng.handle_input(KodoInput::GoScreen(scr), t);
+        eng.arm_pending_carplay_foreground();
+        assert!(eng.is_pending_carplay_foreground());
+
+        // Touch::Down directly on CarPlay return / mid-call pill MUST preserve pending foreground.
+        eng.handle_input(
+            KodoInput::Touch {
+                kind: TouchEventKind::Down,
+                x: pill_pt.0,
+                y: pill_pt.1,
+            },
+            t + 0.05,
+        );
+        assert!(
+            eng.is_pending_carplay_foreground(),
+            "Touch::Down on CarPlay return pill on {scr:?} must preserve pending_carplay_foreground"
+        );
+        eng.handle_input(
+            KodoInput::Touch {
+                kind: TouchEventKind::Cancel,
+                x: pill_pt.0,
+                y: pill_pt.1,
+            },
+            t + 0.08,
+        );
+
+        // Touch::Down elsewhere on the same screen MUST still cancel pending foreground immediately.
+        eng.arm_pending_carplay_foreground();
+        eng.handle_input(
+            KodoInput::Touch {
+                kind: TouchEventKind::Down,
+                x: other_pt.0,
+                y: other_pt.1,
+            },
+            t + 0.12,
+        );
+        assert!(
+            !eng.is_pending_carplay_foreground(),
+            "Touch::Down outside CarPlay pill on {scr:?} must cancel pending_carplay_foreground"
+        );
+    }
+
+    // Home stops 1..3: Touch::Down on top-left CarPlay pill preserves pending foreground,
+    // while Touch::Down elsewhere on Home stop 2 cancels immediately.
+    eng.handle_input(KodoInput::GoScreen(Screen::Home), 10.0);
+    eng.handle_input(KodoInput::CommanderRotate(-4), 10.02);
+    eng.handle_input(KodoInput::CommanderRotate(2), 10.05);
+    assert_eq!(eng.frame().home_idx, 2);
+    eng.arm_pending_carplay_foreground();
+    let (hx, hy) = HIT_HOME_CARPLAY_STATUS.center();
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Down,
+            x: hx,
+            y: hy,
+        },
+        10.1,
+    );
+    assert!(eng.is_pending_carplay_foreground());
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Cancel,
+            x: hx,
+            y: hy,
+        },
+        10.12,
+    );
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Down,
+            x: 400.0,
+            y: 240.0,
+        },
+        10.15,
+    );
+    assert!(!eng.is_pending_carplay_foreground());
+}
