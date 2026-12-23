@@ -189,7 +189,7 @@ impl MapRuntime {
         let loader_epoch = Arc::new(AtomicU64::new(0));
         let worker_epoch = Arc::clone(&loader_epoch);
 
-        let _ = thread::Builder::new()
+        if let Err(e) = thread::Builder::new()
             .name("gl-maps-loader".to_string())
             .spawn(move || {
                 #[cfg(target_os = "linux")]
@@ -197,7 +197,10 @@ impl MapRuntime {
                     let _ = libc::setpriority(libc::PRIO_PROCESS, 0, 5);
                 }
                 run_loader_worker(cfg, worker_epoch, cmd_rx, ev_tx);
-            });
+            })
+        {
+            gl_warn!("GREENLIGHT_MAPS_LOADER_SPAWN_ERR: {e}");
+        }
 
         Self {
             cmd_tx: Some(cmd_tx),

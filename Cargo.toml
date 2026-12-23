@@ -17,9 +17,9 @@ edition = "2024"
 license = "GPL-3.0-or-later"
 
 [workspace.dependencies]
-mzd-protocol = "0.4.0"
-mzd-dmabuf-egl = "0.4.0"
-mzd-display = "0.4.0"
+mzd-protocol = "0.4.1"
+mzd-dmabuf-egl = "0.4.1"
+mzd-display = "0.4.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 libc = "0.2"

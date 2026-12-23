@@ -149,6 +149,7 @@ impl From<serde_json::Error> for ContinuityIpcError {
 // ── Versioned NDJSON Wire Envelope ────────────────────────────────────────────
 
 /// Versioned NDJSON envelope mirroring `greenlight_hal::HalEnvelope`.
+#[must_use]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ContinuityEnvelope {
     pub v: u16,
@@ -337,7 +338,8 @@ pub enum ContinuityMessage {
     Event(ContinuityEvent),
 }
 
-/// Commands sent from `greenlightd` -> `greenlight-carplay-rx`.
+/// Commands sent from `greenlightd` -> `cprxd`.
+#[must_use]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ContinuityCommand {
@@ -398,6 +400,10 @@ pub enum ContinuityCommand {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         bt_mac: Option<String>,
     },
+    /// Inform `cprxd` whether vehicle speakers / ACC audio output are awake so incoming
+    /// CarPlay call audio setup defers cleanly during Door-Open Stealth Pre-Wake (`cprxd`
+    /// `IPC_V1.md` §3.3 #16).
+    SetAudioOutputReady { ready: bool },
 }
 
 /// Events sent from `cprxd` -> `greenlightd`.

@@ -14,18 +14,24 @@ Read [README.md](README.md), [ARCHITECTURE.md](ARCHITECTURE.md), [docs/architect
 ## Non-Negotiable Safety & Engineering Invariants
 
 1. **Fail Loudly (`fail loud compile time >>>> fail loud runtime >>>> swallowing`):**
-   - Prefer typed state machines, enums, and compiler-enforced invariants (e.g., `CarPlayFocus`, compile-time `include_bytes!` asset checks) over overlapping booleans or stringly-typed flags so illegal states are unrepresentable at compile time.
-   - Where failures can only occur at runtime (IPC sockets, asset loading, HAL command ACKs, DRM/EGL binds), emit structured, rate-limited `gl_warn!` diagnostics and surface clear user-facing feedback — **never** hide failures behind silent `.ok()` or `let _ =` swallowing.
-2. **Strict Layer-1 / Layer-2 Boundary (`aeharding/mzd-kit` `PROTOCOL_V1`):**
+   - Prefer **compile-time** enforcement first (typed state machines and enums such as `CarPlayFocus` and `LazyTakeScreenPhase`, `#[must_use]` on fallible HAL/IPC send helpers and command/effect return types, compile-time `include_bytes!` asset checks) so illegal states and dropped commands are unrepresentable at compile time.
+   - Prefer **loud runtime failure** second and **silent swallowing NEVER**:
+     - **Zero Silent `let _ =` on HAL / IPC / User Commands:** Never hide failures on `/run/mzd/hal.sock`, `/run/cprxd/{control,hid}.sock`, `/run/mzd/{video,camera}.sock`, `GuestStorage` mutations, or user-triggered actions behind silent `.ok()`, silent `return;`, or `let _ =`.
+     - **Track & Surface Every Non-OK `HalAck`:** Dispatch state-changing and user-initiated HAL commands with `want_ack: true` tracked by command ID/name, loudly log every non-OK `HalAck` (`id`, command kind, `AckStatus`, `detail`), and surface concise Kodo status feedback for user-facing failures.
+     - **Rate-Limit Hot-Path Diagnostics:** High-frequency paths (`hid.sock`, `vpu-stream.sock`, `video.sock`/`camera.sock`, 60 Hz IPC/frame loops) must emit bounded, rate-limited `gl_warn!` diagnostics (with suppressed-error counters) so failures remain visible without flooding logs.
+2. **Engineering Guardrails & Soft Limits (Never Code-Golf Around a Soft Limit):**
+   - **Never code-golf around a soft limit** (such as a self-imposed CI binary size cap like `MAX_BINARY_BYTES`, a line-count budget, or a heuristic guardrail). Never distort idiomatic, maintainable code (hand-rolling boilerplate deserializers, stripping diagnostics, or obfuscating logic) just to squeeze under a soft threshold.
+   - When legitimate functionality approaches or exceeds a soft limit: inspect what grew, verify zero unintended bloat or performance/boot-time regression, justify the delta clearly, and raise the soft limit cleanly. Only hard physical, flash-partition, protocol, or ABI boundaries are rigid ceilings.
+3. **Strict Layer-1 / Layer-2 Boundary (`aeharding/mzd-kit` `PROTOCOL_V1`):**
    - Zero-Brick flash locks (`ecspi1`/`gpmi`/`ocotp`/`usdhc3` hard-RO), Renesas VIP SPI heartbeats, ADV7182/IPU2 capture, ALSA/TAU audio routing, BlueZ D-Bus, and `mzd-boot` live strictly in `aeharding/mzd-kit`.
    - Greenlight is a pure Layer-2 Guest talking exclusively to `/run/mzd/*` (`mzd-protocol`, `mzd-dmabuf-egl`, `mzd-display`) and `/run/cprxd/*` (`cprxd` `IPC_V1`). Never duplicate Mazda hardware decoding, bus filtering, or bootloader confirm flows in Guest crates.
-3. **FMVSS 111 Unconditional Reverse (`0 ms`):**
+4. **FMVSS 111 Unconditional Reverse (`0 ms`):**
    - Rearview backup camera preemption always wins over every UI, overlay, modal, and projection layer (`0 ms` snap, zero animation delay).
    - Never default live Reverse buffers/textures to synthetic or demo imagery (default pure black; keep demo fixtures explicitly opt-in for offline previews/tests).
    - Inhibit sleep/powerdown requests while hardware Reverse is engaged, never let brightness controls blank the backlight to `0` during Reverse, and never allow remote/CarPlay mode requests to cancel or borrow hardware Reverse (`reverse_engaged` is strictly hardware-owned).
    - Never let non-vehicle inputs (e.g. Commander knob rotation) overwrite vehicle steering-angle trajectory guides during Reverse.
    - Never interrupt active Reverse or a moving vehicle (`speed > 0` / unparked) with USB/lifecycle modals.
-4. **Embedded Real-Time & Vivante GC2000 Discipline (`60.0 fps`):**
+5. **Embedded Real-Time & Vivante GC2000 Discipline (`60.0 fps`):**
    - Strict GLSL ES 1.00: zero `fwidth()` / `OES_standard_derivatives`, never pass potentially negative values to `pow(x, y)` (use `x * x`), and never pass `edge0 >= edge1` to `smoothstep(edge0, edge1, x)` (§8.3 UB — use `1.0 - smoothstep(lo, hi, x)`).
    - Bind zero-copy CODA960 DMABUF frames via `GL_TEXTURE_EXTERNAL_OES` + `samplerExternalOES` (never `GL_TEXTURE_2D` / `sampler2D`).
    - Zero heap allocations in hot 60 Hz frame/input loops (`step`, `handle_input`, `render`, text batching).
@@ -33,13 +39,13 @@ Read [README.md](README.md), [ARCHITECTURE.md](ARCHITECTURE.md), [docs/architect
    - Never hardcode `/dev/dri/card0`: always use `mzd-display::GlDisplay` (`$MZD_DRM_DEVICE` / connector probe across `/dev/dri/card0..card7`).
    - Bound all IPC/file/parser reads explicitly on the 1 GiB CMU (no unbounded `read_line()`/`fs::read()`; reject symlinks via `O_NOFOLLOW` on runtime writes; reject non-finite `NaN`/`Inf` floats before wire serialization).
    - **TN-LVDS Backlit Min-Contrast & ISO 15008 Floor:** Keep primary/secondary readable copy at `>= 22 px` (`FONT_MICRO`) with at least `>= 0.62` night / `>= 0.72` day alpha/luminance and zero `valley_dim` double-dimming.
-5. **Licensing Hygiene:** Never vendor or commit proprietary/unlicensed CarPlay stacks or proprietary runtime blobs (NXP VPU / TI WL1285 firmware) into git.
-6. **Greenfield Dependencies & Single-Path Deletion:**
+6. **Licensing Hygiene:** Never vendor or commit proprietary/unlicensed CarPlay stacks or proprietary runtime blobs (NXP VPU / TI WL1285 firmware) into git.
+7. **Greenfield Dependencies & Single-Path Deletion:**
    - Choose modern, minimal, actively maintained crates and protocols, and **delete superseded legacy paths and dead modules with prejudice** in the same PR.
    - Desktop preview/simulator tooling targets modern native platforms only: **Linux Wayland-only (zero X11 / XWayland deps or backends)**, native macOS (Cocoa), and native Windows (Win32).
    - Never duplicate Layer-1/SDK plumbing already published by `aeharding/mzd-kit` (`mzd-protocol`, `mzd-dmabuf-egl`, `mzd-display`) or `aeharding/cprxd`.
    - Keep modules cohesive (`<1.5k LOC` target) and verify every safety interlock against live Layer-1 `mzd-protocol` fields (`StateSnapshot` / `EvtVehicle` / `EvtLifecycle`) — never gate on unemitted mock-only events.
-7. **Empirical Silicon & Log Discipline:**
+8. **Empirical Silicon & Log Discipline:**
    - UI, shader, input, and CarPlay continuity changes require real 7" TN-LVDS glass verification and deterministic regression tests covering cross-interrupts (Reverse `0 ms`, sleep, Confirm, multi-detent Commander spins, `mzd-vm` loopback).
    - Log failed experiments and silicon dead ends in [docs/experiments.md](docs/experiments.md) with exact measurements and root causes so the team never repeats them.
 
@@ -71,17 +77,16 @@ cargo fmt --all -- --check
 cargo clippy --locked --workspace --all-features --all-targets -- -D warnings
 cargo test --locked --workspace --all-features
 
-# 3. Live mzd-vm loopback integration tests (requires built sibling mzd-vm)
-MZD_VM_BIN=../mzd-kit/target/debug/mzd-vm \
+# 3. Live mzd-vm + real cprxd --sim 3-process loopback integration suite (fail-closed)
+MZD_REQUIRE_REAL_3PROC_TEST=1 \
+  MZD_VM_BIN=../mzd-kit/target/debug/mzd-vm \
+  CPRXD_SIM_BIN=../cprxd/target/debug/cprxd \
   cargo test --locked -p greenlight-daemon --test mzd_v1_loopback
 
-# 4. Bookworm Linux + ARMv7 hard-float release & mzd-check verification (Docker)
+# 4. Bullseye Linux (glibc 2.31) ARMv7 hard-float release & mzd-check 4/4 verification (Docker)
 docker run --rm --cpus=2 \
   -v "$(pwd):/work:ro" \
-  -v "$(pwd)/../mzd-kit:/mzd-kit:ro" \
-  -v greenlight-cargo-reg:/usr/local/cargo/registry \
-  -v greenlight-cargo-git:/usr/local/cargo/git \
-  -w /work greenlight-rust-armhf:latest \
+  -w /work mirror.gcr.io/library/rust:1-bullseye \
   bash -lc 'CARGO_TARGET_DIR=/tmp/t cargo clippy --locked --target armv7-unknown-linux-gnueabihf --workspace --all-features --all-targets -- -D warnings && \
             CARGO_TARGET_DIR=/tmp/t cargo build --locked --release --target armv7-unknown-linux-gnueabihf -p greenlight-daemon --bin greenlightd'
 ```

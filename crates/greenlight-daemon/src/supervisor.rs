@@ -28,7 +28,7 @@ use crate::log_ts::{CarPlayVideoFpsTracker, UiFpsLogTracker, mono_now_ms, mono_n
 use crate::maps::MapRuntime;
 use crate::media::{self, UsbAudioPlayer};
 use crate::mzd_adapter::{
-    MzdGuestClient, kodo_stream_to_mzd_with_latch, kodo_vol_to_mzd,
+    MzdGuestClient, hal_command_label, kodo_stream_to_mzd_with_latch, kodo_vol_to_mzd,
     mzd_hello_to_kodo_vehicle_state, mzd_lifecycle_to_kodo_ui, mzd_stream_to_kodo,
     mzd_usb_bundle_to_kodo_ui, mzd_vol_to_kodo, mzd_volume_ui_to_kodo_input,
 };
@@ -39,7 +39,7 @@ use crate::pairing::{
 use crate::subsystems::unix_ipc::ContinuityIpcBridge;
 use crate::subsystems::{
     DaemonDirective, GnssMapsAction, GuestSubsystems, button_router_config_from_env,
-    normalize_device_name, try_load_oem_icons_in,
+    lazy_take_screen_config_from_env, normalize_device_name, try_load_oem_icons_in,
 };
 use greenlight_carplay::{ContinuityCommand, ContinuityEvent, NightModeOverride};
 use greenlight_compositor::projection_shm::{self, ShmPixelFormat};
@@ -1206,6 +1206,46 @@ impl BacklightScaleSync {
 /// `signal_guest_ready()` (`is_guest_ready_sent() == true`). Skipping `on_hal_reconnect()` when
 /// `is_guest_ready_sent()` is already `true` ensures Loop Iteration #1's drained initial `Hello`
 /// never stomps the active cold-boot PWM ramp with `ramp_ms: 0`!
+/// Bounded tracker mapping in-flight HAL command IDs to static command names so every non-OK
+/// `HalFrame::Ack` is surfaced loudly with exact `(id, cmd, status, detail)` diagnostics (`#33`).
+const MAX_PENDING_HAL_ACKS: usize = 128;
+
+#[derive(Debug, Default)]
+struct PendingHalAckTracker {
+    entries: VecDeque<(u32, &'static str)>,
+}
+
+impl PendingHalAckTracker {
+    fn track(&mut self, id: u32, label: &'static str) {
+        if self.entries.len() >= MAX_PENDING_HAL_ACKS {
+            let _ = self.entries.pop_front();
+        }
+        self.entries.push_back((id, label));
+    }
+
+    fn take(&mut self, id: u32) -> Option<&'static str> {
+        let pos = self.entries.iter().position(|(k, _)| *k == id)?;
+        self.entries.remove(pos).map(|(_, label)| label)
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
+}
+
+/// Dispatch a state-changing or user-triggered `HalCommand` with `want_ack: true` and register its
+/// command ID in `tracker` so any non-OK `HalAck` from `mzdd` / `mzd-vm` fails loudly in logs.
+fn send_hal_cmd_tracked(
+    mzd: &mut MzdGuestClient,
+    tracker: &mut PendingHalAckTracker,
+    cmd: HalCommand,
+) -> Option<u32> {
+    let label = hal_command_label(&cmd);
+    let id = mzd.send_cmd_ack(cmd)?;
+    tracker.track(id, label);
+    Some(id)
+}
+
 fn handle_hal_hello_guest_ready(
     mzd: &mut MzdGuestClient,
     backlight_scale: &mut BacklightScaleSync,
@@ -1215,10 +1255,14 @@ fn handle_hal_hello_guest_ready(
     caps: u32,
 ) {
     if !mzd.is_guest_ready_sent() {
-        if let Some(cmd) = backlight_scale.on_hal_reconnect(ef, rev_hw, night_mode) {
-            let _ = mzd.send_cmd(cmd);
+        if let Some(cmd) = backlight_scale.on_hal_reconnect(ef, rev_hw, night_mode)
+            && mzd.send_cmd_ack(cmd).is_none()
+        {
+            gl_warn!("MZD_BACKLIGHT_SCALE_RECONNECT_SEND_ERR: hal disconnected");
         }
-        let _ = mzd.signal_guest_ready(caps);
+        if !mzd.signal_guest_ready(caps) {
+            gl_warn!("MZD_GUEST_READY_RECONNECT_SEND_ERR: caps=0x{caps:x}");
+        }
     }
 }
 
@@ -1614,6 +1658,9 @@ fn apply_power_wake_sleep(
 ) {
     let was_awake = engine.frame().awake;
     engine.handle_input(KodoInput::WakeSleep { awake }, elapsed_s);
+    if !awake {
+        subsys.on_sleep_or_dark();
+    }
     if awake && !was_awake {
         subsys.on_wake_from_sleep(now_ms, engine, elapsed_s);
         if !*acc_on_reveal_emitted {
@@ -2111,7 +2158,10 @@ impl DisplayBackend {
             Ok(mut host) => {
                 if init_rev {
                     host.warm_reverse_path();
-                    let _ = host.render_and_swap_with_camera(engine, true, None, None, None);
+                    if let Err(e) = host.render_and_swap_with_camera(engine, true, None, None, None)
+                    {
+                        gl_warn!("GREENLIGHT_INIT_SWAP_ERR: phase=init_rev err={e}");
+                    }
                 } else if paint_home_frame1 && engine.is_boot_veil_active() {
                     // Wave 22B: Pre-warm ONLY the 3 Boot Veil shaders (`crest_veil`, `ribbon`,
                     // `msdf`) + `384x308` normal map + MSDF atlas and present Frame 1 = Sculpted
@@ -2119,10 +2169,18 @@ impl DisplayBackend {
                     // BEFORE `backlight_revealed` (zero Home flash, 0 wasted VSyncs!).
                     host.warm_boot_veil_fast_path();
                     engine.step(1.0 / 60.0, 0.016);
-                    let _ = host.render_and_swap_with_camera(engine, false, None, None, None);
+                    if let Err(e) =
+                        host.render_and_swap_with_camera(engine, false, None, None, None)
+                    {
+                        gl_warn!("GREENLIGHT_INIT_SWAP_ERR: phase=boot_veil_frame1 err={e}");
+                    }
                 } else if paint_home_frame1 {
                     // Frame 0: clean 0-shader black `drmModeSetCrtc` LVDS modeset.
-                    let _ = host.render_and_swap_with_camera(engine, false, None, None, None);
+                    if let Err(e) =
+                        host.render_and_swap_with_camera(engine, false, None, None, None)
+                    {
+                        gl_warn!("GREENLIGHT_INIT_SWAP_ERR: phase=home_frame0 err={e}");
+                    }
                     // Pre-warm core Home shaders + `fbo_mist`/`fbo_backdrop` + `RGBA8 tex_msdf`
                     // (~7-11 ms warm Mesa 24.0.9 cache), begin 520 ms 4-stage First Breath reveal,
                     // and swap real Frame 1 with atmospheric halo BEFORE backlight reveal!
@@ -2131,9 +2189,15 @@ impl DisplayBackend {
                         engine.begin_cold_boot_reveal();
                     }
                     engine.step(1.0 / 60.0, 0.016);
-                    let _ = host.render_and_swap_with_camera(engine, false, None, None, None);
-                } else {
-                    let _ = host.render_and_swap_with_camera(engine, false, None, None, None);
+                    if let Err(e) =
+                        host.render_and_swap_with_camera(engine, false, None, None, None)
+                    {
+                        gl_warn!("GREENLIGHT_INIT_SWAP_ERR: phase=home_frame1 err={e}");
+                    }
+                } else if let Err(e) =
+                    host.render_and_swap_with_camera(engine, false, None, None, None)
+                {
+                    gl_warn!("GREENLIGHT_INIT_SWAP_ERR: phase=dark_frame0 err={e}");
                 }
                 gl_log!("GREENLIGHT_DISPLAY_BACKEND: kodo_gles2");
                 Self::KodoGles(Box::new(host))
@@ -2478,17 +2542,33 @@ fn apply_user_maint_action_ack(
 }
 
 /// Push persisted Guest display preferences to `mzdd` (called on boot and on `mzdd` reconnect).
-fn push_display_prefs_to_mzdd(settings: &GuestSettings, mzd: &mut MzdGuestClient) {
-    let _ = mzd.send_cmd(HalCommand::SetNightMode {
-        mode: settings.night_mode_policy(),
-    });
-    let _ = mzd.send_cmd(HalCommand::SetNightTrimStep {
-        step: settings.night_trim_step.clamp(-5, 5),
-    });
-    let _ = mzd.send_cmd(HalCommand::SetScreenOffTimeout {
-        seconds: settings.screen_off_timeout_secs,
-        wake_for_nav: Some(settings.wake_for_nav),
-    });
+fn push_display_prefs_to_mzdd(
+    settings: &GuestSettings,
+    mzd: &mut MzdGuestClient,
+    hal_ack_tracker: &mut PendingHalAckTracker,
+) {
+    let _ = send_hal_cmd_tracked(
+        mzd,
+        hal_ack_tracker,
+        HalCommand::SetNightMode {
+            mode: settings.night_mode_policy(),
+        },
+    );
+    let _ = send_hal_cmd_tracked(
+        mzd,
+        hal_ack_tracker,
+        HalCommand::SetNightTrimStep {
+            step: settings.night_trim_step.clamp(-5, 5),
+        },
+    );
+    let _ = send_hal_cmd_tracked(
+        mzd,
+        hal_ack_tracker,
+        HalCommand::SetScreenOffTimeout {
+            seconds: settings.screen_off_timeout_secs,
+            wake_for_nav: Some(settings.wake_for_nav),
+        },
+    );
 }
 
 /// Apply one canonical `KodoAction::SettingChanged` onto `GuestStorage` + `GuestSubsystems` (`P1-2`).
@@ -2574,13 +2654,18 @@ fn send_shutdown_carplay_disconnect(
     let Some(cb) = continuity_bridge else {
         return false;
     };
-    cb.send_command(
+    let dropped_disc = cb.send_command(
         now_ms,
         ContinuityCommand::DisconnectSession {
             clear_bt_last: false,
             bt_mac: None,
         },
-    )
+    );
+    let dropped_ready = cb.send_command(
+        now_ms,
+        ContinuityCommand::SetAudioOutputReady { ready: false },
+    );
+    dropped_disc || dropped_ready
 }
 
 /// Immediately tear down local CarPlay DMABUF/SHM video surfaces when the user disconnects,
@@ -3377,7 +3462,12 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
 
     // 1. Connect to Layer-1 `mzdd` (`/run/mzd/{state.shm,input.sock,hal.sock}`, <20 ms ready).
     let mut mzd = MzdGuestClient::new_default();
-    let _ = mzd.connect_with_wait(Duration::from_millis(1_500));
+    if !mzd.connect_with_wait(Duration::from_millis(1_500)) {
+        gl_warn!(
+            "MZD_INITIAL_CONNECT_TIMEOUT: run_dir={} — continuing with 150 ms reconnect",
+            mzd.run_dir().display()
+        );
+    }
 
     // If `mzdd` currently holds FMVSS 111 DRM Reverse Failover, atomically claim DRM master
     // strictly BEFORE opening KMS (`DRM_IOCTL_DROP_MASTER` completes before `Ack::Ok`).
@@ -3399,7 +3489,11 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
     let mut engine = KodoEngine::new_live();
     // Defer 67 ms OEM icon disk/fallback load off the critical boot-to-paint path (spawned on
     // `gl-oem-icons` right after Frame 1 swaps + backlight reveals!).
-    let mut subsys = GuestSubsystems::new(button_router_config_from_env(), None);
+    let mut subsys = GuestSubsystems::new_with_lazy_take(
+        button_router_config_from_env(),
+        None,
+        lazy_take_screen_config_from_env(),
+    );
     hydrate_kodo_and_subsys_from_settings(storage.settings(), &mut engine, &mut subsys);
     let mut vehicle_state = KodoVehicleState::default();
     let mut last_max_vol: u8 = init_snap.max_volume.max(1);
@@ -3424,6 +3518,7 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
     let init_cam_locked = init_snap.camera_sig_state == 2;
     let init_cam_warming = !init_cam_locked;
     let mut power_sync = DisplayPowerSync::from_initial_snapshot(&init_snap);
+    subsys.set_audio_output_ready(power_sync.is_power_awake());
     let paint_home_frame1 = prepare_cold_boot_engine(
         &mut engine,
         init_rev,
@@ -3497,6 +3592,7 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
     // Wave 22C: Arm hardware 100 Hz LVDS PWM backlight choreography strictly BEFORE
     // `CmdGuestReady` lifts the backlight so physical LEDs start smoothly from 0 (28% Day /
     // 65% Night over 380 ms on Boot Veil; 100% over 280 ms on 0-phone Home; 100% instant on Reverse).
+    let mut hal_ack_tracker = PendingHalAckTracker::default();
     let stealth_prewake_boot = power_sync.initial_should_sleep() && !init_rev;
     let mut backlight_scale = BacklightScaleSync::new();
     if let Some(cmd) = backlight_scale.initial_cold_boot_cmd(
@@ -3505,7 +3601,7 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
         stealth_prewake_boot,
         init_snap.is_night_mode(),
     ) {
-        let _ = mzd.send_cmd(cmd);
+        let _ = send_hal_cmd_tracked(&mut mzd, &mut hal_ack_tracker, cmd);
     }
 
     // Signal Layer 1 (`CmdGuestReady { caps }`) immediately once real Frame 1 is on glass!
@@ -3514,7 +3610,9 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
     // a live display surface (`DrmKms` on Mazda Linux OR `SimShm` under `mzd-vm`); truly headless
     // runs without a display surface send `caps = 0` so safe-by-default failover stays active.
     let init_caps = backend.as_ref().map_or(0, DisplayBackend::guest_ready_caps);
-    let _ = mzd.signal_guest_ready(init_caps);
+    if !mzd.signal_guest_ready(init_caps) {
+        gl_warn!("MZD_GUEST_READY_INIT_SEND_ERR: caps=0x{init_caps:x}");
+    }
     let reveal_bl = mzd
         .read_state()
         .backlight_pct
@@ -3615,6 +3713,7 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
     let mut last_hud_hold = false;
     let mut native_touch_down = false;
     let mut last_proj_seq: u32 = 0;
+    let mut carplay_video_frame_gen: u64 = 0;
     let mut shm_has_frame = false;
     let mut last_cam_seq: u32 = 0;
     let mut cam_has_frame = false;
@@ -3671,7 +3770,7 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
             )
         {
             deferred_boot_started = true;
-            push_display_prefs_to_mzdd(storage.settings(), &mut mzd);
+            push_display_prefs_to_mzdd(storage.settings(), &mut mzd, &mut hal_ack_tracker);
 
             let (oem_tx, oem_rx) = mpsc::sync_channel(1);
             let oem_run_dir = mzd.run_dir().to_path_buf();
@@ -3807,7 +3906,11 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
             }
             let caps = backend.as_ref().map_or(0, DisplayBackend::guest_ready_caps);
             drm_yield.mark_reclaimed();
-            let _ = mzd.send_cmd_ack(HalCommand::GuestReady { caps });
+            let _ = send_hal_cmd_tracked(
+                &mut mzd,
+                &mut hal_ack_tracker,
+                HalCommand::GuestReady { caps },
+            );
             gl_log!(
                 "MZD_DRM_MASTER_RECLAIMED_AFTER_YIELD: caps=0x{caps:x} in_place={reclaimed_in_place}"
             );
@@ -3945,6 +4048,7 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                         // initial connect): drop pre-reconnect optimistic guards so subsequent
                         // hardware Audio/VehicleSetting snapshots hydrate cleanly.
                         vehicle_echo_guard.clear_pending();
+                        hal_ack_tracker.clear();
                         pending_maint_cmds.clear();
                         last_synced_maint_plan = None;
                     }
@@ -3971,7 +4075,11 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                         caps,
                     );
                     if was_not_guest_ready || (adopted_storage && deferred_boot_started) {
-                        push_display_prefs_to_mzdd(storage.settings(), &mut mzd);
+                        push_display_prefs_to_mzdd(
+                            storage.settings(),
+                            &mut mzd,
+                            &mut hal_ack_tracker,
+                        );
                     }
                 }
                 HalFrame::Event(ev) => match ev {
@@ -4047,7 +4155,11 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                             gl_warn!("MZD_DROP_MASTER_FALLBACK_CLOSE: {e}");
                             backend = None;
                         }
-                        let yield_cmd_id = mzd.send_cmd_ack(HalCommand::DrmYielded);
+                        let yield_cmd_id = send_hal_cmd_tracked(
+                            &mut mzd,
+                            &mut hal_ack_tracker,
+                            HalCommand::DrmYielded,
+                        );
                         drm_yield.begin_yield(reason, yield_cmd_id, now);
                     }
                     HalEvent::ShutdownRequested {
@@ -4057,9 +4169,11 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                         gl_log!(
                             "MZD_SHUTDOWN_REQUESTED: reason={reason:?} deadline_ms={deadline_ms} -> disconnecting CarPlay & flushing $MZD_GUEST_DIR"
                         );
+                        subsys.set_audio_output_ready(false);
+                        subsys.on_sleep_or_dark();
                         engine.handle_input(KodoInput::WakeSleep { awake: false }, elapsed_s);
                         if let Some(cmd) = backlight_scale.on_shutdown_reset() {
-                            let _ = mzd.send_cmd(cmd);
+                            let _ = send_hal_cmd_tracked(&mut mzd, &mut hal_ack_tracker, cmd);
                         }
                         if send_shutdown_carplay_disconnect(continuity_bridge.as_mut(), now_ms) {
                             subsys.on_continuity_disconnected(now_ms, &mut engine, elapsed_s);
@@ -4152,6 +4266,7 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                         }
                         let (wake_opt, clear_screen_off) =
                             power_sync.on_power_event(acc_on, stealth_dark, &snap);
+                        subsys.set_audio_output_ready(power_sync.is_power_awake());
                         if let Some(awake) = wake_opt {
                             let dmabuf_now = backend
                                 .as_ref()
@@ -4171,7 +4286,11 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                             );
                         }
                         if clear_screen_off {
-                            let _ = mzd.send_cmd(HalCommand::SetScreenOff { off: false });
+                            let _ = send_hal_cmd_tracked(
+                                &mut mzd,
+                                &mut hal_ack_tracker,
+                                HalCommand::SetScreenOff { off: false },
+                            );
                         }
                     }
                     HalEvent::Tuner {
@@ -4389,6 +4508,15 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                     _ => {}
                 },
                 HalFrame::Ack { id, ack } => {
+                    let ack_cmd_label = hal_ack_tracker.take(id);
+                    if ack.status != AckStatus::Ok {
+                        gl_warn!(
+                            "MZD_HAL_CMD_NACK: id={id} cmd={} status={:?} detail={}",
+                            ack_cmd_label.unwrap_or("untracked"),
+                            ack.status,
+                            ack.detail
+                        );
+                    }
                     drm_yield.on_hal_ack(id, &snap, now);
                     if let Some((key, status, state_changed)) =
                         vehicle_echo_guard.on_bcm_ack(&mut vehicle_state, id, ack.status)
@@ -4711,6 +4839,16 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                 }
             }
         }
+        let fresh_cp_frame = bound_dmabuf_idx.is_some() || proj_frame_updated;
+        if fresh_cp_frame {
+            carplay_video_frame_gen = carplay_video_frame_gen.wrapping_add(1);
+            let _ = subsys.on_carplay_video_frame(
+                carplay_video_frame_gen,
+                now_ms,
+                &mut engine,
+                elapsed_s,
+            );
+        }
         let cp_video_ready = dmabuf_live || shm_has_frame;
         if cp_video_ready != last_cp_video_ready {
             last_cp_video_ready = cp_video_ready;
@@ -4920,9 +5058,13 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                     }
                 }
                 UiEvent::Volume(d) => {
-                    let _ = mzd.send_cmd(HalCommand::AdjustVolume {
-                        delta: i32::from(d),
-                    });
+                    let _ = send_hal_cmd_tracked(
+                        &mut mzd,
+                        &mut hal_ack_tracker,
+                        HalCommand::AdjustVolume {
+                            delta: i32::from(d),
+                        },
+                    );
                 }
                 UiEvent::Key { key, pressed } => {
                     if in_live_carplay && CarPlayHidState::is_carplay_key(key) {
@@ -5023,7 +5165,11 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                 }
                 UiEvent::SetBrightnessPct(pct) => {
                     storage.settings_mut().day_brightness_pct = pct.clamp(5, 100);
-                    let _ = mzd.send_cmd(HalCommand::SetBrightness { percent: pct });
+                    let _ = send_hal_cmd_tracked(
+                        &mut mzd,
+                        &mut hal_ack_tracker,
+                        HalCommand::SetBrightness { percent: pct },
+                    );
                 }
                 UiEvent::SetReverseOverride(on) => {
                     rev_override = on;
@@ -5060,9 +5206,13 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                         DISPLAY_ROW_ILLUMINATION,
                         storage.settings().illumination_cycle_idx(),
                     );
-                    let _ = mzd.send_cmd(HalCommand::SetNightMode {
-                        mode: storage.settings().night_mode_policy(),
-                    });
+                    let _ = send_hal_cmd_tracked(
+                        &mut mzd,
+                        &mut hal_ack_tracker,
+                        HalCommand::SetNightMode {
+                            mode: storage.settings().night_mode_policy(),
+                        },
+                    );
                 }
                 UiEvent::SetAutoScreenOff(t) => {
                     let secs = (t.as_ms().unwrap_or(0) / 1_000) as u16;
@@ -5072,18 +5222,26 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                         DISPLAY_ROW_AUTO_SCREEN_OFF,
                         storage.settings().screen_off_cycle_idx(),
                     );
-                    let _ = mzd.send_cmd(HalCommand::SetScreenOffTimeout {
-                        seconds: secs,
-                        wake_for_nav: Some(storage.settings().wake_for_nav),
-                    });
+                    let _ = send_hal_cmd_tracked(
+                        &mut mzd,
+                        &mut hal_ack_tracker,
+                        HalCommand::SetScreenOffTimeout {
+                            seconds: secs,
+                            wake_for_nav: Some(storage.settings().wake_for_nav),
+                        },
+                    );
                 }
                 UiEvent::SetWakeForNav(w) => {
                     storage.settings_mut().wake_for_nav = w;
                     engine.set_setting_toggle_silent(CAT_DISPLAY, DISPLAY_ROW_WAKE_FOR_NAV, w);
-                    let _ = mzd.send_cmd(HalCommand::SetScreenOffTimeout {
-                        seconds: storage.settings().screen_off_timeout_secs,
-                        wake_for_nav: Some(w),
-                    });
+                    let _ = send_hal_cmd_tracked(
+                        &mut mzd,
+                        &mut hal_ack_tracker,
+                        HalCommand::SetScreenOffTimeout {
+                            seconds: storage.settings().screen_off_timeout_secs,
+                            wake_for_nav: Some(w),
+                        },
+                    );
                 }
                 UiEvent::SetCommanderMapping { home, favorites } => {
                     storage
@@ -5176,7 +5334,11 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                         );
                     }
                     subsys.on_clear_carplay_pairings(carplay_live, now_ms, &mut engine, elapsed_s);
-                    let _ = mzd.send_cmd(HalCommand::BtClearAll);
+                    let _ = send_hal_cmd_tracked(
+                        &mut mzd,
+                        &mut hal_ack_tracker,
+                        HalCommand::BtClearAll,
+                    );
                 }
                 UiEvent::MapZoom(z) => engine.handle_input(KodoInput::MapSetZoom(z), elapsed_s),
                 UiEvent::MapOrientationNorthUp(nu) => engine.handle_input(
@@ -5261,10 +5423,14 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                     subsys.return_from_carplay(now_ms, &mut engine, elapsed_s);
                 }
                 KodoAction::SetFmFrequencyKhz(freq_khz) => {
-                    let _ = mzd.send_cmd(HalCommand::TuneRadio {
-                        band: RadioBand::Fm,
-                        freq_khz,
-                    });
+                    let _ = send_hal_cmd_tracked(
+                        &mut mzd,
+                        &mut hal_ack_tracker,
+                        HalCommand::TuneRadio {
+                            band: RadioBand::Fm,
+                            freq_khz,
+                        },
+                    );
                 }
                 KodoAction::SetAudioSource(src) => {
                     if src != AudioSource::Usb
@@ -5300,9 +5466,9 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                         last_max_vol,
                         last_latched_mzd_stream,
                     );
-                    let _ = mzd.send_cmd(vol_cmd);
+                    let _ = send_hal_cmd_tracked(&mut mzd, &mut hal_ack_tracker, vol_cmd);
                     if let Some(mc) = mute_cmd {
-                        let _ = mzd.send_cmd(mc);
+                        let _ = send_hal_cmd_tracked(&mut mzd, &mut hal_ack_tracker, mc);
                     }
                 }
                 KodoAction::SetDayMode(_) => {
@@ -5313,7 +5479,11 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                 KodoAction::SetNightTrim(step) => {
                     let clamped = step.clamp(-5, 5);
                     storage.settings_mut().night_trim_step = clamped;
-                    let _ = mzd.send_cmd(HalCommand::SetNightTrimStep { step: clamped });
+                    let _ = send_hal_cmd_tracked(
+                        &mut mzd,
+                        &mut hal_ack_tracker,
+                        HalCommand::SetNightTrimStep { step: clamped },
+                    );
                 }
                 KodoAction::SettingChanged {
                     cat_idx,
@@ -5328,7 +5498,7 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                         &mut subsys,
                     );
                     if let Some(cmd) = hal_cmd {
-                        let _ = mzd.send_cmd(cmd);
+                        let _ = send_hal_cmd_tracked(&mut mzd, &mut hal_ack_tracker, cmd);
                     }
                     if force_clock {
                         last_1hz_sec = u64::MAX;
@@ -5428,7 +5598,11 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                                 .iter()
                                 .any(|d| d.address.eq_ignore_ascii_case(&old_mac) && d.connected)
                         {
-                            let _ = mzd.send_cmd(HalCommand::BtDisconnect { address: old_mac });
+                            let _ = send_hal_cmd_tracked(
+                                &mut mzd,
+                                &mut hal_ack_tracker,
+                                HalCommand::BtDisconnect { address: old_mac },
+                            );
                         }
                     }
                 }
@@ -5461,7 +5635,11 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                             &mut engine,
                             elapsed_s,
                         );
-                        let _ = mzd.send_cmd(HalCommand::BtDisconnect { address: addr });
+                        let _ = send_hal_cmd_tracked(
+                            &mut mzd,
+                            &mut hal_ack_tracker,
+                            HalCommand::BtDisconnect { address: addr },
+                        );
                     }
                 }
                 KodoAction::CancelBtConnect => {
@@ -5476,7 +5654,11 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                     };
                     subsys.on_cancel_carplay_connect_session(cancel_mac.clone(), carplay_live);
                     if let Some(addr) = cancel_mac {
-                        let _ = mzd.send_cmd(HalCommand::BtDisconnect { address: addr });
+                        let _ = send_hal_cmd_tracked(
+                            &mut mzd,
+                            &mut hal_ack_tracker,
+                            HalCommand::BtDisconnect { address: addr },
+                        );
                     }
                 }
                 KodoAction::ForgetPairedDevice { index, name } => {
@@ -5522,7 +5704,11 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                                 elapsed_s,
                             );
                         }
-                        let _ = mzd.send_cmd(HalCommand::BtForget { address: addr });
+                        let _ = send_hal_cmd_tracked(
+                            &mut mzd,
+                            &mut hal_ack_tracker,
+                            HalCommand::BtForget { address: addr },
+                        );
                     } else {
                         let _ = storage.remove_cached_paired_device(None, Some(name.as_str()));
                     }
@@ -5532,10 +5718,14 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                         if accepted {
                             bt_pairing.on_ssp_accepted(&addr);
                         }
-                        let _ = mzd.send_cmd(HalCommand::BtRespondSsp {
-                            address: addr,
-                            accepted,
-                        });
+                        let _ = send_hal_cmd_tracked(
+                            &mut mzd,
+                            &mut hal_ack_tracker,
+                            HalCommand::BtRespondSsp {
+                                address: addr,
+                                accepted,
+                            },
+                        );
                     }
                 }
                 KodoAction::RetryCarPlay => {
@@ -5545,7 +5735,11 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                     if let Err(e) = flush_guest_storage_barrier(&mut async_storage, &mut storage) {
                         gl_warn!("MZD_REBOOT_STOCK_STORAGE_FLUSH_ERR: {e}");
                     }
-                    pending_reboot_stock_cmd_id = mzd.send_cmd_ack(HalCommand::RebootStock);
+                    pending_reboot_stock_cmd_id = send_hal_cmd_tracked(
+                        &mut mzd,
+                        &mut hal_ack_tracker,
+                        HalCommand::RebootStock,
+                    );
                     gl_log!(
                         "MZD_REBOOT_STOCK_REQ: id={:?} live_usb_try={}",
                         pending_reboot_stock_cmd_id,
@@ -5577,7 +5771,11 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                         );
                     }
                     subsys.on_clear_carplay_pairings(carplay_live, now_ms, &mut engine, elapsed_s);
-                    let _ = mzd.send_cmd(HalCommand::BtClearAll);
+                    let _ = send_hal_cmd_tracked(
+                        &mut mzd,
+                        &mut hal_ack_tracker,
+                        HalCommand::BtClearAll,
+                    );
                 }
                 KodoAction::SetAudioEq { param, value } => {
                     vehicle_echo_guard.on_local_eq(
@@ -5586,18 +5784,26 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                         value,
                         Instant::now(),
                     );
-                    let _ = mzd.send_cmd(HalCommand::SetEq { param, value });
+                    let _ = send_hal_cmd_tracked(
+                        &mut mzd,
+                        &mut hal_ack_tracker,
+                        HalCommand::SetEq { param, value },
+                    );
                 }
                 KodoAction::SetVehicleSetting { key, value } => {
                     let v = match value {
                         KodoSettingValue::Bool(b) => VehicleSettingValue::Bool(b),
                         KodoSettingValue::Int(i) => VehicleSettingValue::Int(i),
                     };
-                    if let Some(cmd_id) = mzd.send_cmd_ack(HalCommand::SetVehicleSetting {
-                        key_id: key,
-                        key: key.as_str().to_string(),
-                        value: v,
-                    }) {
+                    if let Some(cmd_id) = send_hal_cmd_tracked(
+                        &mut mzd,
+                        &mut hal_ack_tracker,
+                        HalCommand::SetVehicleSetting {
+                            key_id: key,
+                            key: key.as_str().to_string(),
+                            value: v,
+                        },
+                    ) {
                         vehicle_echo_guard.on_local_bcm_tracked(
                             &mut vehicle_state,
                             cmd_id,
@@ -5622,13 +5828,21 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                         percent,
                         Instant::now(),
                     );
-                    let _ = mzd.send_cmd(HalCommand::SetHudBrightness { percent });
+                    let _ = send_hal_cmd_tracked(
+                        &mut mzd,
+                        &mut hal_ack_tracker,
+                        HalCommand::SetHudBrightness { percent },
+                    );
                 }
                 KodoAction::RequestEnterBootMenu => {
                     if let Err(e) = flush_guest_storage_barrier(&mut async_storage, &mut storage) {
                         gl_warn!("MZD_ENTER_BOOT_MENU_STORAGE_FLUSH_ERR: {e}");
                     }
-                    pending_boot_menu_cmd_id = mzd.send_cmd_ack(HalCommand::EnterBootMenu);
+                    pending_boot_menu_cmd_id = send_hal_cmd_tracked(
+                        &mut mzd,
+                        &mut hal_ack_tracker,
+                        HalCommand::EnterBootMenu,
+                    );
                     gl_log!("MZD_ENTER_BOOT_MENU_REQ: id={:?}", pending_boot_menu_cmd_id);
                     if pending_boot_menu_cmd_id.is_none() && !rev_hw {
                         engine.set_status_notice_for("Mazda HAL unavailable", 3.0);
@@ -5638,21 +5852,33 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                     if let Err(e) = flush_guest_storage_barrier(&mut async_storage, &mut storage) {
                         gl_warn!("MZD_USB_UPDATE_STORAGE_FLUSH_ERR: {e}");
                     }
-                    pending_usb_update_cmd_id = mzd.send_cmd_ack(HalCommand::UsbUpdate {
-                        mode: UsbUpdateMode::Install,
-                    });
+                    pending_usb_update_cmd_id = send_hal_cmd_tracked(
+                        &mut mzd,
+                        &mut hal_ack_tracker,
+                        HalCommand::UsbUpdate {
+                            mode: UsbUpdateMode::Install,
+                        },
+                    );
                 }
                 KodoAction::RequestUsbOsUpdate { mode } => {
                     if let Err(e) = flush_guest_storage_barrier(&mut async_storage, &mut storage) {
                         gl_warn!("MZD_USB_OS_UPDATE_STORAGE_FLUSH_ERR: {e}");
                     }
-                    pending_usb_update_cmd_id = mzd.send_cmd_ack(HalCommand::UsbUpdate { mode });
+                    pending_usb_update_cmd_id = send_hal_cmd_tracked(
+                        &mut mzd,
+                        &mut hal_ack_tracker,
+                        HalCommand::UsbUpdate { mode },
+                    );
                     if pending_usb_update_cmd_id.is_none() && !rev_hw {
                         engine.set_status_notice_for("Mazda HAL unavailable", 3.0);
                     }
                 }
                 KodoAction::MaintenanceAction(action) => {
-                    let cmd_id = mzd.send_cmd_ack(HalCommand::MaintenanceAction(action));
+                    let cmd_id = send_hal_cmd_tracked(
+                        &mut mzd,
+                        &mut hal_ack_tracker,
+                        HalCommand::MaintenanceAction(action),
+                    );
                     gl_log!(
                         "MZD_MAINT_ACTION_REQ: id={:?} action={} val={} dist={}",
                         cmd_id,
@@ -5696,7 +5922,11 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                 }
                 KodoAction::RequestDeepSleep => {
                     if !engine.frame().awake && !rev_hw {
-                        let _ = mzd.send_cmd(HalCommand::SetScreenOff { off: true });
+                        let _ = send_hal_cmd_tracked(
+                            &mut mzd,
+                            &mut hal_ack_tracker,
+                            HalCommand::SetScreenOff { off: true },
+                        );
                     }
                 }
                 KodoAction::DismissFirstBootNotice | KodoAction::DismissLifecycleFailure => {}
@@ -5713,7 +5943,11 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                 || engine.latched_vol_stream() == Some(KodoAudioStream::Nav));
         if hud_hold != last_hud_hold {
             last_hud_hold = hud_hold;
-            let _ = mzd.send_cmd(HalCommand::SetVolumeHudHold { active: hud_hold });
+            let _ = send_hal_cmd_tracked(
+                &mut mzd,
+                &mut hal_ack_tracker,
+                HalCommand::SetVolumeHudHold { active: hud_hold },
+            );
         }
         subsys.sync_nav_hud_hold(nav_hud_hold, now_ms);
 
@@ -5721,7 +5955,7 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
         // over `320 ms` on CarPlay/Home/modal exit; `28<->65%` over `250 ms` on live night flip;
         // `100%` instant `0 ms` on Reverse; `0` messages emitted in steady state).
         if let Some(cmd) = backlight_scale.sync_for_frame(engine.frame(), rev_hw, last_night) {
-            let _ = mzd.send_cmd(cmd);
+            let _ = send_hal_cmd_tracked(&mut mzd, &mut hal_ack_tracker, cmd);
         }
 
         if let Some(ref mut cb) = continuity_bridge {
@@ -5733,11 +5967,11 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
         }
         if let Some(ref mut ap) = audio_player {
             for acmd in ap.drain_hal_commands() {
-                let _ = mzd.send_cmd(acmd);
+                let _ = send_hal_cmd_tracked(&mut mzd, &mut hal_ack_tracker, acmd);
             }
         }
         while let Some(cmd) = subsys.outbox_hal.pop_front() {
-            let _ = mzd.send_cmd(cmd);
+            let _ = send_hal_cmd_tracked(&mut mzd, &mut hal_ack_tracker, cmd);
         }
 
         // Re-sync live CarPlay HID/RT-touch focus right after `engine.step()` + `KodoAction`
@@ -5937,7 +6171,11 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
             } else if storage.is_dirty() {
                 match storage.flush() {
                     Ok(true) => {
-                        let _ = mzd.send_cmd(HalCommand::SyncGuestStorage);
+                        let _ = send_hal_cmd_tracked(
+                            &mut mzd,
+                            &mut hal_ack_tracker,
+                            HalCommand::SyncGuestStorage,
+                        );
                     }
                     Ok(false) => {}
                     Err(e) => {
@@ -5959,7 +6197,8 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
             .as_mut()
             .is_some_and(AsyncGuestStorageFlusher::take_sync_ready)
         {
-            let _ = mzd.send_cmd(HalCommand::SyncGuestStorage);
+            let _ =
+                send_hal_cmd_tracked(&mut mzd, &mut hal_ack_tracker, HalCommand::SyncGuestStorage);
         }
 
         let map_frame = if let Some(ref mut rt) = map_rt {
@@ -8784,6 +9023,15 @@ mod tests {
                 bt_mac: None,
             })
         );
+        let env2 = server
+            .recv()
+            .unwrap()
+            .expect("expected SetAudioOutputReady(false)");
+        assert_eq!(env2.ts_ms, 42_000);
+        assert_eq!(
+            env2.body,
+            ContinuityMessage::Command(ContinuityCommand::SetAudioOutputReady { ready: false })
+        );
 
         // Absent bridge is cleanly ignored without error.
         assert!(!send_shutdown_carplay_disconnect(None, 42_100));
@@ -10463,5 +10711,38 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pending_hal_ack_tracker_bounds_lookup_and_clear() {
+        let mut tracker = PendingHalAckTracker::default();
+        tracker.track(
+            10,
+            hal_command_label(&HalCommand::SetEq {
+                param: AudioEqParam::Bass,
+                value: 2,
+            }),
+        );
+        tracker.track(
+            11,
+            hal_command_label(&HalCommand::SetHudBrightness { percent: 80 }),
+        );
+        assert_eq!(tracker.take(10), Some("SetEq"));
+        assert_eq!(tracker.take(10), None);
+        assert_eq!(tracker.take(11), Some("SetHudBrightness"));
+
+        // Bounded eviction prevents unbounded growth if ACKs drop across reconnects.
+        for id in 1..=(MAX_PENDING_HAL_ACKS as u32 + 5) {
+            tracker.track(id, "TuneRadio");
+        }
+        assert_eq!(tracker.entries.len(), MAX_PENDING_HAL_ACKS);
+        assert_eq!(tracker.take(1), None);
+        assert_eq!(
+            tracker.take(MAX_PENDING_HAL_ACKS as u32 + 5),
+            Some("TuneRadio")
+        );
+
+        tracker.clear();
+        assert!(tracker.entries.is_empty());
     }
 }

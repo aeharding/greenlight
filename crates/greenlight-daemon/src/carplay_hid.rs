@@ -170,7 +170,10 @@ impl CarPlayHidSender {
         };
         match fast_res {
             Some(Ok(n)) => return self.record_sent(msg, n),
-            Some(Err(e)) if e.kind() == ErrorKind::WouldBlock => return false,
+            Some(Err(e)) if e.kind() == ErrorKind::WouldBlock => {
+                self.log_err_rate_limited("would_block", &e.to_string());
+                return false;
+            }
             Some(Err(_)) => {
                 // Peer restarted or unlinked (`ECONNREFUSED` / `ENOTCONN` / `EPIPE`): drop stale
                 // socket and fall through to symlink-verified reconnect + 1 retry.
@@ -197,6 +200,8 @@ impl CarPlayHidSender {
             Err(e) if e.kind() == ErrorKind::WouldBlock => {
                 let mut guard = self.conn.write().unwrap_or_else(|e| e.into_inner());
                 *guard = Some(sock);
+                drop(guard);
+                self.log_err_rate_limited("would_block", &e.to_string());
                 false
             }
             Err(e) => {

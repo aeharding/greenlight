@@ -180,7 +180,8 @@ pub struct ModeStateSnapshot {
     pub reverse_active: bool,
 }
 
-/// Side-effect directives emitted by [`ModeArbitrator`] for `greenlightd` & `greenlight-carplay-rx`.
+/// Side-effect directives emitted by [`ModeArbitrator`] for `greenlightd` & `cprxd`.
+#[must_use]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ModeEffect {
     /// Switch compositor primary plane to CarPlay video stream.
@@ -1143,6 +1144,7 @@ pub enum NativeDestination {
 }
 
 /// Output routing decision for a physical Mazda Commander / SWC button event.
+#[must_use]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "camelCase")]
 pub enum RouteAction {

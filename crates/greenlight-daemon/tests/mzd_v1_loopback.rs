@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Fast (`< 5 s`) Fork A / B / C loopback integration suite for `greenlightd` against `mzd-kit` v1
-//! (`mzd-protocol 0.4.0` + `mzd-vm`) and `cprxd` `IPC_V1`:
+//! (`mzd-protocol 0.4.1` + `mzd-vm`) and `cprxd` `IPC_V1`:
 //!
 //! 1. `fork_abc_in_process_loopback`: always runs (macOS, Linux, isolated CI/Docker) against an
 //!    in-process mock `mzdd` (`/run/mzd/*`) + mock `cprxd` (`/run/cprxd/{control,hid}.sock`).
@@ -27,7 +27,11 @@
 
 use greenlight_carplay::{
     ButtonRouterConfig, ContinuityCommand, ContinuityEnvelope, ContinuityEvent, ContinuityMessage,
-    ContinuityUnixConn,
+    ContinuityUnixConn, Entity,
+};
+use greenlight_compositor::projection_shm::{
+    PROJECTION_H, PROJECTION_HEADER_BYTES, PROJECTION_MAGIC, PROJECTION_SHM_TOTAL_BYTES,
+    PROJECTION_W, ProjectionHeader,
 };
 use greenlight_daemon::carplay_hid::CarPlayHidSender;
 use greenlight_daemon::mzd_adapter::{
@@ -43,17 +47,19 @@ use mzd_protocol::{
     CameraSignalState, CapabilitySupport, CarKey, DISPLAY_SHM_FILE, DisplayShmHost,
     GUEST_CAP_BOOT_UI, GUEST_CAP_REVERSE_RENDER, GuestStorageBacking, GuestStorageInfo,
     HAL_SOCK_FILE, HEALTHY_FILE, HalAck, HalCommand, HalEvent, HalFrame, HalHello, HalServer,
-    INPUT_SOCK_FILE, IgnitionState, InputServer, MzdFlags, MzdInputEvent, ReverseSource, RotaryId,
-    STATE_SHM_FILE, SimInject, StateShmWriter, StateSnapshot, UsbBundleInfo, VehicleGear,
-    VehicleRegion, VehicleSettingDescriptor, VehicleSettingKey, VehicleSettingValue, VideoStandard,
-    VolumeEventOrigin, VolumeUiEvent,
+    INPUT_SOCK_FILE, IgnitionState, InputPhase, InputServer, MzdFlags, MzdInputEvent,
+    ReverseSource, RotaryId, STATE_SHM_FILE, SimInject, StateShmWriter, StateSnapshot,
+    UsbBundleInfo, VehicleGear, VehicleRegion, VehicleSettingDescriptor, VehicleSettingKey,
+    VehicleSettingValue, VideoStandard, VolumeEventOrigin, VolumeUiEvent,
 };
 use std::fs;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::net::{UnixDatagram, UnixListener};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -484,9 +490,23 @@ fn is_host_native_executable(path: &Path) -> bool {
     }
 }
 
+fn find_executable_in_path(name: &str) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let cand = dir.join(name);
+        if cand.is_file() && is_host_native_executable(&cand) {
+            return Some(cand);
+        }
+    }
+    None
+}
+
 fn find_mzd_vm_bin() -> Option<(PathBuf, bool)> {
     if let Some(p) = std::env::var_os("MZD_VM_BIN").filter(|v| !v.is_empty()) {
         return Some((PathBuf::from(p), true));
+    }
+    if let Some(p) = find_executable_in_path("mzd-vm") {
+        return Some((p, false));
     }
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     for rel in [
@@ -499,6 +519,47 @@ fn find_mzd_vm_bin() -> Option<(PathBuf, bool)> {
         }
     }
     None
+}
+
+fn find_cprxd_sim_bin() -> Option<(PathBuf, bool)> {
+    if let Some(p) = std::env::var_os("CPRXD_SIM_BIN").filter(|v| !v.is_empty()) {
+        return Some((PathBuf::from(p), true));
+    }
+    if let Some(p) = find_executable_in_path("cprxd") {
+        return Some((p, false));
+    }
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    for rel in [
+        "../../../cprxd/target/debug/cprxd",
+        "../../../cprxd/target/release/cprxd",
+    ] {
+        let cand = manifest_dir.join(rel);
+        if cand.is_file() && is_host_native_executable(&cand) {
+            return Some((cand, false));
+        }
+    }
+    None
+}
+
+fn require_real_3proc_test() -> bool {
+    std::env::var("MZD_REQUIRE_REAL_3PROC_TEST")
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+        .unwrap_or(false)
+}
+
+fn resolve_mzd_vm_bin(test_name: &str) -> Option<(PathBuf, bool)> {
+    match find_mzd_vm_bin() {
+        Some(found) => Some(found),
+        None if require_real_3proc_test() => panic!(
+            "MZD_REQUIRE_REAL_3PROC_TEST=1 set, but mzd-vm binary not found for {test_name} ($MZD_VM_BIN, PATH, or sibling mzd-kit)"
+        ),
+        None => {
+            eprintln!(
+                "skipping {test_name} (MZD_VM_BIN not set and host-native mzd-vm absent; set MZD_REQUIRE_REAL_3PROC_TEST=1 to fail closed)"
+            );
+            None
+        }
+    }
 }
 
 fn send_cmd_expect_ack(
@@ -533,10 +594,7 @@ fn send_cmd_expect_ack(
 
 #[test]
 fn fork_c_live_mzd_vm_loopback() {
-    let Some((vm_bin, explicit_env)) = find_mzd_vm_bin() else {
-        eprintln!(
-            "skipping live mzd-vm loopback (MZD_VM_BIN not set and host-native sibling mzd-vm absent)"
-        );
+    let Some((vm_bin, explicit_env)) = resolve_mzd_vm_bin("fork_c_live_mzd_vm_loopback") else {
         return;
     };
 
@@ -862,10 +920,9 @@ fn capture_mzd_vm_png(vm_bin: &Path, run_dir: &Path, out_png: &Path) -> (String,
 
 #[test]
 fn mzd_vm_live_greenlightd_renders_kodo_via_mzd_display() {
-    let Some((vm_bin, explicit_env)) = find_mzd_vm_bin() else {
-        eprintln!(
-            "skipping live greenlightd+mzd-vm render test (MZD_VM_BIN not set and host-native sibling mzd-vm absent)"
-        );
+    let Some((vm_bin, explicit_env)) =
+        resolve_mzd_vm_bin("mzd_vm_live_greenlightd_renders_kodo_via_mzd_display")
+    else {
         return;
     };
 
@@ -923,10 +980,9 @@ fn mzd_vm_live_greenlightd_renders_kodo_via_mzd_display() {
 
 #[test]
 fn mzd_vm_live_greenlightd_reverse_camera_shm_and_acc_off_on_wake() {
-    let Some((vm_bin, explicit_env)) = find_mzd_vm_bin() else {
-        eprintln!(
-            "skipping live greenlightd Reverse camera.shm + ACC wake test (MZD_VM_BIN not set and host-native sibling mzd-vm absent)"
-        );
+    let Some((vm_bin, explicit_env)) =
+        resolve_mzd_vm_bin("mzd_vm_live_greenlightd_reverse_camera_shm_and_acc_off_on_wake")
+    else {
         return;
     };
 
@@ -1186,10 +1242,9 @@ fn mzd_vm_live_greenlightd_reverse_camera_shm_and_acc_off_on_wake() {
 
 #[test]
 fn mzd_vm_live_greenlightd_usb_os_bundle_modal_insert_motion_reverse_and_remove() {
-    let Some((vm_bin, explicit_env)) = find_mzd_vm_bin() else {
-        eprintln!(
-            "skipping live greenlightd USB OS modal test (MZD_VM_BIN not set and host-native sibling mzd-vm absent)"
-        );
+    let Some((vm_bin, explicit_env)) = resolve_mzd_vm_bin(
+        "mzd_vm_live_greenlightd_usb_os_bundle_modal_insert_motion_reverse_and_remove",
+    ) else {
         return;
     };
 
@@ -1595,10 +1650,9 @@ fn mzd_vm_live_greenlightd_usb_os_bundle_modal_insert_motion_reverse_and_remove(
 
 #[test]
 fn mzd_vm_live_greenlightd_post_usb_dismiss_multi_detent_home_and_settings_scroll() {
-    let Some((vm_bin, explicit_env)) = find_mzd_vm_bin() else {
-        eprintln!(
-            "skipping live greenlightd walkup scroll test (MZD_VM_BIN not set and host-native sibling mzd-vm absent)"
-        );
+    let Some((vm_bin, explicit_env)) = resolve_mzd_vm_bin(
+        "mzd_vm_live_greenlightd_post_usb_dismiss_multi_detent_home_and_settings_scroll",
+    ) else {
         return;
     };
     let tmp = TempDirGuard::new("walkup-scroll");
@@ -2010,4 +2064,681 @@ fn mzd_vm_live_greenlightd_post_usb_dismiss_multi_detent_home_and_settings_scrol
     );
     wait_log_contains("UI_SCREEN: Some(Home) -> Maps");
     assert!(!injector.read_state().is_drm_failover());
+}
+
+fn write_projection_shm_frame(file: &mut fs::File, seq: u32, bgra_pixel: u32) {
+    let hdr = ProjectionHeader {
+        magic: PROJECTION_MAGIC,
+        active: 1,
+        frame_seq: seq,
+        width: PROJECTION_W as u32,
+        height: PROJECTION_H as u32,
+        fps_x10: 600,
+        provider_kind: 1,
+        reserved: [0; 9],
+    };
+    let mut hdr_bytes = [0u8; PROJECTION_HEADER_BYTES];
+    let fields = [
+        hdr.magic,
+        hdr.active,
+        hdr.frame_seq,
+        hdr.width,
+        hdr.height,
+        hdr.fps_x10,
+        hdr.provider_kind,
+        hdr.reserved[0],
+        hdr.reserved[1],
+        hdr.reserved[2],
+        hdr.reserved[3],
+        hdr.reserved[4],
+        hdr.reserved[5],
+        hdr.reserved[6],
+        hdr.reserved[7],
+        hdr.reserved[8],
+    ];
+    for (idx, word) in fields.iter().enumerate() {
+        hdr_bytes[idx * 4..(idx + 1) * 4].copy_from_slice(&word.to_le_bytes());
+    }
+    let px_bytes = bgra_pixel.to_le_bytes();
+    let mut row = [0u8; PROJECTION_W * 4];
+    for chunk in row.as_chunks_mut::<4>().0 {
+        *chunk = px_bytes;
+    }
+    file.seek(SeekFrom::Start(PROJECTION_HEADER_BYTES as u64))
+        .expect("seek proj.shm pixels");
+    for _ in 0..PROJECTION_H {
+        file.write_all(&row).expect("write proj.shm row");
+    }
+    file.seek(SeekFrom::Start(0)).expect("seek proj.shm header");
+    file.write_all(&hdr_bytes).expect("write proj.shm header");
+    file.flush().expect("flush proj.shm");
+}
+
+#[test]
+fn mzd_vm_cprxd_sim_greenlightd_three_process_e2e_loopback() {
+    let required = require_real_3proc_test();
+    let vm_bin = match find_mzd_vm_bin() {
+        Some((p, _)) => p,
+        None if required => panic!(
+            "MZD_REQUIRE_REAL_3PROC_TEST=1 set, but mzd-vm binary not found ($MZD_VM_BIN, PATH, or sibling mzd-kit)"
+        ),
+        None => {
+            eprintln!("skipping 3-process loopback test (mzd-vm binary absent)");
+            return;
+        }
+    };
+    let cprxd_bin = match find_cprxd_sim_bin() {
+        Some((p, _)) => p,
+        None if required => panic!(
+            "MZD_REQUIRE_REAL_3PROC_TEST=1 set, but cprxd binary not found ($CPRXD_SIM_BIN, PATH, or sibling cprxd)"
+        ),
+        None => {
+            eprintln!("skipping 3-process loopback test (cprxd binary absent)");
+            return;
+        }
+    };
+
+    let tmp = TempDirGuard::new("3p");
+    let mzd_dir = tmp.path().join("mzd");
+    let data_dir = tmp.path().join("data");
+    let cprx_dir = tmp.path().join("cprxd");
+    fs::create_dir_all(&mzd_dir).unwrap();
+    fs::create_dir_all(&data_dir).unwrap();
+    fs::create_dir_all(&cprx_dir).unwrap();
+
+    // 0. Bind real `--vpu-sock` stream listener + create `MZD_PROJECTION_SHM` file so synthetic
+    //    H.264 Annex-B IDR frames written by real `cprxd --sim` publish real decoded frames into
+    //    `greenlightd`'s projection surface (with a test-controlled gate to verify post-IDR reveal!).
+    let vpu_sock_path = tmp.path().join("vpu-stream.sock");
+    let proj_shm_path = tmp.path().join("carplay-proj.shm");
+    {
+        let f = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&proj_shm_path)
+            .expect("create proj.shm");
+        f.set_len(PROJECTION_SHM_TOTAL_BYTES as u64)
+            .expect("size proj.shm");
+    }
+
+    let vpu_listener = UnixListener::bind(&vpu_sock_path).expect("bind vpu-stream.sock");
+    vpu_listener
+        .set_nonblocking(true)
+        .expect("vpu listener nonblocking");
+    let vpu_stop = Arc::new(AtomicBool::new(false));
+    let vpu_hold_publish = Arc::new(AtomicBool::new(false));
+    let vpu_idr_count = Arc::new(AtomicU64::new(0));
+    let vpu_stop_bg = Arc::clone(&vpu_stop);
+    let vpu_hold_bg = Arc::clone(&vpu_hold_publish);
+    let vpu_idr_bg = Arc::clone(&vpu_idr_count);
+    let proj_shm_bg = proj_shm_path.clone();
+    let vpu_thread = thread::spawn(move || {
+        let mut proj_file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&proj_shm_bg)
+            .expect("open proj.shm writer");
+        let mut seq = 0u32;
+        while !vpu_stop_bg.load(Ordering::Acquire) {
+            match vpu_listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
+                    let mut len_buf = [0u8; 4];
+                    while !vpu_stop_bg.load(Ordering::Acquire) {
+                        match stream.read_exact(&mut len_buf) {
+                            Ok(()) => {
+                                let len = u32::from_le_bytes(len_buf) as usize;
+                                assert!(
+                                    (8..=1024 * 1024).contains(&len),
+                                    "unexpected VPU H.264 frame length: {len}"
+                                );
+                                let mut payload = vec![0u8; len];
+                                stream
+                                    .read_exact(&mut payload)
+                                    .expect("read VPU H.264 payload");
+                                assert_eq!(
+                                    &payload[..4],
+                                    &[0, 0, 0, 1],
+                                    "expected Annex-B H.264 start code on --vpu-sock"
+                                );
+                                vpu_idr_bg.fetch_add(1, Ordering::SeqCst);
+                                while vpu_hold_bg.load(Ordering::Acquire)
+                                    && !vpu_stop_bg.load(Ordering::Acquire)
+                                {
+                                    thread::sleep(Duration::from_millis(10));
+                                }
+                                if vpu_stop_bg.load(Ordering::Acquire) {
+                                    break;
+                                }
+                                seq = seq.saturating_add(1);
+                                let color = if seq % 2 == 1 {
+                                    0xFF20_70C0
+                                } else {
+                                    0xFF30_A060
+                                };
+                                write_projection_shm_frame(&mut proj_file, seq, color);
+                            }
+                            Err(e)
+                                if matches!(
+                                    e.kind(),
+                                    std::io::ErrorKind::WouldBlock
+                                        | std::io::ErrorKind::TimedOut
+                                        | std::io::ErrorKind::Interrupted
+                                ) => {}
+                            Err(_) => break,
+                        }
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    // 1. Spawn Process 1: real `mzd-vm 0.4.1` (interactive stdin kept open), then put it into
+    //    real Door-Open Stealth Pre-Wake (`acc off` + `door-wake`) BEFORE `greenlightd` boots!
+    let mut vm_cmd = Command::new(&vm_bin);
+    vm_cmd
+        .args(["run", "--run-dir"])
+        .arg(&mzd_dir)
+        .arg("--data-dir")
+        .arg(&data_dir)
+        .args(["--guest-id", "greenlight", "--interactive"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let mut vm_guard = ChildGuard::spawn_in_process_group(&mut vm_cmd).expect("spawn real mzd-vm");
+    let vm_stdin = vm_guard.child.stdin.take();
+
+    let mut injector = MzdGuestClient::new(&mzd_dir);
+    assert!(
+        injector.connect_with_wait(Duration::from_secs(4)),
+        "failed to connect injector to real mzd-vm under {}",
+        mzd_dir.display()
+    );
+    let mut events = Vec::new();
+    send_cmd_expect_ack(
+        &mut injector,
+        HalCommand::SimInject(SimInject::Acc {
+            on: false,
+            ignition: IgnitionState::Off,
+        }),
+        AckStatus::Ok,
+        &mut events,
+    );
+    send_cmd_expect_ack(
+        &mut injector,
+        HalCommand::SimInject(SimInject::DoorUnlockWake),
+        AckStatus::Ok,
+        &mut events,
+    );
+    let prewake_snap = injector.read_state();
+    assert!(!prewake_snap.is_acc_on(), "expected ACC=OFF in pre-wake");
+    assert!(
+        prewake_snap.has_flag(MzdFlags::STEALTH_DARK),
+        "expected STEALTH_DARK flag set after door-wake"
+    );
+
+    // 2. Spawn Process 2: real `cprxd --sim v0.4.1` with `--start-audio-output-unready` & `--vpu-sock`.
+    let cprxd_log_path = tmp.path().join("cprxd.log");
+    let cprxd_log_file = fs::File::create(&cprxd_log_path).expect("create cprxd.log");
+    let mut cprxd_cmd = Command::new(&cprxd_bin);
+    cprxd_cmd
+        .args(["--sim", "--run-dir"])
+        .arg(&cprx_dir)
+        .arg("--vpu-sock")
+        .arg(&vpu_sock_path)
+        .arg("--start-audio-output-unready")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(cprxd_log_file));
+    let mut cprxd_guard =
+        ChildGuard::spawn_in_process_group(&mut cprxd_cmd).expect("spawn real cprxd --sim");
+    let mut cprxd_stdin = cprxd_guard.child.stdin.take().expect("cprxd stdin");
+
+    let cprx_ctl_sock = cprx_dir.join("control.sock");
+    let cprx_hid_sock = cprx_dir.join("hid.sock");
+    let wait_sock_dl = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < wait_sock_dl && (!cprx_ctl_sock.exists() || !cprx_hid_sock.exists()) {
+        thread::sleep(Duration::from_millis(15));
+    }
+    assert!(
+        cprx_ctl_sock.exists() && cprx_hid_sock.exists(),
+        "real cprxd --sim did not bind control.sock & hid.sock in time"
+    );
+
+    // Passive read-only observer on real `cprxd --sim`'s `control.sock` to assert exact wire
+    // `ModesChanged` transitions emitted by `cprxd --sim` (`MAX_CONTROL_CLIENTS = 4`).
+    let obs_events: Arc<Mutex<Vec<ContinuityEvent>>> = Arc::new(Mutex::new(Vec::new()));
+    let obs_stop = Arc::new(AtomicBool::new(false));
+    let obs_events_bg = Arc::clone(&obs_events);
+    let obs_stop_bg = Arc::clone(&obs_stop);
+    let obs_sock = cprx_ctl_sock.clone();
+    let obs_thread = thread::spawn(move || {
+        let mut conn =
+            ContinuityUnixConn::connect(&obs_sock).expect("connect observer control.sock");
+        let _ = conn.set_read_timeout(Some(Duration::from_millis(50)));
+        while !obs_stop_bg.load(Ordering::Acquire) {
+            match conn.recv() {
+                Ok(Some(env)) => {
+                    if let ContinuityMessage::Event(ev) = env.body
+                        && let Ok(mut guard) = obs_events_bg.lock()
+                    {
+                        guard.push(ev);
+                    }
+                }
+                Ok(None) => break,
+                Err(_) => {}
+            }
+        }
+    });
+
+    // 3. Spawn Process 3: real `greenlightd --cmu --exit-on-shutdown` with lazy Take Screen = 1 s!
+    let gl_log_path = tmp.path().join("greenlightd.log");
+    let gl_log_out = fs::File::create(&gl_log_path).expect("create greenlightd.log");
+    let gl_log_err = gl_log_out.try_clone().expect("clone greenlightd.log");
+    let mut gl_cmd = Command::new(env!("CARGO_BIN_EXE_greenlightd"));
+    gl_cmd
+        .args(["--cmu", "--exit-on-shutdown"])
+        .env("MZD_RUN_DIR", &mzd_dir)
+        .env("MZD_GUEST_ID", "greenlight")
+        .env("MZD_GUEST_DIR", &data_dir)
+        .env("MZD_DRM_DEVICE", "virtual:800x480@60")
+        .env("MZD_SIM_DISPLAY_SHM", mzd_dir.join(DISPLAY_SHM_FILE))
+        .env("CPRX_RUN_DIR", &cprx_dir)
+        .env("MZD_PROJECTION_SHM", &proj_shm_path)
+        .env("GREENLIGHT_LAZY_TAKE_SCREEN_SECS", "1")
+        .stdout(Stdio::from(gl_log_out))
+        .stderr(Stdio::from(gl_log_err));
+    let mut gl_guard =
+        ChildGuard::spawn_in_process_group(&mut gl_cmd).expect("spawn real greenlightd");
+
+    let wait_file_contains = |path: &Path, needle: &str, timeout: Duration| {
+        let dl = Instant::now() + timeout;
+        while Instant::now() < dl {
+            if let Ok(txt) = fs::read_to_string(path)
+                && txt.contains(needle)
+            {
+                return txt;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        let txt = fs::read_to_string(path).unwrap_or_default();
+        panic!(
+            "timed out waiting for {needle:?} in {}:\n{txt}",
+            path.display()
+        );
+    };
+
+    let wait_obs_screen_owner = |target: Entity, min_idx: usize, timeout: Duration| -> usize {
+        let dl = Instant::now() + timeout;
+        while Instant::now() < dl {
+            if let Ok(guard) = obs_events.lock() {
+                for (i, ev) in guard.iter().enumerate().skip(min_idx) {
+                    if let ContinuityEvent::ModesChanged { snapshot } = ev
+                        && snapshot.carplay_connected
+                        && snapshot.screen_owner == target
+                        && snapshot.screen_permanent_owner == target
+                    {
+                        return i + 1;
+                    }
+                }
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        let dump = obs_events
+            .lock()
+            .map(|g| format!("{:?}", &g[min_idx.min(g.len())..]))
+            .unwrap_or_default();
+        panic!(
+            "timed out waiting for cprxd --sim ModesChanged screen_owner={target:?}, got: {dump}"
+        );
+    };
+
+    // Wait for `greenlightd` to signal GUEST_READY under Stealth Pre-Wake!
+    let ready_dl = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < ready_dl && !injector.read_state().is_guest_ready() {
+        thread::sleep(Duration::from_millis(15));
+    }
+    assert!(
+        injector.read_state().is_guest_ready(),
+        "greenlightd did not signal GUEST_READY under mzd-vm"
+    );
+
+    // Phase 1: Pre-ACC Stealth Pre-Wake -> `set_audio_output_ready(false)` received by real cprxd,
+    //          then ACC-On -> `set_audio_output_ready(true)` received by real cprxd!
+    wait_file_contains(
+        &cprxd_log_path,
+        "AUDIO_OUTPUT_READY: sim=true ready=false",
+        Duration::from_secs(4),
+    );
+    send_cmd_expect_ack(
+        &mut injector,
+        HalCommand::SimInject(SimInject::Acc {
+            on: true,
+            ignition: IgnitionState::Run,
+        }),
+        AckStatus::Ok,
+        &mut events,
+    );
+    wait_file_contains(
+        &cprxd_log_path,
+        "AUDIO_OUTPUT_READY: sim=true ready=true",
+        Duration::from_secs(4),
+    );
+
+    // Phase 2: Live CarPlay attach + Route Guidance + real SOCK_DGRAM HID (`hid_err=0`)!
+    writeln!(cprxd_stdin, "attach \"Test iPhone\" 02:00:00:00:00:01").unwrap();
+    cprxd_stdin.flush().unwrap();
+    let idr1_dl = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < idr1_dl && vpu_idr_count.load(Ordering::SeqCst) < 1 {
+        thread::sleep(Duration::from_millis(15));
+    }
+    assert!(
+        vpu_idr_count.load(Ordering::SeqCst) >= 1,
+        "expected real cprxd --sim to write first H.264 IDR on --vpu-sock"
+    );
+    wait_file_contains(&gl_log_path, "-> CarPlay (", Duration::from_secs(4));
+
+    writeln!(
+        cprxd_stdin,
+        "route-guidance active left 250 \"Main St\" --speed-limit 50"
+    )
+    .unwrap();
+    cprxd_stdin.flush().unwrap();
+    wait_file_contains(
+        &gl_log_path,
+        "HUD_NAV_FWD: state=Active maneuver=Left dist_m=250 road=\"Main St\" speed_limit_kph=Some(50)",
+        Duration::from_secs(4),
+    );
+
+    // Inject real touch + rotary through mzd-vm -> greenlightd -> real cprxd --sim hid.sock!
+    send_cmd_expect_ack(
+        &mut injector,
+        HalCommand::SimInject(SimInject::Input(MzdInputEvent::touch(
+            1_000,
+            0,
+            InputPhase::Down,
+            240,
+            200,
+            1,
+        ))),
+        AckStatus::Ok,
+        &mut events,
+    );
+    send_cmd_expect_ack(
+        &mut injector,
+        HalCommand::SimInject(SimInject::Input(MzdInputEvent::touch(
+            1_016,
+            0,
+            InputPhase::Up,
+            240,
+            200,
+            2,
+        ))),
+        AckStatus::Ok,
+        &mut events,
+    );
+    send_cmd_expect_ack(
+        &mut injector,
+        HalCommand::SimInject(SimInject::Input(MzdInputEvent::rotary(
+            1_032,
+            RotaryId::Commander,
+            1,
+            3,
+        ))),
+        AckStatus::Ok,
+        &mut events,
+    );
+    wait_file_contains(&cprxd_log_path, "HID_FIRST_TOUCH", Duration::from_secs(4));
+    let cprxd_txt = wait_file_contains(&cprxd_log_path, "HID_FIRST_KNOB", Duration::from_secs(4));
+    assert!(
+        !cprxd_txt.contains("HID_PARSE_ERR"),
+        "expected 0 HID_PARSE_ERR in real cprxd --sim log:\n{cprxd_txt}"
+    );
+
+    // Phase 3: Lazy `Take Screen` idle timeout (`GREENLIGHT_LAZY_TAKE_SCREEN_SECS=1`) -> real
+    //          `Take(Accessory)` on `cprxd --sim`, then return to CarPlay -> real `Take(Controller)`
+    //          + fresh IDR over `--vpu-sock` clearing post-IDR reveal gate cleanly!
+    let obs_mark_away = obs_events.lock().map(|g| g.len()).unwrap_or(0);
+    // Tap Favorites (default ToggleCarPlayGreenlight) to leave CarPlay -> Home (hot Screen TCP
+    // initially; lazy Take Screen fires after 1 s continuous idle).
+    send_cmd_expect_ack(
+        &mut injector,
+        HalCommand::SimInject(SimInject::Input(MzdInputEvent::button(
+            2_000,
+            CarKey::Favorites,
+            true,
+            10,
+        ))),
+        AckStatus::Ok,
+        &mut events,
+    );
+    send_cmd_expect_ack(
+        &mut injector,
+        HalCommand::SimInject(SimInject::Input(MzdInputEvent::button(
+            2_020,
+            CarKey::Favorites,
+            false,
+            11,
+        ))),
+        AckStatus::Ok,
+        &mut events,
+    );
+    wait_file_contains(
+        &gl_log_path,
+        "UI_SCREEN: Some(CarPlay) -> Home",
+        Duration::from_secs(4),
+    );
+    // Verify lazy Take Screen does NOT fire prematurely before the 1 s threshold.
+    thread::sleep(Duration::from_millis(150));
+    let gl_early = fs::read_to_string(&gl_log_path).unwrap_or_default();
+    assert!(
+        !gl_early.contains("CARPLAY_LAZY_TAKE_SCREEN: action=take_accessory"),
+        "lazy Take Screen fired prematurely before 1 s threshold:\n{gl_early}"
+    );
+
+    // After >= 1 s continuous idle on FM, greenlightd emits Take(Accessory) and real cprxd --sim
+    // broadcasts ModesChanged { screen_owner: Accessory, screen_permanent_owner: Accessory }!
+    wait_file_contains(
+        &gl_log_path,
+        "CARPLAY_LAZY_TAKE_SCREEN: action=take_accessory",
+        Duration::from_secs(4),
+    );
+    let obs_mark_taken =
+        wait_obs_screen_owner(Entity::Accessory, obs_mark_away, Duration::from_secs(4));
+
+    // Hold publishing IDR #2 to proj.shm briefly so we verify post-IDR reveal gate holds cleanly
+    // until the fresh IDR arrives, and immediately releases once published!
+    vpu_hold_publish.store(true, Ordering::SeqCst);
+    let idr_before_reclaim = vpu_idr_count.load(Ordering::SeqCst);
+    thread::sleep(Duration::from_millis(60));
+    send_cmd_expect_ack(
+        &mut injector,
+        HalCommand::SimInject(SimInject::Input(MzdInputEvent::button(
+            4_000,
+            CarKey::Favorites,
+            true,
+            12,
+        ))),
+        AckStatus::Ok,
+        &mut events,
+    );
+    send_cmd_expect_ack(
+        &mut injector,
+        HalCommand::SimInject(SimInject::Input(MzdInputEvent::button(
+            4_020,
+            CarKey::Favorites,
+            false,
+            13,
+        ))),
+        AckStatus::Ok,
+        &mut events,
+    );
+    wait_file_contains(
+        &gl_log_path,
+        "CARPLAY_POST_IDR_REVEAL: status=armed",
+        Duration::from_secs(4),
+    );
+    let _ = wait_obs_screen_owner(Entity::Controller, obs_mark_taken, Duration::from_secs(4));
+    let idr2_dl = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < idr2_dl && vpu_idr_count.load(Ordering::SeqCst) <= idr_before_reclaim {
+        thread::sleep(Duration::from_millis(15));
+    }
+    assert!(
+        vpu_idr_count.load(Ordering::SeqCst) > idr_before_reclaim,
+        "expected fresh H.264 IDR on --vpu-sock after Take(Controller) + RequestKeyframe"
+    );
+    thread::sleep(Duration::from_millis(150));
+    let gl_gated = fs::read_to_string(&gl_log_path).unwrap_or_default();
+    assert!(
+        !gl_gated.contains("CARPLAY_POST_IDR_REVEAL: status=fresh_frame"),
+        "post-IDR reveal gate must stay held while only stale pre-take frame is present:\n{gl_gated}"
+    );
+    // Release fresh IDR #2 into proj.shm -> reveal gate clears immediately into CarPlay!
+    vpu_hold_publish.store(false, Ordering::SeqCst);
+    wait_file_contains(
+        &gl_log_path,
+        "CARPLAY_POST_IDR_REVEAL: status=fresh_frame",
+        Duration::from_secs(4),
+    );
+    let gl_post_reveal = wait_file_contains(
+        &gl_log_path,
+        "UI_SCREEN: Some(Home) -> CarPlay",
+        Duration::from_secs(4),
+    );
+    assert!(
+        gl_post_reveal
+            .matches("UI_SCREEN: Some(Home) -> CarPlay")
+            .count()
+            >= 2,
+        "expected second Home -> CarPlay transition after post-IDR reveal:\n{gl_post_reveal}"
+    );
+
+    // Phase 4: FMVSS 111 Reverse engage/disengage preemption (`camera.shm`, zero L1 failover)
+    //          during active CarPlay + clean ACC-Off shutdown!
+    send_cmd_expect_ack(
+        &mut injector,
+        HalCommand::SimInject(SimInject::Reverse {
+            engaged: true,
+            source: ReverseSource::Sim,
+        }),
+        AckStatus::Ok,
+        &mut events,
+    );
+    wait_file_contains(
+        &gl_log_path,
+        "UI_SCREEN: Some(CarPlay) -> Reverse",
+        Duration::from_secs(4),
+    );
+    assert!(injector.read_state().is_reverse());
+    assert!(
+        !injector.read_state().is_drm_failover(),
+        "Reverse preemption during CarPlay must stay in Guest Kodo Reverse (zero L1 failover)"
+    );
+    let cam_shm_path = mzd_dir.join(CAM_SHM_FILE);
+    let cam_dl = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < cam_dl && !cam_shm_path.exists() {
+        thread::sleep(Duration::from_millis(15));
+    }
+    assert!(
+        cam_shm_path.exists(),
+        "expected live camera.shm published by mzd-vm during Reverse"
+    );
+
+    send_cmd_expect_ack(
+        &mut injector,
+        HalCommand::SimInject(SimInject::Reverse {
+            engaged: false,
+            source: ReverseSource::Sim,
+        }),
+        AckStatus::Ok,
+        &mut events,
+    );
+    wait_file_contains(
+        &gl_log_path,
+        "UI_SCREEN: Some(Reverse) -> CarPlay",
+        Duration::from_secs(4),
+    );
+    assert!(!injector.read_state().is_reverse());
+    assert!(!injector.read_state().is_drm_failover());
+
+    // Clean ACC-Off shutdown -> greenlightd disconnects CarPlay, sets audio_output_ready=false,
+    // flushes storage, sends PowerdownReady, and exits 0!
+    send_cmd_expect_ack(
+        &mut injector,
+        HalCommand::SimInject(SimInject::Acc {
+            on: false,
+            ignition: IgnitionState::Off,
+        }),
+        AckStatus::Ok,
+        &mut events,
+    );
+    let exit_dl = Instant::now() + Duration::from_secs(4);
+    let mut gl_status = None;
+    while Instant::now() < exit_dl {
+        if let Ok(Some(st)) = gl_guard.child.try_wait() {
+            gl_status = Some(st);
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        gl_status.is_some_and(|s| s.success()),
+        "greenlightd --exit-on-shutdown did not exit 0 on ACC-Off: {gl_status:?}\n{}",
+        fs::read_to_string(&gl_log_path).unwrap_or_default()
+    );
+    wait_file_contains(
+        &cprxd_log_path,
+        "SESSION_DISCONNECTED",
+        Duration::from_secs(3),
+    );
+
+    // Cleanly stop observer, VPU listener, cprxd --sim, and interactive mzd-vm.
+    obs_stop.store(true, Ordering::SeqCst);
+    vpu_stop.store(true, Ordering::SeqCst);
+    let _ = writeln!(cprxd_stdin, "quit");
+    let _ = cprxd_stdin.flush();
+    drop(cprxd_stdin);
+    drop(vm_stdin);
+    let _ = obs_thread.join();
+    let _ = vpu_thread.join();
+    drop(gl_guard);
+    drop(cprxd_guard);
+    drop(vm_guard);
+
+    // Phase 4b: Verify fail-closed `mzd-vm run --script ... --exit-after-script` emits `MZD_VM_OK:`
+    //           with real `greenlightd --cmu --exit-on-shutdown` on ACC-Off shutdown!
+    let mzd_dir2 = tmp.path().join("mzd-script");
+    let data_dir2 = tmp.path().join("data-script");
+    let script_path = tmp.path().join("shutdown.script");
+    fs::write(
+        &script_path,
+        "wait-ready 5000\nreverse on\nsleep 150\nreverse off\nsleep 150\nacc off\n",
+    )
+    .expect("write mzd-vm script");
+    let out = Command::new(&vm_bin)
+        .args(["run", "--run-dir"])
+        .arg(&mzd_dir2)
+        .arg("--data-dir")
+        .arg(&data_dir2)
+        .args(["--guest-id", "greenlight", "--script"])
+        .arg(&script_path)
+        .args(["--exit-after-script", "--"])
+        .arg(env!("CARGO_BIN_EXE_greenlightd"))
+        .args(["--cmu", "--exit-on-shutdown"])
+        .env("CPRX_RUN_DIR", tmp.path().join("cprxd-unused"))
+        .output()
+        .expect("run mzd-vm --script --exit-after-script");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success() && stdout.contains("MZD_VM_OK:"),
+        "expected mzd-vm --exit-after-script exit 0 + MZD_VM_OK:\nstatus={:?}\nstdout={stdout}\nstderr={stderr}",
+        out.status
+    );
 }

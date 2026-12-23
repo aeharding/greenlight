@@ -17,12 +17,15 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 const DMABUF_RECONNECT_INTERVAL: Duration = Duration::from_millis(150);
+const DMABUF_ERR_LOG_INTERVAL: Duration = Duration::from_secs(5);
 
 /// 150 ms-paced auto-reconnecting Fork A client around [`mzd_dmabuf_egl::DmabufIpcClient`].
 pub struct PacedDmabufClient {
     path: PathBuf,
     client: Option<DmabufIpcClient>,
     last_attempt: Option<Instant>,
+    last_err_log: std::sync::Mutex<Option<Instant>>,
+    suppressed_errs: std::sync::atomic::AtomicU32,
 }
 
 impl PacedDmabufClient {
@@ -31,9 +34,30 @@ impl PacedDmabufClient {
             path,
             client: None,
             last_attempt: None,
+            last_err_log: std::sync::Mutex::new(None),
+            suppressed_errs: std::sync::atomic::AtomicU32::new(0),
         };
         this.try_connect();
         this
+    }
+
+    fn log_err_rate_limited(&self, tag: &str, detail: &str) {
+        let now = Instant::now();
+        let mut guard = self.last_err_log.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.is_none_or(|prev| now.saturating_duration_since(prev) >= DMABUF_ERR_LOG_INTERVAL) {
+            let suppressed = self
+                .suppressed_errs
+                .swap(0, std::sync::atomic::Ordering::Relaxed);
+            *guard = Some(now);
+            drop(guard);
+            gl_warn!(
+                "{tag}: path={} err={detail} (suppressed={suppressed})",
+                self.path.display()
+            );
+        } else {
+            self.suppressed_errs
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
     }
 
     pub fn is_connected(&self) -> bool {
@@ -81,16 +105,22 @@ impl PacedDmabufClient {
         match client.try_recv() {
             Ok(Some(ev)) => Some(ev),
             Ok(None) => None,
-            Err(_) => {
+            Err(e) => {
                 self.client = None;
+                self.log_err_rate_limited("GREENLIGHT_DMABUF_RECV_ERR", &e.to_string());
                 Some(DmabufIpcEvent::Stopped)
             }
         }
     }
 
     pub fn send_release(&self, buf_idx: u32) {
-        if let Some(ref c) = self.client {
-            let _ = c.send_release(buf_idx);
+        if let Some(ref c) = self.client
+            && let Err(e) = c.send_release(buf_idx)
+        {
+            self.log_err_rate_limited(
+                "GREENLIGHT_DMABUF_RELEASE_ERR",
+                &format!("buf_idx={buf_idx} err={e}"),
+            );
         }
     }
 }
@@ -785,8 +815,10 @@ pub mod linux_gles {
             fds: Vec<OwnedFd>,
             ipc: Option<&PacedDmabufClient>,
         ) {
-            if self.display.is_flip_pending() {
-                let _ = self.display.wait_flip(Duration::from_millis(100));
+            if self.display.is_flip_pending()
+                && let Err(e) = self.display.wait_flip(Duration::from_millis(100))
+            {
+                gl_warn!("GREENLIGHT_WAIT_FLIP_ERR: phase=register_dmabufs err={e}");
             }
             // CRITICAL ORDER: disable DP-FG & release prior KMS overlay FBs BEFORE releasing
             // prior VPU buffer indices or closing `old_fds`!
@@ -836,8 +868,10 @@ pub mod linux_gles {
         }
 
         pub fn clear_dmabufs(&mut self, ipc: Option<&PacedDmabufClient>) -> bool {
-            if self.display.is_flip_pending() {
-                let _ = self.display.wait_flip(Duration::from_millis(100));
+            if self.display.is_flip_pending()
+                && let Err(e) = self.display.wait_flip(Duration::from_millis(100))
+            {
+                gl_warn!("GREENLIGHT_WAIT_FLIP_ERR: phase=clear_dmabufs err={e}");
             }
             self.clear_direct_overlay_state();
             self.prewarm_nv12_slot0 = None;
@@ -865,8 +899,10 @@ pub mod linux_gles {
             if !self.dmabuf_ring.is_live() {
                 return false;
             }
-            if self.display.is_flip_pending() {
-                let _ = self.display.wait_flip(Duration::from_millis(100));
+            if self.display.is_flip_pending()
+                && let Err(e) = self.display.wait_flip(Duration::from_millis(100))
+            {
+                gl_warn!("GREENLIGHT_WAIT_FLIP_ERR: phase=clear_dmabufs_preserving_blur err={e}");
             }
             // If DP-FG direct scanout was displaying a newer slot than GLES2, sync `tex_carplay_ext`
             // first so the Home bokeh snapshot captures the exact latest frame!
@@ -1506,8 +1542,10 @@ pub mod linux_gles {
 
     impl Drop for KodoGlesHost {
         fn drop(&mut self) {
-            if self.display.is_flip_pending() {
-                let _ = self.display.wait_flip(Duration::from_millis(100));
+            if self.display.is_flip_pending()
+                && let Err(e) = self.display.wait_flip(Duration::from_millis(100))
+            {
+                gl_warn!("GREENLIGHT_WAIT_FLIP_ERR: phase=drop err={e}");
             }
             // Synchronously disable DP-FG & destroy KMS overlay FBs strictly BEFORE dropping
             // `dmabuf_ring` `OwnedFd`s or tearing down `display`!

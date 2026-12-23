@@ -316,17 +316,26 @@ fn button_router_full_issue_2_routing_table() {
         RouteAction::EnterCarPlay { request_ui: None }
     );
     // Home short press outside CarPlay -> Greenlight Home; long press -> EnterCarPlay
-    router.handle_button(CarKey::Home, true, 4_000, &arb);
+    assert_eq!(
+        router.handle_button(CarKey::Home, true, 4_000, &arb),
+        RouteAction::None
+    );
     assert_eq!(
         router.handle_button(CarKey::Home, false, 4_120, &arb),
         RouteAction::EnterNative(NativeDestination::Home)
     );
-    router.handle_button(CarKey::Home, true, 5_000, &arb);
+    assert_eq!(
+        router.handle_button(CarKey::Home, true, 5_000, &arb),
+        RouteAction::None
+    );
     assert_eq!(
         router.tick(5_600, &arb),
         RouteAction::EnterCarPlay { request_ui: None }
     );
-    router.handle_button(CarKey::Home, false, 5_700, &arb);
+    assert_eq!(
+        router.handle_button(CarKey::Home, false, 5_700, &arb),
+        RouteAction::None
+    );
 
     // Music outside CarPlay: CarPlay owns mainAudio -> EnterCarPlay("nowplaying:");
     // Native owns mainAudio -> Greenlight Entertainment
@@ -1013,7 +1022,10 @@ fn modes_remote_change_and_idempotent_borrows_and_swc_routing() {
         favorites_mapping: FavoritesMapping::NativeFavorites,
         long_press_ms: 600,
     });
-    router.handle_button(CarKey::Home, true, 100, &arb);
+    assert_eq!(
+        router.handle_button(CarKey::Home, true, 100, &arb),
+        RouteAction::None
+    );
     assert_eq!(
         router.handle_button(CarKey::Home, false, 200, &arb),
         RouteAction::EnterNative(NativeDestination::Home)
@@ -2104,4 +2116,218 @@ fn wave19c_set_nav_split_wire_contract() {
         ContinuityEnvelope::from_ndjson_line(&wire_off).unwrap(),
         cmd_off
     );
+}
+
+#[test]
+fn set_audio_output_ready_wire_contract_round_trip() {
+    let cmd_false = ContinuityEnvelope::command(
+        7001,
+        ContinuityCommand::SetAudioOutputReady { ready: false },
+    );
+    let wire_false = cmd_false.to_ndjson_line().unwrap();
+    assert_eq!(
+        wire_false.trim(),
+        r#"{"v":1,"ts_ms":7001,"cmd":{"type":"set_audio_output_ready","ready":false}}"#
+    );
+    assert_eq!(
+        ContinuityEnvelope::from_ndjson_line(&wire_false).unwrap(),
+        cmd_false
+    );
+
+    let cmd_true =
+        ContinuityEnvelope::command(7002, ContinuityCommand::SetAudioOutputReady { ready: true });
+    let wire_true = cmd_true.to_ndjson_line().unwrap();
+    assert_eq!(
+        wire_true.trim(),
+        r#"{"v":1,"ts_ms":7002,"cmd":{"type":"set_audio_output_ready","ready":true}}"#
+    );
+    assert_eq!(
+        ContinuityEnvelope::from_ndjson_line(&wire_true).unwrap(),
+        cmd_true
+    );
+}
+
+#[test]
+fn lazy_take_screen_config_parser_validates_bounds_and_fails_loudly() {
+    use crate::lazy_screen::*;
+
+    assert_eq!(parse_lazy_take_screen_secs(None), Ok(0));
+    assert_eq!(parse_lazy_take_screen_secs(Some("")), Ok(0));
+    assert_eq!(parse_lazy_take_screen_secs(Some("   ")), Ok(0));
+    assert_eq!(parse_lazy_take_screen_secs(Some("0")), Ok(0));
+    assert_eq!(parse_lazy_take_screen_secs(Some("1")), Ok(1));
+    assert_eq!(parse_lazy_take_screen_secs(Some(" 90 ")), Ok(90));
+    assert_eq!(parse_lazy_take_screen_secs(Some("3600")), Ok(3_600));
+
+    assert!(parse_lazy_take_screen_secs(Some("-1")).is_err());
+    assert!(parse_lazy_take_screen_secs(Some("3601")).is_err());
+    assert!(parse_lazy_take_screen_secs(Some("abc")).is_err());
+    assert!(parse_lazy_take_screen_secs(Some("1.5")).is_err());
+}
+
+#[test]
+fn lazy_take_screen_default_zero_preserves_hot_tcp() {
+    use crate::lazy_screen::*;
+
+    let mut m = LazyTakeScreenMachine::new(LazyTakeScreenConfig::disabled());
+    assert!(!m.is_enabled());
+    m.note_away_from_carplay(1_000);
+    assert_eq!(m.phase(), LazyTakeScreenPhase::Hot);
+    assert_eq!(
+        m.tick(600_000, true, true, true, false),
+        LazyTakeTickAction::None
+    );
+    assert!(!m.is_screen_taken_by_accessory());
+    assert_eq!(
+        m.on_reclaim_carplay(600_100, 10),
+        LazyReclaimAction::ImmediateHot
+    );
+}
+
+#[test]
+fn lazy_take_screen_idle_trigger_post_idr_reveal_stale_immunity_and_failsafe() {
+    use crate::lazy_screen::*;
+
+    let mut m = LazyTakeScreenMachine::new(LazyTakeScreenConfig {
+        idle_timeout_secs: 2,
+        post_idr_reveal_timeout_ms: 1_500,
+    });
+    assert!(m.is_enabled());
+
+    // Short trip (< 2 s) returns immediately hot without Take(Accessory).
+    m.note_away_from_carplay(1_000);
+    assert_eq!(
+        m.tick(2_999, true, true, true, false),
+        LazyTakeTickAction::None
+    );
+    assert_eq!(
+        m.on_reclaim_carplay(2_999, 5),
+        LazyReclaimAction::ImmediateHot
+    );
+
+    // Continuous away >= 2 s triggers EmitTakeAccessory exactly once.
+    m.note_away_from_carplay(5_000);
+    assert_eq!(
+        m.tick(6_500, true, true, true, false),
+        LazyTakeTickAction::None
+    );
+    assert_eq!(
+        m.tick(7_000, true, true, true, false),
+        LazyTakeTickAction::EmitTakeAccessory {
+            idle_ms: 2_000,
+            threshold_secs: 2,
+        }
+    );
+    assert!(m.is_screen_taken_by_accessory());
+    assert_eq!(
+        m.tick(12_000, true, true, true, false),
+        LazyTakeTickAction::None
+    );
+
+    // Reclaim arms post-IDR reveal gate anchored at current frame_gen=42.
+    assert_eq!(
+        m.on_reclaim_carplay(12_100, 42),
+        LazyReclaimAction::WaitForFreshIdr {
+            baseline_frame_gen: 42,
+            timeout_ms: 1_500,
+        }
+    );
+    assert!(m.is_awaiting_post_idr_reveal());
+
+    // Stale frame_gen <= 42 MUST NOT prematurely open the reveal gate!
+    assert_eq!(m.on_fresh_video_frame(42, 12_200), PostIdrFrameAction::None);
+    assert!(m.is_awaiting_post_idr_reveal());
+
+    // Fresh decoded frame_gen = 43 immediately releases the reveal gate!
+    assert_eq!(
+        m.on_fresh_video_frame(43, 12_380),
+        PostIdrFrameAction::RevealFreshFrame {
+            waited_ms: 280,
+            frame_gen: 43,
+        }
+    );
+    assert_eq!(m.phase(), LazyTakeScreenPhase::Hot);
+    assert!(!m.is_awaiting_post_idr_reveal());
+
+    // Delayed/dropped IDR hits bounded 1500 ms fail-safe timeout so UI never wedges.
+    m.note_away_from_carplay(20_000);
+    assert_eq!(
+        m.tick(22_000, true, true, true, false),
+        LazyTakeTickAction::EmitTakeAccessory {
+            idle_ms: 2_000,
+            threshold_secs: 2,
+        }
+    );
+    assert_eq!(
+        m.on_reclaim_carplay(23_000, 43),
+        LazyReclaimAction::WaitForFreshIdr {
+            baseline_frame_gen: 43,
+            timeout_ms: 1_500,
+        }
+    );
+    assert_eq!(
+        m.tick(24_499, true, true, true, false),
+        LazyTakeTickAction::None
+    );
+    assert_eq!(
+        m.tick(24_500, true, true, true, false),
+        LazyTakeTickAction::RevealFailSafeTimeout { waited_ms: 1_500 }
+    );
+    assert_eq!(m.phase(), LazyTakeScreenPhase::Hot);
+}
+
+#[test]
+fn lazy_take_screen_reverse_preemption_stealth_dark_and_disconnect_reset() {
+    use crate::lazy_screen::*;
+
+    let mut m = LazyTakeScreenMachine::new(LazyTakeScreenConfig::with_idle_secs(2));
+
+    // 1. Stealth Pre-Wake / asleep (!awake) MUST NEVER trigger Take(Accessory).
+    assert_eq!(
+        m.tick(1_000, true, true, false, false),
+        LazyTakeTickAction::None
+    );
+    assert_eq!(
+        m.tick(10_000, true, true, false, false),
+        LazyTakeTickAction::None
+    );
+    assert_eq!(m.phase(), LazyTakeScreenPhase::Hot);
+
+    // 2. Reverse during away-idle countdown MUST clear countdown and never trigger Take(Accessory).
+    m.note_away_from_carplay(11_000);
+    assert_eq!(
+        m.tick(12_500, true, true, true, true),
+        LazyTakeTickAction::None
+    );
+    assert_eq!(m.phase(), LazyTakeScreenPhase::Hot);
+    assert_eq!(
+        m.tick(15_000, true, false, true, true),
+        LazyTakeTickAction::None
+    );
+    assert!(!m.is_screen_taken_by_accessory());
+
+    // 3. Reverse during post-IDR reveal wait preempts immediately (0 ms).
+    m.note_away_from_carplay(20_000);
+    assert_eq!(
+        m.tick(22_000, true, true, true, false),
+        LazyTakeTickAction::EmitTakeAccessory {
+            idle_ms: 2_000,
+            threshold_secs: 2,
+        }
+    );
+    let _ = m.on_reclaim_carplay(23_000, 10);
+    assert!(m.is_awaiting_post_idr_reveal());
+    m.on_reverse_engaged();
+    assert!(!m.is_awaiting_post_idr_reveal());
+    assert_eq!(m.phase(), LazyTakeScreenPhase::Hot);
+
+    // 4. CarPlay disconnect resets ScreenTakenByAccessory cleanly.
+    m.note_away_from_carplay(30_000);
+    let _ = m.tick(32_000, true, true, true, false);
+    assert!(m.is_screen_taken_by_accessory());
+    assert_eq!(
+        m.tick(32_500, false, true, true, false),
+        LazyTakeTickAction::None
+    );
+    assert_eq!(m.phase(), LazyTakeScreenPhase::Hot);
 }

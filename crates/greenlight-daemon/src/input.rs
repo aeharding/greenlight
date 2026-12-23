@@ -72,7 +72,7 @@ pub enum UiEvent {
 
 /// Spawn the local UDP control thread (`127.0.0.1:49875`, `glctl` / `bench-hil-smoke.py`).
 pub fn spawn_control_udp_thread(ui_events: Arc<Mutex<VecDeque<UiEvent>>>) {
-    let _ = thread::Builder::new()
+    if let Err(e) = thread::Builder::new()
         .name("gl-udp-ctl".into())
         .spawn(move || {
             let bind_addr = std::env::var("GREENLIGHT_CTL_ADDR")
@@ -81,7 +81,9 @@ pub fn spawn_control_udp_thread(ui_events: Arc<Mutex<VecDeque<UiEvent>>>) {
                 gl_warn!("GREENLIGHT_CTL_UDP_BIND_ERR: {bind_addr}");
                 return;
             };
-            let _ = sock.set_read_timeout(Some(Duration::from_millis(20)));
+            if let Err(e) = sock.set_read_timeout(Some(Duration::from_millis(20))) {
+                gl_warn!("GREENLIGHT_CTL_UDP_TIMEOUT_ERR: {e}");
+            }
             let rec = FlightEmitter::new("daemon");
             let mut buf = [0u8; 512];
             let mut pending_releases: Vec<(Instant, CarKey)> = Vec::new();
@@ -126,7 +128,10 @@ pub fn spawn_control_udp_thread(ui_events: Arc<Mutex<VecDeque<UiEvent>>>) {
                     Err(_) => thread::sleep(Duration::from_millis(50)),
                 }
             }
-        });
+        })
+    {
+        gl_warn!("GREENLIGHT_CTL_UDP_THREAD_SPAWN_ERR: {e}");
+    }
 }
 
 fn push_event(q: &Arc<Mutex<VecDeque<UiEvent>>>, ev: UiEvent) {

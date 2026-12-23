@@ -38,6 +38,49 @@ use std::time::{Duration, Instant};
 
 const RECONNECT_INTERVAL: Duration = Duration::from_millis(150);
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(1);
+const HAL_ERR_LOG_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Stable, zero-allocation command name for fail-loud HAL send & NACK diagnostics.
+pub fn hal_command_label(cmd: &HalCommand) -> &'static str {
+    match cmd {
+        HalCommand::GuestReady { .. } => "GuestReady",
+        HalCommand::GuestHeartbeat { .. } => "GuestHeartbeat",
+        HalCommand::PowerdownReady => "PowerdownReady",
+        HalCommand::ClaimDrmMaster => "ClaimDrmMaster",
+        HalCommand::DrmYielded => "DrmYielded",
+        HalCommand::SetVolume { .. } => "SetVolume",
+        HalCommand::AdjustVolume { .. } => "AdjustVolume",
+        HalCommand::SetMute { .. } => "SetMute",
+        HalCommand::SetAudioFocus { .. } => "SetAudioFocus",
+        HalCommand::SetEq { .. } => "SetEq",
+        HalCommand::SetVolumeHudHold { .. } => "SetVolumeHudHold",
+        HalCommand::TuneRadio { .. } => "TuneRadio",
+        HalCommand::SeekRadio { .. } => "SeekRadio",
+        HalCommand::SetBrightness { .. } => "SetBrightness",
+        HalCommand::SetNightMode { .. } => "SetNightMode",
+        HalCommand::SetNightTrimStep { .. } => "SetNightTrimStep",
+        HalCommand::SetScreenOff { .. } => "SetScreenOff",
+        HalCommand::SetScreenOffTimeout { .. } => "SetScreenOffTimeout",
+        HalCommand::SetBacklightScale { .. } => "SetBacklightScale",
+        HalCommand::SetHudNav { .. } => "SetHudNav",
+        HalCommand::ClearHud { .. } => "ClearHud",
+        HalCommand::SetHudBrightness { .. } => "SetHudBrightness",
+        HalCommand::SetVehicleSetting { .. } => "SetVehicleSetting",
+        HalCommand::MaintenanceAction(_) => "MaintenanceAction",
+        HalCommand::SetRadioCoex { .. } => "SetRadioCoex",
+        HalCommand::BtStartPairing => "BtStartPairing",
+        HalCommand::BtCancelPairing => "BtCancelPairing",
+        HalCommand::BtDisconnect { .. } => "BtDisconnect",
+        HalCommand::BtForget { .. } => "BtForget",
+        HalCommand::BtClearAll => "BtClearAll",
+        HalCommand::BtRespondSsp { .. } => "BtRespondSsp",
+        HalCommand::SyncGuestStorage => "SyncGuestStorage",
+        HalCommand::RebootStock => "RebootStock",
+        HalCommand::EnterBootMenu => "EnterBootMenu",
+        HalCommand::UsbUpdate { .. } => "UsbUpdate",
+        _ => "HalCommand",
+    }
+}
 
 /// Pure-binary `/run/mzd/*` Guest client with non-blocking auto-reconnect and atomic DRM claim.
 pub struct MzdGuestClient {
@@ -55,6 +98,10 @@ pub struct MzdGuestClient {
     last_snapshot: StateSnapshot,
     buffered_frames: VecDeque<HalFrame>,
     guest_ready_sent: bool,
+    last_hal_err_log: Option<Instant>,
+    suppressed_hal_errs: u32,
+    last_input_err_log: Option<Instant>,
+    suppressed_input_errs: u32,
 }
 
 impl MzdGuestClient {
@@ -73,6 +120,38 @@ impl MzdGuestClient {
             last_snapshot: StateSnapshot::default(),
             buffered_frames: VecDeque::new(),
             guest_ready_sent: false,
+            last_hal_err_log: None,
+            suppressed_hal_errs: 0,
+            last_input_err_log: None,
+            suppressed_input_errs: 0,
+        }
+    }
+
+    fn log_hal_err_rate_limited(&mut self, tag: &str, detail: &str) {
+        let now = Instant::now();
+        if self
+            .last_hal_err_log
+            .is_none_or(|prev| now.saturating_duration_since(prev) >= HAL_ERR_LOG_INTERVAL)
+        {
+            let suppressed = std::mem::take(&mut self.suppressed_hal_errs);
+            self.last_hal_err_log = Some(now);
+            gl_warn!("{tag}: {detail} (suppressed={suppressed})");
+        } else {
+            self.suppressed_hal_errs = self.suppressed_hal_errs.saturating_add(1);
+        }
+    }
+
+    fn log_input_err_rate_limited(&mut self, detail: &str) {
+        let now = Instant::now();
+        if self
+            .last_input_err_log
+            .is_none_or(|prev| now.saturating_duration_since(prev) >= HAL_ERR_LOG_INTERVAL)
+        {
+            let suppressed = std::mem::take(&mut self.suppressed_input_errs);
+            self.last_input_err_log = Some(now);
+            gl_warn!("MZD_INPUT_RECV_ERR: {detail} (suppressed={suppressed})");
+        } else {
+            self.suppressed_input_errs = self.suppressed_input_errs.saturating_add(1);
         }
     }
 
@@ -114,6 +193,7 @@ impl MzdGuestClient {
     }
 
     /// Bounded startup connect wait (`mzdd` binds `/run/mzd/*` in `< 20 ms`).
+    #[must_use]
     pub fn connect_with_wait(&mut self, max_wait: Duration) -> bool {
         let deadline = Instant::now() + max_wait;
         loop {
@@ -144,7 +224,9 @@ impl MzdGuestClient {
         if self.hal.is_none()
             && let Ok(c) = HalClient::connect(&self.run_dir.join(HAL_SOCK_FILE))
         {
-            let _ = c.set_nonblocking(true);
+            if let Err(e) = c.set_nonblocking(true) {
+                gl_warn!("MZD_HAL_NONBLOCK_ERR: {e}");
+            }
             self.hal = Some(c);
             self.guest_ready_sent = false;
         }
@@ -227,15 +309,20 @@ impl MzdGuestClient {
         let Some(ref mut inp) = self.input else {
             return;
         };
+        let mut recv_err: Option<String> = None;
         for _ in 0..128 {
             match inp.try_recv() {
                 Ok(Some(ev)) => out.push(ev),
                 Ok(None) => break,
-                Err(_) => {
+                Err(e) => {
+                    recv_err = Some(e.to_string());
                     self.input = None;
                     break;
                 }
             }
+        }
+        if let Some(detail) = recv_err {
+            self.log_input_err_rate_limited(&detail);
         }
     }
 
@@ -248,6 +335,7 @@ impl MzdGuestClient {
         let Some(ref mut hal) = self.hal else {
             return;
         };
+        let mut recv_err: Option<String> = None;
         for _ in 0..64 {
             match hal.try_recv() {
                 Ok(Some(frame)) => {
@@ -257,28 +345,45 @@ impl MzdGuestClient {
                     out.push(frame);
                 }
                 Ok(None) => break,
-                Err(_) => {
+                Err(e) => {
+                    recv_err = Some(e.to_string());
                     self.hal = None;
                     break;
                 }
             }
         }
+        if let Some(detail) = recv_err {
+            self.log_hal_err_rate_limited("MZD_HAL_RECV_ERR", &detail);
+        }
     }
 
+    #[must_use]
     pub fn send_cmd(&mut self, cmd: HalCommand) -> Option<u32> {
         self.send_cmd_inner(cmd, false)
     }
 
+    #[must_use]
     pub fn send_cmd_ack(&mut self, cmd: HalCommand) -> Option<u32> {
         self.send_cmd_inner(cmd, true)
     }
 
     fn send_cmd_inner(&mut self, cmd: HalCommand, want_ack: bool) -> Option<u32> {
-        let hal = self.hal.as_ref()?;
+        let label = hal_command_label(&cmd);
+        let Some(hal) = self.hal.as_ref() else {
+            self.log_hal_err_rate_limited(
+                "MZD_HAL_SEND_ERR",
+                &format!("cmd={label} reason=hal_disconnected"),
+            );
+            return None;
+        };
         let id = self.next_cmd_id;
         self.next_cmd_id = self.next_cmd_id.wrapping_add(1).max(1);
-        if hal.send_cmd(id, want_ack, cmd).is_err() {
+        if let Err(e) = hal.send_cmd(id, want_ack, cmd) {
             self.hal = None;
+            self.log_hal_err_rate_limited(
+                "MZD_HAL_SEND_ERR",
+                &format!("cmd={label} id={id} err={e}"),
+            );
             return None;
         }
         Some(id)
@@ -294,6 +399,7 @@ impl MzdGuestClient {
     ///
     /// Under Fork A, `mzdd` itself owns `/run/mzd/healthy` and sets `MzdFlags::GUEST_READY`
     /// upon receiving `CmdGuestReady`; Guests never write into `/run/mzd/`.
+    #[must_use]
     pub fn signal_guest_ready(&mut self, caps: u32) -> bool {
         if !self.guest_ready_sent && self.send_cmd_ack(HalCommand::GuestReady { caps }).is_some() {
             self.guest_ready_sent = true;
@@ -313,9 +419,17 @@ impl MzdGuestClient {
         if due {
             self.last_heartbeat = Some(Instant::now());
             self.heartbeat_seq = self.heartbeat_seq.wrapping_add(1);
-            let _ = self.send_cmd(HalCommand::GuestHeartbeat {
-                seq: self.heartbeat_seq,
-            });
+            if self
+                .send_cmd(HalCommand::GuestHeartbeat {
+                    seq: self.heartbeat_seq,
+                })
+                .is_none()
+            {
+                self.log_hal_err_rate_limited(
+                    "MZD_HEARTBEAT_SEND_ERR",
+                    &format!("seq={}", self.heartbeat_seq),
+                );
+            }
         }
     }
 
@@ -324,7 +438,9 @@ impl MzdGuestClient {
         if let Err(e) = storage.flush() {
             gl_warn!("MZD_GUEST_STORAGE_QUIESCE_ERR: {e}");
         }
-        let _ = self.send_cmd_ack(HalCommand::PowerdownReady);
+        if self.send_cmd_ack(HalCommand::PowerdownReady).is_none() {
+            gl_warn!("MZD_POWERDOWN_READY_SEND_ERR: failed to dispatch CmdPowerdownReady");
+        }
     }
 
     /// Block briefly until `hal.sock` or `input.sock` becomes readable, or `timeout_ms` elapses.

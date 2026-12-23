@@ -17,6 +17,7 @@
 //!   GNSS feed to suppress indoor iOS `locationd` Wi-Fi scans.
 
 pub mod ipc;
+pub mod lazy_screen;
 pub mod location;
 pub mod modes;
 
@@ -35,6 +36,11 @@ pub use ipc::{
 };
 #[cfg(unix)]
 pub use ipc::{ContinuityUnixConn, ContinuityUnixServer};
+pub use lazy_screen::{
+    DEFAULT_POST_IDR_REVEAL_TIMEOUT_MS, LAZY_TAKE_SCREEN_ENV_VAR, LazyReclaimAction,
+    LazyTakeScreenConfig, LazyTakeScreenMachine, LazyTakeScreenPhase, LazyTakeTickAction,
+    MAX_LAZY_TAKE_SCREEN_SECS, PostIdrFrameAction, parse_lazy_take_screen_secs,
+};
 pub use location::{
     BENCH_GPS_ENV_VAR, BenchLocationFeed, BenchLocationProfile, GnssFix, GnssFixQuality,
     IAP2_MSG_LOCATION_INFORMATION, IAP2_MSG_START_LOCATION_INFORMATION,

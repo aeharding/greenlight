@@ -46,10 +46,23 @@ fn connect_unix_nonblocking(path: &Path) -> io::Result<UnixStream> {
     let fd = unsafe {
         let s = libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0);
         if s >= 0 {
-            let _ = libc::fcntl(s, libc::F_SETFD, libc::FD_CLOEXEC);
+            if libc::fcntl(s, libc::F_SETFD, libc::FD_CLOEXEC) < 0 {
+                gl_warn!(
+                    "GREENLIGHT_CONTINUITY_FCNTL_ERR: F_SETFD FD_CLOEXEC failed: {}",
+                    io::Error::last_os_error()
+                );
+            }
             let flags = libc::fcntl(s, libc::F_GETFL, 0);
-            if flags >= 0 {
-                let _ = libc::fcntl(s, libc::F_SETFL, flags | libc::O_NONBLOCK);
+            if flags < 0 {
+                gl_warn!(
+                    "GREENLIGHT_CONTINUITY_FCNTL_ERR: F_GETFL failed: {}",
+                    io::Error::last_os_error()
+                );
+            } else if libc::fcntl(s, libc::F_SETFL, flags | libc::O_NONBLOCK) < 0 {
+                gl_warn!(
+                    "GREENLIGHT_CONTINUITY_FCNTL_ERR: F_SETFL O_NONBLOCK failed: {}",
+                    io::Error::last_os_error()
+                );
             }
         }
         s
@@ -78,6 +91,7 @@ fn connect_unix_nonblocking(path: &Path) -> io::Result<UnixStream> {
 /// Bounded non-blocking outbound Unix socket write buffer cap (64 KiB, P0-2).
 pub const MAX_CONTINUITY_TX_BYTES: usize = 64 * 1024;
 const RECONNECT_INTERVAL: Duration = Duration::from_millis(150);
+const CONTINUITY_ERR_LOG_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Resolve the `cprxd`-bound Unix `SOCK_STREAM` control socket path (`/run/cprxd/control.sock`).
 pub fn resolve_cprxd_control_sock_path() -> PathBuf {
@@ -91,6 +105,7 @@ pub fn resolve_cprxd_control_sock_path() -> PathBuf {
 }
 
 /// Outcome flags from [`ContinuityIpcBridge::poll_events`].
+#[must_use]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ContinuityPollResult {
     /// `true` on the tick that the client establishes (or re-establishes) a Unix connection to `cprxd`.
@@ -194,6 +209,8 @@ pub struct ContinuityIpcBridge {
     sock_path: PathBuf,
     unix_client: Option<NonBlockingUnixClient>,
     last_connect_attempt: Option<Instant>,
+    last_err_log: Option<Instant>,
+    suppressed_errs: u32,
 }
 
 impl ContinuityIpcBridge {
@@ -206,9 +223,28 @@ impl ContinuityIpcBridge {
             sock_path: sock_path.into(),
             unix_client: None,
             last_connect_attempt: None,
+            last_err_log: None,
+            suppressed_errs: 0,
         };
-        let _ = bridge.try_connect();
+        let _connected = bridge.try_connect();
         bridge
+    }
+
+    fn log_err_rate_limited(&mut self, tag: &str, detail: &str) {
+        let now = Instant::now();
+        if self
+            .last_err_log
+            .is_none_or(|prev| now.saturating_duration_since(prev) >= CONTINUITY_ERR_LOG_INTERVAL)
+        {
+            let suppressed = std::mem::take(&mut self.suppressed_errs);
+            self.last_err_log = Some(now);
+            gl_warn!(
+                "{tag}: path={} err={detail} (suppressed={suppressed})",
+                self.sock_path.display()
+            );
+        } else {
+            self.suppressed_errs = self.suppressed_errs.saturating_add(1);
+        }
     }
 
     #[allow(dead_code)]
@@ -227,21 +263,35 @@ impl ContinuityIpcBridge {
     }
 
     /// Attempt a single non-blocking symlink-safe `connect()` to `cprxd`'s control socket.
+    #[must_use]
     pub fn try_connect(&mut self) -> bool {
         if self.unix_client.is_some() {
             return true;
         }
         self.last_connect_attempt = Some(Instant::now());
 
-        let Ok(meta) = std::fs::symlink_metadata(&self.sock_path) else {
-            return false;
+        let meta = match std::fs::symlink_metadata(&self.sock_path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == ErrorKind::NotFound => return false,
+            Err(e) => {
+                self.log_err_rate_limited("GREENLIGHT_CONTINUITY_STAT_ERR", &e.to_string());
+                return false;
+            }
         };
         if meta.file_type().is_symlink() || !meta.file_type().is_socket() {
+            self.log_err_rate_limited(
+                "GREENLIGHT_CONTINUITY_PATH_ERR",
+                "refusing non-socket or symlink control.sock",
+            );
             return false;
         }
 
-        let Ok(stream) = connect_unix_nonblocking(&self.sock_path) else {
-            return false;
+        let stream = match connect_unix_nonblocking(&self.sock_path) {
+            Ok(s) => s,
+            Err(e) => {
+                self.log_err_rate_limited("GREENLIGHT_CONTINUITY_CONNECT_ERR", &e.to_string());
+                return false;
+            }
         };
         gl_log!(
             "GREENLIGHT_CONTINUITY_CONNECTED: {}",
@@ -317,6 +367,7 @@ impl ContinuityIpcBridge {
     /// Send a [`ContinuityCommand`] over the active `cprxd` Unix stream (with framing-safe
     /// non-blocking write buffering).
     /// Returns `true` if the active Unix connection dropped due to fatal write error / TX cap.
+    #[must_use]
     pub fn send_command(&mut self, ts_ms: u64, cmd: ContinuityCommand) -> bool {
         let env = ContinuityEnvelope::command(ts_ms, cmd);
         if let Some(ref mut client) = self.unix_client {
@@ -327,6 +378,10 @@ impl ContinuityIpcBridge {
             }
             return false;
         }
+        self.log_err_rate_limited(
+            "GREENLIGHT_CONTINUITY_TX_DROPPED",
+            "control.sock disconnected",
+        );
         false
     }
 }
