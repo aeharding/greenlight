@@ -16,8 +16,8 @@ use crate::renderer::gl::*;
 use crate::state::{
     AudioSource, CarPlayLinkStatus, ConfirmKind, KodoEngine, KodoFrameState, LifecycleOpKind,
     LifecycleOpState, NavRoute, Screen, UsbKeyKind, UsbOsBundleUi, VOL_ARC_CX, VOL_ARC_CY,
-    VOL_ARC_HALF_ANGLE, VOL_ARC_RADIUS, VehicleSettingsGroup, VehicleTab, VehicleWarningSeverity,
-    VehicleZone, format_ssp_passkey, perceptual_volume_taper,
+    VOL_ARC_HALF_ANGLE, VOL_ARC_RADIUS, VehicleSettingsGroup, VehicleTab, VehicleZone,
+    format_ssp_passkey, perceptual_volume_taper,
 };
 use crate::tokens::{
     CONFIRM_ACTION_Y, CONFIRM_B3_ACTION_MAX_W, CONFIRM_B3_ACTION_TEXT_X, CONFIRM_B3_AURA_CX,
@@ -1063,7 +1063,7 @@ impl KodoRenderer {
             }
         }
 
-        // 5. Vehicle App integrated single-row top-bar tabs (`y = 34`, tapered cyan beam `y = 54`)
+        // 5. Wave 30 Vehicle App integrated single-row top-bar tabs (`y = 34`, tapered cyan beam `y = 54`)
         if vw > 0.02 {
             let a = vis * vw;
             let day_boost = 1.0 + 0.12 * f.day_w;
@@ -1074,17 +1074,11 @@ impl KodoRenderer {
                 &[
                     VehicleTab::IEloop,
                     VehicleTab::Economy,
-                    VehicleTab::Status,
                     VehicleTab::Maintenance,
                 ]
             } else {
-                &[
-                    VehicleTab::Economy,
-                    VehicleTab::Status,
-                    VehicleTab::Maintenance,
-                ]
+                &[VehicleTab::Economy, VehicleTab::Maintenance]
             };
-            let status_sev = f.vehicle_tel.status_highest_severity();
             for &tab in tabs_all {
                 let tx = vehicle_tab_x_for(tab.index(), has_ieloop);
                 let is_active = f.vehicle_tab == tab;
@@ -1108,35 +1102,13 @@ impl KodoRenderer {
                     TextAlign::Center,
                     col,
                 );
-                // Subtle superscript alert jewel on `Status` tab ONLY when active warnings > 0 (0 verts when clear).
-                if tab == VehicleTab::Status
-                    && let Some(sev) = status_sev
-                {
-                    let jewel_rgb = if sev == VehicleWarningSeverity::Critical {
-                        RGB_CRIMSON_DANGER
-                    } else {
-                        RGB_AMBER_FOCUS
-                    };
-                    let dot_x = tx + if is_active { 45.0 } else { 42.5 };
-                    let dot_y = VEHICLE_TAB_Y - 6.0;
-                    self.ribbons.push_radial_glow(
-                        dot_x,
-                        dot_y,
-                        11.0,
-                        0.14,
-                        rgba(jewel_rgb, (0.44 * a * day_boost).min(1.0)),
-                    );
-                    self.ribbons
-                        .push_disc(dot_x, dot_y, 3.5, rgba(jewel_rgb, (0.96 * a).min(1.0)));
-                }
             }
-            // Per-tab proportional sky-cyan focus beam gliding cleanly under the active top-bar tab (`y = 54`)
+            // Tapered sky-cyan focus beam gliding cleanly under the active top-bar tab (`y = 54`, `half_w = 52`)
             let beam_a = (if in_tabs { 0.92 } else { 0.56 }) * a * day_boost;
-            let (glow_half_w, core_half_w) = f.vehicle_tab.beam_radii();
             self.ribbons.push_tapered_h_beam(
                 f.vehicle_tab_x,
                 VEHICLE_TAB_BEAM_Y,
-                glow_half_w,
+                52.0,
                 1.45,
                 5.4,
                 0.55,
@@ -1151,7 +1123,7 @@ impl KodoRenderer {
             self.ribbons.push_tapered_h_beam(
                 f.vehicle_tab_x,
                 VEHICLE_TAB_BEAM_Y,
-                core_half_w,
+                48.0,
                 1.35,
                 3.2,
                 1.25,

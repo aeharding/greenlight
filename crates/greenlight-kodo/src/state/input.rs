@@ -497,18 +497,6 @@ impl KodoEngine {
             KodoInput::SetCarPlayPostIdrGate(active) => {
                 self.carplay_post_idr_gate = active;
             }
-            KodoInput::KeylessAndDriverUpdated(ev) => {
-                self.vehicle_tel.status.ingest_keyless(ev);
-            }
-            KodoInput::BodyLightingWipersUpdated(ev) => {
-                self.vehicle_tel.status.ingest_body(ev);
-            }
-            KodoInput::SafetyAndAdasUpdated(ev) => {
-                self.vehicle_tel.status.ingest_safety(ev);
-            }
-            KodoInput::ResetExtendedTelemetry => {
-                self.vehicle_tel.status.reset();
-            }
         }
 
         // Keep discrete & immediate fields (especially 0ms Reverse rev_w and 1:1 touch drag) live right away.

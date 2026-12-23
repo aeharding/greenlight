@@ -14,15 +14,14 @@ use crate::renderer::geometry::{StackStr, smoothstep};
 use crate::state::{
     AudioSource, CarPlayLinkStatus, HOME_STOP_CARPLAY, HOME_STOP_FM, HOME_STOP_MAPS,
     HOME_STOP_SETTINGS, HOME_STOP_VEHICLE, KodoEngine, KodoFrameState, MapGuidanceUiState,
-    PAIRING_WINDOW_SECS, VehicleWarningSeverity, ease_out_cubic_01, ease_out_quart_01,
-    format_map_distance_imperial,
+    PAIRING_WINDOW_SECS, ease_out_cubic_01, ease_out_quart_01, format_map_distance_imperial,
 };
 use crate::tokens::{
     DEVICE_DOT_HEIGHT, DEVICE_DOT_Y, FONT_ACTION, FONT_BODY_LG, FONT_CAPTION, FONT_HERO_PAIR,
     FONT_HOME_HERO, FONT_MICRO, FONT_ROW_TITLE, FONT_SUBHEAD, HINGE_HOME_Y, RGB_AMBER_FOCUS,
-    RGB_AMBER_WARM, RGB_CRIMSON_DANGER, RGB_ICE_CYAN, RGB_MINT_CONNECTED, RGB_MINT_GLOW,
-    RGB_SLATE_LIGHT, RGB_TEXT_BODY, RGB_TEXT_HINT, RGB_TEXT_SUB, RGB_WHITE, SCREEN_CENTER_X,
-    STROKE_HAIRLINE, STROKE_STANDARD, SUB_HORIZON_Y, rgba,
+    RGB_AMBER_WARM, RGB_ICE_CYAN, RGB_MINT_CONNECTED, RGB_MINT_GLOW, RGB_SLATE_LIGHT,
+    RGB_TEXT_BODY, RGB_TEXT_HINT, RGB_TEXT_SUB, RGB_WHITE, SCREEN_CENTER_X, STROKE_HAIRLINE,
+    STROKE_STANDARD, SUB_HORIZON_Y, rgba,
 };
 
 impl KodoRenderer {
@@ -91,15 +90,6 @@ impl KodoRenderer {
         let any_connecting = !f.carplay_live
             && ((0..devices.len()).any(|i| engine.is_device_carplay_connecting(i))
                 || f.carplay_status == CarPlayLinkStatus::Connecting);
-        // Actionable high-priority vehicle alert (`None` => 0 extra vertices, bit-exact calm Home!).
-        let home_alert = f.vehicle_tel.home_high_priority_alert();
-        let home_alert_rgb = home_alert.map(|a| {
-            if a.severity == VehicleWarningSeverity::Critical {
-                RGB_CRIMSON_DANGER
-            } else {
-                RGB_AMBER_FOCUS
-            }
-        });
 
         self.ribbons.clear();
         self.text.clear();
@@ -219,35 +209,26 @@ impl KodoRenderer {
                 );
             }
             if f.bg_weights[HOME_STOP_VEHICLE] > 0.03 {
-                // Subtle kinetic energy pulse along the curved Kodo horizon for Stop 3 (Vehicle);
-                // warms gently toward amber/crimson only when a high-priority vehicle alert is active.
+                // Subtle kinetic energy pulse along the curved Kodo horizon for Stop 3 (Vehicle)
                 let vw = f.bg_weights[HOME_STOP_VEHICLE] * sculpture_vis * day_boost;
                 let flow_u = (f.time_s * 0.24).rem_euclid(1.0);
                 let px = 140.0 + 520.0 * flow_u;
                 let hnx = (px - SCREEN_CENTER_X) / 350.0;
                 let py = HINGE_HOME_Y + hnx * hnx * 19.0;
                 let edge_fade = (flow_u * PI).sin();
-                let (outer_rgb, inner_rgb) = match home_alert {
-                    Some(a) if a.severity == VehicleWarningSeverity::Critical => (
-                        RGB_CRIMSON_DANGER,
-                        [252.0 / 255.0, 165.0 / 255.0, 165.0 / 255.0],
-                    ),
-                    Some(_) => (RGB_AMBER_FOCUS, RGB_AMBER_WARM),
-                    None => ([0.220, 0.741, 0.973], [0.655, 0.953, 0.816]),
-                };
                 self.ribbons.push_radial_glow(
                     px,
                     py,
                     48.0,
                     0.07,
-                    rgba(outer_rgb, 0.26 * edge_fade * vw),
+                    [0.220, 0.741, 0.973, 0.26 * edge_fade * vw],
                 );
                 self.ribbons.push_radial_glow(
                     px,
                     py,
                     16.0,
                     0.16,
-                    rgba(inner_rgb, 0.52 * edge_fade * vw),
+                    [0.655, 0.953, 0.816, 0.52 * edge_fade * vw],
                 );
             }
             if f.bg_weights[HOME_STOP_SETTINGS] > 0.03 {
@@ -368,24 +349,6 @@ impl KodoRenderer {
                 sx,
                 sy,
             );
-            // Quiet superscript jewel beside "Vehicle" strictly when a high-priority warning is active.
-            if i == HOME_STOP_VEHICLE
-                && let Some(alert_rgb) = home_alert_rgb
-                && op > 0.04
-            {
-                let lbl_w = self.text.measure_width(label, weight, font_size) * sx;
-                let jx = x + lbl_w * 0.5 + 10.0 * z_sc;
-                let jy = y - font_size * 0.28 * sy;
-                self.ribbons.push_radial_glow(
-                    jx,
-                    jy,
-                    11.0 * z_sc,
-                    0.14,
-                    rgba(alert_rgb, (0.44 * op * day_boost).min(1.0)),
-                );
-                self.ribbons
-                    .push_disc(jx, jy, 4.0 * z_sc, rgba(alert_rgb, (0.96 * op).min(1.0)));
-            }
         }
 
         // 5. Home below-horizon status (Stage 4: +6 -> 0 px lift; hands off to Device Horizon on Down-Bump/Swipe!)
@@ -688,54 +651,7 @@ impl KodoRenderer {
                             [1.0, 1.0, 1.0, home_sub_a],
                         );
                     }
-                    if let Some(alert) = home_alert {
-                        // Restrained top alert whisper line on Stop 3: sits at y=362 below live
-                        // economy telemetry, or promotes cleanly to y=326 when main_str is empty.
-                        let alert_y = if main_str.as_str().is_empty() {
-                            SUB_HORIZON_Y
-                        } else {
-                            362.0
-                        } + sub_lift;
-                        let (dot_rgb, txt_rgb) =
-                            if alert.severity == VehicleWarningSeverity::Critical {
-                                (
-                                    RGB_CRIMSON_DANGER,
-                                    [252.0 / 255.0, 165.0 / 255.0, 165.0 / 255.0],
-                                )
-                            } else {
-                                (RGB_AMBER_FOCUS, RGB_AMBER_WARM)
-                            };
-                        let max_w = 660.0;
-                        let title_w = self
-                            .text
-                            .measure_width(alert.title.as_str(), FontWeight::Medium, FONT_CAPTION)
-                            .min(max_w);
-                        let dot_gap = 18.0;
-                        let start_x = SCREEN_CENTER_X - (dot_gap + title_w) * 0.5;
-                        self.ribbons.push_radial_glow(
-                            start_x + 4.5,
-                            alert_y,
-                            11.0,
-                            0.14,
-                            rgba(dot_rgb, (0.42 * home_sub_a * day_boost).min(1.0)),
-                        );
-                        self.ribbons.push_disc(
-                            start_x + 4.5,
-                            alert_y,
-                            4.2,
-                            rgba(dot_rgb, (0.96 * home_sub_a).min(1.0)),
-                        );
-                        self.text.push_truncated(
-                            alert.title.as_str(),
-                            max_w,
-                            start_x + dot_gap,
-                            alert_y,
-                            FontWeight::Medium,
-                            FONT_CAPTION,
-                            TextAlign::Left,
-                            rgba(txt_rgb, 0.95 * home_sub_a),
-                        );
-                    } else if !sub_str.as_str().is_empty() {
+                    if !sub_str.as_str().is_empty() {
                         self.text.push_truncated(
                             sub_str.as_str(),
                             700.0,
@@ -1082,32 +998,13 @@ impl KodoRenderer {
             for i in 0..count {
                 let bx = home_bead_x(i);
                 let foc = (1.0 - (i as f32 - f.dot_pos[0]).abs()).clamp(0.0, 1.0);
-                if i == HOME_STOP_VEHICLE
-                    && let Some(alert_rgb) = home_alert_rgb
-                {
-                    let r = 3.2 + foc * 1.8;
-                    self.ribbons.push_radial_glow(
-                        bx,
-                        by,
-                        15.0,
-                        0.14,
-                        rgba(alert_rgb, (0.38 * bead_a).min(1.0)),
-                    );
-                    self.ribbons.push_disc(
-                        bx,
-                        by,
-                        r,
-                        rgba(alert_rgb, ((0.82 + 0.16 * foc) * bead_a).min(1.0)),
-                    );
-                } else {
-                    let r = 2.6 + foc * 2.0;
-                    self.ribbons.push_disc(
-                        bx,
-                        by,
-                        r,
-                        [0.96, 0.98, 1.0, ((0.36 + 0.56 * foc) * bead_a).min(1.0)],
-                    );
-                }
+                let r = 2.6 + foc * 2.0;
+                self.ribbons.push_disc(
+                    bx,
+                    by,
+                    r,
+                    [0.96, 0.98, 1.0, ((0.36 + 0.56 * foc) * bead_a).min(1.0)],
+                );
             }
             // Spring-lagged liquid-mercury droplet connecting trail -> lead bead cleanly!
             if (lead_x - trail_x).abs() > 0.5 {
@@ -1126,22 +1023,6 @@ impl KodoRenderer {
                     by,
                     4.6,
                     [0.98, 0.99, 1.0, (0.98 * bead_a).min(1.0)],
-                );
-            }
-            if let Some(alert_rgb) = home_alert_rgb
-                && f.home_idx == HOME_STOP_VEHICLE
-                && (lead_x - home_bead_x(HOME_STOP_VEHICLE)).abs() < 4.0
-            {
-                self.ribbons.push_arc_stroke(
-                    lead_x,
-                    by,
-                    7.4,
-                    0.0,
-                    2.0 * PI,
-                    1.8,
-                    rgba(alert_rgb, (0.86 * bead_a).min(1.0)),
-                    18,
-                    false,
                 );
             }
         }

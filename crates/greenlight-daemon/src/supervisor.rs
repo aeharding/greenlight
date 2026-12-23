@@ -4099,13 +4099,12 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                     let was_not_guest_ready = !mzd.is_guest_ready_sent();
                     if was_not_guest_ready {
                         // Authoritative full reconnect resync after `mzdd` restart (or late
-                        // initial connect): drop pre-reconnect optimistic guards and clear any
-                        // stale extended vehicle status warnings so fresh telemetry hydrates cleanly.
+                        // initial connect): drop pre-reconnect optimistic guards so subsequent
+                        // hardware Audio/VehicleSetting snapshots hydrate cleanly.
                         vehicle_echo_guard.clear_pending();
                         hal_ack_tracker.clear();
                         pending_maint_cmds.clear();
                         last_synced_maint_plan = None;
-                        engine.handle_input(KodoInput::ResetExtendedTelemetry, elapsed_s);
                     }
                     let next_veh = mzd_hello_to_kodo_vehicle_state(&hello, &vehicle_state);
                     subsys.on_bose_amp_changed(next_veh.bose_amp_present, now_ms);
@@ -4532,15 +4531,6 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                                 &mut last_synced_maint_plan,
                             );
                         }
-                    }
-                    HalEvent::KeylessAndDriver(ev) => {
-                        engine.handle_input(KodoInput::KeylessAndDriverUpdated(ev), elapsed_s);
-                    }
-                    HalEvent::BodyLightingWipers(ev) => {
-                        engine.handle_input(KodoInput::BodyLightingWipersUpdated(ev), elapsed_s);
-                    }
-                    HalEvent::SafetyAndAdas(ev) => {
-                        engine.handle_input(KodoInput::SafetyAndAdasUpdated(ev), elapsed_s);
                     }
                     HalEvent::Lifecycle {
                         storage: backing,
@@ -6177,22 +6167,11 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
         }
 
         if last_presented_screen != Some(screen_now) {
-            if screen_now == Screen::Vehicle {
-                let ef = engine.frame();
-                gl_log!(
-                    "UI_SCREEN: {:?} -> {:?} (carplay_live={carplay_live} rev_hw={rev_hw} vehicle_tab={:?} status_warnings={})",
-                    last_presented_screen,
-                    screen_now,
-                    ef.vehicle_tab,
-                    ef.vehicle_tel.status_warning_count()
-                );
-            } else {
-                gl_log!(
-                    "UI_SCREEN: {:?} -> {:?} (carplay_live={carplay_live} rev_hw={rev_hw})",
-                    last_presented_screen,
-                    screen_now
-                );
-            }
+            gl_log!(
+                "UI_SCREEN: {:?} -> {:?} (carplay_live={carplay_live} rev_hw={rev_hw})",
+                last_presented_screen,
+                screen_now
+            );
             ui_rec.emit(FlightEvent::UiState {
                 view: screen_label(screen_now).into(),
                 reason: if rev_hw {
@@ -11086,69 +11065,5 @@ mod tests {
         df.note_present_rx(500_000);
         assert_eq!(df.take_present_rx(), Some(500_000));
         assert_eq!(df.take_present_rx(), None);
-    }
-
-    #[test]
-    fn guest_ready_caps_include_extended_telemetry_and_engine_wiring() {
-        use greenlight_kodo::state::{VehicleTab, VehicleWarningKind, VehicleWarningSeverity};
-        use mzd_protocol::{
-            BODY_VALID_DOORS, BodyLightingWipersEvent, DOOR_AJAR_DRIVER, KEY_FLAG_BATTERY_LOW,
-            KEYLESS_VALID_START_KEY, KEYLESS_VALID_STATUS, KeylessDriverEvent, SAFETY_VALID_TPMS,
-            SafetyAdasEvent,
-        };
-
-        assert_ne!(
-            guest_ready_caps_for_display(true) & GUEST_CAP_EXTENDED_TELEMETRY,
-            0
-        );
-        assert_eq!(guest_ready_caps_for_display(false), 0);
-
-        let mut engine = KodoEngine::new_live();
-        engine.handle_input(KodoInput::WakeSleep { awake: true }, 1.0);
-        engine.handle_input(
-            KodoInput::KeylessAndDriverUpdated(KeylessDriverEvent {
-                valid_mask: KEYLESS_VALID_STATUS | KEYLESS_VALID_START_KEY,
-                engine_start_key: 3,
-                key_flags: KEY_FLAG_BATTERY_LOW,
-                ..KeylessDriverEvent::default()
-            }),
-            1.1,
-        );
-        engine.handle_input(
-            KodoInput::BodyLightingWipersUpdated(BodyLightingWipersEvent {
-                valid_mask: BODY_VALID_DOORS,
-                doors_ajar_mask: DOOR_AJAR_DRIVER,
-                ..BodyLightingWipersEvent::default()
-            }),
-            1.1,
-        );
-        engine.handle_input(
-            KodoInput::SafetyAndAdasUpdated(SafetyAdasEvent {
-                valid_mask: SAFETY_VALID_TPMS,
-                tpms_lamp: 1,
-                ..SafetyAdasEvent::default()
-            }),
-            1.1,
-        );
-        assert_eq!(
-            engine.vehicle_telemetry().status.keyless.driver_id(),
-            Some(3)
-        );
-        assert_eq!(engine.vehicle_telemetry().status_warning_count(), 3);
-        let top = engine
-            .vehicle_telemetry()
-            .home_high_priority_alert()
-            .expect("top high-priority alert");
-        assert_eq!(top.kind, VehicleWarningKind::DoorsAjar);
-        assert_eq!(top.severity, VehicleWarningSeverity::Amber);
-
-        engine.handle_input(KodoInput::GoScreen(Screen::Home), 1.2);
-        engine.handle_input(KodoInput::GoScreen(Screen::Vehicle), 1.3);
-        assert_eq!(engine.frame().vehicle_tab, VehicleTab::Status);
-
-        // Fresh HalHello reconnect clears stale extended telemetry cleanly.
-        engine.handle_input(KodoInput::ResetExtendedTelemetry, 1.4);
-        assert!(!engine.vehicle_telemetry().status.has_any_telemetry());
-        assert_eq!(engine.vehicle_telemetry().status_warning_count(), 0);
     }
 }

@@ -281,12 +281,9 @@ mod macos_preview {
         let wave30_only = args.get(1).map(String::as_str) == Some("--wave30");
         let wave32_only = args.get(1).map(String::as_str) == Some("--wave32");
         let wave32b_only = args.get(1).map(String::as_str) == Some("--wave32b");
-        let stage5_only = args.get(1).map(String::as_str) == Some("--stage5");
-        let out_dir = if wave29_only || wave30_only || wave32_only || wave32b_only || stage5_only {
+        let out_dir = if wave29_only || wave30_only || wave32_only || wave32b_only {
             args.get(2).map(PathBuf::from).unwrap_or_else(|| {
-                PathBuf::from(if stage5_only {
-                    "/tmp/kodo-preview-stage5"
-                } else if wave32b_only {
+                PathBuf::from(if wave32b_only {
                     "/tmp/kodo-preview-wave32b"
                 } else if wave32_only {
                     "/tmp/kodo-preview-wave32"
@@ -609,7 +606,7 @@ mod macos_preview {
             let mut v_maint = make_w29_engine(&mut wt);
             v_maint.handle_input(KodoInput::GoScreen(Screen::Vehicle), wt);
             step_settled(&mut v_maint, 25, &mut wt);
-            v_maint.handle_input(KodoInput::CommanderRotate(3), wt); // Tabs -> Maintenance
+            v_maint.handle_input(KodoInput::CommanderRotate(2), wt); // Tabs -> Maintenance
             step_settled(&mut v_maint, 35, &mut wt);
             v_maint.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), wt); // Enter Actions (focus row 0)
             step_settled(&mut v_maint, 50, &mut wt);
@@ -758,7 +755,7 @@ mod macos_preview {
             v_maint_off.handle_input(KodoInput::IgnitionStateChanged(IgnitionState::Off), wt);
             v_maint_off.handle_input(KodoInput::GoScreen(Screen::Vehicle), wt);
             step_settled(&mut v_maint_off, 25, &mut wt);
-            v_maint_off.handle_input(KodoInput::CommanderRotate(3), wt); // Tabs -> Maintenance
+            v_maint_off.handle_input(KodoInput::CommanderRotate(2), wt); // Tabs -> Maintenance
             step_settled(&mut v_maint_off, 55, &mut wt);
             assert_eq!(v_maint_off.frame().vehicle_tab, VehicleTab::Maintenance);
             shot(
@@ -1121,7 +1118,7 @@ mod macos_preview {
             e7.handle_input(KodoInput::MaintenanceSchedulesLoaded(scheds), wt);
             e7.handle_input(KodoInput::GoScreen(Screen::Vehicle), wt);
             step_settled(&mut e7, 15, &mut wt);
-            e7.handle_input(KodoInput::CommanderRotate(3), wt); // Tabs -> Maintenance
+            e7.handle_input(KodoInput::CommanderRotate(2), wt); // Tabs -> Maintenance
             e7.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), wt); // Focus row 0 (Oil Change)
             step_settled(&mut e7, 65, &mut wt);
             assert_eq!(e7.frame().vehicle_tab, VehicleTab::Maintenance);
@@ -1143,7 +1140,7 @@ mod macos_preview {
             e8.handle_input(KodoInput::MaintenanceSchedulesLoaded(scheds_fixed), wt);
             e8.handle_input(KodoInput::GoScreen(Screen::Vehicle), wt);
             step_settled(&mut e8, 15, &mut wt);
-            e8.handle_input(KodoInput::CommanderRotate(3), wt); // Tabs -> Maintenance
+            e8.handle_input(KodoInput::CommanderRotate(2), wt); // Tabs -> Maintenance
             e8.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), wt); // Focus Oil Change row
             e8.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), wt); // Enter inline drill-down!
             e8.handle_input(KodoInput::CommanderRotate(2), wt); // Focus Distance slider row!
@@ -1270,7 +1267,7 @@ mod macos_preview {
             );
             e.handle_input(KodoInput::GoScreen(Screen::Vehicle), wt);
             step_settled(&mut e, 15, &mut wt);
-            e.handle_input(KodoInput::CommanderRotate(3), wt); // Tabs -> Maintenance
+            e.handle_input(KodoInput::CommanderRotate(2), wt); // Tabs -> Maintenance
             e.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), wt); // Focus Oil Change
             e.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), wt); // Enter Detail!
             e.handle_input(KodoInput::CommanderRotate(2), wt); // Focus Distance slider
@@ -1492,242 +1489,6 @@ mod macos_preview {
                 NavRoute::Settings(SettingCategoryId::System)
             );
             shot("04-settings-system-units", &e4, &mut renderer)?;
-
-            return Ok(());
-        }
-
-        if stage5_only {
-            use mzd_protocol::{
-                BODY_VALID_DOORS, BODY_VALID_FBCM, BODY_VALID_LIGHTS_WIPERS,
-                BODY_VALID_STOP_HAZARD, BSM_RCTA_LEFT, BodyLightingWipersEvent, DOOR_AJAR_DRIVER,
-                DOOR_AJAR_REAR_LEFT, EEM_VALID_CLUSTER_AVG, EEM_VALID_IELOOP_BARS,
-                EEM_VALID_IELOOP_WARN, EEM_VALID_REGEN_EQUIP, EEM_VALID_UNITS, EXT_LAMP_HIGH_BEAM,
-                EXT_LAMP_PARK, EXT_LAMP_STOP, EnergyEconomyEvent, IgnitionState, KEY_FLAG_GREEN,
-                KEY_FLAG_NOT_FOUND, KEYLESS_VALID_START_KEY, KEYLESS_VALID_STATUS,
-                KeylessDriverEvent, SAFETY_VALID_BSM, SAFETY_VALID_DSC, SAFETY_VALID_RCM,
-                SAFETY_VALID_TPMS, SafetyAdasEvent, TURN_HAZARD_LEFT, VehicleGear,
-            };
-
-            let make_stage5_engine = |wt: &mut f64| -> KodoEngine {
-                let mut e = KodoEngine::new_live();
-                e.handle_input(KodoInput::WakeSleep { awake: true }, *wt);
-                e.handle_input(KodoInput::CarPlayConnected(true), *wt);
-                e.handle_input(
-                    KodoInput::CarPlayDeviceName(StackStr::from_str_trunc("Driver iPhone")),
-                    *wt,
-                );
-                e.handle_input(
-                    KodoInput::ClockSync {
-                        hour_24: 10,
-                        minute: 42,
-                        date_label: StackStr::from_str_trunc("MON · DEC 21"),
-                        clock_valid: true,
-                        outside_temp_f: Some(68),
-                    },
-                    *wt,
-                );
-                e.handle_input(KodoInput::IgnitionStateChanged(IgnitionState::Run), *wt);
-                e.handle_input(
-                    KodoInput::VehicleMotionUpdated {
-                        speed_kph_x10: 0,
-                        gear: VehicleGear::Park,
-                        parking_brake: true,
-                    },
-                    *wt,
-                );
-                e.handle_input(
-                    KodoInput::EnergyEconomyUpdated(EnergyEconomyEvent {
-                        valid_mask: EEM_VALID_CLUSTER_AVG
-                            | EEM_VALID_UNITS
-                            | EEM_VALID_REGEN_EQUIP
-                            | EEM_VALID_IELOOP_BARS
-                            | EEM_VALID_IELOOP_WARN,
-                        cluster_avg_fuel_raw: 715, // ~32.9 MPG
-                        dist_unit_cfg: 2,
-                        regen_type: 2, // 4-tab i-ELOOP trim
-                        cap_charge_bar_lvl: 5,
-                        cap_soc_pct_warn: 84,
-                        ..EnergyEconomyEvent::default()
-                    }),
-                    *wt,
-                );
-                step_settled(&mut e, 25, wt);
-                e
-            };
-
-            let mut wt = 10.0f64;
-
-            // 1. status-waiting.png: unobserved extended telemetry (`valid_mask == 0`)
-            let mut e_wait = make_stage5_engine(&mut wt);
-            e_wait.handle_input(KodoInput::GoScreen(Screen::Vehicle), wt);
-            step_settled(&mut e_wait, 15, &mut wt);
-            e_wait.handle_input(KodoInput::CommanderRotate(2), wt); // -> Status
-            step_settled(&mut e_wait, 60, &mut wt);
-            assert_eq!(e_wait.frame().vehicle_tab, VehicleTab::Status);
-            shot("status-waiting", &e_wait, &mut renderer)?;
-
-            // 2. status-normal.png: calm observed telemetry + Low Beams + Driver 1
-            let mut e_norm = make_stage5_engine(&mut wt);
-            e_norm.handle_input(
-                KodoInput::KeylessAndDriverUpdated(KeylessDriverEvent {
-                    valid_mask: KEYLESS_VALID_STATUS | KEYLESS_VALID_START_KEY,
-                    engine_start_key: 1,
-                    key_flags: KEY_FLAG_GREEN,
-                    ..KeylessDriverEvent::default()
-                }),
-                wt,
-            );
-            e_norm.handle_input(
-                KodoInput::BodyLightingWipersUpdated(BodyLightingWipersEvent {
-                    valid_mask: BODY_VALID_DOORS
-                        | BODY_VALID_LIGHTS_WIPERS
-                        | BODY_VALID_STOP_HAZARD,
-                    headlight_mode: 2,
-                    ..BodyLightingWipersEvent::default()
-                }),
-                wt,
-            );
-            e_norm.handle_input(
-                KodoInput::SafetyAndAdasUpdated(SafetyAdasEvent {
-                    valid_mask: SAFETY_VALID_RCM
-                        | SAFETY_VALID_BSM
-                        | SAFETY_VALID_TPMS
-                        | SAFETY_VALID_DSC,
-                    ..SafetyAdasEvent::default()
-                }),
-                wt,
-            );
-            e_norm.handle_input(KodoInput::GoScreen(Screen::Vehicle), wt);
-            step_settled(&mut e_norm, 15, &mut wt);
-            e_norm.handle_input(KodoInput::CommanderRotate(2), wt); // -> Status
-            step_settled(&mut e_norm, 60, &mut wt);
-            assert_eq!(e_norm.frame().vehicle_tab, VehicleTab::Status);
-            shot("status-normal", &e_norm, &mut renderer)?;
-
-            // 3. status-doors-lamps.png: Driver + Rear Left doors ajar (parked) + High Beams +
-            //    Park + Brake + CHMSL + Left Turn chevron + BSM Left radar arcs + Driver 1
-            let mut e_dl = make_stage5_engine(&mut wt);
-            e_dl.handle_input(
-                KodoInput::KeylessAndDriverUpdated(KeylessDriverEvent {
-                    valid_mask: KEYLESS_VALID_STATUS | KEYLESS_VALID_START_KEY,
-                    engine_start_key: 1,
-                    key_flags: KEY_FLAG_GREEN,
-                    ..KeylessDriverEvent::default()
-                }),
-                wt,
-            );
-            e_dl.handle_input(
-                KodoInput::BodyLightingWipersUpdated(BodyLightingWipersEvent {
-                    valid_mask: BODY_VALID_DOORS
-                        | BODY_VALID_LIGHTS_WIPERS
-                        | BODY_VALID_STOP_HAZARD,
-                    doors_ajar_mask: DOOR_AJAR_DRIVER | DOOR_AJAR_REAR_LEFT,
-                    turn_hazard_mask: TURN_HAZARD_LEFT,
-                    exterior_lamp_mask: EXT_LAMP_HIGH_BEAM | EXT_LAMP_PARK | EXT_LAMP_STOP,
-                    headlight_mode: 2,
-                    ..BodyLightingWipersEvent::default()
-                }),
-                wt,
-            );
-            e_dl.handle_input(
-                KodoInput::SafetyAndAdasUpdated(SafetyAdasEvent {
-                    valid_mask: SAFETY_VALID_RCM
-                        | SAFETY_VALID_BSM
-                        | SAFETY_VALID_TPMS
-                        | SAFETY_VALID_DSC,
-                    bsm_warn_left: 1,
-                    bsm_rcta_flags: BSM_RCTA_LEFT,
-                    ..SafetyAdasEvent::default()
-                }),
-                wt,
-            );
-            e_dl.handle_input(KodoInput::GoScreen(Screen::Vehicle), wt);
-            step_settled(&mut e_dl, 60, &mut wt);
-            assert_eq!(e_dl.frame().vehicle_tab, VehicleTab::Status);
-            shot("status-doors-lamps", &e_dl, &mut renderer)?;
-
-            // 4. status-warnings.png: Tier 1 Crimson + Tier 2 Amber + 4-wheel ABS TPMS + overflow
-            let mut e_warn = make_stage5_engine(&mut wt);
-            e_warn.handle_input(
-                KodoInput::VehicleMotionUpdated {
-                    speed_kph_x10: 620, // 62 km/h -> promotes Door Ajar to Tier 1 Critical!
-                    gear: VehicleGear::Drive,
-                    parking_brake: false,
-                },
-                wt,
-            );
-            e_warn.handle_input(
-                KodoInput::KeylessAndDriverUpdated(KeylessDriverEvent {
-                    valid_mask: KEYLESS_VALID_STATUS | KEYLESS_VALID_START_KEY,
-                    engine_start_key: 2,
-                    key_flags: KEY_FLAG_NOT_FOUND,
-                    ..KeylessDriverEvent::default()
-                }),
-                wt,
-            );
-            e_warn.handle_input(
-                KodoInput::BodyLightingWipersUpdated(BodyLightingWipersEvent {
-                    valid_mask: BODY_VALID_DOORS
-                        | BODY_VALID_LIGHTS_WIPERS
-                        | BODY_VALID_STOP_HAZARD
-                        | BODY_VALID_FBCM,
-                    doors_ajar_mask: DOOR_AJAR_DRIVER,
-                    exterior_lamp_mask: EXT_LAMP_STOP,
-                    headlight_mode: 2,
-                    brake_fluid_level: 1,
-                    washer_fluid_level: 1,
-                    oil_pressure_warn: 1,
-                    ..BodyLightingWipersEvent::default()
-                }),
-                wt,
-            );
-            e_warn.handle_input(
-                KodoInput::SafetyAndAdasUpdated(SafetyAdasEvent {
-                    valid_mask: SAFETY_VALID_RCM | SAFETY_VALID_BSM | SAFETY_VALID_TPMS,
-                    tpms_lamp: 1,
-                    ..SafetyAdasEvent::default()
-                }),
-                wt,
-            );
-            e_warn.handle_input(KodoInput::GoScreen(Screen::Vehicle), wt);
-            step_settled(&mut e_warn, 60, &mut wt);
-            assert_eq!(e_warn.frame().vehicle_tab, VehicleTab::Status);
-            assert_eq!(e_warn.vehicle_telemetry().status_warning_count(), 6);
-            shot("status-warnings", &e_warn, &mut renderer)?;
-
-            // 5. home-calm.png: Home Stop 3 (Vehicle) with zero high-priority alerts (0 extra verts)
-            let mut e_hcalm = make_stage5_engine(&mut wt);
-            e_hcalm.handle_input(KodoInput::GoScreen(Screen::Home), wt);
-            while e_hcalm.frame().home_idx < HOME_STOP_VEHICLE {
-                e_hcalm.handle_input(KodoInput::CommanderRotate(1), wt);
-            }
-            step_settled(&mut e_hcalm, 75, &mut wt);
-            assert_eq!(e_hcalm.frame().home_idx, HOME_STOP_VEHICLE);
-            shot("home-calm", &e_hcalm, &mut renderer)?;
-
-            // 6. home-alert.png: Home Stop 3 (Vehicle) with restrained high-priority amber alert
-            let mut e_halert = make_stage5_engine(&mut wt);
-            e_halert.handle_input(
-                KodoInput::BodyLightingWipersUpdated(BodyLightingWipersEvent {
-                    valid_mask: BODY_VALID_DOORS,
-                    doors_ajar_mask: DOOR_AJAR_DRIVER,
-                    ..BodyLightingWipersEvent::default()
-                }),
-                wt,
-            );
-            e_halert.handle_input(KodoInput::GoScreen(Screen::Home), wt);
-            while e_halert.frame().home_idx < HOME_STOP_VEHICLE {
-                e_halert.handle_input(KodoInput::CommanderRotate(1), wt);
-            }
-            step_settled(&mut e_halert, 75, &mut wt);
-            assert_eq!(e_halert.frame().home_idx, HOME_STOP_VEHICLE);
-            assert!(
-                e_halert
-                    .vehicle_telemetry()
-                    .home_high_priority_alert()
-                    .is_some()
-            );
-            shot("home-alert", &e_halert, &mut renderer)?;
 
             return Ok(());
         }

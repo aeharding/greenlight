@@ -595,75 +595,61 @@ pub const fn confirm_touch_action_idx(action_count: u8, x: f32, y: f32) -> Optio
 /// Vehicle single-row top-bar tab baseline Y (`34 px` = `TOP_BAR_Y`) and tapered cyan underline Y (`54 px`).
 pub const VEHICLE_TAB_Y: f32 = TOP_BAR_Y;
 pub const VEHICLE_TAB_BEAM_Y: f32 = 54.0;
-/// Horizontal centers of the 4-tab layout (`i-ELOOP | Economy | Status | Maintenance`) when i-ELOOP is equipped.
-pub const VEHICLE_TAB_XS_4: [f32; 4] = [132.0, 262.0, 384.0, 530.0];
-/// Horizontal centers of the 3-tab layout (`Economy | Status | Maintenance`) on non-i-ELOOP trims.
+/// Horizontal centers of the 3-tab layout (`i-ELOOP`, `Economy`, `Maintenance`) when i-ELOOP is equipped.
 pub const VEHICLE_TAB_XS_3: [f32; 3] = [188.0, 342.0, 512.0];
-/// Canonical 4-tab horizontal centers alias (matches [`VEHICLE_TAB_XS_4`]).
-pub const VEHICLE_TAB_XS: [f32; 4] = VEHICLE_TAB_XS_4;
-/// Touch hit-rect spanning the single-row top-bar Vehicle tabs (`546×56 px`, strictly clear of
-/// `<` Back `0..72` and top-right CarPlay status `624..718`).
-pub const HIT_VEHICLE_TABS: HitRect = HitRect::from_bounds(74.0, 8.0, 620.0, 64.0);
+/// Horizontal centers of the 2-tab layout (`Economy`, `Maintenance`) on non-i-ELOOP trims.
+pub const VEHICLE_TAB_XS_2: [f32; 2] = [268.0, 452.0];
+/// Canonical 3-tab horizontal centers alias (matches [`VEHICLE_TAB_XS_3`]).
+pub const VEHICLE_TAB_XS: [f32; 3] = VEHICLE_TAB_XS_3;
+/// Touch hit-rect spanning the single-row top-bar Vehicle tabs (`482×56 px`, clears `<` Back & top-right CarPlay).
+pub const HIT_VEHICLE_TABS: HitRect = HitRect::from_bounds(110.0, 8.0, 592.0, 64.0);
 
-/// Center X coordinate of Vehicle tab `idx` (`0..4`) in the 4-tab layout.
+/// Center X coordinate of Vehicle tab `idx` (`0..3`) in the 3-tab layout.
 #[inline]
 pub const fn vehicle_tab_x(idx: usize) -> f32 {
     match idx {
-        0 => VEHICLE_TAB_XS_4[0],
-        1 => VEHICLE_TAB_XS_4[1],
-        2 => VEHICLE_TAB_XS_4[2],
-        _ => VEHICLE_TAB_XS_4[3],
+        0 => VEHICLE_TAB_XS_3[0],
+        1 => VEHICLE_TAB_XS_3[1],
+        _ => VEHICLE_TAB_XS_3[2],
     }
 }
 
-/// Equipment-aware center X coordinate of Vehicle tab `idx` (`0=i-ELOOP, 1=Economy, 2=Status, 3=Maintenance`).
+/// Equipment-aware center X coordinate of Vehicle tab `idx` (`0=i-ELOOP, 1=Economy, 2=Maintenance`).
 #[inline]
 pub const fn vehicle_tab_x_for(idx: usize, has_ieloop: bool) -> f32 {
     if has_ieloop {
         vehicle_tab_x(idx)
     } else if idx <= 1 {
-        VEHICLE_TAB_XS_3[0]
-    } else if idx == 2 {
-        VEHICLE_TAB_XS_3[1]
+        VEHICLE_TAB_XS_2[0]
     } else {
-        VEHICLE_TAB_XS_3[2]
+        VEHICLE_TAB_XS_2[1]
     }
 }
 
-/// Map a touch `x` inside [`HIT_VEHICLE_TABS`] to tab index (`0=i-ELOOP, 1=Economy, 2=Status,
-/// 3=Maintenance`) using visual-gap splits rather than center midpoints so asymmetric label
-/// widths (`Status` vs `Maintenance`) never clip neighboring targets.
+/// Map a touch `x` inside [`HIT_VEHICLE_TABS`] to tab index (`0=i-ELOOP, 1=Economy, 2=Maintenance`).
 #[inline]
 pub fn vehicle_tab_index_at_x_for(x: f32, has_ieloop: bool) -> Option<usize> {
     if x < HIT_VEHICLE_TABS.x0 || x > HIT_VEHICLE_TABS.x1 {
         return None;
     }
     if has_ieloop {
-        // 4-tab visual-gap splits: 74..195 | 195..330 | 330..442 | 442..620
-        if x < 195.0 {
+        if x < (VEHICLE_TAB_XS_3[0] + VEHICLE_TAB_XS_3[1]) * 0.5 {
             Some(0)
-        } else if x < 330.0 {
+        } else if x < (VEHICLE_TAB_XS_3[1] + VEHICLE_TAB_XS_3[2]) * 0.5 {
             Some(1)
-        } else if x < 442.0 {
-            Some(2)
         } else {
-            Some(3)
+            Some(2)
         }
+    } else if (x - VEHICLE_TAB_XS_2[0]).abs() <= 92.0 {
+        Some(1)
+    } else if (x - VEHICLE_TAB_XS_2[1]).abs() <= 92.0 {
+        Some(2)
     } else {
-        // 3-tab visual-gap splits: 110..272 | 272..414 | 414..616
-        if !(110.0..=616.0).contains(&x) {
-            None
-        } else if x < 272.0 {
-            Some(1)
-        } else if x < 414.0 {
-            Some(2)
-        } else {
-            Some(3)
-        }
+        None
     }
 }
 
-/// Map a touch `x` inside [`HIT_VEHICLE_TABS`] to 4-tab index `0..4`.
+/// Map a touch `x` inside [`HIT_VEHICLE_TABS`] to 3-tab index `0..3`.
 #[inline]
 pub fn vehicle_tab_index_at_x(x: f32) -> Option<usize> {
     vehicle_tab_index_at_x_for(x, true)
@@ -1006,41 +992,17 @@ mod tests {
             confirm_action_hit_rect(3, 2).y0
         );
 
-        // 8. Native Vehicle app anchors (4-tab & 3-tab visual-gap splits + Maintenance summary & drill-down)
-        const {
-            assert!(HIT_VEHICLE_TABS.x0 > HIT_TOP_BACK.x1);
-            assert!(HIT_VEHICLE_TABS.x1 < HIT_SUB_CARPLAY_STATUS.x0);
-        }
-        for i in 0..4 {
+        // 8. Native Vehicle app v3.0 anchors (3-tab & 2-tab + Maintenance summary & Concept C drill-down)
+        for i in 0..3 {
             let tx = vehicle_tab_x_for(i, true);
             assert!(HIT_VEHICLE_TABS.contains(tx, VEHICLE_TAB_Y));
             assert_eq!(vehicle_tab_index_at_x_for(tx, true), Some(i));
         }
-        for i in [1usize, 2usize, 3usize] {
+        for i in [1usize, 2usize] {
             let tx = vehicle_tab_x_for(i, false);
             assert!(HIT_VEHICLE_TABS.contains(tx, VEHICLE_TAB_Y));
             assert_eq!(vehicle_tab_index_at_x_for(tx, false), Some(i));
         }
-        // Verify exact visual-gap split boundaries (4-tab: 74..195 / 195..330 / 330..442 / 442..620)
-        assert_eq!(vehicle_tab_index_at_x_for(73.9, true), None);
-        assert_eq!(vehicle_tab_index_at_x_for(74.0, true), Some(0));
-        assert_eq!(vehicle_tab_index_at_x_for(194.9, true), Some(0));
-        assert_eq!(vehicle_tab_index_at_x_for(195.0, true), Some(1));
-        assert_eq!(vehicle_tab_index_at_x_for(329.9, true), Some(1));
-        assert_eq!(vehicle_tab_index_at_x_for(330.0, true), Some(2));
-        assert_eq!(vehicle_tab_index_at_x_for(441.9, true), Some(2));
-        assert_eq!(vehicle_tab_index_at_x_for(442.0, true), Some(3));
-        assert_eq!(vehicle_tab_index_at_x_for(620.0, true), Some(3));
-        assert_eq!(vehicle_tab_index_at_x_for(620.1, true), None);
-        // Verify exact visual-gap split boundaries (3-tab: 110..272 / 272..414 / 414..616)
-        assert_eq!(vehicle_tab_index_at_x_for(109.9, false), None);
-        assert_eq!(vehicle_tab_index_at_x_for(110.0, false), Some(1));
-        assert_eq!(vehicle_tab_index_at_x_for(271.9, false), Some(1));
-        assert_eq!(vehicle_tab_index_at_x_for(272.0, false), Some(2));
-        assert_eq!(vehicle_tab_index_at_x_for(413.9, false), Some(2));
-        assert_eq!(vehicle_tab_index_at_x_for(414.0, false), Some(3));
-        assert_eq!(vehicle_tab_index_at_x_for(616.0, false), Some(3));
-        assert_eq!(vehicle_tab_index_at_x_for(616.1, false), None);
         assert_eq!(HIT_VEHICLE_ECO_RESET.x1, HIT_VEHICLE_ECO_CHART_TOGGLE.x0);
         for i in 0..3 {
             let r = vehicle_maint_action_rect(i);

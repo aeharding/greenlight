@@ -7550,7 +7550,7 @@ fn wave29_all_31_vehicle_settings_roundtrip_door_lock_slicing_and_interlocks() {
 #[test]
 fn wave29_vehicle_app_3_tab_navigation_touch_confirm_resets_and_telemetry_math() {
     use crate::layout::{
-        HIT_TOP_BACK, HIT_VEHICLE_ECO_RESET, VEHICLE_TAB_XS_4, VEHICLE_TAB_Y,
+        HIT_TOP_BACK, HIT_VEHICLE_ECO_RESET, VEHICLE_TAB_XS_3, VEHICLE_TAB_Y,
         vehicle_maint_edit_row_y, vehicle_maint_row_y,
     };
     use mzd_protocol::{
@@ -7707,11 +7707,9 @@ fn wave29_vehicle_app_3_tab_navigation_touch_confirm_resets_and_telemetry_math()
     assert_eq!(eng.frame().vehicle_tab, VehicleTab::IEloop);
     assert_eq!(eng.frame().vehicle_zone, VehicleZone::Tabs);
 
-    // Rotate through Tabs: IEloop -> Economy -> Status -> Maintenance -> clamp
+    // Rotate through Tabs: IEloop -> Economy -> Maintenance -> clamp
     eng.handle_input(KodoInput::CommanderRotate(1), t);
     assert_eq!(eng.frame().vehicle_tab, VehicleTab::Economy);
-    eng.handle_input(KodoInput::CommanderRotate(1), t);
-    assert_eq!(eng.frame().vehicle_tab, VehicleTab::Status);
     eng.handle_input(KodoInput::CommanderRotate(1), t);
     assert_eq!(eng.frame().vehicle_tab, VehicleTab::Maintenance);
     eng.handle_input(KodoInput::CommanderRotate(1), t);
@@ -7749,7 +7747,7 @@ fn wave29_vehicle_app_3_tab_navigation_touch_confirm_resets_and_telemetry_math()
     };
 
     // Tap Economy tab -> tap Reset Average Fuel -> Cancel emits 0 actions -> Confirm emits MAINT_ACTION_RESET_AVG_FUEL!
-    tap(&mut eng, VEHICLE_TAB_XS_4[1], VEHICLE_TAB_Y, t);
+    tap(&mut eng, VEHICLE_TAB_XS_3[1], VEHICLE_TAB_Y, t);
     assert_eq!(eng.frame().vehicle_tab, VehicleTab::Economy);
     let (rx, ry) = HIT_VEHICLE_ECO_RESET.center();
     tap(&mut eng, rx, ry, t + 0.05);
@@ -7776,7 +7774,7 @@ fn wave29_vehicle_app_3_tab_navigation_touch_confirm_resets_and_telemetry_math()
     assert_eq!(eng.vehicle_telemetry().regen_wh_accum, 0.0);
 
     // Tap Maintenance tab & verify Concept C confirm-gated resets emit valid wire payloads (`value_u8 == 0`!)
-    tap(&mut eng, VEHICLE_TAB_XS_4[3], VEHICLE_TAB_Y, t + 0.25);
+    tap(&mut eng, VEHICLE_TAB_XS_3[2], VEHICLE_TAB_Y, t + 0.25);
     assert_eq!(eng.frame().vehicle_tab, VehicleTab::Maintenance);
     // Oil Flexible -> MAINT_ACTION_RESET_OIL_DETERIORATION (0); Tire Rotation -> MAINT_ACTION_RESET_TIRE_ROTATION (0);
     // Scheduled -> MAINT_ACTION_RESET_SCHEDULED_MAINT (0).
@@ -8242,7 +8240,7 @@ fn wave30_ieloop_0x0153_4state_boot_shadow_immunity_voltage_and_bars() {
 
 #[test]
 fn wave30_equipment_honest_trim_gating_and_dynamic_2tab_redirect() {
-    use crate::layout::{VEHICLE_TAB_XS_3, VEHICLE_TAB_Y};
+    use crate::layout::{VEHICLE_TAB_XS_2, VEHICLE_TAB_Y};
     use mzd_protocol::{
         EEM_VALID_FUEL_EQUIP, EEM_VALID_REGEN_EQUIP, EnergyEconomyEvent, MAINT_VALID_OLS_VARIANT,
         MaintenanceEvent,
@@ -8277,17 +8275,15 @@ fn wave30_equipment_honest_trim_gating_and_dynamic_2tab_redirect() {
     eng.handle_input(KodoInput::CommanderRotate(-1), 1.2);
     assert_eq!(eng.frame().vehicle_tab, VehicleTab::Economy);
     eng.handle_input(KodoInput::CommanderRotate(1), 1.3);
-    assert_eq!(eng.frame().vehicle_tab, VehicleTab::Status);
-    eng.handle_input(KodoInput::CommanderRotate(1), 1.35);
     assert_eq!(eng.frame().vehicle_tab, VehicleTab::Maintenance);
     eng.handle_input(KodoInput::CommanderRotate(1), 1.4);
     assert_eq!(eng.frame().vehicle_tab, VehicleTab::Maintenance);
 
-    // Touch tap on 3-tab Economy X returns cleanly to Economy
+    // Touch tap on 2-tab Economy X returns cleanly to Economy
     eng.handle_input(
         KodoInput::Touch {
             kind: TouchEventKind::Down,
-            x: VEHICLE_TAB_XS_3[0],
+            x: VEHICLE_TAB_XS_2[0],
             y: VEHICLE_TAB_Y,
         },
         1.5,
@@ -8295,7 +8291,7 @@ fn wave30_equipment_honest_trim_gating_and_dynamic_2tab_redirect() {
     eng.handle_input(
         KodoInput::Touch {
             kind: TouchEventKind::Up,
-            x: VEHICLE_TAB_XS_3[0],
+            x: VEHICLE_TAB_XS_2[0],
             y: VEHICLE_TAB_Y,
         },
         1.52,
@@ -8555,7 +8551,7 @@ fn wave30_maintenance_concept_c_drilldown_sliders_cluster_sync_and_interlock() {
 
     // Open Tire Rotation Concept C drill-down -> confirm reset -> emits MaintenanceAction(0) + MaintenanceSchedulesUpdated!
     eng.handle_input(KodoInput::GoScreen(Screen::Vehicle), 1.15);
-    eng.handle_input(KodoInput::CommanderRotate(2), 1.16); // Economy -> Status -> Maintenance (no i-ELOOP)
+    eng.handle_input(KodoInput::CommanderRotate(1), 1.16); // Economy -> Maintenance (no i-ELOOP)
     eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), 1.17); // Actions (row 0 = Oil)
     eng.handle_input(KodoInput::CommanderRotate(1), 1.18); // Focus Tire Rotation
     eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), 1.19); // Enter drill-down
@@ -9074,13 +9070,12 @@ fn back_key_and_top_back_touch_never_diverge() {
         assert_eq!(e_conf.frame().screen, Screen::Maps);
     }
 
-    // 3. Vehicle: all 4 tabs, Actions, Maintenance Detail (Oil/Tires/Scheduled), Slider Adjust, and Confirm!
+    // 3. Vehicle: all 3 tabs, Actions, Maintenance Detail (Oil/Tires/Scheduled), Slider Adjust, and Confirm!
     {
         for (tab_idx, expected_tab) in [
             (0usize, VehicleTab::IEloop),
             (1, VehicleTab::Economy),
-            (2, VehicleTab::Status),
-            (3, VehicleTab::Maintenance),
+            (2, VehicleTab::Maintenance),
         ] {
             let mut e = base.clone();
             e.handle_input(KodoInput::GoScreen(Screen::Vehicle), t);
@@ -9109,7 +9104,7 @@ fn back_key_and_top_back_touch_never_diverge() {
         e.vehicle_telemetry_mut().maint_schedules.oil_flexible = false;
         e.vehicle_telemetry_mut().maint_schedules.oil.enabled = true;
         e.handle_input(KodoInput::GoScreen(Screen::Vehicle), t);
-        e.handle_input(KodoInput::CommanderRotate(3), t); // Maintenance
+        e.handle_input(KodoInput::CommanderRotate(2), t); // Maintenance
         e.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t); // Actions (Oil)
         e.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t); // Open Oil Detail
         assert_eq!(
@@ -9333,7 +9328,7 @@ fn back_key_and_top_back_touch_never_diverge() {
 
 #[test]
 fn wave32a_nav_stack_lifecycle_maint_detail_single_back_and_reverse_preservation() {
-    use crate::layout::{HIT_TOP_BACK, VEHICLE_TAB_XS_4, VEHICLE_TAB_Y, vehicle_maint_row_y};
+    use crate::layout::{HIT_TOP_BACK, VEHICLE_TAB_XS_3, VEHICLE_TAB_Y, vehicle_maint_row_y};
     use mzd_protocol::{EEM_VALID_REGEN_EQUIP, EnergyEconomyEvent};
 
     // 1. Unit checks on fixed-capacity zero-alloc NavStack
@@ -9394,7 +9389,7 @@ fn wave32a_nav_stack_lifecycle_maint_detail_single_back_and_reverse_preservation
     };
 
     // Tap Maintenance tab -> tap Oil Change row -> enters VehicleMaintDetail(Oil)
-    tap(&mut eng, VEHICLE_TAB_XS_4[3], VEHICLE_TAB_Y, t);
+    tap(&mut eng, VEHICLE_TAB_XS_3[2], VEHICLE_TAB_Y, t);
     assert_eq!(eng.nav_route(), NavRoute::Vehicle(VehicleTab::Maintenance));
     tap(&mut eng, 560.0, vehicle_maint_row_y(0), t + 0.05);
     assert!(eng.frame().vehicle_maint_editing);
@@ -9428,7 +9423,7 @@ fn wave32a_nav_stack_lifecycle_maint_detail_single_back_and_reverse_preservation
     );
 
     // Tapping "Maintenance" in the top tab bar pops cleanly back to the 3 summary rows!
-    tap(&mut eng, VEHICLE_TAB_XS_4[3], VEHICLE_TAB_Y, t + 0.25);
+    tap(&mut eng, VEHICLE_TAB_XS_3[2], VEHICLE_TAB_Y, t + 0.25);
     assert!(!eng.frame().vehicle_maint_editing);
     assert_eq!(eng.nav_route(), NavRoute::Vehicle(VehicleTab::Maintenance));
     assert_eq!(eng.nav_stack().depth(), 2);
@@ -9527,7 +9522,7 @@ fn wave32a_audit_regressions_pairing_origin_reverse_ieloop_replace_top_and_focus
     assert!(!rev_eng.vehicle_has_ieloop());
     rev_eng.handle_input(KodoInput::GoScreen(Screen::Vehicle), 2.0);
     assert_eq!(rev_eng.frame().vehicle_tab, VehicleTab::Economy);
-    rev_eng.handle_input(KodoInput::CommanderRotate(2), 2.02); // Economy -> Status -> Maintenance
+    rev_eng.handle_input(KodoInput::CommanderRotate(1), 2.02); // Economy -> Maintenance
     rev_eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), 2.04); // Actions (Oil)
     rev_eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), 2.06); // Enter Oil Detail
     assert!(rev_eng.frame().vehicle_maint_editing);
@@ -10426,13 +10421,8 @@ fn wave32b_exhaustive_reverse_interrupt_state_machine_matrix() {
         false,
     );
 
-    // 5. Vehicle (IEloop, Economy, Status, Maintenance) & 6. VehicleMaintDetail (Browse & Slider Adjust)
-    for (tab_idx, tab_name) in [
-        (0i8, "IEloop"),
-        (1, "Economy"),
-        (2, "Status"),
-        (3, "Maintenance"),
-    ] {
+    // 5. Vehicle (IEloop, Economy, Maintenance) & 6. VehicleMaintDetail (Browse & Slider Adjust)
+    for (tab_idx, tab_name) in [(0i8, "IEloop"), (1, "Economy"), (2, "Maintenance")] {
         run_matrix_case(
             &format!("Vehicle/{tab_name}"),
             &move |e, t| {
@@ -10450,7 +10440,7 @@ fn wave32b_exhaustive_reverse_interrupt_state_machine_matrix() {
             e.vehicle_telemetry_mut().maint_schedules.oil_flexible = false;
             e.vehicle_telemetry_mut().maint_schedules.oil.enabled = true;
             e.handle_input(KodoInput::GoScreen(Screen::Vehicle), t);
-            e.handle_input(KodoInput::CommanderRotate(3), t);
+            e.handle_input(KodoInput::CommanderRotate(2), t);
             e.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t);
             e.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t);
         },
@@ -10462,7 +10452,7 @@ fn wave32b_exhaustive_reverse_interrupt_state_machine_matrix() {
             e.vehicle_telemetry_mut().maint_schedules.oil_flexible = false;
             e.vehicle_telemetry_mut().maint_schedules.oil.enabled = true;
             e.handle_input(KodoInput::GoScreen(Screen::Vehicle), t);
-            e.handle_input(KodoInput::CommanderRotate(3), t);
+            e.handle_input(KodoInput::CommanderRotate(2), t);
             e.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t);
             e.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t);
             e.handle_input(KodoInput::CommanderRotate(2), t);
@@ -10920,594 +10910,4 @@ fn touch_down_on_carplay_return_pills_preserves_pending_carplay_foreground_while
         10.15,
     );
     assert!(!eng.is_pending_carplay_foreground());
-}
-
-#[test]
-fn extended_telemetry_status_model_valid_mask_gating_priority_and_doors() {
-    use mzd_protocol::{
-        ADAS_FAULT_ACC_FAIL, ADAS_FAULT_CAM_OVERTEMP, ADAS_FAULT_DRSS_FAIL, ADAS_FAULT_PCS_FAIL,
-        ADAS_FAULT_RADAR_BLOCKED, ADAS_FAULT_SCBS_BLOCKED, ADAS_FAULT_SCBS_UNAVAIL,
-        BODY_VALID_DOORS, BODY_VALID_FBCM, BODY_VALID_LIGHTS_WIPERS, BODY_VALID_STOP_HAZARD,
-        BSM_RCTA_BSM_OFF, BSM_RCTA_BUZZER, BSM_RCTA_LEFT, BSM_RCTA_RIGHT, BodyLightingWipersEvent,
-        DOOR_AJAR_DRIVER, DOOR_AJAR_PASSENGER, DOOR_AJAR_REAR_LEFT, DOOR_AJAR_REAR_RIGHT,
-        EXT_LAMP_HEADLIGHT_FAULT, EXT_LAMP_HIGH_BEAM, EXT_LAMP_PARK, EXT_LAMP_STOP,
-        KEY_FLAG_BATTERY_LOW, KEY_FLAG_GREEN, KEY_FLAG_NOT_FOUND, KEYLESS_VALID_DSM_MEMORY,
-        KEYLESS_VALID_START_KEY, KEYLESS_VALID_STATUS, KeylessDriverEvent, OCCUPANT_AIRBAG_WARN,
-        OCCUPANT_CRASH_FUEL_CUTOFF, SAFETY_VALID_BSM, SAFETY_VALID_CCM, SAFETY_VALID_DSC,
-        SAFETY_VALID_RCM, SAFETY_VALID_SCBS, SAFETY_VALID_SMARTBRAKE, SAFETY_VALID_TPMS,
-        SafetyAdasEvent, TURN_HAZARD_HAZARD, TURN_HAZARD_LEFT, TURN_HAZARD_RIGHT,
-    };
-
-    // 1. Unobserved (`valid_mask == 0`) NEVER fabricates warnings or active lamps, even when raw
-    //    payload fields are non-zero.
-    let mut m = VehicleStatusModel::default();
-    assert!(!m.has_any_telemetry());
-    assert!(!m.safety_adas_observed());
-    assert!(!m.key_or_lights_observed());
-    assert_eq!(m.active_warning_count(1000), 0);
-    assert_eq!(m.highest_severity(1000), None);
-    assert_eq!(m.home_high_priority_alert(1000), None);
-    assert!(!m.low_beams_on());
-    assert!(!m.high_beams_on());
-    assert!(!m.park_lamps_on());
-    assert!(!m.headlight_fault_active());
-    assert!(!m.brake_lamp_on());
-    assert!(!m.turn_left_active());
-    assert!(!m.turn_right_active());
-    assert!(!m.bsm_rcta_left_active());
-    assert!(!m.bsm_rcta_right_active());
-    assert!(!m.tpms_warning_active());
-    assert!(!m.bsm_system_off());
-
-    // Direct struct with bogus unmasked bits still emits 0 warnings & 0 active indicators.
-    let mut unmasked = VehicleStatusModel::default();
-    unmasked.keyless.key_flags = KEY_FLAG_NOT_FOUND | KEY_FLAG_BATTERY_LOW | KEY_FLAG_GREEN;
-    unmasked.keyless.engine_start_key = 3;
-    unmasked.body.doors_ajar_mask = 0xFF;
-    unmasked.body.oil_pressure_warn = 1;
-    unmasked.body.brake_fluid_level = 1;
-    unmasked.body.washer_fluid_level = 1;
-    unmasked.body.headlight_mode = 3;
-    unmasked.body.exterior_lamp_mask = 0xFF;
-    unmasked.body.turn_hazard_mask = 0xFF;
-    unmasked.safety.occupant_flags = 0xFF;
-    unmasked.safety.rcm_ril_req = 1;
-    unmasked.safety.bsm_warn_left = 1;
-    unmasked.safety.bsm_warn_right = 1;
-    unmasked.safety.bsm_rcta_flags = 0xFF;
-    unmasked.safety.tpms_lamp = 1;
-    unmasked.safety.abs_lamp = 1;
-    unmasked.safety.slip_lamp = 1;
-    unmasked.safety.adas_fault_flags = 0xFF;
-    assert_eq!(unmasked.active_warning_count(800), 0);
-    assert_eq!(unmasked.keyless.driver_id(), None);
-    assert!(!unmasked.low_beams_on());
-    assert!(!unmasked.brake_lamp_on());
-    assert!(!unmasked.headlight_fault_active());
-    assert!(!unmasked.tpms_warning_active());
-
-    // 2. Per-group ADAS `valid_mask` isolation: SAFETY_VALID_SCBS never reads SMARTBRAKE or CCM bits,
-    //    and SAFETY_VALID_CCM never reads SCBS bits!
-    let mut scbs_only = VehicleStatusModel::default();
-    scbs_only.ingest_safety(SafetyAdasEvent {
-        valid_mask: SAFETY_VALID_SCBS,
-        adas_fault_flags: ADAS_FAULT_ACC_FAIL | ADAS_FAULT_RADAR_BLOCKED | ADAS_FAULT_DRSS_FAIL,
-        ..SafetyAdasEvent::default()
-    });
-    assert_eq!(scbs_only.active_warning_count(0), 0);
-
-    // Uncorroborated `ADAS_FAULT_CAM_OVERTEMP` alone (or with normal `LDW=0`/`HBC=1`, or with
-    // unmasked `LDW=3`/`HBC=3` while `SAFETY_VALID_SMARTBRAKE` is absent) MUST emit 0 warnings!
-    scbs_only.ingest_safety(SafetyAdasEvent {
-        valid_mask: SAFETY_VALID_SCBS,
-        adas_fault_flags: ADAS_FAULT_CAM_OVERTEMP,
-        adas_lamps_acc_ldw_hbc: [0, 3, 3], // unmasked (SAFETY_VALID_SMARTBRAKE == 0)
-        ..SafetyAdasEvent::default()
-    });
-    assert_eq!(scbs_only.active_warning_count(0), 0);
-
-    scbs_only.ingest_safety(SafetyAdasEvent {
-        valid_mask: SAFETY_VALID_SMARTBRAKE,
-        adas_lamps_acc_ldw_hbc: [0, 0, 1], // normal healthy LDW=0, HBC=1
-        ..SafetyAdasEvent::default()
-    });
-    assert_eq!(scbs_only.active_warning_count(0), 0);
-
-    // Corroboration path A: `SAFETY_VALID_SMARTBRAKE` + `LDW_Status_Lamp == 3`
-    scbs_only.ingest_safety(SafetyAdasEvent {
-        valid_mask: SAFETY_VALID_SMARTBRAKE,
-        adas_lamps_acc_ldw_hbc: [0, 3, 0],
-        ..SafetyAdasEvent::default()
-    });
-    let (w, n) = scbs_only.collect_warnings(0);
-    assert_eq!(n, 1);
-    assert_eq!(w[0].kind, VehicleWarningKind::ScbsRadarBlocked);
-    assert_eq!(w[0].subtitle.as_str(), "Front camera overheated");
-
-    // Corroboration path B: `SAFETY_VALID_SMARTBRAKE` + `HBC_Status_Lamp == 3`
-    scbs_only.ingest_safety(SafetyAdasEvent {
-        valid_mask: SAFETY_VALID_SMARTBRAKE,
-        adas_lamps_acc_ldw_hbc: [0, 0, 3],
-        ..SafetyAdasEvent::default()
-    });
-    let (w, n) = scbs_only.collect_warnings(0);
-    assert_eq!(n, 1);
-    assert_eq!(w[0].kind, VehicleWarningKind::ScbsRadarBlocked);
-    assert_eq!(w[0].subtitle.as_str(), "Front camera overheated");
-
-    // Corroboration path C: `ADAS_FAULT_CAM_OVERTEMP | ADAS_FAULT_SCBS_UNAVAIL` (with normal lamps)
-    let mut scbs_unavail_overtemp = VehicleStatusModel::default();
-    scbs_unavail_overtemp.ingest_safety(SafetyAdasEvent {
-        valid_mask: SAFETY_VALID_SCBS,
-        adas_fault_flags: ADAS_FAULT_CAM_OVERTEMP | ADAS_FAULT_SCBS_UNAVAIL,
-        ..SafetyAdasEvent::default()
-    });
-    let (w, n) = scbs_unavail_overtemp.collect_warnings(0);
-    assert_eq!(n, 2);
-    assert_eq!(w[0].kind, VehicleWarningKind::ScbsRadarBlocked);
-    assert_eq!(w[0].subtitle.as_str(), "Front camera overheated");
-    assert_eq!(w[1].kind, VehicleWarningKind::SafetyAssistFault);
-
-    // Adding a physical blockage flag switches the ScbsRadarBlocked subtitle to cleaning advice.
-    scbs_only.ingest_safety(SafetyAdasEvent {
-        valid_mask: SAFETY_VALID_SMARTBRAKE | SAFETY_VALID_CCM,
-        adas_fault_flags: ADAS_FAULT_PCS_FAIL | ADAS_FAULT_RADAR_BLOCKED,
-        adas_lamps_acc_ldw_hbc: [0, 0, 3],
-        ..SafetyAdasEvent::default()
-    });
-    let (w, n) = scbs_only.collect_warnings(0);
-    assert_eq!(n, 2);
-    assert_eq!(w[0].kind, VehicleWarningKind::ScbsRadarBlocked);
-    assert_eq!(w[0].subtitle.as_str(), "Clean windshield or front emblem");
-    assert_eq!(w[1].kind, VehicleWarningKind::SafetyAssistFault);
-    // Low-priority ADAS faults never trigger restrained Home alert!
-    assert_eq!(scbs_only.home_high_priority_alert(0), None);
-
-    // 3. Strictly 4 cabin doors (high bits 0xF0 ignored) + moving promotion boundary (49 vs 50) +
-    //    1, 2, 3, and 4 door formatting.
-    m.ingest_body(BodyLightingWipersEvent {
-        valid_mask: BODY_VALID_DOORS,
-        doors_ajar_mask: 0xF0, // non-cabin bits must be ignored
-        ..BodyLightingWipersEvent::default()
-    });
-    assert_eq!(m.active_warning_count(500), 0);
-
-    m.ingest_body(BodyLightingWipersEvent {
-        valid_mask: BODY_VALID_DOORS,
-        doors_ajar_mask: DOOR_AJAR_DRIVER,
-        ..BodyLightingWipersEvent::default()
-    });
-    let (w_park, n_park) = m.collect_warnings(DOOR_AJAR_MOVING_KPH_X10 - 1);
-    assert_eq!(n_park, 1);
-    assert_eq!(w_park[0].severity, VehicleWarningSeverity::Amber);
-    assert_eq!(w_park[0].title.as_str(), "Driver Door Ajar");
-    assert_eq!(w_park[0].subtitle.as_str(), "Cabin door open");
-    assert_eq!(
-        m.home_high_priority_alert(DOOR_AJAR_MOVING_KPH_X10 - 1)
-            .map(|x| (x.kind, x.severity)),
-        Some((VehicleWarningKind::DoorsAjar, VehicleWarningSeverity::Amber))
-    );
-
-    let (w_mov, n_mov) = m.collect_warnings(DOOR_AJAR_MOVING_KPH_X10);
-    assert_eq!(n_mov, 1);
-    assert_eq!(w_mov[0].severity, VehicleWarningSeverity::Critical);
-    assert_eq!(w_mov[0].subtitle.as_str(), "Close door · Vehicle moving");
-    assert_eq!(
-        m.home_high_priority_alert(DOOR_AJAR_MOVING_KPH_X10)
-            .map(|x| x.severity),
-        Some(VehicleWarningSeverity::Critical)
-    );
-
-    // 2 doors
-    m.ingest_body(BodyLightingWipersEvent {
-        valid_mask: BODY_VALID_DOORS,
-        doors_ajar_mask: DOOR_AJAR_DRIVER | DOOR_AJAR_REAR_RIGHT,
-        ..BodyLightingWipersEvent::default()
-    });
-    let (w2, _) = m.collect_warnings(0);
-    assert_eq!(w2[0].title.as_str(), "Doors Ajar");
-    assert_eq!(w2[0].subtitle.as_str(), "Driver · Rear Right");
-
-    // 3 doors moving
-    m.ingest_body(BodyLightingWipersEvent {
-        valid_mask: BODY_VALID_DOORS,
-        doors_ajar_mask: DOOR_AJAR_DRIVER | DOOR_AJAR_PASSENGER | DOOR_AJAR_REAR_LEFT,
-        ..BodyLightingWipersEvent::default()
-    });
-    let (w3, _) = m.collect_warnings(120);
-    assert_eq!(w3[0].title.as_str(), "Doors Ajar");
-    assert_eq!(w3[0].subtitle.as_str(), "Driver · Pass · RL · Moving");
-
-    // All 4 cabin doors
-    m.ingest_body(BodyLightingWipersEvent {
-        valid_mask: BODY_VALID_DOORS,
-        doors_ajar_mask: DOOR_AJAR_DRIVER
-            | DOOR_AJAR_PASSENGER
-            | DOOR_AJAR_REAR_LEFT
-            | DOOR_AJAR_REAR_RIGHT,
-        ..BodyLightingWipersEvent::default()
-    });
-    let (w4, _) = m.collect_warnings(0);
-    assert_eq!(w4[0].title.as_str(), "All 4 Doors Ajar");
-    assert_eq!(w4[0].subtitle.as_str(), "Driver · Pass · RL · RR");
-
-    // 4. Exact Tier 1 -> Tier 2 priority sorting + >4 overflow + Home high-priority filter.
-    let mut full = VehicleStatusModel::default();
-    full.ingest_keyless(KeylessDriverEvent {
-        valid_mask: KEYLESS_VALID_STATUS | KEYLESS_VALID_START_KEY,
-        engine_start_key: 2,
-        key_flags: KEY_FLAG_NOT_FOUND | KEY_FLAG_BATTERY_LOW,
-        ..KeylessDriverEvent::default()
-    });
-    full.ingest_body(BodyLightingWipersEvent {
-        valid_mask: BODY_VALID_DOORS
-            | BODY_VALID_LIGHTS_WIPERS
-            | BODY_VALID_STOP_HAZARD
-            | BODY_VALID_FBCM,
-        doors_ajar_mask: DOOR_AJAR_PASSENGER,
-        turn_hazard_mask: TURN_HAZARD_LEFT | TURN_HAZARD_RIGHT | TURN_HAZARD_HAZARD,
-        exterior_lamp_mask: EXT_LAMP_PARK
-            | EXT_LAMP_HIGH_BEAM
-            | EXT_LAMP_STOP
-            | EXT_LAMP_HEADLIGHT_FAULT,
-        headlight_mode: 2,
-        washer_fluid_level: 1,
-        brake_fluid_level: 1,
-        oil_pressure_warn: 1,
-        ..BodyLightingWipersEvent::default()
-    });
-    full.ingest_safety(SafetyAdasEvent {
-        valid_mask: SAFETY_VALID_RCM
-            | SAFETY_VALID_BSM
-            | SAFETY_VALID_TPMS
-            | SAFETY_VALID_DSC
-            | SAFETY_VALID_SCBS
-            | SAFETY_VALID_SMARTBRAKE
-            | SAFETY_VALID_CCM,
-        occupant_flags: OCCUPANT_CRASH_FUEL_CUTOFF | OCCUPANT_AIRBAG_WARN,
-        bsm_warn_left: 1,
-        bsm_warn_right: 1,
-        bsm_rcta_flags: BSM_RCTA_LEFT | BSM_RCTA_RIGHT | BSM_RCTA_BUZZER | BSM_RCTA_BSM_OFF,
-        tpms_lamp: 1,
-        abs_lamp: 1,
-        slip_lamp: 1,
-        adas_fault_flags: ADAS_FAULT_SCBS_BLOCKED | ADAS_FAULT_SCBS_UNAVAIL,
-        ..SafetyAdasEvent::default()
-    });
-    assert_eq!(full.keyless.driver_id(), Some(2));
-    assert!(full.low_beams_on());
-    assert!(full.high_beams_on());
-    assert!(full.park_lamps_on());
-    assert!(full.headlight_fault_active());
-    assert!(full.brake_lamp_on());
-    assert!(full.turn_left_active());
-    assert!(full.turn_right_active());
-    assert!(full.bsm_rcta_left_active());
-    assert!(full.bsm_rcta_right_active());
-    assert!(full.tpms_warning_active());
-    assert!(full.bsm_system_off());
-
-    let (all_w, total) = full.collect_warnings(DOOR_AJAR_MOVING_KPH_X10);
-    assert_eq!(total, 15, "all 15 warning kinds active at once");
-    assert_eq!(
-        all_w[..total]
-            .iter()
-            .map(|x| (x.kind, x.severity))
-            .collect::<Vec<_>>(),
-        vec![
-            (
-                VehicleWarningKind::OilPressureLow,
-                VehicleWarningSeverity::Critical
-            ),
-            (
-                VehicleWarningKind::CrashFuelCutoff,
-                VehicleWarningSeverity::Critical
-            ),
-            (
-                VehicleWarningKind::AirbagRestraint,
-                VehicleWarningSeverity::Critical
-            ),
-            (
-                VehicleWarningKind::BrakeFluidLow,
-                VehicleWarningSeverity::Critical
-            ),
-            (
-                VehicleWarningKind::DoorsAjar,
-                VehicleWarningSeverity::Critical
-            ),
-            (
-                VehicleWarningKind::TirePressureCheck,
-                VehicleWarningSeverity::Amber
-            ),
-            (
-                VehicleWarningKind::KeyNotFound,
-                VehicleWarningSeverity::Amber
-            ),
-            (
-                VehicleWarningKind::KeyFobBatteryLow,
-                VehicleWarningSeverity::Amber
-            ),
-            (
-                VehicleWarningKind::RctaRearTraffic,
-                VehicleWarningSeverity::Amber
-            ),
-            (VehicleWarningKind::BsmAlert, VehicleWarningSeverity::Amber),
-            (
-                VehicleWarningKind::ScbsRadarBlocked,
-                VehicleWarningSeverity::Amber
-            ),
-            (
-                VehicleWarningKind::SafetyAssistFault,
-                VehicleWarningSeverity::Amber
-            ),
-            (
-                VehicleWarningKind::AbsDscWarning,
-                VehicleWarningSeverity::Amber
-            ),
-            (
-                VehicleWarningKind::HeadlightFault,
-                VehicleWarningSeverity::Amber
-            ),
-            (
-                VehicleWarningKind::WasherFluidLow,
-                VehicleWarningSeverity::Amber
-            ),
-        ]
-    );
-    // Home high-priority filter excludes BSM/RCTA/SCBS/SafetyAssist/AbsDsc/Headlight/Washer.
-    let mut low_only = VehicleStatusModel::default();
-    low_only.ingest_body(BodyLightingWipersEvent {
-        valid_mask: BODY_VALID_LIGHTS_WIPERS | BODY_VALID_FBCM,
-        washer_fluid_level: 1,
-        exterior_lamp_mask: EXT_LAMP_HEADLIGHT_FAULT,
-        ..BodyLightingWipersEvent::default()
-    });
-    low_only.ingest_safety(SafetyAdasEvent {
-        valid_mask: SAFETY_VALID_BSM | SAFETY_VALID_DSC | SAFETY_VALID_SCBS,
-        bsm_warn_left: 1,
-        bsm_rcta_flags: BSM_RCTA_RIGHT,
-        abs_lamp: 1,
-        adas_fault_flags: ADAS_FAULT_SCBS_BLOCKED | ADAS_FAULT_SCBS_UNAVAIL,
-        ..SafetyAdasEvent::default()
-    });
-    assert_eq!(low_only.active_warning_count(100), 7);
-    assert_eq!(
-        low_only.highest_severity(100),
-        Some(VehicleWarningSeverity::Amber)
-    );
-    assert_eq!(low_only.home_high_priority_alert(100), None);
-
-    // 5. Empty event (`valid_mask == 0`, e.g., `mzd-vm --reset`) clears that group cleanly.
-    full.ingest_keyless(KeylessDriverEvent::default());
-    full.ingest_body(BodyLightingWipersEvent::default());
-    full.ingest_safety(SafetyAdasEvent::default());
-    assert!(!full.has_any_telemetry());
-    assert_eq!(full.active_warning_count(500), 0);
-
-    // 6. Calm `Key & Lights` & `has_calm_summary_telemetry()` honesty: non-summary groups
-    //    (`KEYLESS_VALID_START_KEY`, `KEYLESS_VALID_DSM_MEMORY`, `BODY_VALID_STOP_HAZARD`, idle
-    //    `BODY_VALID_FBCM`) must NEVER claim `has_calm_summary_telemetry()` or fabricate `"Active"`;
-    //    any observed summary group flips `has_calm_summary_telemetry()` to `true`.
-    let mut start_key_only = VehicleStatusModel::default();
-    start_key_only.ingest_keyless(KeylessDriverEvent {
-        valid_mask: KEYLESS_VALID_START_KEY,
-        engine_start_key: 1,
-        ..KeylessDriverEvent::default()
-    });
-    assert!(start_key_only.has_any_telemetry());
-    assert!(!start_key_only.has_calm_summary_telemetry());
-    assert_eq!(start_key_only.calm_key_lights_label(), None);
-
-    let mut dsm_only = VehicleStatusModel::default();
-    dsm_only.ingest_keyless(KeylessDriverEvent {
-        valid_mask: KEYLESS_VALID_DSM_MEMORY,
-        ..KeylessDriverEvent::default()
-    });
-    assert!(dsm_only.has_any_telemetry());
-    assert!(!dsm_only.has_calm_summary_telemetry());
-
-    let mut fbcm_idle_only = VehicleStatusModel::default();
-    fbcm_idle_only.ingest_body(BodyLightingWipersEvent {
-        valid_mask: BODY_VALID_FBCM,
-        ..BodyLightingWipersEvent::default()
-    });
-    assert!(fbcm_idle_only.has_any_telemetry());
-    assert!(!fbcm_idle_only.has_calm_summary_telemetry());
-    assert_eq!(fbcm_idle_only.active_warning_count(0), 0);
-
-    let mut stop_only = VehicleStatusModel::default();
-    stop_only.ingest_body(BodyLightingWipersEvent {
-        valid_mask: BODY_VALID_STOP_HAZARD,
-        exterior_lamp_mask: 0,
-        turn_hazard_mask: 0,
-        ..BodyLightingWipersEvent::default()
-    });
-    assert!(stop_only.has_any_telemetry());
-    assert!(!stop_only.has_calm_summary_telemetry());
-    assert!(!stop_only.key_or_lights_observed());
-    assert_eq!(stop_only.calm_key_lights_label(), None);
-
-    // Every one of the 4 summary-row backing groups activates `has_calm_summary_telemetry()`.
-    let mut doors_obs = VehicleStatusModel::default();
-    doors_obs.ingest_body(BodyLightingWipersEvent {
-        valid_mask: BODY_VALID_DOORS,
-        ..BodyLightingWipersEvent::default()
-    });
-    assert!(doors_obs.has_calm_summary_telemetry());
-
-    let mut tpms_obs = VehicleStatusModel::default();
-    tpms_obs.ingest_safety(SafetyAdasEvent {
-        valid_mask: SAFETY_VALID_TPMS,
-        ..SafetyAdasEvent::default()
-    });
-    assert!(tpms_obs.has_calm_summary_telemetry());
-
-    let mut adas_obs = VehicleStatusModel::default();
-    adas_obs.ingest_safety(SafetyAdasEvent {
-        valid_mask: SAFETY_VALID_RCM,
-        ..SafetyAdasEvent::default()
-    });
-    assert!(adas_obs.has_calm_summary_telemetry());
-
-    let mut driving_key = VehicleStatusModel::default();
-    driving_key.ingest_keyless(KeylessDriverEvent {
-        valid_mask: KEYLESS_VALID_STATUS,
-        key_flags: 0, // normal running steady state (Key_Green_Cntrl == 0)
-        ..KeylessDriverEvent::default()
-    });
-    assert!(driving_key.has_calm_summary_telemetry());
-    assert!(driving_key.key_or_lights_observed());
-    assert_eq!(
-        driving_key.calm_key_lights_label().as_deref(),
-        Some("Key OK")
-    );
-    driving_key.ingest_body(BodyLightingWipersEvent {
-        valid_mask: BODY_VALID_LIGHTS_WIPERS,
-        headlight_mode: 2,
-        exterior_lamp_mask: EXT_LAMP_HIGH_BEAM,
-        ..BodyLightingWipersEvent::default()
-    });
-    let combined = driving_key.calm_key_lights_label().unwrap();
-    assert_eq!(combined.as_str(), "Key OK · High Beams");
-    assert!(combined.as_str().chars().count() <= 19);
-
-    let mut lights_only = VehicleStatusModel::default();
-    lights_only.ingest_body(BodyLightingWipersEvent {
-        valid_mask: BODY_VALID_LIGHTS_WIPERS,
-        headlight_mode: 0,
-        ..BodyLightingWipersEvent::default()
-    });
-    assert_eq!(
-        lights_only.calm_key_lights_label().as_deref(),
-        Some("Lights Off")
-    );
-    lights_only.ingest_body(BodyLightingWipersEvent {
-        valid_mask: BODY_VALID_LIGHTS_WIPERS,
-        headlight_mode: 1,
-        ..BodyLightingWipersEvent::default()
-    });
-    assert_eq!(
-        lights_only.calm_key_lights_label().as_deref(),
-        Some("Park Lamps")
-    );
-    lights_only.ingest_body(BodyLightingWipersEvent {
-        valid_mask: BODY_VALID_LIGHTS_WIPERS,
-        headlight_mode: 2,
-        ..BodyLightingWipersEvent::default()
-    });
-    assert_eq!(
-        lights_only.calm_key_lights_label().as_deref(),
-        Some("Low Beams")
-    );
-}
-
-#[test]
-fn extended_telemetry_home_deep_link_and_reconnect_reset() {
-    use mzd_protocol::{
-        BODY_VALID_DOORS, BODY_VALID_LIGHTS_WIPERS, BodyLightingWipersEvent, DOOR_AJAR_DRIVER,
-        EEM_VALID_REGEN_EQUIP, EnergyEconomyEvent, SAFETY_VALID_BSM, SAFETY_VALID_TPMS,
-        SafetyAdasEvent,
-    };
-
-    let mut eng = wake_engine();
-    eng.handle_input(
-        KodoInput::EnergyEconomyUpdated(EnergyEconomyEvent {
-            valid_mask: EEM_VALID_REGEN_EQUIP,
-            regen_type: 2, // i-ELOOP equipped
-            ..EnergyEconomyEvent::default()
-        }),
-        1.0,
-    );
-
-    // Calm Home -> Vehicle lands on default i-ELOOP tab.
-    eng.handle_input(KodoInput::GoScreen(Screen::Home), 1.1);
-    eng.handle_input(KodoInput::GoScreen(Screen::Vehicle), 1.2);
-    assert_eq!(eng.frame().vehicle_tab, VehicleTab::IEloop);
-
-    // Low-priority alerts only (BSM + Washer) do NOT deep-link from Home -> Vehicle!
-    eng.handle_input(KodoInput::GoScreen(Screen::Home), 1.3);
-    eng.handle_input(
-        KodoInput::BodyLightingWipersUpdated(BodyLightingWipersEvent {
-            valid_mask: BODY_VALID_LIGHTS_WIPERS,
-            washer_fluid_level: 1,
-            ..BodyLightingWipersEvent::default()
-        }),
-        1.4,
-    );
-    eng.handle_input(
-        KodoInput::SafetyAndAdasUpdated(SafetyAdasEvent {
-            valid_mask: SAFETY_VALID_BSM,
-            bsm_warn_left: 1,
-            ..SafetyAdasEvent::default()
-        }),
-        1.4,
-    );
-    assert_eq!(eng.vehicle_telemetry().home_high_priority_alert(), None);
-    eng.handle_input(KodoInput::GoScreen(Screen::Vehicle), 1.5);
-    assert_eq!(eng.frame().vehicle_tab, VehicleTab::IEloop);
-
-    // High-priority alert (Door Ajar or TPMS) from Home -> 1-press deep-link to VehicleTab::Status!
-    eng.handle_input(KodoInput::GoScreen(Screen::Home), 1.6);
-    eng.handle_input(
-        KodoInput::SafetyAndAdasUpdated(SafetyAdasEvent {
-            valid_mask: SAFETY_VALID_TPMS,
-            tpms_lamp: 1,
-            ..SafetyAdasEvent::default()
-        }),
-        1.7,
-    );
-    assert!(eng.vehicle_telemetry().home_high_priority_alert().is_some());
-    eng.handle_input(KodoInput::GoScreen(Screen::Vehicle), 1.8);
-    assert_eq!(eng.frame().vehicle_tab, VehicleTab::Status);
-    assert_eq!(eng.nav_route(), NavRoute::Vehicle(VehicleTab::Status));
-    assert_eq!(eng.frame().vehicle_zone, VehicleZone::Tabs);
-
-    // Navigating manually to Economy while alert stays active must NOT be hijacked on Reverse exit!
-    eng.handle_input(KodoInput::CommanderRotate(-1), 1.9);
-    assert_eq!(eng.frame().vehicle_tab, VehicleTab::Economy);
-    eng.handle_input(KodoInput::ReverseChanged { engaged: true }, 2.0);
-    assert_eq!(eng.frame().screen, Screen::Reverse);
-    eng.handle_input(KodoInput::ReverseChanged { engaged: false }, 2.1);
-    assert_eq!(eng.frame().screen, Screen::Vehicle);
-    assert_eq!(
-        eng.frame().vehicle_tab,
-        VehicleTab::Economy,
-        "Reverse exit must restore Economy tab, never hijack to Status"
-    );
-
-    // Non-i-ELOOP trim also deep-links to Status when alert active, and returns to Economy when clear.
-    eng.handle_input(KodoInput::GoScreen(Screen::Home), 2.2);
-    eng.handle_input(
-        KodoInput::EnergyEconomyUpdated(EnergyEconomyEvent {
-            valid_mask: EEM_VALID_REGEN_EQUIP,
-            regen_type: 0,
-            ..EnergyEconomyEvent::default()
-        }),
-        2.25,
-    );
-    eng.handle_input(
-        KodoInput::BodyLightingWipersUpdated(BodyLightingWipersEvent {
-            valid_mask: BODY_VALID_DOORS,
-            doors_ajar_mask: DOOR_AJAR_DRIVER,
-            ..BodyLightingWipersEvent::default()
-        }),
-        2.25,
-    );
-    eng.handle_input(KodoInput::GoScreen(Screen::Vehicle), 2.3);
-    assert_eq!(eng.frame().vehicle_tab, VehicleTab::Status);
-
-    // HAL reconnect (`ResetExtendedTelemetry`) wipes stale extended telemetry cleanly.
-    eng.handle_input(KodoInput::CommanderRotate(-1), 2.35); // switch back to Economy before reconnect
-    assert_eq!(eng.frame().vehicle_tab, VehicleTab::Economy);
-    eng.handle_input(KodoInput::ResetExtendedTelemetry, 2.4);
-    assert!(!eng.vehicle_telemetry().status.has_any_telemetry());
-    assert_eq!(eng.vehicle_telemetry().status_warning_count(), 0);
-    assert_eq!(eng.vehicle_telemetry().home_high_priority_alert(), None);
-    eng.handle_input(KodoInput::GoScreen(Screen::Home), 2.5);
-    eng.handle_input(KodoInput::GoScreen(Screen::Vehicle), 2.6);
-    assert_eq!(
-        eng.frame().vehicle_tab,
-        VehicleTab::Economy,
-        "after reset, non-i-ELOOP Vehicle entry lands on Economy"
-    );
 }

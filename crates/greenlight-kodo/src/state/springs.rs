@@ -220,7 +220,7 @@ impl KodoSprings {
             bg_w3: Spring::new(0.0, 135.0, 22.0),
             bg_w4: Spring::new(0.0, 135.0, 22.0),
 
-            vehicle_tab_x: Spring::new(crate::layout::VEHICLE_TAB_XS_3[0], 240.0, 29.0),
+            vehicle_tab_x: Spring::new(crate::layout::VEHICLE_TAB_XS_2[0], 240.0, 29.0),
             vehicle_cap_s: Spring::new(0.0, 95.0, 18.0),
             vehicle_regen_glow: Spring::new(0.0, 110.0, 20.0),
             vehicle_supply_glow: Spring::new(0.0, 110.0, 20.0),

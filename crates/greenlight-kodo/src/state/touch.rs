@@ -890,7 +890,7 @@ impl KodoEngine {
                     self.go_screen(Screen::CarPlay);
                     return;
                 }
-                // Single-row top-bar Vehicle tabs (equipment-honest 4-tab or 3-tab layout;
+                // Single-row top-bar Vehicle tabs (equipment-honest 3-tab or 2-tab layout;
                 // tapping Maintenance while in detail pops cleanly back to the 3 Maintenance rows!)
                 if HIT_VEHICLE_TABS.contains(x, y) {
                     if let Some(tab_idx) = vehicle_tab_index_at_x_for(x, self.vehicle_has_ieloop())
@@ -900,7 +900,7 @@ impl KodoEngine {
                     return;
                 }
                 match self.vehicle_tab {
-                    VehicleTab::IEloop | VehicleTab::Status => {}
+                    VehicleTab::IEloop => {}
                     VehicleTab::Economy => {
                         if HIT_VEHICLE_ECO_CHART_TOGGLE.contains(x, y) {
                             self.vehicle_zone = VehicleZone::Actions;

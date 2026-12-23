@@ -104,7 +104,7 @@ impl KodoEngine {
                         self.step_vehicle_tab(delta);
                     }
                     VehicleZone::Actions => match self.vehicle_tab {
-                        VehicleTab::IEloop | VehicleTab::Status => {
+                        VehicleTab::IEloop => {
                             self.vehicle_zone = VehicleZone::Tabs;
                         }
                         VehicleTab::Economy => {
@@ -409,7 +409,7 @@ impl KodoEngine {
                         }
                     }
                     VehicleZone::Actions => match self.vehicle_tab {
-                        VehicleTab::IEloop | VehicleTab::Status => {
+                        VehicleTab::IEloop => {
                             self.vehicle_zone = VehicleZone::Tabs;
                         }
                         VehicleTab::Economy => {
@@ -1210,7 +1210,7 @@ impl KodoEngine {
     }
 
     /// Switch active tab inside `Screen::Vehicle` via Commander Rotate (in `Tabs` zone) or
-    /// Left/Right bump, honoring trim-honest `ieloop_equipped()` gating (3-tab vs 4-tab, zero wrap).
+    /// Left/Right bump, honoring trim-honest `ieloop_equipped()` gating (2-tab vs 3-tab, zero wrap).
     fn step_vehicle_tab(&mut self, delta: i32) {
         if delta == 0 {
             return;
@@ -1221,7 +1221,7 @@ impl KodoEngine {
         let has_ieloop = self.vehicle_has_ieloop();
         let min_tab = if has_ieloop { 0i32 } else { 1i32 };
         let cur = (self.vehicle_tab.index() as i32).max(min_tab);
-        let clamped = (cur + delta).clamp(min_tab, 3) as usize;
+        let clamped = (cur + delta).clamp(min_tab, 2) as usize;
         if clamped == self.vehicle_tab.index() {
             self.springs.vehicle_tab_x.vel += (delta as f32) * 320.0;
         } else {
