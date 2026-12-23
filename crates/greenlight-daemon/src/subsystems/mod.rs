@@ -9,6 +9,7 @@
 #[cfg(unix)]
 pub mod unix_ipc;
 
+use crate::clock_sync::{PhoneTimeObservation, PhoneTimeUpdate};
 use greenlight_carplay::modes::ResourceTransfer;
 use greenlight_carplay::{
     BenchLocationFeed, BorrowReason, ButtonRouter, ButtonRouterConfig, CallStatus,
@@ -722,6 +723,7 @@ pub struct GuestSubsystems {
     pub outbox_continuity: VecDeque<ContinuityCommand>,
     pub outbox_hal: VecDeque<HalCommand>,
     pub outbox_directives: VecDeque<DaemonDirective>,
+    pub outbox_phone_time: VecDeque<PhoneTimeUpdate>,
 }
 
 impl GuestSubsystems {
@@ -791,6 +793,7 @@ impl GuestSubsystems {
             outbox_continuity: VecDeque::new(),
             outbox_hal: VecDeque::new(),
             outbox_directives: VecDeque::new(),
+            outbox_phone_time: VecDeque::new(),
         }
     }
 
@@ -804,6 +807,14 @@ impl GuestSubsystems {
 
     pub fn push_directive(&mut self, dir: DaemonDirective) {
         push_bounded(&mut self.outbox_directives, dir, "directives");
+    }
+
+    pub fn push_phone_time(&mut self, update: PhoneTimeUpdate) {
+        push_bounded(&mut self.outbox_phone_time, update, "phone_time");
+    }
+
+    pub fn drain_phone_time_updates(&mut self) -> impl Iterator<Item = PhoneTimeUpdate> + '_ {
+        self.outbox_phone_time.drain(..)
     }
 
     pub const fn is_audio_output_ready(&self) -> bool {
@@ -1776,6 +1787,7 @@ impl GuestSubsystems {
             self.on_carplay_connected(false, now_ms, engine, now_s);
         }
         self.clear_carplay_hud_if_active("continuity_disconnect");
+        self.push_phone_time(PhoneTimeUpdate::Disconnected);
         self.sync_post_idr_gate_to_engine(engine);
     }
 
@@ -2045,6 +2057,7 @@ impl GuestSubsystems {
                         clear_bt_last: false,
                         bt_mac: None,
                     });
+                    self.push_phone_time(PhoneTimeUpdate::Disconnected);
                     return;
                 }
                 self.continuity_session_active = connected;
@@ -2117,6 +2130,7 @@ impl GuestSubsystems {
                 );
                 if !connected {
                     self.clear_carplay_hud_if_active("session_disconnect");
+                    self.push_phone_time(PhoneTimeUpdate::Disconnected);
                 }
             }
             ContinuityEvent::ModesChanged { snapshot } => {
@@ -2441,6 +2455,25 @@ impl GuestSubsystems {
                     "CPRXD_DIAG_DUMP: uptime_ms={uptime_ms} errors={errors} sessions={sessions_connected} lines={} truncated={truncated}",
                     lines.len()
                 );
+            }
+            ContinuityEvent::TimeObservation {
+                source,
+                valid,
+                observed_mono_ms,
+                utc_ms,
+                utc_offset_min,
+                dst_offset_min,
+                uncertainty_ms,
+            } => {
+                self.push_phone_time(PhoneTimeUpdate::Observation(PhoneTimeObservation {
+                    source,
+                    valid,
+                    observed_mono_ms,
+                    utc_ms,
+                    utc_offset_min,
+                    dst_offset_min,
+                    uncertainty_ms,
+                }));
             }
             ContinuityEvent::NightModeAck { .. }
             | ContinuityEvent::HidSetInputMode { .. }
@@ -7928,5 +7961,64 @@ mod tests {
         assert!(subsys.on_carplay_video_frame(2, 4_120, &mut eng, 4.12));
         assert_eq!(eng.frame().screen, Screen::CarPlay);
         assert!(!subsys.is_awaiting_post_idr_reveal());
+    }
+
+    #[test]
+    fn continuity_time_observation_and_disconnect_queue_phone_time_updates() {
+        use greenlight_carplay::TimeObservationSource;
+
+        let mut eng = KodoEngine::new_live();
+        let mut subsys = GuestSubsystems::new(ButtonRouterConfig::default(), None);
+
+        subsys.on_continuity_event(
+            ContinuityEvent::TimeObservation {
+                source: TimeObservationSource::Iap2DeviceTime,
+                valid: true,
+                observed_mono_ms: 1_234,
+                utc_ms: Some(1_765_315_200_000),
+                utc_offset_min: Some(-360),
+                dst_offset_min: Some(0),
+                uncertainty_ms: Some(1_000),
+            },
+            1_240,
+            &mut eng,
+            1.24,
+        );
+        let updates: Vec<_> = subsys.drain_phone_time_updates().collect();
+        assert_eq!(
+            updates,
+            vec![PhoneTimeUpdate::Observation(PhoneTimeObservation {
+                source: TimeObservationSource::Iap2DeviceTime,
+                valid: true,
+                observed_mono_ms: 1_234,
+                utc_ms: Some(1_765_315_200_000),
+                utc_offset_min: Some(-360),
+                dst_offset_min: Some(0),
+                uncertainty_ms: Some(1_000),
+            })]
+        );
+
+        // Session disconnect queues `PhoneTimeUpdate::Disconnected`.
+        subsys.on_continuity_event(
+            ContinuityEvent::SessionState {
+                connected: false,
+                device_name: None,
+                wireless: true,
+            },
+            2_000,
+            &mut eng,
+            2.0,
+        );
+        assert_eq!(
+            subsys.drain_phone_time_updates().collect::<Vec<_>>(),
+            vec![PhoneTimeUpdate::Disconnected]
+        );
+
+        // Continuity socket EOF also queues `PhoneTimeUpdate::Disconnected`.
+        subsys.on_continuity_disconnected(3_000, &mut eng, 3.0);
+        assert_eq!(
+            subsys.drain_phone_time_updates().collect::<Vec<_>>(),
+            vec![PhoneTimeUpdate::Disconnected]
+        );
     }
 }

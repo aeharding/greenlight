@@ -406,6 +406,16 @@ pub enum ContinuityCommand {
     SetAudioOutputReady { ready: bool },
 }
 
+/// Originating protocol source of a normalized phone-time observation (`cprxd` `IPC_V1.md` §3.4).
+///
+/// Each transport is reported independently so the Guest owns priority policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TimeObservationSource {
+    Iap2DeviceTime,
+    AirplayTimesync,
+}
+
 /// Events sent from `cprxd` -> `greenlightd`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -456,6 +466,22 @@ pub enum ContinuityEvent {
         ring_bytes: usize,
         truncated: bool,
         lines: Vec<String>,
+    },
+    /// Normalized phone-time observation from iAP2 `DeviceTimeUpdate` or AirPlay timing sync
+    /// (`cprxd` `IPC_V1.md` §3.4). `valid = false` with `utc_ms = None` indicates invalidation /
+    /// session teardown.
+    TimeObservation {
+        source: TimeObservationSource,
+        valid: bool,
+        observed_mono_ms: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        utc_ms: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        utc_offset_min: Option<i16>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dst_offset_min: Option<i16>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        uncertainty_ms: Option<u32>,
     },
 }
 

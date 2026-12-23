@@ -1,8 +1,8 @@
 schema = 1
-kit_version = "0.4.1"
+kit_version = "0.4.2"
 profile = "fastboot-emmc-boot1"
-base_bundle = "mzd-kit-base-0.4.1.tar.zst"
-base_sha256 = "1fdd54d5b26e93f68e21ef97271d44bfac547037e666d6dff9309d42e71bb170"
+base_bundle = "mzd-kit-base-0.4.2.tar.zst"
+base_sha256 = "c575c18b0583c191fd538cf830e936862e8e7bade7ee2da27b98591b07e66ea0"
 
 [[layers]]
 id = "cprxd"

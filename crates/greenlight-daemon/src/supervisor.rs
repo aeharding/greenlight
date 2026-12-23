@@ -14,6 +14,7 @@
 use crate::carplay_hid::{
     CarPlayHidReport, CarPlayHidSender, CarPlayHidState, CarPlayKeyResult, emit_carplay_hid_report,
 };
+use crate::clock_sync::{ClockSyncController, PhoneTimeUpdate};
 use crate::display::{CpuDrmDisplay, CpuPresentArgs};
 use crate::guest_storage::{
     AsyncGuestStorageFlusher, CachedPairedDevice, GuestSettings, GuestStorage,
@@ -3786,6 +3787,7 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
     let mut last_1hz_sec: u64 = 0;
     let mut demand_flip = DemandFlipState::new(engine.frame().night_scrim_alpha);
     let mut vehicle_echo_guard = VehicleStateEchoGuard::default();
+    let mut clock_sync = ClockSyncController::for_runtime(mzd.run_dir());
 
     while !STOP_REQUESTED.load(Ordering::SeqCst) {
         let now = Instant::now();
@@ -4566,6 +4568,14 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                         let action = subsys.on_gnss_fix(&obs, now_ms);
                         apply_gnss_maps_action(action, &mut map_rt, &mut engine, elapsed_s);
                     }
+                    HalEvent::TimeObservation(obs) => {
+                        let fresh_snap = mzd.read_state();
+                        let hal_mono_ms =
+                            fresh_snap.is_valid_header().then_some(fresh_snap.mono_ms);
+                        if clock_sync.on_hal_time_observation(obs, now_ms, hal_mono_ms) {
+                            clock_sync.sync_if_needed(now_ms);
+                        }
+                    }
                     _ => {}
                 },
                 HalFrame::Ack { id, ack } => {
@@ -4726,6 +4736,21 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
         }
         for cev in cont_batch.drain(..) {
             subsys.on_continuity_event(cev, now_ms, &mut engine, elapsed_s);
+        }
+        let mut phone_time_changed = false;
+        for pt in subsys.drain_phone_time_updates() {
+            phone_time_changed = true;
+            match pt {
+                PhoneTimeUpdate::Observation(obs) => {
+                    clock_sync.on_phone_time_observation(obs, now_ms);
+                }
+                PhoneTimeUpdate::Disconnected => {
+                    clock_sync.on_phone_disconnected(now_ms);
+                }
+            }
+        }
+        if phone_time_changed {
+            clock_sync.sync_if_needed(now_ms);
         }
 
         // 5e. Drain zero-copy CODA960 `video.sock` & IPU2 IC `camera.sock` DMABUF rings (`mzd-dmabuf-egl`).
@@ -6195,10 +6220,13 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                 engine.set_paired_devices(&[]);
                 let _ = storage.clear_cached_paired_devices();
             }
-            let unix_s = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_secs() as i64)
-                .unwrap_or(0);
+            clock_sync.sync_if_needed(now_ms);
+            let unix_s = clock_sync.display_unix_secs(now_ms).unwrap_or_else(|| {
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_secs() as i64)
+                    .unwrap_or(0)
+            });
             let tz = TimezoneChoice::from_iana(&storage.settings().timezone);
             let clk = format_local_clock_and_date(unix_s, tz);
             engine.handle_input(

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Fast (`< 5 s`) Fork A / B / C loopback integration suite for `greenlightd` against `mzd-kit` v1
-//! (`mzd-protocol 0.4.1` + `mzd-vm`) and `cprxd` `IPC_V1`:
+//! (`mzd-protocol 0.4.2` + `mzd-vm`) and `cprxd` `IPC_V1`:
 //!
 //! 1. `fork_abc_in_process_loopback`: always runs (macOS, Linux, isolated CI/Docker) against an
 //!    in-process mock `mzdd` (`/run/mzd/*`) + mock `cprxd` (`/run/cprxd/{control,hid}.sock`).
@@ -49,8 +49,9 @@ use mzd_protocol::{
     HAL_SOCK_FILE, HEALTHY_FILE, HalAck, HalCommand, HalEvent, HalFrame, HalHello, HalServer,
     INPUT_SOCK_FILE, IgnitionState, InputPhase, InputServer, MzdFlags, MzdInputEvent,
     ReverseSource, RotaryId, STATE_SHM_FILE, SimInject, StateShmWriter, StateSnapshot,
-    UsbBundleInfo, VehicleGear, VehicleRegion, VehicleSettingDescriptor, VehicleSettingKey,
-    VehicleSettingValue, VideoStandard, VolumeEventOrigin, VolumeUiEvent,
+    TimeObservation, TimeSource, UsbBundleInfo, VehicleGear, VehicleRegion,
+    VehicleSettingDescriptor, VehicleSettingKey, VehicleSettingValue, VideoStandard,
+    VolumeEventOrigin, VolumeUiEvent,
 };
 use std::fs;
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -2257,7 +2258,7 @@ fn mzd_vm_cprxd_sim_greenlightd_three_process_e2e_loopback() {
         }
     });
 
-    // 1. Spawn Process 1: real `mzd-vm 0.4.1` (interactive stdin kept open), then put it into
+    // 1. Spawn Process 1: real `mzd-vm 0.4.2` (interactive stdin kept open), then put it into
     //    real Door-Open Stealth Pre-Wake (`acc off` + `door-wake`) BEFORE `greenlightd` boots!
     let mut vm_cmd = Command::new(&vm_bin);
     vm_cmd
@@ -2517,6 +2518,69 @@ fn mzd_vm_cprxd_sim_greenlightd_three_process_e2e_loopback() {
     assert!(
         !cprxd_txt.contains("HID_PARSE_ERR"),
         "expected 0 HID_PARSE_ERR in real cprxd --sim log:\n{cprxd_txt}"
+    );
+
+    // Phase 2b: Real 3-process Clock Sync (`cprxd --sim` Phone Time -> `mzd-vm 0.4.2` GNSS
+    //           `EvtTimeObservation` promote -> GNSS invalidate fallback to Phone; zero host clock
+    //           or `/dev/rtc0` mutation!).
+    writeln!(cprxd_stdin, "time 1765315200000 -360 0").unwrap();
+    cprxd_stdin.flush().unwrap();
+    wait_file_contains(
+        &gl_log_path,
+        "GREENLIGHT_CLOCK_SYNC: state=selected source=phone transport=iap2_device_time",
+        Duration::from_secs(4),
+    );
+    send_cmd_expect_ack(
+        &mut injector,
+        HalCommand::SimInject(SimInject::TimeObservation(TimeObservation {
+            source: TimeSource::Gnss,
+            valid: true,
+            observed_mono_ms: 0,
+            utc_ms: Some(1_765_315_205_000),
+            utc_offset_min: None,
+            dst_offset_min: None,
+            uncertainty_ms: Some(50),
+        })),
+        AckStatus::Ok,
+        &mut events,
+    );
+    wait_file_contains(
+        &gl_log_path,
+        "GREENLIGHT_CLOCK_SYNC: state=selected source=gnss ",
+        Duration::from_secs(4),
+    );
+    send_cmd_expect_ack(
+        &mut injector,
+        HalCommand::SimInject(SimInject::TimeObservation(TimeObservation::invalid(
+            TimeSource::Gnss,
+            0,
+        ))),
+        AckStatus::Ok,
+        &mut events,
+    );
+    let gl_clock_log = wait_file_contains(&gl_log_path, "hw_sink=false", Duration::from_secs(4));
+    let phone_reselect_dl = Instant::now() + Duration::from_secs(4);
+    let mut gl_clock_final = gl_clock_log;
+    while Instant::now() < phone_reselect_dl
+        && gl_clock_final
+            .matches("GREENLIGHT_CLOCK_SYNC: state=selected source=phone ")
+            .count()
+            < 2
+    {
+        thread::sleep(Duration::from_millis(20));
+        gl_clock_final = fs::read_to_string(&gl_log_path).unwrap_or_default();
+    }
+    assert!(
+        gl_clock_final
+            .matches("GREENLIGHT_CLOCK_SYNC: state=selected source=phone ")
+            .count()
+            >= 2,
+        "expected greenlightd to fall back from invalidated GNSS to Phone time:\n{gl_clock_final}"
+    );
+    assert!(
+        !gl_clock_final.contains("action=set_system_clock")
+            && !gl_clock_final.contains("action=rtc_write"),
+        "simulator must NEVER mutate host CLOCK_REALTIME or /dev/rtc0:\n{gl_clock_final}"
     );
 
     // Phase 3: Lazy `Take Screen` idle timeout (`GREENLIGHT_LAZY_TAKE_SCREEN_SECS=1`) -> real

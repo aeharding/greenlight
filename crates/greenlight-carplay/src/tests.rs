@@ -2359,3 +2359,82 @@ fn lazy_take_screen_reverse_preemption_stealth_dark_and_disconnect_reset() {
     );
     assert_eq!(m.phase(), LazyTakeScreenPhase::Hot);
 }
+
+#[test]
+fn continuity_time_observation_ndjson_wire_roundtrip_and_teardown() {
+    // 1. iAP2 DeviceTimeUpdate wire fixture (with UTC/DST offsets and uncertainty)
+    let raw_iap2 = r#"{"v":1,"ts_ms":1400,"event":{"type":"time_observation","source":"iap2_device_time","valid":true,"observed_mono_ms":1395,"utc_ms":1765315200000,"utc_offset_min":-360,"dst_offset_min":0,"uncertainty_ms":1000}}"#;
+    let parsed_iap2 = ContinuityEnvelope::from_ndjson_line(raw_iap2).unwrap();
+    let expected_iap2 = ContinuityEnvelope::event(
+        1400,
+        ContinuityEvent::TimeObservation {
+            source: TimeObservationSource::Iap2DeviceTime,
+            valid: true,
+            observed_mono_ms: 1395,
+            utc_ms: Some(1_765_315_200_000),
+            utc_offset_min: Some(-360),
+            dst_offset_min: Some(0),
+            uncertainty_ms: Some(1000),
+        },
+    );
+    assert_eq!(parsed_iap2, expected_iap2);
+    assert_eq!(parsed_iap2.to_ndjson_line().unwrap().trim(), raw_iap2);
+
+    // 2. AirPlay timesync wire fixture (offsets omitted, sub-10ms uncertainty present)
+    let raw_airplay = r#"{"v":1,"ts_ms":1401,"event":{"type":"time_observation","source":"airplay_timesync","valid":true,"observed_mono_ms":1400,"utc_ms":1765315200123,"uncertainty_ms":4}}"#;
+    let parsed_airplay = ContinuityEnvelope::from_ndjson_line(raw_airplay).unwrap();
+    let expected_airplay = ContinuityEnvelope::event(
+        1401,
+        ContinuityEvent::TimeObservation {
+            source: TimeObservationSource::AirplayTimesync,
+            valid: true,
+            observed_mono_ms: 1400,
+            utc_ms: Some(1_765_315_200_123),
+            utc_offset_min: None,
+            dst_offset_min: None,
+            uncertainty_ms: Some(4),
+        },
+    );
+    assert_eq!(parsed_airplay, expected_airplay);
+    let ser_airplay = parsed_airplay.to_ndjson_line().unwrap();
+    assert_eq!(ser_airplay.trim(), raw_airplay);
+    assert!(!ser_airplay.contains("utc_offset_min"));
+    assert!(!ser_airplay.contains("dst_offset_min"));
+
+    // 3. Invalid teardown fixture (`valid: false`, all optional fields omitted on wire)
+    let raw_teardown = r#"{"v":1,"ts_ms":1402,"event":{"type":"time_observation","source":"iap2_device_time","valid":false,"observed_mono_ms":1402}}"#;
+    let parsed_teardown = ContinuityEnvelope::from_ndjson_line(raw_teardown).unwrap();
+    let expected_teardown = ContinuityEnvelope::event(
+        1402,
+        ContinuityEvent::TimeObservation {
+            source: TimeObservationSource::Iap2DeviceTime,
+            valid: false,
+            observed_mono_ms: 1402,
+            utc_ms: None,
+            utc_offset_min: None,
+            dst_offset_min: None,
+            uncertainty_ms: None,
+        },
+    );
+    assert_eq!(parsed_teardown, expected_teardown);
+    let ser_teardown = parsed_teardown.to_ndjson_line().unwrap();
+    assert_eq!(ser_teardown.trim(), raw_teardown);
+    assert!(!ser_teardown.contains("utc_ms"));
+
+    // 4. Negative pre-1970 epoch parses faithfully (wire layer imposes no year bounds)
+    let raw_pre_epoch = r#"{"v":1,"ts_ms":1403,"event":{"type":"time_observation","source":"airplay_timesync","valid":true,"observed_mono_ms":1403,"utc_ms":-86400000}}"#;
+    let parsed_pre_epoch = ContinuityEnvelope::from_ndjson_line(raw_pre_epoch).unwrap();
+    assert!(matches!(
+        parsed_pre_epoch.body,
+        ContinuityMessage::Event(ContinuityEvent::TimeObservation {
+            source: TimeObservationSource::AirplayTimesync,
+            valid: true,
+            utc_ms: Some(-86_400_000),
+            ..
+        })
+    ));
+
+    // 5. Unknown source fails closed with JSON error
+    let raw_unknown = r#"{"v":1,"ts_ms":1404,"event":{"type":"time_observation","source":"ntp_magic","valid":true,"observed_mono_ms":1404,"utc_ms":1765315200000}}"#;
+    assert!(ContinuityEnvelope::from_ndjson_line(raw_unknown).is_err());
+}

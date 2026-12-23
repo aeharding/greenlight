@@ -32,7 +32,8 @@ pub use ipc::{
     DEFAULT_OEM_ICON_LABEL, DistanceUnits, HidInputMode, MAX_NAV_GAIN_DB,
     MAX_OEM_ICON_TOTAL_IW10_BYTES, MIN_NAV_GAIN_DB, NightModeOverride, NightModeSync,
     OEM_ICON_FILENAMES, OEM_ICON_SIZES_PX, OemIconAsset, OemIconDescriptor, OemIconError,
-    OemIconSet, PngInfo, format_call_duration_mm_ss, png_crc32, validate_png_header,
+    OemIconSet, PngInfo, TimeObservationSource, format_call_duration_mm_ss, png_crc32,
+    validate_png_header,
 };
 #[cfg(unix)]
 pub use ipc::{ContinuityUnixConn, ContinuityUnixServer};

@@ -22,7 +22,7 @@ macro_rules! gl_warn {
     };
 }
 
-use greenlight_daemon::{carplay_hid, guest_storage, log_ts, mzd_adapter, subsystems};
+use greenlight_daemon::{carplay_hid, clock_sync, guest_storage, log_ts, mzd_adapter, subsystems};
 use std::path::PathBuf;
 
 mod display;
