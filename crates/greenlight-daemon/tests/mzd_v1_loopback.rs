@@ -2114,6 +2114,25 @@ fn write_projection_shm_frame(file: &mut fs::File, seq: u32, bgra_pixel: u32) {
     file.flush().expect("flush proj.shm");
 }
 
+fn read_exact_until_stop(stream: &mut impl Read, buf: &mut [u8], stop: &AtomicBool) -> bool {
+    let mut filled = 0usize;
+    while filled < buf.len() && !stop.load(Ordering::Acquire) {
+        match stream.read(&mut buf[filled..]) {
+            Ok(0) => return false,
+            Ok(n) => filled += n,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock
+                        | std::io::ErrorKind::TimedOut
+                        | std::io::ErrorKind::Interrupted
+                ) => {}
+            Err(_) => return false,
+        }
+    }
+    filled == buf.len()
+}
+
 #[test]
 fn mzd_vm_cprxd_sim_greenlightd_three_process_e2e_loopback() {
     let required = require_real_3proc_test();
@@ -2184,51 +2203,46 @@ fn mzd_vm_cprxd_sim_greenlightd_three_process_e2e_loopback() {
         while !vpu_stop_bg.load(Ordering::Acquire) {
             match vpu_listener.accept() {
                 Ok((mut stream, _)) => {
+                    // On macOS/BSD, `accept()` inherits `O_NONBLOCK` from `vpu_listener`;
+                    // explicitly restore blocking mode so `SO_RCVTIMEO` paces reads cleanly and
+                    // two-syscall `[u32_le len][payload]` writes never race with `EAGAIN`.
+                    stream.set_nonblocking(false).expect("vpu stream blocking");
                     let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
                     let mut len_buf = [0u8; 4];
                     while !vpu_stop_bg.load(Ordering::Acquire) {
-                        match stream.read_exact(&mut len_buf) {
-                            Ok(()) => {
-                                let len = u32::from_le_bytes(len_buf) as usize;
-                                assert!(
-                                    (8..=1024 * 1024).contains(&len),
-                                    "unexpected VPU H.264 frame length: {len}"
-                                );
-                                let mut payload = vec![0u8; len];
-                                stream
-                                    .read_exact(&mut payload)
-                                    .expect("read VPU H.264 payload");
-                                assert_eq!(
-                                    &payload[..4],
-                                    &[0, 0, 0, 1],
-                                    "expected Annex-B H.264 start code on --vpu-sock"
-                                );
-                                vpu_idr_bg.fetch_add(1, Ordering::SeqCst);
-                                while vpu_hold_bg.load(Ordering::Acquire)
-                                    && !vpu_stop_bg.load(Ordering::Acquire)
-                                {
-                                    thread::sleep(Duration::from_millis(10));
-                                }
-                                if vpu_stop_bg.load(Ordering::Acquire) {
-                                    break;
-                                }
-                                seq = seq.saturating_add(1);
-                                let color = if seq % 2 == 1 {
-                                    0xFF20_70C0
-                                } else {
-                                    0xFF30_A060
-                                };
-                                write_projection_shm_frame(&mut proj_file, seq, color);
-                            }
-                            Err(e)
-                                if matches!(
-                                    e.kind(),
-                                    std::io::ErrorKind::WouldBlock
-                                        | std::io::ErrorKind::TimedOut
-                                        | std::io::ErrorKind::Interrupted
-                                ) => {}
-                            Err(_) => break,
+                        if !read_exact_until_stop(&mut stream, &mut len_buf, &vpu_stop_bg) {
+                            break;
                         }
+                        let len = u32::from_le_bytes(len_buf) as usize;
+                        assert!(
+                            (8..=1024 * 1024).contains(&len),
+                            "unexpected VPU H.264 frame length: {len}"
+                        );
+                        let mut payload = vec![0u8; len];
+                        if !read_exact_until_stop(&mut stream, &mut payload, &vpu_stop_bg) {
+                            break;
+                        }
+                        assert_eq!(
+                            &payload[..4],
+                            &[0, 0, 0, 1],
+                            "expected Annex-B H.264 start code on --vpu-sock"
+                        );
+                        vpu_idr_bg.fetch_add(1, Ordering::SeqCst);
+                        while vpu_hold_bg.load(Ordering::Acquire)
+                            && !vpu_stop_bg.load(Ordering::Acquire)
+                        {
+                            thread::sleep(Duration::from_millis(10));
+                        }
+                        if vpu_stop_bg.load(Ordering::Acquire) {
+                            break;
+                        }
+                        seq = seq.saturating_add(1);
+                        let color = if seq % 2 == 1 {
+                            0xFF20_70C0
+                        } else {
+                            0xFF30_A060
+                        };
+                        write_projection_shm_frame(&mut proj_file, seq, color);
                     }
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
