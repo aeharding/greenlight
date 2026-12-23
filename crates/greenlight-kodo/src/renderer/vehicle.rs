@@ -22,6 +22,10 @@
 use core::fmt::Write;
 use std::f32::consts::{PI, TAU};
 
+use mzd_protocol::{
+    BODY_VALID_DOORS, BODY_VALID_LIGHTS_WIPERS, KEYLESS_VALID_STATUS, SAFETY_VALID_TPMS,
+};
+
 use super::KodoRenderer;
 use crate::layout::{
     VEHICLE_MAINT_DIVIDER_X, VEHICLE_MAINT_SLIDER_X0, VEHICLE_MAINT_SLIDER_X1,
@@ -30,9 +34,10 @@ use crate::layout::{
 use crate::msdf::{FontWeight, TextAlign};
 use crate::renderer::geometry::{RibbonBatcher, StackStr, smoothstep};
 use crate::state::{
-    Direct12vSub, EconomyChartView, IeloopElectricalState, KM_PER_MILE, KodoEngine, KodoFrameState,
-    KodoMaintenanceSchedules, MaintenanceEditRowKind, MaintenanceHealth, MaintenanceServiceEval,
-    MaintenanceServiceId, OilLevelTone, SKYLINE_BUCKET_COUNT, VehicleTab, VehicleZone,
+    DOOR_AJAR_MOVING_KPH_X10, Direct12vSub, EconomyChartView, IeloopElectricalState, KM_PER_MILE,
+    KodoEngine, KodoFrameState, KodoMaintenanceSchedules, MaintenanceEditRowKind,
+    MaintenanceHealth, MaintenanceServiceEval, MaintenanceServiceId, OilLevelTone,
+    SKYLINE_BUCKET_COUNT, VehicleTab, VehicleWarningSeverity, VehicleZone,
 };
 use crate::tokens::{
     RGB_AMBER_FOCUS, RGB_CRIMSON_DANGER, RGB_MINT_CONNECTED, RGB_SLATE_LIGHT, RGB_WHITE, rgba,
@@ -966,83 +971,28 @@ fn push_maint_life_bar(
     }
 }
 
-/// Draw the Concept C top-down BM Mazda3 Hatchback CAD Bézier sculpture on the left half (`x=180, y=274, sc=0.88`).
+/// Shared top-down BM Mazda3 Hatchback CAD Bézier base (dark obsidian fill, outer outline,
+/// side mirrors, windshield/roof/hatch glass, Kodo hood creases, and 4 wheels) reused identically
+/// by both `Maintenance` and `Status` at `(cx = 180.0, cy = 274.0, sc = 0.88)`.
 #[allow(clippy::too_many_arguments)]
-fn push_top_down_mazda_chassis(
+fn push_top_down_mazda_chassis_base(
     r: &mut RibbonBatcher,
     cx: f32,
     cy: f32,
     sc: f32,
-    eval: &MaintenanceServiceEval,
-    time_s: f32,
-    reset_wave: f32,
+    body_stroke: [f32; 4],
+    body_stroke_w: f32,
+    crease_col: [f32; 4],
+    crease_w: f32,
+    wheel_fill: [f32; 4],
+    wheel_stroke: [f32; 4],
+    wheel_stroke_w: f32,
     vis: f32,
-    day_boost: f32,
 ) {
     let tx = |x: f32| cx + x * sc;
     let ty = |y: f32| cy + y * sc;
-    let pal = maint_palette(eval.health);
-    let pulse = if eval.health == MaintenanceHealth::Overdue {
-        0.5 + 0.5 * (time_s * 4.5).sin()
-    } else {
-        0.5 + 0.5 * (time_s * 2.2).sin()
-    };
-    let oil_focus = eval.id == MaintenanceServiceId::Oil;
-    let tire_focus = eval.id == MaintenanceServiceId::Tires;
-    let sched_focus = eval.id == MaintenanceServiceId::Scheduled;
 
-    // 1. Ambient zone glow underneath chassis
-    if oil_focus {
-        let a = if eval.health == MaintenanceHealth::Overdue {
-            0.34
-        } else {
-            0.25
-        } + pulse * 0.12;
-        r.push_radial_glow(
-            tx(0.0),
-            ty(-104.0),
-            108.0 * sc,
-            0.024,
-            rgba(pal.main, (a * vis * day_boost).min(1.0)),
-        );
-    } else if tire_focus {
-        for &(wx, wy) in &[(-64.0, -92.0), (64.0, -92.0), (-64.0, 92.0), (64.0, 92.0)] {
-            r.push_radial_glow(
-                tx(wx),
-                ty(wy),
-                52.0 * sc,
-                0.045,
-                rgba(pal.main, ((0.32 + pulse * 0.08) * vis * day_boost).min(1.0)),
-            );
-        }
-    } else {
-        let scan_y = -100.0 + (time_s * 72.0).rem_euclid(210.0);
-        r.push_radial_glow(
-            tx(0.0),
-            ty(scan_y),
-            108.0 * sc,
-            0.025,
-            rgba(pal.main, (0.24 * vis * day_boost).min(1.0)),
-        );
-    }
-
-    if reset_wave > 0.01 {
-        let wy = -150.0 + (1.0 - reset_wave) * 300.0;
-        r.push_radial_glow(
-            tx(0.0),
-            ty(wy),
-            118.0 * sc,
-            0.022,
-            [
-                134.0 / 255.0,
-                239.0 / 255.0,
-                172.0 / 255.0,
-                (0.48 * reset_wave * vis * day_boost).min(1.0),
-            ],
-        );
-    }
-
-    // 2. Dark obsidian filled body silhouette (symmetric horizontal quads from the 4 right-side cubics!)
+    // 1. Dark obsidian filled body silhouette (symmetric horizontal quads from the 4 right-side cubics!)
     type CubicSeg = ((f32, f32), (f32, f32), (f32, f32), (f32, f32));
     let body_fill = [6.0 / 255.0, 10.0 / 255.0, 16.0 / 255.0, 0.80 * vis];
     let right_segs: [CubicSeg; 4] = [
@@ -1074,12 +1024,7 @@ fn push_top_down_mazda_chassis(
         }
     }
 
-    // 3. Body outline stroke (illuminates on Scheduled focus!)
-    let body_stroke = if sched_focus {
-        rgba(pal.main, ((0.78 + 0.16 * pulse) * vis).min(1.0))
-    } else {
-        [204.0 / 255.0, 222.0 / 255.0, 242.0 / 255.0, 0.48 * vis]
-    };
+    // 2. Continuous body outline stroke
     r.begin_path(tx(0.0), ty(-162.0), body_stroke);
     r.path_cubic_to(
         tx(36.0),
@@ -1161,9 +1106,9 @@ fn push_top_down_mazda_chassis(
         6,
         body_stroke,
     );
-    r.stroke_path(if sched_focus { 2.2 } else { 1.6 }, true, false);
+    r.stroke_path(body_stroke_w, true, false);
 
-    // 4. Side mirrors
+    // 3. Side mirrors
     let mirror_col = [200.0 / 255.0, 216.0 / 255.0, 236.0 / 255.0, 0.34 * vis];
     for side in [1.0f32, -1.0] {
         r.begin_path(tx(side * 58.0), ty(-52.0), mirror_col);
@@ -1179,7 +1124,7 @@ fn push_top_down_mazda_chassis(
         r.stroke_path(1.3, false, true);
     }
 
-    // 5. Windshield, roofline & rear hatch glass
+    // 4. Windshield, roofline & rear hatch glass
     let glass_col = [186.0 / 255.0, 206.0 / 255.0, 230.0 / 255.0, 0.32 * vis];
     r.begin_path(tx(-45.0), ty(-56.0), glass_col);
     r.path_quad_to(tx(0.0), ty(-72.0), tx(45.0), ty(-56.0), 8, glass_col);
@@ -1215,12 +1160,7 @@ fn push_top_down_mazda_chassis(
     r.path_quad_to(tx(0.0), ty(130.0), tx(36.0), ty(120.0), 6, glass_col);
     r.stroke_path(1.3, false, true);
 
-    // 6. Kodo hood creases (illuminate on Oil Change!)
-    let crease_col = if oil_focus {
-        rgba(pal.main, ((0.68 + 0.24 * pulse) * vis).min(1.0))
-    } else {
-        [186.0 / 255.0, 206.0 / 255.0, 230.0 / 255.0, 0.20 * vis]
-    };
+    // 5. Kodo hood creases
     for side in [1.0f32, -1.0] {
         r.begin_path(tx(side * 34.0), ty(-148.0), crease_col);
         r.path_quad_to(
@@ -1231,10 +1171,144 @@ fn push_top_down_mazda_chassis(
             6,
             crease_col,
         );
-        r.stroke_path(if oil_focus { 1.7 } else { 1.1 }, false, true);
+        r.stroke_path(crease_w, false, true);
     }
 
-    // 7. Engine bay inline-4 core + animated pulse ring on Oil Change focus!
+    // 6. All 4 wheels
+    for &(wx, wy) in &[(-64.0, -92.0), (64.0, -92.0), (-64.0, 92.0), (64.0, 92.0)] {
+        r.push_rounded_rect_fill(
+            tx(wx - 6.5),
+            ty(wy - 20.0),
+            tx(wx + 6.5),
+            ty(wy + 20.0),
+            4.5 * sc,
+            wheel_fill,
+        );
+        r.push_rounded_rect_stroke(
+            tx(wx - 6.5),
+            ty(wy - 20.0),
+            tx(wx + 6.5),
+            ty(wy + 20.0),
+            4.5 * sc,
+            wheel_stroke_w,
+            wheel_stroke,
+        );
+    }
+}
+
+/// Draw the Concept C top-down BM Mazda3 Hatchback CAD Bézier sculpture on the left half (`x=180, y=274, sc=0.88`).
+#[allow(clippy::too_many_arguments)]
+fn push_top_down_mazda_chassis(
+    r: &mut RibbonBatcher,
+    cx: f32,
+    cy: f32,
+    sc: f32,
+    eval: &MaintenanceServiceEval,
+    time_s: f32,
+    reset_wave: f32,
+    vis: f32,
+    day_boost: f32,
+) {
+    let tx = |x: f32| cx + x * sc;
+    let ty = |y: f32| cy + y * sc;
+    let pal = maint_palette(eval.health);
+    let pulse = if eval.health == MaintenanceHealth::Overdue {
+        0.5 + 0.5 * (time_s * 4.5).sin()
+    } else {
+        0.5 + 0.5 * (time_s * 2.2).sin()
+    };
+    let oil_focus = eval.id == MaintenanceServiceId::Oil;
+    let tire_focus = eval.id == MaintenanceServiceId::Tires;
+    let sched_focus = eval.id == MaintenanceServiceId::Scheduled;
+
+    // 1. Ambient zone glow underneath chassis
+    if oil_focus {
+        let a = if eval.health == MaintenanceHealth::Overdue {
+            0.34
+        } else {
+            0.25
+        } + pulse * 0.12;
+        r.push_radial_glow(
+            tx(0.0),
+            ty(-104.0),
+            108.0 * sc,
+            0.024,
+            rgba(pal.main, (a * vis * day_boost).min(1.0)),
+        );
+    } else if tire_focus {
+        for &(wx, wy) in &[(-64.0, -92.0), (64.0, -92.0), (-64.0, 92.0), (64.0, 92.0)] {
+            r.push_radial_glow(
+                tx(wx),
+                ty(wy),
+                52.0 * sc,
+                0.045,
+                rgba(pal.main, ((0.32 + pulse * 0.08) * vis * day_boost).min(1.0)),
+            );
+        }
+    } else {
+        let scan_y = -100.0 + (time_s * 72.0).rem_euclid(210.0);
+        r.push_radial_glow(
+            tx(0.0),
+            ty(scan_y),
+            108.0 * sc,
+            0.025,
+            rgba(pal.main, (0.24 * vis * day_boost).min(1.0)),
+        );
+    }
+
+    if reset_wave > 0.01 {
+        let wy = -150.0 + (1.0 - reset_wave) * 300.0;
+        r.push_radial_glow(
+            tx(0.0),
+            ty(wy),
+            118.0 * sc,
+            0.022,
+            [
+                134.0 / 255.0,
+                239.0 / 255.0,
+                172.0 / 255.0,
+                (0.48 * reset_wave * vis * day_boost).min(1.0),
+            ],
+        );
+    }
+
+    // 2. Shared top-down BM Mazda3 silhouette, mirrors, glass, hood creases & 4 wheels
+    let body_stroke = if sched_focus {
+        rgba(pal.main, ((0.78 + 0.16 * pulse) * vis).min(1.0))
+    } else {
+        [204.0 / 255.0, 222.0 / 255.0, 242.0 / 255.0, 0.48 * vis]
+    };
+    let crease_col = if oil_focus {
+        rgba(pal.main, ((0.68 + 0.24 * pulse) * vis).min(1.0))
+    } else {
+        [186.0 / 255.0, 206.0 / 255.0, 230.0 / 255.0, 0.20 * vis]
+    };
+    let wheel_fill = if tire_focus {
+        rgba(pal.main, 0.30 * vis)
+    } else {
+        [148.0 / 255.0, 163.0 / 255.0, 184.0 / 255.0, 0.12 * vis]
+    };
+    let wheel_stroke = if tire_focus {
+        rgba(pal.main, vis)
+    } else {
+        [186.0 / 255.0, 206.0 / 255.0, 230.0 / 255.0, 0.34 * vis]
+    };
+    push_top_down_mazda_chassis_base(
+        r,
+        cx,
+        cy,
+        sc,
+        body_stroke,
+        if sched_focus { 2.2 } else { 1.6 },
+        crease_col,
+        if oil_focus { 1.7 } else { 1.1 },
+        wheel_fill,
+        wheel_stroke,
+        if tire_focus { 2.2 } else { 1.4 },
+        vis,
+    );
+
+    // 3. Engine bay inline-4 core + animated pulse ring on Oil Change focus!
     if oil_focus {
         let eng_a = ((0.85 + 0.15 * pulse) * vis).min(1.0);
         r.push_rounded_rect_stroke(
@@ -1266,36 +1340,7 @@ fn push_top_down_mazda_chassis(
         }
     }
 
-    // 8. 4 Wheels + animated dashed curved rotation arcs on Tire Rotation focus!
-    for &(wx, wy) in &[(-64.0, -92.0), (64.0, -92.0), (-64.0, 92.0), (64.0, 92.0)] {
-        let w_fill = if tire_focus {
-            rgba(pal.main, 0.30 * vis)
-        } else {
-            [148.0 / 255.0, 163.0 / 255.0, 184.0 / 255.0, 0.12 * vis]
-        };
-        let w_stroke = if tire_focus {
-            rgba(pal.main, vis)
-        } else {
-            [186.0 / 255.0, 206.0 / 255.0, 230.0 / 255.0, 0.34 * vis]
-        };
-        r.push_rounded_rect_fill(
-            tx(wx - 6.5),
-            ty(wy - 20.0),
-            tx(wx + 6.5),
-            ty(wy + 20.0),
-            4.5 * sc,
-            w_fill,
-        );
-        r.push_rounded_rect_stroke(
-            tx(wx - 6.5),
-            ty(wy - 20.0),
-            tx(wx + 6.5),
-            ty(wy + 20.0),
-            4.5 * sc,
-            if tire_focus { 2.2 } else { 1.4 },
-            w_stroke,
-        );
-    }
+    // 4. Animated dashed curved rotation arcs on Tire Rotation focus!
     if tire_focus && eval.enabled {
         let arc_col = rgba(pal.main, (0.94 * vis).min(1.0));
         let phase = -time_s * 20.0;
@@ -1348,6 +1393,106 @@ fn push_top_down_mazda_chassis(
     }
 }
 
+/// Draw one 36-degree ajar cabin door overlay (spill wedge + swept hinge arc + luminous blade + tip glow).
+#[allow(clippy::too_many_arguments)]
+fn push_status_ajar_door(
+    r: &mut RibbonBatcher,
+    cx: f32,
+    cy: f32,
+    sc: f32,
+    hinge_x: f32,
+    hinge_y: f32,
+    door_len: f32,
+    left_side: bool,
+    rgb: [f32; 3],
+    vis: f32,
+    day_boost: f32,
+) {
+    let tx = |x: f32| cx + x * sc;
+    let ty = |y: f32| cy + y * sc;
+    let open_rad = 36.0_f32.to_radians();
+    let (s_ang, c_ang) = open_rad.sin_cos();
+    let side = if left_side { -1.0f32 } else { 1.0f32 };
+    let hx = tx(hinge_x);
+    let hy = ty(hinge_y);
+    let closed_x = tx(hinge_x);
+    let closed_y = ty(hinge_y + door_len);
+    let tip_x = tx(hinge_x + side * door_len * s_ang);
+    let tip_y = ty(hinge_y + door_len * c_ang);
+
+    // 1. Translucent cabin light-spill wedge
+    r.push_convex_poly(
+        &[(hx, hy), (closed_x, closed_y), (tip_x, tip_y)],
+        rgba(rgb, (0.22 * vis * day_boost).min(1.0)),
+    );
+    // 2. Hinge sweep arc connecting closed latch to open door tip
+    let (a0, a1) = if left_side {
+        (PI * 0.5, PI * 0.5 + open_rad)
+    } else {
+        (PI * 0.5 - open_rad, PI * 0.5)
+    };
+    r.push_arc_stroke(
+        hx,
+        hy,
+        door_len * sc,
+        a0,
+        a1,
+        1.4,
+        rgba(rgb, (0.45 * vis).min(1.0)),
+        12,
+        false,
+    );
+    // 3. Glowing open-door wing
+    let glow_col = rgba(rgb, (0.30 * vis * day_boost).min(1.0));
+    r.begin_path(hx, hy, glow_col);
+    r.path_line_to(tip_x, tip_y, glow_col);
+    r.stroke_path_glow(7.5, 0.28, false);
+    r.push_segment(
+        hx,
+        hy,
+        tip_x,
+        tip_y,
+        3.2,
+        rgba(rgb, (0.98 * vis).min(1.0)),
+        true,
+    );
+    // 4. Tip glow + bright specular bead
+    r.push_radial_glow(
+        tip_x,
+        tip_y,
+        13.0,
+        0.16,
+        rgba(rgb, (0.58 * vis * day_boost).min(1.0)),
+    );
+    r.push_disc(tip_x, tip_y, 2.6, rgba(RGB_WHITE, vis));
+}
+
+/// Draw one crisp amber turn-signal chevron pointing outward (`<` on left, `>` on right).
+fn push_turn_chevron(
+    r: &mut RibbonBatcher,
+    cx: f32,
+    cy: f32,
+    left_side: bool,
+    alpha: f32,
+    day_boost: f32,
+) {
+    let dir = if left_side { -1.0f32 } else { 1.0f32 };
+    let tip_x = cx + dir * 6.5;
+    let back_x = cx - dir * 2.5;
+    r.push_radial_glow(
+        cx,
+        cy,
+        16.0,
+        0.14,
+        rgba(RGB_AMBER_MID, (0.44 * alpha * day_boost).min(1.0)),
+    );
+    let col = rgba(RGB_AMBER_RIB, (0.98 * alpha).min(1.0));
+    r.begin_path(back_x, cy - 6.0, col);
+    r.path_line_to(tip_x, cy, col);
+    r.path_line_to(back_x, cy + 6.0, col);
+    r.stroke_path(2.6, false, true);
+}
+
 impl KodoRenderer {
     pub(super) fn draw_vehicle_plane(
         &mut self,
@@ -1377,6 +1522,9 @@ impl KodoRenderer {
             VehicleTab::IEloop => self.draw_vehicle_ieloop_tab(f, veh_vis, text_a, day_boost),
             VehicleTab::Economy => {
                 self.draw_vehicle_economy_tab(engine, f, veh_vis, text_a, day_boost);
+            }
+            VehicleTab::Status => {
+                self.draw_vehicle_status_tab(f, veh_vis, text_a, day_boost);
             }
             VehicleTab::Maintenance => {
                 self.draw_vehicle_maintenance_tab(engine, f, veh_vis, text_a, day_boost);
@@ -2848,6 +2996,756 @@ impl KodoRenderer {
                         );
                     }
                 }
+            }
+        }
+    }
+
+    fn draw_vehicle_status_tab(
+        &mut self,
+        f: &KodoFrameState,
+        vis: f32,
+        text_a: f32,
+        day_boost: f32,
+    ) {
+        let tel = &f.vehicle_tel;
+        let status = &tel.status;
+        let (warnings, warn_count) = tel.status_warnings();
+        let highest_sev = (warn_count > 0).then_some(warnings[0].severity);
+        let has_tel = status.has_any_telemetry();
+        let tpms_warn = status.tpms_warning_active();
+        let moving = tel.speed_kph_x10 >= DOOR_AJAR_MOVING_KPH_X10;
+        let pulse_slow = 0.5 + 0.5 * (f.time_s * 2.4).sin();
+        let pulse_fast = 0.5 + 0.5 * (f.time_s * 4.8).sin();
+
+        let cx = 180.0f32;
+        let cy = 274.0f32;
+        let sc = 0.88f32;
+        let tx = |x: f32| cx + x * sc;
+        let ty = |y: f32| cy + y * sc;
+
+        // ── 1. Left Stage: Top-Down BM Mazda3 Chassis + 5 Live Extended-Telemetry Overlays ──
+        let (aura_rgb, aura_a) = match highest_sev {
+            Some(VehicleWarningSeverity::Critical) => (RGB_CRIMSON_SOFT, 0.17 + 0.06 * pulse_fast),
+            Some(VehicleWarningSeverity::Amber) => (RGB_AMBER_MID, 0.14 + 0.04 * pulse_slow),
+            None if has_tel => (RGB_EMERALD, 0.11),
+            None => (RGB_SLATE_DIM, 0.07),
+        };
+        self.ribbons.push_radial_glow(
+            cx,
+            cy,
+            156.0 * sc,
+            0.018,
+            rgba(aura_rgb, (aura_a * vis * day_boost).min(1.0)),
+        );
+
+        // Overlay 4 (under-wheel halo): Indirect ABS TPMS highlights ALL 4 wheels identically!
+        if tpms_warn {
+            let tpms_a = (0.34 + 0.12 * pulse_fast) * vis * day_boost;
+            for &(wx, wy) in &[(-64.0, -92.0), (64.0, -92.0), (-64.0, 92.0), (64.0, 92.0)] {
+                self.ribbons.push_radial_glow(
+                    tx(wx),
+                    ty(wy),
+                    48.0 * sc,
+                    0.048,
+                    rgba(RGB_AMBER_MID, tpms_a.min(1.0)),
+                );
+            }
+        }
+
+        // Overlay 2a (projected forward cones underneath chassis outline): Low & High Beams
+        let high_beams = status.high_beams_on();
+        let low_beams = status.low_beams_on();
+        if high_beams {
+            for side in [-1.0f32, 1.0] {
+                let bx0 = tx(side * 28.0);
+                let bx1 = tx(side * 46.0);
+                let fx0 = tx(side * 16.0);
+                let fx1 = tx(side * 76.0);
+                let y_near = ty(-152.0);
+                let y_far = ty(-228.0);
+                self.ribbons.push_trapezoid_grad(
+                    (fx0.min(fx1), y_far),
+                    (fx0.max(fx1), y_far),
+                    (bx0.min(bx1), y_near),
+                    (bx0.max(bx1), y_near),
+                    rgba(RGB_SKY_CYAN, 0.0),
+                    rgba(RGB_SKY_BRIGHT, (0.42 * vis * day_boost).min(1.0)),
+                );
+                // Crisp inner high-beam core beam
+                let cx0 = tx(side * 33.0);
+                let cx1 = tx(side * 42.0);
+                let cfx0 = tx(side * 26.0);
+                let cfx1 = tx(side * 56.0);
+                self.ribbons.push_trapezoid_grad(
+                    (cfx0.min(cfx1), y_far + 6.0),
+                    (cfx0.max(cfx1), y_far + 6.0),
+                    (cx0.min(cx1), y_near),
+                    (cx0.max(cx1), y_near),
+                    rgba(RGB_ICE_LIGHT, 0.0),
+                    rgba(RGB_WHITE, (0.48 * vis * day_boost).min(1.0)),
+                );
+            }
+        } else if low_beams {
+            for side in [-1.0f32, 1.0] {
+                let bx0 = tx(side * 29.0);
+                let bx1 = tx(side * 46.0);
+                let fx0 = tx(side * 20.0);
+                let fx1 = tx(side * 68.0);
+                let y_near = ty(-152.0);
+                let y_far = ty(-212.0);
+                self.ribbons.push_trapezoid_grad(
+                    (fx0.min(fx1), y_far),
+                    (fx0.max(fx1), y_far),
+                    (bx0.min(bx1), y_near),
+                    (bx0.max(bx1), y_near),
+                    rgba(RGB_ICE_LIGHT, 0.0),
+                    rgba(RGB_SILVER_BRIGHT, (0.30 * vis * day_boost).min(1.0)),
+                );
+            }
+        }
+
+        // Shared top-down Mazda3 CAD chassis base (reused identically with Maintenance)
+        let body_stroke = if has_tel {
+            [208.0 / 255.0, 226.0 / 255.0, 246.0 / 255.0, 0.56 * vis]
+        } else {
+            [176.0 / 255.0, 194.0 / 255.0, 214.0 / 255.0, 0.36 * vis]
+        };
+        let crease_col = [186.0 / 255.0, 206.0 / 255.0, 230.0 / 255.0, 0.22 * vis];
+        let wheel_fill = if tpms_warn {
+            rgba(RGB_AMBER_MID, (0.36 + 0.14 * pulse_fast) * vis)
+        } else {
+            [148.0 / 255.0, 163.0 / 255.0, 184.0 / 255.0, 0.12 * vis]
+        };
+        let wheel_stroke = if tpms_warn {
+            rgba(RGB_AMBER_RIB, vis)
+        } else {
+            [186.0 / 255.0, 206.0 / 255.0, 230.0 / 255.0, 0.34 * vis]
+        };
+        push_top_down_mazda_chassis_base(
+            &mut self.ribbons,
+            cx,
+            cy,
+            sc,
+            body_stroke,
+            1.7,
+            crease_col,
+            1.1,
+            wheel_fill,
+            wheel_stroke,
+            if tpms_warn { 2.3 } else { 1.4 },
+            vis,
+        );
+
+        // Overlay 2b: Exterior Lamp jewels (Low/High, Park, Headlight Fault, Brake + CHMSL, Turn/Hazard)
+        if high_beams || low_beams {
+            let lamp_rgb = if high_beams {
+                RGB_SKY_BRIGHT
+            } else {
+                RGB_WHITE
+            };
+            for side in [-1.0f32, 1.0] {
+                self.ribbons.push_radial_glow(
+                    tx(side * 38.0),
+                    ty(-152.0),
+                    15.0,
+                    0.16,
+                    rgba(lamp_rgb, (0.62 * vis * day_boost).min(1.0)),
+                );
+                self.ribbons
+                    .push_disc(tx(side * 38.0), ty(-152.0), 3.4, rgba(RGB_WHITE, vis));
+            }
+        }
+        if status.park_lamps_on() {
+            for side in [-1.0f32, 1.0] {
+                self.ribbons.push_radial_glow(
+                    tx(side * 46.0),
+                    ty(-142.0),
+                    11.0,
+                    0.16,
+                    rgba(RGB_AMBER_WARM, (0.48 * vis * day_boost).min(1.0)),
+                );
+                self.ribbons.push_disc(
+                    tx(side * 46.0),
+                    ty(-142.0),
+                    2.6,
+                    rgba(RGB_AMBER_WARM, 0.92 * vis),
+                );
+                self.ribbons.push_segment(
+                    tx(side * 28.0),
+                    ty(150.0),
+                    tx(side * 46.0),
+                    ty(148.0),
+                    2.4,
+                    rgba(RGB_CRIMSON_SOFT, 0.65 * vis),
+                    true,
+                );
+            }
+        }
+        if status.headlight_fault_active() {
+            let fa = (0.55 + 0.45 * pulse_fast) * vis * day_boost;
+            for side in [-1.0f32, 1.0] {
+                self.ribbons.push_radial_glow(
+                    tx(side * 38.0),
+                    ty(-152.0),
+                    19.0,
+                    0.12,
+                    rgba(RGB_AMBER_MID, (0.62 * fa).min(1.0)),
+                );
+                self.ribbons.push_arc_stroke(
+                    tx(side * 38.0),
+                    ty(-152.0),
+                    8.5,
+                    0.0,
+                    TAU,
+                    1.8,
+                    rgba(RGB_AMBER_RIB, fa.min(1.0)),
+                    16,
+                    false,
+                );
+            }
+        }
+        if status.brake_lamp_on() {
+            let brk_glow = rgba(RGB_CRIMSON_DANGER, (0.48 * vis * day_boost).min(1.0));
+            let brk_core = rgba(RGB_CRIMSON_SOFT, (0.98 * vis).min(1.0));
+            for side in [-1.0f32, 1.0] {
+                let x0 = tx(side * 24.0);
+                let x1 = tx(side * 48.0);
+                self.ribbons.begin_path(x0, ty(150.0), brk_glow);
+                self.ribbons.path_line_to(x1, ty(147.0), brk_glow);
+                self.ribbons.stroke_path_glow(9.5, 0.25, false);
+                self.ribbons
+                    .push_segment(x0, ty(150.0), x1, ty(147.0), 3.6, brk_core, true);
+            }
+            // High-mount CHMSL brake bar centered across the rear hatch glass
+            self.ribbons.begin_path(tx(-20.0), ty(124.0), brk_glow);
+            self.ribbons.path_line_to(tx(20.0), ty(124.0), brk_glow);
+            self.ribbons.stroke_path_glow(8.0, 0.28, false);
+            self.ribbons.push_segment(
+                tx(-20.0),
+                ty(124.0),
+                tx(20.0),
+                ty(124.0),
+                3.2,
+                rgba(RGB_CRIMSON_TEXT, vis),
+                true,
+            );
+        }
+        let turn_blink = (0.46 + 0.54 * (0.5 + 0.5 * (f.time_s * 7.5).sin())) * vis;
+        if status.turn_left_active() {
+            push_turn_chevron(
+                &mut self.ribbons,
+                tx(-68.0),
+                ty(-142.0),
+                true,
+                turn_blink,
+                day_boost,
+            );
+            push_turn_chevron(
+                &mut self.ribbons,
+                tx(-60.0),
+                ty(156.0),
+                true,
+                turn_blink,
+                day_boost,
+            );
+        }
+        if status.turn_right_active() {
+            push_turn_chevron(
+                &mut self.ribbons,
+                tx(68.0),
+                ty(-142.0),
+                false,
+                turn_blink,
+                day_boost,
+            );
+            push_turn_chevron(
+                &mut self.ribbons,
+                tx(60.0),
+                ty(156.0),
+                false,
+                turn_blink,
+                day_boost,
+            );
+        }
+
+        // Overlay 1: 4 Cabin Doors Ajar (strictly 4 cabin doors, NEVER trunk/hood!)
+        let door_rgb = if moving {
+            RGB_CRIMSON_SOFT
+        } else {
+            RGB_AMBER_RIB
+        };
+        if status.body.driver_door_ajar() {
+            push_status_ajar_door(
+                &mut self.ribbons,
+                cx,
+                cy,
+                sc,
+                -58.0,
+                -42.0,
+                58.0,
+                true,
+                door_rgb,
+                vis,
+                day_boost,
+            );
+        }
+        if status.body.passenger_door_ajar() {
+            push_status_ajar_door(
+                &mut self.ribbons,
+                cx,
+                cy,
+                sc,
+                58.0,
+                -42.0,
+                58.0,
+                false,
+                door_rgb,
+                vis,
+                day_boost,
+            );
+        }
+        if status.body.rear_left_door_ajar() {
+            push_status_ajar_door(
+                &mut self.ribbons,
+                cx,
+                cy,
+                sc,
+                -58.0,
+                24.0,
+                52.0,
+                true,
+                door_rgb,
+                vis,
+                day_boost,
+            );
+        }
+        if status.body.rear_right_door_ajar() {
+            push_status_ajar_door(
+                &mut self.ribbons,
+                cx,
+                cy,
+                sc,
+                58.0,
+                24.0,
+                52.0,
+                false,
+                door_rgb,
+                vis,
+                day_boost,
+            );
+        }
+
+        // Overlay 3: BSM / RCTA rear-quarter sweeping radar arcs (`r = 22, 34, 46 * sc` off `(±66, +118)`)
+        let radar_radii = [22.0f32, 34.0, 46.0];
+        if status.bsm_rcta_left_active() {
+            let ox = tx(-66.0);
+            let oy = ty(118.0);
+            self.ribbons.push_radial_glow(
+                ox,
+                oy,
+                42.0 * sc,
+                0.045,
+                rgba(RGB_AMBER_MID, (0.28 * vis * day_boost).min(1.0)),
+            );
+            for (ri, &rad) in radar_radii.iter().enumerate() {
+                let wave = 0.48 + 0.52 * (0.5 + 0.5 * (f.time_s * 5.2 - (ri as f32) * 1.1).sin());
+                let col = rgba(RGB_AMBER_RIB, (0.94 * wave * vis).min(1.0));
+                self.ribbons.push_arc_stroke(
+                    ox,
+                    oy,
+                    rad * sc,
+                    1.92, // ~110 deg (rear-left)
+                    3.40, // ~195 deg (outward-left)
+                    2.6 - (ri as f32) * 0.25,
+                    col,
+                    14,
+                    true,
+                );
+            }
+        }
+        if status.bsm_rcta_right_active() {
+            let ox = tx(66.0);
+            let oy = ty(118.0);
+            self.ribbons.push_radial_glow(
+                ox,
+                oy,
+                42.0 * sc,
+                0.045,
+                rgba(RGB_AMBER_MID, (0.28 * vis * day_boost).min(1.0)),
+            );
+            for (ri, &rad) in radar_radii.iter().enumerate() {
+                let wave = 0.48 + 0.52 * (0.5 + 0.5 * (f.time_s * 5.2 - (ri as f32) * 1.1).sin());
+                let col = rgba(RGB_AMBER_RIB, (0.94 * wave * vis).min(1.0));
+                self.ribbons.push_arc_stroke(
+                    ox,
+                    oy,
+                    rad * sc,
+                    -0.26, // ~-15 deg (outward-right)
+                    1.22,  // ~70 deg (rear-right)
+                    2.6 - (ri as f32) * 0.25,
+                    col,
+                    14,
+                    true,
+                );
+            }
+        }
+
+        // Overlay 5: Optional centered `"Driver {d}"` caption strictly when `driver_id() == Some(1..=5)`
+        if let Some(driver) = status.keyless.driver_id() {
+            self.str_buf.clear();
+            let _ = write!(self.str_buf, "Driver {driver}");
+            self.text.push_text(
+                self.str_buf.as_str(),
+                180.0,
+                448.0,
+                FontWeight::Regular,
+                22.0,
+                TextAlign::Center,
+                rgba(RGB_SLATE_TEXT, 0.86 * text_a),
+            );
+        }
+
+        // ── 2. Subtle Vertical Light Seam (`x = 344, y = 114..446`) ──────────────────────────
+        self.ribbons.push_tapered_v_beam(
+            VEHICLE_MAINT_DIVIDER_X,
+            280.0,
+            166.0,
+            1.5,
+            1.8,
+            1.4,
+            [1.0, 1.0, 1.0, 0.14 * vis],
+            20,
+        );
+
+        // ── 3. Right Stage (`x = 368.0..754.0`, strictly `>= 22.0 px` ISO 15008 typography) ─
+        if warn_count == 0 {
+            // Calm Mode: "All Systems Normal" (when any valid_mask != 0) or "Waiting for Telemetry"
+            let hdr_y = 132.0;
+            let ring_cx = 386.0;
+            if has_tel {
+                self.ribbons.push_radial_glow(
+                    ring_cx,
+                    hdr_y,
+                    26.0,
+                    0.09,
+                    rgba(RGB_EMERALD, (0.30 * vis * day_boost).min(1.0)),
+                );
+                self.ribbons.push_arc_stroke(
+                    ring_cx,
+                    hdr_y,
+                    15.0,
+                    0.0,
+                    TAU,
+                    2.0,
+                    rgba(RGB_EMERALD_BRIGHT, 0.90 * vis),
+                    24,
+                    false,
+                );
+                let chk_col = rgba(RGB_MINT_SOFT, vis);
+                self.ribbons.begin_path(ring_cx - 6.0, hdr_y + 0.5, chk_col);
+                self.ribbons
+                    .path_line_to(ring_cx - 1.5, hdr_y + 5.0, chk_col);
+                self.ribbons
+                    .path_line_to(ring_cx + 6.8, hdr_y - 4.8, chk_col);
+                self.ribbons.stroke_path(2.4, false, true);
+                self.text.push_text(
+                    "All Systems Normal",
+                    416.0,
+                    hdr_y,
+                    FontWeight::Semibold,
+                    28.0,
+                    TextAlign::Left,
+                    rgba(RGB_WHITE, text_a),
+                );
+            } else {
+                self.ribbons.push_arc_stroke(
+                    ring_cx,
+                    hdr_y,
+                    15.0,
+                    0.0,
+                    TAU,
+                    1.8,
+                    rgba(RGB_SILVER_COOL, 0.45 * vis),
+                    24,
+                    false,
+                );
+                self.ribbons
+                    .push_disc(ring_cx, hdr_y, 3.2, rgba(RGB_SILVER_COOL, 0.55 * vis));
+                self.text.push_text(
+                    "Waiting for Telemetry",
+                    416.0,
+                    hdr_y,
+                    FontWeight::Semibold,
+                    27.0,
+                    TextAlign::Left,
+                    rgba(RGB_SLATE_LIGHT, 0.88 * text_a),
+                );
+            }
+
+            // Quiet separator below status header
+            self.ribbons.push_segment(
+                368.0,
+                168.0,
+                754.0,
+                168.0,
+                1.0,
+                [1.0, 1.0, 1.0, 0.12 * vis],
+                false,
+            );
+
+            // 4 scannable two-column summary rows (`Doors`, `Tires (ABS)`, `Safety / ADAS`, `Key & Lights`)
+            let doors_obs = (status.body.valid_mask & BODY_VALID_DOORS) != 0;
+            let tpms_obs = (status.safety.valid_mask & SAFETY_VALID_TPMS) != 0;
+            let adas_obs = status.safety_adas_observed();
+            let key_lights_obs = status.key_or_lights_observed();
+
+            let mut key_lights_val = StackStr::<32>::new();
+            if key_lights_obs {
+                let has_key = (status.keyless.valid_mask & KEYLESS_VALID_STATUS) != 0;
+                let has_lights = (status.body.valid_mask & BODY_VALID_LIGHTS_WIPERS) != 0;
+                let light_str = if has_lights {
+                    if status.high_beams_on() {
+                        Some("High Beams")
+                    } else if status.low_beams_on() {
+                        Some("Low Beams")
+                    } else if status.park_lamps_on() {
+                        Some("Park Lamps")
+                    } else {
+                        Some("Lights Off")
+                    }
+                } else {
+                    None
+                };
+                let key_str = if has_key {
+                    if status.keyless.is_key_green() {
+                        Some("Key OK")
+                    } else {
+                        Some("Key Ready")
+                    }
+                } else {
+                    None
+                };
+                match (key_str, light_str) {
+                    (Some(k), Some(l)) => {
+                        let _ = write!(key_lights_val, "{k} · {l}");
+                    }
+                    (Some(k), None) => {
+                        let _ = write!(key_lights_val, "{k}");
+                    }
+                    (None, Some(l)) => {
+                        let _ = write!(key_lights_val, "{l}");
+                    }
+                    (None, None) => {
+                        let _ = write!(key_lights_val, "Active");
+                    }
+                }
+            } else {
+                let _ = write!(key_lights_val, "—");
+            }
+
+            let rows: [(&str, &str, bool, [f32; 3]); 4] = [
+                (
+                    "Doors",
+                    if doors_obs { "All Closed" } else { "—" },
+                    doors_obs,
+                    RGB_MINT_SOFT,
+                ),
+                (
+                    "Tires (ABS)",
+                    if tpms_obs { "Normal" } else { "—" },
+                    tpms_obs,
+                    RGB_MINT_SOFT,
+                ),
+                (
+                    "Safety / ADAS",
+                    if !adas_obs {
+                        "—"
+                    } else if status.bsm_system_off() {
+                        "BSM Off"
+                    } else {
+                        "Ready"
+                    },
+                    adas_obs,
+                    if status.bsm_system_off() {
+                        RGB_SLATE_LIGHT
+                    } else {
+                        RGB_MINT_SOFT
+                    },
+                ),
+                (
+                    "Key & Lights",
+                    key_lights_val.as_str(),
+                    key_lights_obs,
+                    if status.low_beams_on() || status.high_beams_on() {
+                        RGB_ICE_LIGHT
+                    } else {
+                        RGB_SILVER_BRIGHT
+                    },
+                ),
+            ];
+
+            for (i, &(label, val, observed, val_rgb)) in rows.iter().enumerate() {
+                let ry = 212.0 + (i as f32) * 64.0;
+                if i > 0 {
+                    self.ribbons.push_segment(
+                        368.0,
+                        ry - 32.0,
+                        754.0,
+                        ry - 32.0,
+                        1.0,
+                        [1.0, 1.0, 1.0, 0.07 * vis],
+                        false,
+                    );
+                }
+                self.text.push_text(
+                    label,
+                    368.0,
+                    ry,
+                    FontWeight::Regular,
+                    23.0,
+                    TextAlign::Left,
+                    rgba(RGB_SLATE_TEXT, 0.88 * text_a),
+                );
+                self.text.push_truncated(
+                    val,
+                    242.0,
+                    754.0,
+                    ry,
+                    if observed {
+                        FontWeight::Medium
+                    } else {
+                        FontWeight::Regular
+                    },
+                    23.0,
+                    TextAlign::Right,
+                    if observed {
+                        rgba(val_rgb, 0.96 * text_a)
+                    } else {
+                        rgba(RGB_SLATE_LIGHT, 0.62 * text_a)
+                    },
+                );
+            }
+        } else {
+            // Active Warning Mode: severity beacon header + up to 4 borderless feathered cards
+            let hdr_y = 122.0;
+            let top_crit = highest_sev == Some(VehicleWarningSeverity::Critical);
+            let hdr_rgb = if top_crit {
+                RGB_CRIMSON_SOFT
+            } else {
+                RGB_AMBER_FOCUS
+            };
+            self.ribbons.push_radial_glow(
+                380.0,
+                hdr_y,
+                16.0,
+                0.12,
+                rgba(
+                    hdr_rgb,
+                    ((0.44 + 0.16 * pulse_fast) * vis * day_boost).min(1.0),
+                ),
+            );
+            self.ribbons
+                .push_disc(380.0, hdr_y, 6.0, rgba(hdr_rgb, vis));
+            self.str_buf.clear();
+            if warn_count == 1 {
+                let _ = write!(self.str_buf, "1 Active Warning");
+            } else {
+                let _ = write!(self.str_buf, "{warn_count} Active Warnings");
+            }
+            self.text.push_text(
+                self.str_buf.as_str(),
+                400.0,
+                hdr_y,
+                FontWeight::Semibold,
+                26.0,
+                TextAlign::Left,
+                rgba(RGB_WHITE, text_a),
+            );
+
+            let card_ys = [182.0f32, 252.0, 322.0, 392.0];
+            for (i, w) in warnings.iter().take(warn_count.min(4)).enumerate() {
+                let card_y = card_ys[i];
+                let is_crit = w.severity == VehicleWarningSeverity::Critical;
+                let (spine_rgb, wash_rgb, wash_a, sub_rgb) = if is_crit {
+                    (RGB_CRIMSON_SOFT, RGB_CRIMSON_SOFT, 0.13, RGB_CRIMSON_TEXT)
+                } else {
+                    (RGB_AMBER_FOCUS, RGB_AMBER_MID, 0.10, RGB_AMBER_WARM)
+                };
+
+                // Borderless vertical-feathered Kodo tint wash (`y = card_y ± 30`)
+                let wa = (wash_a * vis * day_boost).min(1.0);
+                self.ribbons.push_gradient_rect(
+                    368.0,
+                    card_y - 30.0,
+                    754.0,
+                    card_y,
+                    [wash_rgb[0], wash_rgb[1], wash_rgb[2], 0.0],
+                    rgba(wash_rgb, wa),
+                );
+                self.ribbons.push_gradient_rect(
+                    368.0,
+                    card_y,
+                    754.0,
+                    card_y + 30.0,
+                    rgba(wash_rgb, wa),
+                    [wash_rgb[0], wash_rgb[1], wash_rgb[2], 0.0],
+                );
+
+                // Luminous left spine (`3.0 px` core + `9.0 px` glow)
+                let sg = rgba(spine_rgb, (0.28 * vis * day_boost).min(1.0));
+                self.ribbons.begin_path(369.5, card_y - 22.0, sg);
+                self.ribbons.path_line_to(369.5, card_y + 22.0, sg);
+                self.ribbons.stroke_path_glow(9.0, 0.28, false);
+                self.ribbons.push_segment(
+                    369.5,
+                    card_y - 22.0,
+                    369.5,
+                    card_y + 22.0,
+                    3.0,
+                    rgba(spine_rgb, (0.96 * vis).min(1.0)),
+                    true,
+                );
+
+                // 24 px Semibold title + 22 px Regular subtitle (`push_truncated(..., 374.0)`)
+                self.text.push_truncated(
+                    w.title.as_str(),
+                    374.0,
+                    382.0,
+                    card_y - 11.0,
+                    FontWeight::Semibold,
+                    24.0,
+                    TextAlign::Left,
+                    rgba(RGB_WHITE, text_a),
+                );
+                self.text.push_truncated(
+                    w.subtitle.as_str(),
+                    374.0,
+                    382.0,
+                    card_y + 15.0,
+                    FontWeight::Regular,
+                    22.0,
+                    TextAlign::Left,
+                    rgba(sub_rgb, 0.92 * text_a),
+                );
+            }
+
+            if warn_count > 4 {
+                let extra = warn_count - 4;
+                self.str_buf.clear();
+                if extra == 1 {
+                    let _ = write!(self.str_buf, "+1 more warning");
+                } else {
+                    let _ = write!(self.str_buf, "+{extra} more warnings");
+                }
+                self.text.push_text(
+                    self.str_buf.as_str(),
+                    380.0,
+                    446.0,
+                    FontWeight::Regular,
+                    22.0,
+                    TextAlign::Left,
+                    rgba(RGB_SLATE_TEXT, 0.84 * text_a),
+                );
             }
         }
     }

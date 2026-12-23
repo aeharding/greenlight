@@ -127,18 +127,38 @@ impl AlsaPipeSink {
         &self.config
     }
 
-    fn terminate_child(&mut self, force_kill: bool) {
+    fn terminate_child(&mut self, force_kill: bool) -> io::Result<()> {
         // Close stdin first so `aplay` sees EOF immediately.
         drop(self.stdin.take());
         if let Some(mut child) = self.child.take() {
-            if force_kill {
-                let _ = child.kill();
-            } else if child.try_wait().ok().flatten().is_none() {
-                // Avoid hanging shutdown/pause if ALSA driver is stalled.
-                let _ = child.kill();
+            let mut kill_err: Option<io::Error> = None;
+            let needs_kill = if force_kill {
+                true
+            } else {
+                match child.try_wait() {
+                    Ok(Some(_)) => false,
+                    Ok(None) => true,
+                    Err(err) => {
+                        kill_err = Some(err);
+                        true
+                    }
+                }
+            };
+            if needs_kill
+                && let Err(err) = child.kill()
+                && err.kind() != io::ErrorKind::InvalidInput
+                && kill_err.is_none()
+            {
+                kill_err = Some(err);
             }
-            let _ = child.wait();
+            if let Err(err) = child.wait() {
+                return Err(kill_err.unwrap_or(err));
+            }
+            if let Some(err) = kill_err {
+                return Err(err);
+            }
         }
+        Ok(())
     }
 
     fn spawn_aplay(&self, sample_rate_hz: u32, channels: u8) -> io::Result<Child> {
@@ -202,11 +222,23 @@ impl AudioOutSink for AlsaPipeSink {
                 ),
             ));
         }
-        self.terminate_child(true);
+        if let Err(err) = self.terminate_child(true) {
+            eprintln!("[greenlight-media] AlsaPipeSink reap warning during open: {err}");
+        }
         let mut child = self.spawn_aplay(sample_rate_hz, channels)?;
         let stdin = child.stdin.take().ok_or_else(|| {
-            let _ = child.kill();
-            let _ = child.wait();
+            if let Err(err) = child.kill()
+                && err.kind() != io::ErrorKind::InvalidInput
+            {
+                eprintln!(
+                    "[greenlight-media] AlsaPipeSink kill warning after stdin missing: {err}"
+                );
+            }
+            if let Err(err) = child.wait() {
+                eprintln!(
+                    "[greenlight-media] AlsaPipeSink wait warning after stdin missing: {err}"
+                );
+            }
             io::Error::other("aplay stdin pipe unavailable")
         })?;
         self.active_sample_rate = sample_rate_hz;
@@ -237,7 +269,11 @@ impl AudioOutSink for AlsaPipeSink {
                 self.byte_buf.extend_from_slice(&s.to_le_bytes());
             }
             if let Err(err) = stdin.write_all(&self.byte_buf) {
-                self.terminate_child(true);
+                if let Err(reap_err) = self.terminate_child(true) {
+                    eprintln!(
+                        "[greenlight-media] AlsaPipeSink reap warning after write error: {reap_err}"
+                    );
+                }
                 return Err(err);
             }
         }
@@ -246,8 +282,7 @@ impl AudioOutSink for AlsaPipeSink {
 
     fn pause(&mut self) -> io::Result<()> {
         // Release the hardware ALSA device promptly when paused so CarPlay/Nav/BT never stall.
-        self.terminate_child(true);
-        Ok(())
+        self.terminate_child(true)
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -261,8 +296,7 @@ impl AudioOutSink for AlsaPipeSink {
     }
 
     fn close(&mut self) -> io::Result<()> {
-        self.terminate_child(false);
-        Ok(())
+        self.terminate_child(false)
     }
 
     fn is_open(&self) -> bool {
@@ -272,7 +306,9 @@ impl AudioOutSink for AlsaPipeSink {
 
 impl Drop for AlsaPipeSink {
     fn drop(&mut self) {
-        self.terminate_child(true);
+        if let Err(err) = self.terminate_child(true) {
+            eprintln!("[greenlight-media] AlsaPipeSink reap warning on drop: {err}");
+        }
     }
 }
 
@@ -292,7 +328,9 @@ pub struct MockAudioSink {
     captured: VecDeque<i16>,
     inject_open_error: Option<io::ErrorKind>,
     inject_write_error: Option<io::ErrorKind>,
+    inject_pause_error: Option<io::ErrorKind>,
     inject_flush_error: Option<io::ErrorKind>,
+    inject_close_error: Option<io::ErrorKind>,
 }
 
 impl Default for MockAudioSink {
@@ -317,7 +355,9 @@ impl MockAudioSink {
             captured: VecDeque::new(),
             inject_open_error: None,
             inject_write_error: None,
+            inject_pause_error: None,
             inject_flush_error: None,
+            inject_close_error: None,
         }
     }
 
@@ -329,8 +369,16 @@ impl MockAudioSink {
         self.inject_write_error = Some(kind);
     }
 
+    pub fn inject_next_pause_error(&mut self, kind: io::ErrorKind) {
+        self.inject_pause_error = Some(kind);
+    }
+
     pub fn inject_next_flush_error(&mut self, kind: io::ErrorKind) {
         self.inject_flush_error = Some(kind);
+    }
+
+    pub fn inject_next_close_error(&mut self, kind: io::ErrorKind) {
+        self.inject_close_error = Some(kind);
     }
 
     pub fn sample_rate_hz(&self) -> u32 {
@@ -432,6 +480,9 @@ impl AudioOutSink for MockAudioSink {
     fn pause(&mut self) -> io::Result<()> {
         self.is_open = false;
         self.pause_count += 1;
+        if let Some(kind) = self.inject_pause_error.take() {
+            return Err(io::Error::new(kind, "injected mock sink pause error"));
+        }
         Ok(())
     }
 
@@ -447,6 +498,9 @@ impl AudioOutSink for MockAudioSink {
     fn close(&mut self) -> io::Result<()> {
         self.is_open = false;
         self.close_count += 1;
+        if let Some(kind) = self.inject_close_error.take() {
+            return Err(io::Error::new(kind, "injected mock sink close error"));
+        }
         Ok(())
     }
 

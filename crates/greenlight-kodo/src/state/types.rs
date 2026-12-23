@@ -2,8 +2,9 @@
 
 use greenlight_compositor::HudManeuver;
 use mzd_protocol::{
-    AudioEqParam, EnergyEconomyEvent, IgnitionState, MaintenanceAction, MaintenanceEvent,
-    PowertrainTelemetry, UsbUpdateMode, VehicleGear, VehicleSettingKey, VehicleSettingValue,
+    AudioEqParam, BodyLightingWipersEvent, EnergyEconomyEvent, IgnitionState, KeylessDriverEvent,
+    MaintenanceAction, MaintenanceEvent, PowertrainTelemetry, SafetyAdasEvent, UsbUpdateMode,
+    VehicleGear, VehicleSettingKey, VehicleSettingValue,
 };
 
 use super::data::{
@@ -242,18 +243,22 @@ pub enum Screen {
     Reverse,
 }
 
-/// Active tab inside the native 3-tab Kodo Obsidian Vehicle app (`Screen::Vehicle`, Wave 29).
+/// Active tab inside the native 4-tab Kodo Obsidian Vehicle app (`Screen::Vehicle`).
+///
+/// Order: `i-ELOOP | Economy | Status | Maintenance` when i-ELOOP is equipped, or
+/// `Economy | Status | Maintenance` on trims without i-ELOOP.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum VehicleTab {
     #[default]
     IEloop = 0,
     Economy = 1,
-    Maintenance = 2,
+    Status = 2,
+    Maintenance = 3,
 }
 
 impl VehicleTab {
-    pub const ALL: [Self; 3] = [Self::IEloop, Self::Economy, Self::Maintenance];
+    pub const ALL: [Self; 4] = [Self::IEloop, Self::Economy, Self::Status, Self::Maintenance];
 
     #[inline]
     pub const fn index(self) -> usize {
@@ -265,6 +270,7 @@ impl VehicleTab {
         match idx {
             0 => Self::IEloop,
             1 => Self::Economy,
+            2 => Self::Status,
             _ => Self::Maintenance,
         }
     }
@@ -274,7 +280,19 @@ impl VehicleTab {
         match self {
             Self::IEloop => "i-ELOOP",
             Self::Economy => "Economy",
+            Self::Status => "Status",
             Self::Maintenance => "Maintenance",
+        }
+    }
+
+    /// Per-tab tapered top-bar underline beam `(glow_half_w, core_half_w)` in logical pixels.
+    #[inline]
+    pub const fn beam_radii(self) -> (f32, f32) {
+        match self {
+            Self::IEloop => (44.0, 40.0),
+            Self::Economy => (48.0, 44.0),
+            Self::Status => (36.0, 32.0),
+            Self::Maintenance => (62.0, 58.0),
         }
     }
 
@@ -282,7 +300,7 @@ impl VehicleTab {
     #[inline]
     pub const fn action_count(self) -> usize {
         match self {
-            Self::IEloop => 0,
+            Self::IEloop | Self::Status => 0,
             Self::Economy => 2,
             Self::Maintenance => 3,
         }
@@ -1061,6 +1079,18 @@ pub enum KodoInput {
     /// hold the outgoing native screen crisp and emit `KodoAction::FocusCarPlay` instead of
     /// flashing the stale pre-take texture.
     SetCarPlayPostIdrGate(bool),
+    /// Extended telemetry `0x0019` (`EvtKeylessAndDriver`): driver slot `1..=5`, SmartKey battery /
+    /// absent / green ready flags.
+    KeylessAndDriverUpdated(KeylessDriverEvent),
+    /// Extended telemetry `0x001A` (`EvtBodyLightingWipers`): 4 cabin doors ajar, exterior lamps,
+    /// turn/hazard/stop lamps, wipers, washer/brake fluid, oil pressure warning.
+    BodyLightingWipersUpdated(BodyLightingWipersEvent),
+    /// Extended telemetry `0x001B` (`EvtSafetyAndAdas`): RCM/airbag/crash cutoff, BSM/RCTA,
+    /// indirect ABS TPMS, ABS/DSC lamps, SCBS/SmartBrake/CCM fault & blockage flags.
+    SafetyAndAdasUpdated(SafetyAdasEvent),
+    /// Clear extended telemetry state (`0x0019..=0x001B`) on HAL reconnect / fresh `HalHello` so
+    /// stale pre-restart warnings never linger across daemon restarts.
+    ResetExtendedTelemetry,
 }
 
 /// Zero-allocation `Copy` payload mirroring `mzd_protocol::VehicleSettingValue` for [`KodoAction`].

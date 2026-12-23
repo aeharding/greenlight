@@ -1315,3 +1315,102 @@ fn test_audit_regressions_p0_2_armv7_overflow_p0_3_shadow_mounts_p1_3_p2_1_p2_2(
     .expect("ID3v2.4 unsynchronised UTF-16 frame must decode cleanly");
     assert_eq!(mu.title, "Zoom");
 }
+
+#[test]
+fn test_playback_controller_fail_loud_sink_pause_and_close_errors() {
+    let mut ctrl = PlaybackController::new(
+        MockAudioSink::default(),
+        StaticTestFactory {
+            duration_ms: 10_000,
+            amplitude: 0.5,
+        },
+        RmsConfig::default(),
+    );
+    let track = TrackMetadata {
+        path: PathBuf::from("/mnt/usb/01_track.wav"),
+        file_name: "01_track.wav".into(),
+        format: AudioFormat::Wav,
+        title: "Track One".into(),
+        artist: "Artist".into(),
+        album: "Album".into(),
+        track_number: Some(1),
+        year: Some(2025),
+        duration_ms: 10_000,
+        sample_rate_hz: 48_000,
+        channels: 2,
+        bits_per_sample: 16,
+        bitrate_kbps: Some(1536),
+        format_badge: "16-BIT · WAV".into(),
+    };
+    ctrl.upsert_mount_tracks(PathBuf::from("/mnt/usb"), vec![track]);
+    assert_eq!(ctrl.sink_error_count(), 0);
+    assert_eq!(ctrl.last_sink_error(), None);
+
+    // 1. Injected sink `pause()` error is tracked fail-loudly while still pausing & releasing focus.
+    ctrl.play().expect("start playback");
+    let _ = ctrl.drain_hal_commands();
+    ctrl.sink_mut()
+        .inject_next_pause_error(io::ErrorKind::BrokenPipe);
+    ctrl.pause();
+    assert_eq!(ctrl.state(), PlaybackState::Paused);
+    assert_eq!(ctrl.focus_state(), MediaFocusState::Idle);
+    assert_eq!(ctrl.sink_error_count(), 1);
+    assert!(
+        ctrl.last_sink_error()
+            .is_some_and(|m| m.contains("pause (pause)"))
+    );
+    let cmds = ctrl.drain_hal_commands();
+    assert!(cmds.iter().any(|c| matches!(
+        c,
+        HalCommand::SetAudioFocus {
+            stream: AudioStream::Media,
+            active: false
+        }
+    )));
+
+    // 2. Injected sink `pause()` error during transient focus loss tracks error & preserves resume.
+    ctrl.clear_last_sink_error();
+    assert_eq!(ctrl.last_sink_error(), None);
+    ctrl.play().expect("resume playback");
+    ctrl.sink_mut()
+        .inject_next_pause_error(io::ErrorKind::Interrupted);
+    ctrl.on_transient_focus_lost();
+    assert_eq!(ctrl.state(), PlaybackState::Paused);
+    assert_eq!(ctrl.focus_state(), MediaFocusState::YieldedTransient);
+    assert_eq!(ctrl.sink_error_count(), 2);
+    assert!(
+        ctrl.last_sink_error()
+            .is_some_and(|m| m.contains("on_transient_focus_lost"))
+    );
+
+    // 3. Injected sink `close()` error during `yield_to_projection` tracks error & yields cleanly.
+    ctrl.on_transient_focus_regained().expect("regain");
+    let _ = ctrl.drain_hal_commands();
+    ctrl.sink_mut()
+        .inject_next_close_error(io::ErrorKind::Other);
+    ctrl.yield_to_projection();
+    assert_eq!(ctrl.state(), PlaybackState::Paused);
+    assert_eq!(ctrl.focus_state(), MediaFocusState::YieldedToProjection);
+    assert_eq!(ctrl.sink_error_count(), 3);
+    assert!(
+        ctrl.last_sink_error()
+            .is_some_and(|m| m.contains("yield_to_projection"))
+    );
+    assert!(
+        ctrl.drain_hal_commands().is_empty(),
+        "yield_to_projection must never emit ReleaseFocus even on sink close error"
+    );
+
+    // 4. Injected sink `close()` error during `stop()` tracks error & stops cleanly.
+    ctrl.play().expect("play before stop");
+    ctrl.sink_mut()
+        .inject_next_close_error(io::ErrorKind::PermissionDenied);
+    ctrl.stop();
+    assert_eq!(ctrl.state(), PlaybackState::Stopped);
+    assert_eq!(ctrl.focus_state(), MediaFocusState::Idle);
+    assert_eq!(ctrl.sink_error_count(), 4);
+    assert!(
+        ctrl.last_sink_error()
+            .is_some_and(|m| m.contains("abort_playback"))
+    );
+}

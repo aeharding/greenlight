@@ -845,3 +845,28 @@ fn test_madison_tile_clipped_polygons_have_zero_folded_corners_or_self_intersect
         "expected clipped road/arterial polylines across tiles"
     );
 }
+
+#[test]
+fn test_long_route_start_clamps_finite_eta() {
+    // Long transcontinental route ETA stays finite and non-zero.
+    let poly = vec![
+        GeoCoord::new(43.0747, -89.3841).unwrap(),
+        GeoCoord::new(34.0522, -118.2437).unwrap(),
+    ];
+    let plan = RoutePlan::new(
+        "long-route",
+        "Los Angeles",
+        poly.clone(),
+        vec![RouteStep {
+            maneuver: HudManeuver::Straight,
+            road_name: "US-151".into(),
+            target_coord: poly[1],
+            polyline_end_idx: 1,
+            speed_limit_kph: None,
+        }],
+    )
+    .expect("valid long route");
+    let mut eng = GuidanceEngine::default();
+    let upd = eng.start_route(plan).expect("start long route");
+    assert!(upd.eta_seconds > 10_000 && upd.eta_seconds < u32::MAX);
+}

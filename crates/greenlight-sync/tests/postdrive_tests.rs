@@ -1347,3 +1347,20 @@ fn curl_ota_transport_enforces_hardened_flags_streaming_cap_and_fail_closed_vali
         "cancel_flag must abort stalled curl promptly, took {elapsed:?}"
     );
 }
+
+#[test]
+fn wpa_config_secure_write_fsync_and_zeroize_remove_roundtrip() {
+    let tmp = TempDir::new("wpa-strict-sync");
+    let conf_dir = tmp.path().join("run-dir");
+    let conf_path = conf_dir.join("sta-wpa.conf");
+
+    write_wpa_config_secure(&conf_path, "network={\n  ssid=\"HomeNet\"\n}\n")
+        .expect("write + strict fsync wpa config");
+    assert_eq!(fs::metadata(&conf_dir).unwrap().mode() & 0o777, 0o700);
+    assert_eq!(fs::metadata(&conf_path).unwrap().mode() & 0o777, 0o600);
+
+    remove_wpa_config_secure(&conf_path).expect("zeroize + strict fsync + unlink wpa config");
+    assert!(!conf_path.exists());
+    // Idempotent when already removed.
+    remove_wpa_config_secure(&conf_path).expect("idempotent remove on missing wpa config");
+}

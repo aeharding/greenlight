@@ -473,6 +473,9 @@ fn project_tile_into_frame(
         }
 
         let vlen = feat.vertices.len();
+        if vlen == 0 {
+            continue;
+        }
         if out.primitives.len() >= MAX_FRAME_PRIMITIVES
             || out.vertices.len() + vlen > MAX_FRAME_VERTICES
         {
@@ -591,4 +594,48 @@ fn try_push_label(
     let idx = labels.len() as u16;
     labels.push(CulledLabel::from_str(x, y, layer, text));
     Some(idx)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::format::VectorFeature;
+    use crate::geo::{GeoCoord, geo_to_tile};
+
+    #[test]
+    fn project_tile_skips_degenerate_zero_vertex_feature() {
+        let center = GeoCoord::new(43.0747, -89.3841).unwrap();
+        let tid = geo_to_tile(center, 14);
+        let tile = VectorTile {
+            id: tid,
+            features: vec![
+                VectorFeature {
+                    layer: FeatureLayer::Label,
+                    kind: GeometryKind::Point,
+                    min_zoom: 10,
+                    width_hint_px: 2,
+                    bbox_min: (1000, 1000),
+                    bbox_max: (2000, 2000),
+                    vertices: Vec::new(),
+                    label: Some("Empty".into()),
+                },
+                VectorFeature {
+                    layer: FeatureLayer::Arterial,
+                    kind: GeometryKind::Polyline,
+                    min_zoom: 10,
+                    width_hint_px: 4,
+                    bbox_min: (1500, 1500),
+                    bbox_max: (2500, 2500),
+                    vertices: vec![(1500, 1500), (2500, 2500)],
+                    label: Some("Valid St".into()),
+                },
+            ],
+        };
+        let cam = ViewportCamera::automotive_800x480(center, 14, 0.0);
+        let proj = Projector::new(cam);
+        let mut frame = ViewportFrame::with_default_capacities();
+        project_tile_into_frame(&tile, 1.0, &cam, &proj, &mut frame);
+        assert_eq!(frame.primitives.len(), 1);
+        assert_eq!(frame.primitives[0].vertex_len, 2);
+    }
 }

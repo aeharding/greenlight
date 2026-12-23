@@ -21,9 +21,10 @@
 use crate::crypto::zeroize_string;
 use serde::{Deserialize, Serialize};
 use std::fmt;
-use std::fs::{self, DirBuilder, OpenOptions};
+use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -307,13 +308,41 @@ pub fn write_wpa_config_secure(path: &Path, content: &str) -> Result<(), WifiErr
         .map_err(|e| WifiError::WpaConfigFailed(format!("write {}: {e}", path.display())))?;
     f.flush()
         .map_err(|e| WifiError::WpaConfigFailed(format!("flush {}: {e}", path.display())))?;
-    let _ = f.sync_all();
+    sync_file_strict(&f)
+        .map_err(|e| WifiError::WpaConfigFailed(format!("fsync {}: {e}", path.display())))?;
     Ok(())
+}
+
+/// Sync a file cleanly across Linux ext4/tmpfs and macOS APFS without silently ignoring real I/O
+/// errors (falls back from macOS `F_FULLFSYNC` to `libc::fsync` only on `EINVAL`/`ENOTSUP`).
+fn sync_file_strict(file: &File) -> io::Result<()> {
+    match file.sync_all() {
+        Ok(()) => Ok(()),
+        Err(e) if is_fullfsync_unsupported(&e) => {
+            // SAFETY: `file.as_raw_fd()` is a valid open descriptor owned by `file`.
+            let rc = unsafe { libc::fsync(file.as_raw_fd()) };
+            if rc == 0 {
+                Ok(())
+            } else {
+                Err(io::Error::last_os_error())
+            }
+        }
+        Err(e) => Err(e),
+    }
+}
+
+#[allow(unreachable_patterns)]
+fn is_fullfsync_unsupported(err: &io::Error) -> bool {
+    matches!(
+        err.raw_os_error(),
+        Some(libc::EINVAL) | Some(libc::ENOTSUP) | Some(libc::EOPNOTSUPP)
+    )
 }
 
 /// Overwrite `wpa_supplicant.conf` contents with zeros and `fsync` BEFORE unlinking.
 /// Never follows symlinks (`O_NOFOLLOW`).
 pub fn remove_wpa_config_secure(path: &Path) -> Result<(), WifiError> {
+    let mut flush_or_sync_err: Option<WifiError> = None;
     match OpenOptions::new()
         .write(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
@@ -332,8 +361,17 @@ pub fn remove_wpa_config_secure(path: &Path) -> Result<(), WifiError> {
                     })?;
                     remaining -= chunk as u64;
                 }
-                let _ = f.flush();
-                let _ = f.sync_all();
+                if let Err(e) = f.flush() {
+                    flush_or_sync_err = Some(WifiError::TeardownFailed(format!(
+                        "flush zeroized {}: {e}",
+                        path.display()
+                    )));
+                } else if let Err(e) = sync_file_strict(&f) {
+                    flush_or_sync_err = Some(WifiError::TeardownFailed(format!(
+                        "fsync zeroized {}: {e}",
+                        path.display()
+                    )));
+                }
             }
             drop(f);
         }
@@ -349,14 +387,22 @@ pub fn remove_wpa_config_secure(path: &Path) -> Result<(), WifiError> {
         }
     }
 
+    // Always attempt unlink even if flush/fsync failed so secret credentials are never stranded.
     match fs::remove_file(path) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(WifiError::TeardownFailed(format!(
-            "unlink {}: {e}",
-            path.display()
-        ))),
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(WifiError::TeardownFailed(format!(
+                "unlink {}: {e}",
+                path.display()
+            )));
+        }
     }
+
+    if let Some(err) = flush_or_sync_err {
+        return Err(err);
+    }
+    Ok(())
 }
 
 /// Stop a single daemon tracked by `pid_path` using `SIGTERM` -> poll -> `SIGKILL` escalation,

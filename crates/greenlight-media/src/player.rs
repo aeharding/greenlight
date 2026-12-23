@@ -246,6 +246,8 @@ pub struct PlaybackController<S: AudioOutSink, F: PcmSourceFactory = BuiltinWavD
     resume_after_transient: bool,
     pcm_chunk_buf: Vec<i16>,
     hal_commands: VecDeque<HalCommand>,
+    sink_error_count: u64,
+    last_sink_error: Option<String>,
 }
 
 impl<S: AudioOutSink> PlaybackController<S, BuiltinWavDecoder> {
@@ -281,7 +283,24 @@ impl<S: AudioOutSink, F: PcmSourceFactory> PlaybackController<S, F> {
             resume_after_transient: false,
             pcm_chunk_buf: vec![0i16; DEFAULT_CHUNK_FRAMES * 2],
             hal_commands: VecDeque::new(),
+            sink_error_count: 0,
+            last_sink_error: None,
         }
+    }
+
+    /// Total non-fatal sink `pause()` / `close()` errors observed across playback transitions.
+    pub fn sink_error_count(&self) -> u64 {
+        self.sink_error_count
+    }
+
+    /// Most recent sink `pause()` / `close()` failure context, if any.
+    pub fn last_sink_error(&self) -> Option<&str> {
+        self.last_sink_error.as_deref()
+    }
+
+    /// Clear the latched `last_sink_error` diagnostic (leaving `sink_error_count` monotonic).
+    pub fn clear_last_sink_error(&mut self) {
+        self.last_sink_error = None;
     }
 
     pub fn library(&self) -> &MediaLibrary {
@@ -388,7 +407,7 @@ impl<S: AudioOutSink, F: PcmSourceFactory> PlaybackController<S, F> {
         if autoplay {
             self.open_current_and_start()
         } else {
-            let _ = self.sink.close();
+            self.close_sink_logged("select_track");
             self.state = PlaybackState::Paused;
             self.release_media_focus_if_owned();
             Ok(())
@@ -433,7 +452,7 @@ impl<S: AudioOutSink, F: PcmSourceFactory> PlaybackController<S, F> {
     pub fn pause(&mut self) {
         self.resume_after_transient = false;
         if self.state == PlaybackState::Playing {
-            let _ = self.sink.pause();
+            self.pause_sink_logged("pause");
             self.state = PlaybackState::Paused;
             self.release_media_focus_if_owned();
         }
@@ -476,7 +495,7 @@ impl<S: AudioOutSink, F: PcmSourceFactory> PlaybackController<S, F> {
         if was_playing {
             self.open_current_and_start()?;
         } else {
-            let _ = self.sink.close();
+            self.close_sink_logged("next_track");
             self.state = PlaybackState::Paused;
         }
         Ok(self.current_track_index())
@@ -519,7 +538,7 @@ impl<S: AudioOutSink, F: PcmSourceFactory> PlaybackController<S, F> {
         if was_playing {
             self.open_current_and_start()?;
         } else {
-            let _ = self.sink.close();
+            self.close_sink_logged("prev_track");
             self.state = PlaybackState::Paused;
         }
         Ok(self.current_track_index())
@@ -596,7 +615,7 @@ impl<S: AudioOutSink, F: PcmSourceFactory> PlaybackController<S, F> {
     /// Pause USB media cleanly when a transient audio stream (Bluetooth HFP call / voice) preempts.
     pub fn on_transient_focus_lost(&mut self) {
         if self.state == PlaybackState::Playing {
-            let _ = self.sink.pause();
+            self.pause_sink_logged("on_transient_focus_lost");
             self.state = PlaybackState::Paused;
             self.resume_after_transient = true;
             self.release_media_focus_if_owned();
@@ -628,7 +647,7 @@ impl<S: AudioOutSink, F: PcmSourceFactory> PlaybackController<S, F> {
     /// `ReleaseFocus(AudioStream::Media)` so the incoming projection session's focus is never killed.
     pub fn yield_to_projection(&mut self) {
         self.resume_after_transient = false;
-        let _ = self.sink.close();
+        self.close_sink_logged("yield_to_projection");
         if self.state == PlaybackState::Playing {
             self.state = PlaybackState::Paused;
         }
@@ -786,10 +805,28 @@ impl<S: AudioOutSink, F: PcmSourceFactory> PlaybackController<S, F> {
         }
     }
 
+    fn close_sink_logged(&mut self, context: &str) {
+        if let Err(err) = self.sink.close() {
+            self.sink_error_count = self.sink_error_count.saturating_add(1);
+            let msg = format!("close ({context}): {err}");
+            eprintln!("[greenlight-media] sink {msg}");
+            self.last_sink_error = Some(msg);
+        }
+    }
+
+    fn pause_sink_logged(&mut self, context: &str) {
+        if let Err(err) = self.sink.pause() {
+            self.sink_error_count = self.sink_error_count.saturating_add(1);
+            let msg = format!("pause ({context}): {err}");
+            eprintln!("[greenlight-media] sink {msg}");
+            self.last_sink_error = Some(msg);
+        }
+    }
+
     fn abort_playback_and_release_focus(&mut self) {
         self.resume_after_transient = false;
         self.active_stage = None;
-        let _ = self.sink.close();
+        self.close_sink_logged("abort_playback");
         self.rms.reset();
         self.state = PlaybackState::Stopped;
         if self.focus_state == MediaFocusState::YieldedTransient {

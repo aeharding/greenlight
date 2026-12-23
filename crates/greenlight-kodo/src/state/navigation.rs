@@ -343,6 +343,16 @@ impl KodoEngine {
             if scr == Screen::Vehicle {
                 self.vehicle_maint_editing = false;
                 self.vehicle_maint_adjusting = false;
+                // Smart 1-press deep-link: entering `Screen::Vehicle` from `Home` while an
+                // actionable high-priority warning is active opens straight onto `VehicleTab::Status`
+                // (never hijacks tab if already browsing `Screen::Vehicle` or returning from Reverse).
+                if prev_screen == Screen::Home
+                    && self.vehicle_tel.home_high_priority_alert().is_some()
+                {
+                    self.vehicle_tab = VehicleTab::Status;
+                    self.vehicle_zone = VehicleZone::Tabs;
+                    self.vehicle_action_idx = 0;
+                }
                 self.ensure_valid_vehicle_tab(true);
             }
         }

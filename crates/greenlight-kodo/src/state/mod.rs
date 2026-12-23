@@ -53,9 +53,10 @@ pub use greenlight_maps::{
     GeoCoord, PIXELS_PER_TILE, ViewportCamera, fractional_tile_to_geo, geo_to_fractional_tile,
 };
 pub use mzd_protocol::{
-    AudioEqDescriptor, AudioEqParam, CapabilitySupport, EnergyEconomyEvent, HalHello,
-    IgnitionState, MaintenanceAction, MaintenanceEvent, PowertrainTelemetry, UsbUpdateMode,
-    VehicleGear, VehicleSettingDescriptor, VehicleSettingKey, VehicleSettingValue,
+    AudioEqDescriptor, AudioEqParam, BodyLightingWipersEvent, CapabilitySupport,
+    EnergyEconomyEvent, HalHello, IgnitionState, KeylessDriverEvent, MaintenanceAction,
+    MaintenanceEvent, PowertrainTelemetry, SafetyAdasEvent, UsbUpdateMode, VehicleGear,
+    VehicleSettingDescriptor, VehicleSettingKey, VehicleSettingValue,
 };
 pub use nav::{NAV_STACK_CAP, NavRoute, NavStack};
 pub use pose::{

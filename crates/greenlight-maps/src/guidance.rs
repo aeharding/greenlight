@@ -393,7 +393,9 @@ impl GuidanceEngine {
             .total_distance_m()
             .round()
             .clamp(0.0, f64::from(u32::MAX)) as u32;
-        let eta_s = ((f64::from(total_m)) / FALLBACK_ETA_SPEED_MPS).round() as u32;
+        let eta_s = (f64::from(total_m) / FALLBACK_ETA_SPEED_MPS)
+            .round()
+            .clamp(0.0, f64::from(u32::MAX)) as u32;
 
         self.route = Some(plan);
         self.reset_tracking_state();
