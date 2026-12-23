@@ -547,6 +547,10 @@ fn require_real_3proc_test() -> bool {
         .unwrap_or(false)
 }
 
+fn is_skippable_foreign_arch_enoexec(explicit_env: bool, err: &std::io::Error) -> bool {
+    !explicit_env && !require_real_3proc_test() && err.raw_os_error() == Some(libc::ENOEXEC)
+}
+
 fn resolve_mzd_vm_bin(test_name: &str) -> Option<(PathBuf, bool)> {
     match find_mzd_vm_bin() {
         Some(found) => Some(found),
@@ -615,7 +619,7 @@ fn fork_c_live_mzd_vm_loopback() {
         .stderr(Stdio::null());
     let _guard = match ChildGuard::spawn_in_process_group(&mut cmd) {
         Ok(g) => g,
-        Err(e) if !explicit_env && e.raw_os_error() == Some(libc::ENOEXEC) => {
+        Err(e) if is_skippable_foreign_arch_enoexec(explicit_env, &e) => {
             eprintln!("skipping auto-discovered foreign-arch mzd-vm ({e})");
             return;
         }
@@ -952,7 +956,7 @@ fn mzd_vm_live_greenlightd_renders_kodo_via_mzd_display() {
         .output()
     {
         Ok(o) => o,
-        Err(e) if !explicit_env && e.raw_os_error() == Some(libc::ENOEXEC) => {
+        Err(e) if is_skippable_foreign_arch_enoexec(explicit_env, &e) => {
             eprintln!("skipping auto-discovered foreign-arch mzd-vm ({e})");
             return;
         }
@@ -1007,7 +1011,7 @@ fn mzd_vm_live_greenlightd_reverse_camera_shm_and_acc_off_on_wake() {
         .stderr(Stdio::null());
     let _guard = match ChildGuard::spawn_in_process_group(&mut cmd) {
         Ok(g) => g,
-        Err(e) if !explicit_env && e.raw_os_error() == Some(libc::ENOEXEC) => {
+        Err(e) if is_skippable_foreign_arch_enoexec(explicit_env, &e) => {
             eprintln!("skipping auto-discovered foreign-arch mzd-vm ({e})");
             return;
         }
@@ -1266,7 +1270,7 @@ fn mzd_vm_live_greenlightd_usb_os_bundle_modal_insert_motion_reverse_and_remove(
         .stderr(Stdio::null());
     let _guard = match ChildGuard::spawn_in_process_group(&mut cmd) {
         Ok(g) => g,
-        Err(e) if !explicit_env && e.raw_os_error() == Some(libc::ENOEXEC) => {
+        Err(e) if is_skippable_foreign_arch_enoexec(explicit_env, &e) => {
             eprintln!("skipping auto-discovered foreign-arch mzd-vm ({e})");
             return;
         }
@@ -1676,7 +1680,7 @@ fn mzd_vm_live_greenlightd_post_usb_dismiss_multi_detent_home_and_settings_scrol
         .stderr(Stdio::from(log_err));
     let _vm = match ChildGuard::spawn_in_process_group(&mut cmd) {
         Ok(g) => g,
-        Err(e) if !explicit_env && e.raw_os_error() == Some(libc::ENOEXEC) => {
+        Err(e) if is_skippable_foreign_arch_enoexec(explicit_env, &e) => {
             eprintln!("skipping auto-discovered foreign-arch mzd-vm ({e})");
             return;
         }
@@ -2813,7 +2817,7 @@ fn mzd_v1_real_mzd_vm_extended_telemetry_status_tab_and_png_capture() {
         .output()
     {
         Ok(o) => o,
-        Err(e) if !explicit_env && e.raw_os_error() == Some(libc::ENOEXEC) => {
+        Err(e) if is_skippable_foreign_arch_enoexec(explicit_env, &e) => {
             eprintln!("skipping auto-discovered foreign-arch mzd-vm ({e})");
             return;
         }

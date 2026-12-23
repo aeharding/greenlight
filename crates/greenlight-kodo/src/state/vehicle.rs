@@ -1666,13 +1666,19 @@ impl VehicleStatusModel {
             0
         };
 
-        let blocked_bits = (scbs_faults & (ADAS_FAULT_SCBS_BLOCKED | ADAS_FAULT_CAM_OVERTEMP))
-            | (ccm_faults & ADAS_FAULT_RADAR_BLOCKED);
-        if blocked_bits != 0 {
-            let sub = if (scbs_faults & ADAS_FAULT_CAM_OVERTEMP) != 0
-                && (scbs_faults & ADAS_FAULT_SCBS_BLOCKED) == 0
-                && (ccm_faults & ADAS_FAULT_RADAR_BLOCKED) == 0
-            {
+        // `ADAS_FAULT_CAM_OVERTEMP` requires corroboration from an active ADAS amber/unavailable
+        // condition (`LDW`/`HBC` status lamp `== 3` under `SAFETY_VALID_SMARTBRAKE`, or `SCBS`
+        // unavailable/blocked) so raw healthy-module heartbeat toggles never emit false warnings.
+        let adas_overtemp_corroborated = (scbs_faults & ADAS_FAULT_CAM_OVERTEMP) != 0
+            && (((self.safety.valid_mask & SAFETY_VALID_SMARTBRAKE) != 0
+                && (self.safety.adas_lamps_acc_ldw_hbc[1] == 3
+                    || self.safety.adas_lamps_acc_ldw_hbc[2] == 3))
+                || (scbs_faults & (ADAS_FAULT_SCBS_UNAVAIL | ADAS_FAULT_SCBS_BLOCKED)) != 0);
+
+        let blocked_bits =
+            (scbs_faults & ADAS_FAULT_SCBS_BLOCKED) | (ccm_faults & ADAS_FAULT_RADAR_BLOCKED);
+        if blocked_bits != 0 || adas_overtemp_corroborated {
+            let sub = if adas_overtemp_corroborated && blocked_bits == 0 {
                 "Front camera overheated"
             } else {
                 "Clean windshield or front emblem"

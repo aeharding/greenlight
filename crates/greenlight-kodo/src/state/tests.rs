@@ -10996,9 +10996,27 @@ fn extended_telemetry_status_model_valid_mask_gating_priority_and_doors() {
     });
     assert_eq!(scbs_only.active_warning_count(0), 0);
 
+    // Uncorroborated `ADAS_FAULT_CAM_OVERTEMP` alone (or with normal `LDW=0`/`HBC=1`, or with
+    // unmasked `LDW=3`/`HBC=3` while `SAFETY_VALID_SMARTBRAKE` is absent) MUST emit 0 warnings!
     scbs_only.ingest_safety(SafetyAdasEvent {
         valid_mask: SAFETY_VALID_SCBS,
         adas_fault_flags: ADAS_FAULT_CAM_OVERTEMP,
+        adas_lamps_acc_ldw_hbc: [0, 3, 3], // unmasked (SAFETY_VALID_SMARTBRAKE == 0)
+        ..SafetyAdasEvent::default()
+    });
+    assert_eq!(scbs_only.active_warning_count(0), 0);
+
+    scbs_only.ingest_safety(SafetyAdasEvent {
+        valid_mask: SAFETY_VALID_SMARTBRAKE,
+        adas_lamps_acc_ldw_hbc: [0, 0, 1], // normal healthy LDW=0, HBC=1
+        ..SafetyAdasEvent::default()
+    });
+    assert_eq!(scbs_only.active_warning_count(0), 0);
+
+    // Corroboration path A: `SAFETY_VALID_SMARTBRAKE` + `LDW_Status_Lamp == 3`
+    scbs_only.ingest_safety(SafetyAdasEvent {
+        valid_mask: SAFETY_VALID_SMARTBRAKE,
+        adas_lamps_acc_ldw_hbc: [0, 3, 0],
         ..SafetyAdasEvent::default()
     });
     let (w, n) = scbs_only.collect_warnings(0);
@@ -11006,9 +11024,35 @@ fn extended_telemetry_status_model_valid_mask_gating_priority_and_doors() {
     assert_eq!(w[0].kind, VehicleWarningKind::ScbsRadarBlocked);
     assert_eq!(w[0].subtitle.as_str(), "Front camera overheated");
 
+    // Corroboration path B: `SAFETY_VALID_SMARTBRAKE` + `HBC_Status_Lamp == 3`
+    scbs_only.ingest_safety(SafetyAdasEvent {
+        valid_mask: SAFETY_VALID_SMARTBRAKE,
+        adas_lamps_acc_ldw_hbc: [0, 0, 3],
+        ..SafetyAdasEvent::default()
+    });
+    let (w, n) = scbs_only.collect_warnings(0);
+    assert_eq!(n, 1);
+    assert_eq!(w[0].kind, VehicleWarningKind::ScbsRadarBlocked);
+    assert_eq!(w[0].subtitle.as_str(), "Front camera overheated");
+
+    // Corroboration path C: `ADAS_FAULT_CAM_OVERTEMP | ADAS_FAULT_SCBS_UNAVAIL` (with normal lamps)
+    let mut scbs_unavail_overtemp = VehicleStatusModel::default();
+    scbs_unavail_overtemp.ingest_safety(SafetyAdasEvent {
+        valid_mask: SAFETY_VALID_SCBS,
+        adas_fault_flags: ADAS_FAULT_CAM_OVERTEMP | ADAS_FAULT_SCBS_UNAVAIL,
+        ..SafetyAdasEvent::default()
+    });
+    let (w, n) = scbs_unavail_overtemp.collect_warnings(0);
+    assert_eq!(n, 2);
+    assert_eq!(w[0].kind, VehicleWarningKind::ScbsRadarBlocked);
+    assert_eq!(w[0].subtitle.as_str(), "Front camera overheated");
+    assert_eq!(w[1].kind, VehicleWarningKind::SafetyAssistFault);
+
+    // Adding a physical blockage flag switches the ScbsRadarBlocked subtitle to cleaning advice.
     scbs_only.ingest_safety(SafetyAdasEvent {
         valid_mask: SAFETY_VALID_SMARTBRAKE | SAFETY_VALID_CCM,
         adas_fault_flags: ADAS_FAULT_PCS_FAIL | ADAS_FAULT_RADAR_BLOCKED,
+        adas_lamps_acc_ldw_hbc: [0, 0, 3],
         ..SafetyAdasEvent::default()
     });
     let (w, n) = scbs_only.collect_warnings(0);
