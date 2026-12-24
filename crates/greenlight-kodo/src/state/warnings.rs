@@ -2,9 +2,13 @@
 //!
 //! Aggregates read-only vehicle telltales strictly gated by source `valid_mask` across:
 //! - `HalEvent::VehicleWarnings` (`0x0022`): all 29 verified `mzd_protocol::WARN_*` bits across
-//!   the 5 disjoint source frames (`WARN_SRC_0157 | 0106 | 0143 | 0102 | 0158`).
+//!   the 5 disjoint source frames (`WARN_SRC_0157 | 0106 | 0143 | 0102 | 0158`), with HEV
+//!   `WARN_TPMS` distinguishing low tire pressure (`tpms_state_raw == 0 | 1`) from TPMS system
+//!   malfunction (`tpms_state_raw in 2..=5`).
 //! - `HalEvent::SafetyAndAdas` (`0x001B`): all 7 `ADAS_FAULT_*` bits strictly gated by their
-//!   owning source group (`SAFETY_VALID_SCBS`, `SAFETY_VALID_SMARTBRAKE`, `SAFETY_VALID_CCM`).
+//!   owning source group (`SAFETY_VALID_SCBS`, `SAFETY_VALID_SMARTBRAKE`, `SAFETY_VALID_CCM`)
+//!   plus non-HEV `0x0120` indirect TPMS (`SAFETY_VALID_TPMS`: `tpms_display`, `tpms_lamp`,
+//!   `tpms_buzzer`).
 //! - `HalEvent::BodyLightingWipers` (`0x001A`): 3 strictly non-overlapping fault indicators
 //!   (`brake_fluid_level`, `washer_fluid_level`, `EXT_LAMP_HEADLIGHT_FAULT`) — zero duplication
 //!   with `0x0022` oil pressure, TPMS, or MIL telltales.
@@ -15,20 +19,20 @@ use mzd_protocol::{
     ADAS_FAULT_ACC_FAIL, ADAS_FAULT_CAM_OVERTEMP, ADAS_FAULT_DRSS_FAIL, ADAS_FAULT_PCS_FAIL,
     ADAS_FAULT_RADAR_BLOCKED, ADAS_FAULT_SCBS_BLOCKED, ADAS_FAULT_SCBS_UNAVAIL, BODY_VALID_FBCM,
     BODY_VALID_LIGHTS_WIPERS, BodyLightingWipersEvent, EXT_LAMP_HEADLIGHT_FAULT, SAFETY_VALID_CCM,
-    SAFETY_VALID_SCBS, SAFETY_VALID_SMARTBRAKE, SafetyAdasEvent, VehicleWarningsEvent,
-    WARN_ACTIVE_BONNET, WARN_AFTER_RUN_COOL, WARN_AWD_4X4, WARN_BATTERY_CHARGING, WARN_BMS,
-    WARN_BRAKE_SW_FAIL, WARN_COOLANT_TEMP_HIGH, WARN_DPF, WARN_EPB_MALFUNCTION, WARN_EPB_RED,
-    WARN_ETC, WARN_EVP_MALFUNCTION, WARN_FREEZE_ICE, WARN_FUEL_CAP_OFF, WARN_FUEL_FILTER,
-    WARN_GLOBAL_CONFIG, WARN_GLOWPLUG, WARN_LOW_FUEL, WARN_MIL, WARN_OIL_DETERIORATE,
-    WARN_OIL_LEVEL, WARN_OIL_LEVEL_PT, WARN_OIL_PRESSURE, WARN_OIL_PSOL, WARN_OVER_REV,
-    WARN_REGEN_BRK_FAIL, WARN_RUNFLAT, WARN_SEDIMENT, WARN_TPMS,
+    SAFETY_VALID_SCBS, SAFETY_VALID_SMARTBRAKE, SAFETY_VALID_TPMS, SafetyAdasEvent,
+    VehicleWarningsEvent, WARN_ACTIVE_BONNET, WARN_AFTER_RUN_COOL, WARN_AWD_4X4,
+    WARN_BATTERY_CHARGING, WARN_BMS, WARN_BRAKE_SW_FAIL, WARN_COOLANT_TEMP_HIGH, WARN_DPF,
+    WARN_EPB_MALFUNCTION, WARN_EPB_RED, WARN_ETC, WARN_EVP_MALFUNCTION, WARN_FREEZE_ICE,
+    WARN_FUEL_CAP_OFF, WARN_FUEL_FILTER, WARN_GLOBAL_CONFIG, WARN_GLOWPLUG, WARN_LOW_FUEL,
+    WARN_MIL, WARN_OIL_DETERIORATE, WARN_OIL_LEVEL, WARN_OIL_LEVEL_PT, WARN_OIL_PRESSURE,
+    WARN_OIL_PSOL, WARN_OVER_REV, WARN_REGEN_BRK_FAIL, WARN_RUNFLAT, WARN_SEDIMENT, WARN_TPMS,
 };
 
-/// Maximum capacity of the zero-allocation active warnings snapshot (`>= 39` catalog entries).
+/// Maximum capacity of the zero-allocation active warnings snapshot (`>= 40` catalog entries).
 pub const MAX_ACTIVE_WARNINGS: usize = 40;
 
 /// Total number of distinct warnings in [`WARNING_CATALOG`].
-pub const WARNING_CATALOG_LEN: usize = 39;
+pub const WARNING_CATALOG_LEN: usize = 40;
 
 /// Deterministic severity tier for a vehicle warning (`Critical < Caution < Info`).
 #[repr(u8)]
@@ -72,7 +76,7 @@ pub enum WarningIconKind {
 
 /// Stable identifier for every mapped vehicle warning across `0x0022`, `0x001B`, and `0x001A`.
 ///
-/// Discriminants (`0..39`) match exact priority index in [`WARNING_CATALOG`] and bit position in
+/// Discriminants (`0..40`) match exact priority index in [`WARNING_CATALOG`] and bit position in
 /// `u64` active/acknowledgment bitsets.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -88,43 +92,44 @@ pub enum WarningId {
     ActiveBonnet = 7,
     EngineOverRev = 8,
 
-    // ── Caution (9..35) ─────────────────────────────────────────────────────
+    // ── Caution (9..36) ─────────────────────────────────────────────────────
     Tpms = 9,
-    CheckEngine = 10,
-    ElectronicThrottle = 11,
-    EpbMalfunction = 12,
-    BrakeBoosterVacuum = 13,
-    OilLevel = 14,
-    OilLevelPowertrain = 15,
-    OilPressureSolenoid = 16,
-    OilDeteriorate = 17,
-    LowFuel = 18,
-    BatteryManagement = 19,
-    AwdSystem = 20,
-    RunFlatTire = 21,
-    ParticulateFilter = 22,
-    FuelFilter = 23,
-    FuelSediment = 24,
-    FuelCapOff = 25,
-    AdasPreCollisionFault = 26,
-    AdasScbsUnavailable = 27,
-    AdasScbsBlocked = 28,
-    AdasRadarBlocked = 29,
-    AdasCameraOvertemp = 30,
-    AdasCruiseFault = 31,
-    AdasDistanceFault = 32,
-    HeadlightFault = 33,
-    GlobalConfig = 34,
+    TpmsMalfunction = 10,
+    CheckEngine = 11,
+    ElectronicThrottle = 12,
+    EpbMalfunction = 13,
+    BrakeBoosterVacuum = 14,
+    OilLevel = 15,
+    OilLevelPowertrain = 16,
+    OilPressureSolenoid = 17,
+    OilDeteriorate = 18,
+    LowFuel = 19,
+    BatteryManagement = 20,
+    AwdSystem = 21,
+    RunFlatTire = 22,
+    ParticulateFilter = 23,
+    FuelFilter = 24,
+    FuelSediment = 25,
+    FuelCapOff = 26,
+    AdasPreCollisionFault = 27,
+    AdasScbsUnavailable = 28,
+    AdasScbsBlocked = 29,
+    AdasRadarBlocked = 30,
+    AdasCameraOvertemp = 31,
+    AdasCruiseFault = 32,
+    AdasDistanceFault = 33,
+    HeadlightFault = 34,
+    GlobalConfig = 35,
 
-    // ── Info (35..39) ───────────────────────────────────────────────────────
-    FreezeIce = 35,
-    WasherFluidLow = 36,
-    GlowPlug = 37,
-    AfterRunCooling = 38,
+    // ── Info (36..40) ───────────────────────────────────────────────────────
+    FreezeIce = 36,
+    WasherFluidLow = 37,
+    GlowPlug = 38,
+    AfterRunCooling = 39,
 }
 
 impl WarningId {
-    /// Stable priority index (`0..39`) into [`WARNING_CATALOG`].
+    /// Stable priority index (`0..40`) into [`WARNING_CATALOG`].
     #[inline]
     pub const fn index(self) -> usize {
         self as usize
@@ -168,7 +173,7 @@ pub struct WarningSpec {
     pub eyebrow: &'static str,
 }
 
-/// Complete priority-sorted catalog of all 39 mapped vehicle warnings (`Critical` -> `Caution` -> `Info`).
+/// Complete priority-sorted catalog of all 40 mapped vehicle warnings (`Critical` -> `Caution` -> `Info`).
 pub const WARNING_CATALOG: [WarningSpec; WARNING_CATALOG_LEN] = [
     // ── Critical (0..9) ─────────────────────────────────────────────────────
     WarningSpec {
@@ -261,7 +266,7 @@ pub const WARNING_CATALOG: [WarningSpec; WARNING_CATALOG_LEN] = [
         subsystem: "Powertrain",
         eyebrow: "CRITICAL · ENGINE",
     },
-    // ── Caution (9..35) ─────────────────────────────────────────────────────
+    // ── Caution (9..36) ─────────────────────────────────────────────────────
     WarningSpec {
         id: WarningId::Tpms,
         severity: WarningSeverity::Caution,
@@ -269,6 +274,16 @@ pub const WARNING_CATALOG: [WarningSpec; WARNING_CATALOG_LEN] = [
         title: "Low Tire Pressure",
         action: "Check and inflate all four tires when cool.",
         guidance: "The wheel-speed tire monitor detected a pressure drop or rolling mismatch. Inspect all four tires for damage, set cold pressures to the door-jamb label, then re-initialize the monitor.",
+        subsystem: "Tire Pressure Monitor",
+        eyebrow: "CAUTION · TIRES",
+    },
+    WarningSpec {
+        id: WarningId::TpmsMalfunction,
+        severity: WarningSeverity::Caution,
+        icon: WarningIconKind::Tpms,
+        title: "TPMS System Malfunction",
+        action: "Check tire pressures manually and schedule service.",
+        guidance: "Tire pressure monitoring is unavailable due to a sensor or system fault. Check all four tire pressures manually with a gauge and have the monitor inspected soon.",
         subsystem: "Tire Pressure Monitor",
         eyebrow: "CAUTION · TIRES",
     },
@@ -522,7 +537,7 @@ pub const WARNING_CATALOG: [WarningSpec; WARNING_CATALOG_LEN] = [
         subsystem: "Vehicle Network",
         eyebrow: "CAUTION · SYSTEM",
     },
-    // ── Info (35..39) ───────────────────────────────────────────────────────
+    // ── Info (36..40) ───────────────────────────────────────────────────────
     WarningSpec {
         id: WarningId::FreezeIce,
         severity: WarningSeverity::Info,
@@ -636,7 +651,7 @@ pub fn compute_active_warning_mask(
     // 1. All 29 verified `EvtVehicleWarnings` (`0x0022`) telltales (already `valid_mask`-gated).
     let wbits = veh.active_warning_bits();
     if wbits != 0 {
-        const WARN_MAP: [(u64, WarningId); 29] = [
+        const WARN_MAP: [(u64, WarningId); 28] = [
             (WARN_OIL_PRESSURE, WarningId::OilPressure),
             (WARN_COOLANT_TEMP_HIGH, WarningId::CoolantTempHigh),
             (WARN_BATTERY_CHARGING, WarningId::BatteryCharging),
@@ -646,7 +661,6 @@ pub fn compute_active_warning_mask(
             (WARN_ACTIVE_BONNET, WarningId::ActiveBonnet),
             (WARN_OVER_REV, WarningId::EngineOverRev),
             (WARN_MIL, WarningId::CheckEngine),
-            (WARN_TPMS, WarningId::Tpms),
             (WARN_LOW_FUEL, WarningId::LowFuel),
             (WARN_OIL_LEVEL, WarningId::OilLevel),
             (WARN_OIL_LEVEL_PT, WarningId::OilLevelPowertrain),
@@ -672,9 +686,32 @@ pub fn compute_active_warning_mask(
                 mask |= id.bit();
             }
         }
+        // HEV `0x0143` TPMS (`WARN_TPMS`): `tpms_state_raw in 2..=5` indicates TPMS system
+        // malfunction; `1` (or `0` when injected without a raw sub-state) indicates low pressure.
+        if (wbits & WARN_TPMS) != 0 {
+            if matches!(veh.tpms_state_raw, 2..=5) {
+                mask |= WarningId::TpmsMalfunction.bit();
+            } else {
+                mask |= WarningId::Tpms.bit();
+            }
+        }
     }
 
-    // 2. All 7 `EvtSafetyAndAdas` (`0x001B`) `ADAS_FAULT_*` bits (per-group `valid_mask` gated).
+    // 2. `EvtSafetyAndAdas` (`0x001B`): non-HEV `0x0120` indirect TPMS + all 7 `ADAS_FAULT_*`
+    //    bits (strictly per-group `valid_mask` gated; fail-closed on `0` and `3+` SNA).
+    if (safety.valid_mask & SAFETY_VALID_TPMS) != 0 {
+        match safety.tpms_display {
+            1 => mask |= WarningId::Tpms.bit(),
+            2 => mask |= WarningId::TpmsMalfunction.bit(),
+            0 => match safety.tpms_lamp {
+                2 => mask |= WarningId::TpmsMalfunction.bit(),
+                1 => mask |= WarningId::Tpms.bit(),
+                0 if safety.tpms_buzzer == 1 => mask |= WarningId::Tpms.bit(),
+                _ => {}
+            },
+            _ => {}
+        }
+    }
     if (safety.valid_mask & SAFETY_VALID_SCBS) != 0 {
         if (safety.adas_fault_flags & ADAS_FAULT_SCBS_UNAVAIL) != 0 {
             mask |= WarningId::AdasScbsUnavailable.bit();

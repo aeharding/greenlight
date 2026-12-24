@@ -11019,11 +11019,40 @@ fn warnings_catalog_covers_all_29_0x0022_7_adas_3_body_valid_mask_sna_and_sortin
         WARN_TPMS,
     };
 
-    // 1. Catalog structural invariants: 39 entries, index == discriminant, monotonic severity order,
-    //    non-empty original clean-room strings, and 100% embedded MSDF glyph coverage (zero tofu boxes!).
+    // 1. Catalog structural invariants: 40 entries, index == discriminant, monotonic severity order,
+    //    non-empty original clean-room strings, 100% embedded MSDF glyph coverage (zero tofu boxes!),
+    //    and zero truncation/overflow against the live 800×480 List & Detail pixel budgets.
     let atlas = crate::msdf::MsdfAtlas::builtin();
+    let text_meas = crate::msdf::TextBatcher::new(atlas, 0);
     assert_eq!(WARNING_CATALOG.len(), WARNING_CATALOG_LEN);
+    assert_eq!(WARNING_CATALOG_LEN, 40);
+    const {
+        assert!(MAX_ACTIVE_WARNINGS >= WARNING_CATALOG_LEN);
+    }
     let mut prev_sev = WarningSeverity::Critical;
+    let wrapped_line_count =
+        |text: &str, max_w: f32, weight: crate::msdf::FontWeight, size_px: f32| -> usize {
+            let space_w = text_meas.measure_width(" ", weight, size_px);
+            let mut lines = 0usize;
+            let mut line_w = 0.0f32;
+            for word in text.split_whitespace() {
+                let ww = text_meas.measure_width(word, weight, size_px);
+                assert!(
+                    ww <= max_w,
+                    "single word '{word}' ({ww:.1} px) exceeds wrap width {max_w:.1} px"
+                );
+                if lines == 0 {
+                    lines = 1;
+                    line_w = ww;
+                } else if line_w + space_w + ww <= max_w {
+                    line_w += space_w + ww;
+                } else {
+                    lines += 1;
+                    line_w = ww;
+                }
+            }
+            lines
+        };
     for (idx, spec) in WARNING_CATALOG.iter().enumerate() {
         assert_eq!(spec.id.index(), idx, "catalog index mismatch at {idx}");
         assert!(
@@ -11056,6 +11085,48 @@ fn warnings_catalog_covers_all_29_0x0022_7_adas_3_body_valid_mask_sna_and_sortin
                 );
             }
         }
+        let list_title_w =
+            text_meas.measure_width(spec.title, crate::msdf::FontWeight::Semibold, 25.0);
+        assert!(
+            list_title_w <= 504.0,
+            "warning {idx} ({}) list title width {list_title_w:.1} > 504.0 px",
+            spec.title
+        );
+        let list_action_w =
+            text_meas.measure_width(spec.action, crate::msdf::FontWeight::Regular, 19.5);
+        assert!(
+            list_action_w <= 512.0,
+            "warning {idx} ({}) list action width {list_action_w:.1} > 512.0 px",
+            spec.title
+        );
+        let detail_title_w =
+            text_meas.measure_width(spec.title, crate::msdf::FontWeight::Semibold, 28.0);
+        assert!(
+            detail_title_w <= 620.0,
+            "warning {idx} ({}) detail title width {detail_title_w:.1} > 620.0 px",
+            spec.title
+        );
+        let detail_action_w =
+            text_meas.measure_width(spec.action, crate::msdf::FontWeight::Semibold, 24.0);
+        assert!(
+            detail_action_w <= 672.0,
+            "warning {idx} ({}) detail action width {detail_action_w:.1} > 672.0 px",
+            spec.title
+        );
+        let detail_sub_w =
+            text_meas.measure_width(spec.subsystem, crate::msdf::FontWeight::Regular, 18.0);
+        assert!(
+            detail_sub_w <= 440.0,
+            "warning {idx} ({}) detail subsystem width {detail_sub_w:.1} > 440.0 px",
+            spec.title
+        );
+        let guidance_lines =
+            wrapped_line_count(spec.guidance, 668.0, crate::msdf::FontWeight::Regular, 22.0);
+        assert!(
+            guidance_lines <= 4,
+            "warning {idx} ({}) guidance wraps to {guidance_lines} lines (> 4)",
+            spec.title
+        );
     }
     for ch in "Saved in Maintenance › Warnings"
         .chars()
@@ -11315,6 +11386,288 @@ fn warnings_catalog_covers_all_29_0x0022_7_adas_3_body_valid_mask_sna_and_sortin
         ]
     );
     assert_eq!(snap.highest_severity, Some(WarningSeverity::Critical));
+}
+
+#[test]
+fn warnings_tpms_0120_non_hev_and_0143_hev_distinction_sna_and_no_critical_modal() {
+    use mzd_protocol::{
+        ADAS_FAULT_SCBS_UNAVAIL, BodyLightingWipersEvent, SAFETY_VALID_CCM, SAFETY_VALID_SCBS,
+        SAFETY_VALID_SMARTBRAKE, SAFETY_VALID_TPMS, SafetyAdasEvent, VehicleWarningsEvent,
+        WARN_SRC_0143, WARN_SRC_0157, WARN_TPMS,
+    };
+
+    let empty_veh = VehicleWarningsEvent::default();
+    let empty_body = BodyLightingWipersEvent::default();
+    let empty_safety = SafetyAdasEvent::default();
+
+    // 1. Non-HEV 0x0120 (`EvtSafetyAndAdas` + `SAFETY_VALID_TPMS`):
+    //    (a) `!SAFETY_VALID_TPMS` MUST ignore all TPMS fields even when other safety groups are valid.
+    let unvalid_tpms = SafetyAdasEvent {
+        valid_mask: SAFETY_VALID_SCBS | SAFETY_VALID_SMARTBRAKE | SAFETY_VALID_CCM,
+        tpms_display: 1,
+        tpms_lamp: 2,
+        tpms_buzzer: 1,
+        ..Default::default()
+    };
+    assert_eq!(
+        compute_active_warning_mask(&empty_veh, &unvalid_tpms, &empty_body),
+        0
+    );
+
+    //    (b) `tpms_display == 1` -> `Tpms` (authoritative even with other lamp/buzzer values).
+    for (lamp, buzzer) in [(0, 0), (1, 0), (2, 1), (3, 1)] {
+        let ev = SafetyAdasEvent {
+            valid_mask: SAFETY_VALID_TPMS,
+            tpms_display: 1,
+            tpms_lamp: lamp,
+            tpms_buzzer: buzzer,
+            ..Default::default()
+        };
+        assert_eq!(
+            compute_active_warning_mask(&empty_veh, &ev, &empty_body),
+            WarningId::Tpms.bit(),
+            "tpms_display=1 (lamp={lamp}, buzzer={buzzer}) must map to Tpms"
+        );
+    }
+
+    //    (c) `tpms_display == 2` -> `TpmsMalfunction` (authoritative even with lamp=1/buzzer=1).
+    for (lamp, buzzer) in [(0, 0), (1, 1), (2, 0), (2, 1)] {
+        let ev = SafetyAdasEvent {
+            valid_mask: SAFETY_VALID_TPMS,
+            tpms_display: 2,
+            tpms_lamp: lamp,
+            tpms_buzzer: buzzer,
+            ..Default::default()
+        };
+        assert_eq!(
+            compute_active_warning_mask(&empty_veh, &ev, &empty_body),
+            WarningId::TpmsMalfunction.bit(),
+            "tpms_display=2 (lamp={lamp}, buzzer={buzzer}) must map to TpmsMalfunction"
+        );
+    }
+
+    //    (d) `tpms_display == 0` fallback:
+    //        - `tpms_lamp == 2` (blinking) -> `TpmsMalfunction` (with or without buzzer)
+    //        - `tpms_lamp == 1` (solid) -> `Tpms`
+    //        - `tpms_lamp == 0 && tpms_buzzer == 1` -> `Tpms`
+    for buzzer in [0u8, 1u8] {
+        let ev_blink = SafetyAdasEvent {
+            valid_mask: SAFETY_VALID_TPMS,
+            tpms_display: 0,
+            tpms_lamp: 2,
+            tpms_buzzer: buzzer,
+            ..Default::default()
+        };
+        assert_eq!(
+            compute_active_warning_mask(&empty_veh, &ev_blink, &empty_body),
+            WarningId::TpmsMalfunction.bit()
+        );
+        let ev_solid = SafetyAdasEvent {
+            valid_mask: SAFETY_VALID_TPMS,
+            tpms_display: 0,
+            tpms_lamp: 1,
+            tpms_buzzer: buzzer,
+            ..Default::default()
+        };
+        assert_eq!(
+            compute_active_warning_mask(&empty_veh, &ev_solid, &empty_body),
+            WarningId::Tpms.bit()
+        );
+    }
+    let ev_buzzer_only = SafetyAdasEvent {
+        valid_mask: SAFETY_VALID_TPMS,
+        tpms_display: 0,
+        tpms_lamp: 0,
+        tpms_buzzer: 1,
+        ..Default::default()
+    };
+    assert_eq!(
+        compute_active_warning_mask(&empty_veh, &ev_buzzer_only, &empty_body),
+        WarningId::Tpms.bit()
+    );
+
+    //    (e) Fail-closed on `0` (calm) and `3+` SNA across display/lamp/buzzer (and unused buzzer=2).
+    for (disp, lamp, buzzer) in [
+        (0, 0, 0),
+        (0, 3, 0),
+        (0, 4, 1),
+        (0, 0xFF, 0),
+        (0, 0, 2),
+        (0, 0, 3),
+        (0, 0, 0xFF),
+        (3, 0, 0),
+        (3, 1, 1),
+        (0xFF, 2, 1),
+    ] {
+        let ev = SafetyAdasEvent {
+            valid_mask: SAFETY_VALID_TPMS,
+            tpms_display: disp,
+            tpms_lamp: lamp,
+            tpms_buzzer: buzzer,
+            ..Default::default()
+        };
+        assert_eq!(
+            compute_active_warning_mask(&empty_veh, &ev, &empty_body),
+            0,
+            "calm/SNA (disp={disp}, lamp={lamp}, buzzer={buzzer}) must fail closed"
+        );
+    }
+
+    // 2. HEV `0x0143` (`EvtVehicleWarnings` + `WARN_SRC_0143` + `WARN_TPMS` + `tpms_state_raw`):
+    //    - `0 | 1` -> `Tpms`
+    //    - `2..=5` -> `TpmsMalfunction`
+    //    - Clear `WARN_TPMS` or clear `WARN_SRC_0143` -> `0` regardless of `tpms_state_raw`.
+    for raw in [0u8, 1u8] {
+        let ev = VehicleWarningsEvent {
+            valid_mask: WARN_SRC_0143,
+            warning_bits_lo: WARN_TPMS,
+            tpms_state_raw: raw,
+            ..Default::default()
+        };
+        assert_eq!(
+            compute_active_warning_mask(&ev, &empty_safety, &empty_body),
+            WarningId::Tpms.bit(),
+            "HEV WARN_TPMS with tpms_state_raw={raw} must map to Tpms"
+        );
+    }
+    for raw in 2u8..=5u8 {
+        let ev = VehicleWarningsEvent {
+            valid_mask: WARN_SRC_0143,
+            warning_bits_lo: WARN_TPMS,
+            tpms_state_raw: raw,
+            ..Default::default()
+        };
+        assert_eq!(
+            compute_active_warning_mask(&ev, &empty_safety, &empty_body),
+            WarningId::TpmsMalfunction.bit(),
+            "HEV WARN_TPMS with tpms_state_raw={raw} must map to TpmsMalfunction"
+        );
+        // Without WARN_TPMS bit asserted -> must stay 0!
+        let ev_bit_clear = VehicleWarningsEvent {
+            valid_mask: WARN_SRC_0143,
+            warning_bits_lo: 0,
+            tpms_state_raw: raw,
+            ..Default::default()
+        };
+        assert_eq!(
+            compute_active_warning_mask(&ev_bit_clear, &empty_safety, &empty_body),
+            0
+        );
+        // Without WARN_SRC_0143 -> must stay 0!
+        let ev_src_clear = VehicleWarningsEvent {
+            valid_mask: WARN_SRC_0157,
+            warning_bits_lo: WARN_TPMS,
+            tpms_state_raw: raw,
+            ..Default::default()
+        };
+        assert_eq!(
+            compute_active_warning_mask(&ev_src_clear, &empty_safety, &empty_body),
+            0
+        );
+    }
+
+    // 3. End-to-end KodoEngine: neither `Tpms` nor `TpmsMalfunction` ever pops a Critical modal
+    //    over live CarPlay; `0x001B` TPMS merges cleanly with ADAS faults and clears on reset.
+    assert!(!WarningId::Tpms.is_critical());
+    assert!(!WarningId::TpmsMalfunction.is_critical());
+    assert_eq!(
+        WarningId::TpmsMalfunction.severity(),
+        WarningSeverity::Caution
+    );
+    assert_eq!(
+        WarningId::TpmsMalfunction.spec().icon,
+        WarningIconKind::Tpms
+    );
+
+    let mut eng = wake_engine();
+    eng.handle_input(KodoInput::CarPlayConnected(true), 1.0);
+    eng.handle_input(KodoInput::CarPlayVideoReady(true), 1.0);
+    eng.handle_input(KodoInput::GoScreen(Screen::CarPlay), 1.0);
+    assert_eq!(eng.frame().screen, Screen::CarPlay);
+
+    // Non-HEV 0x0120 Low Tire Pressure -> Caution badge only, zero modal.
+    eng.handle_input(
+        KodoInput::SafetyAdasUpdated(SafetyAdasEvent {
+            valid_mask: SAFETY_VALID_TPMS,
+            tpms_display: 1,
+            tpms_lamp: 1,
+            ..Default::default()
+        }),
+        1.1,
+    );
+    assert_eq!(eng.frame().confirm_active, None);
+    assert_eq!(eng.frame().warnings.as_slice(), &[WarningId::Tpms]);
+    assert_eq!(
+        eng.frame().warnings.highest_severity,
+        Some(WarningSeverity::Caution)
+    );
+
+    // Unrelated SCBS delta must NOT clobber latched SAFETY_VALID_TPMS; both coexist cleanly.
+    eng.handle_input(
+        KodoInput::SafetyAdasUpdated(SafetyAdasEvent {
+            valid_mask: SAFETY_VALID_SCBS,
+            adas_fault_flags: ADAS_FAULT_SCBS_UNAVAIL,
+            ..Default::default()
+        }),
+        1.2,
+    );
+    assert_eq!(
+        eng.frame().warnings.as_slice(),
+        &[WarningId::Tpms, WarningId::AdasScbsUnavailable]
+    );
+    assert_eq!(eng.frame().confirm_active, None);
+
+    // Escalate 0x0120 to TPMS System Malfunction -> replaces Tpms cleanly, still zero modal.
+    eng.handle_input(
+        KodoInput::SafetyAdasUpdated(SafetyAdasEvent {
+            valid_mask: SAFETY_VALID_TPMS,
+            tpms_display: 2,
+            tpms_lamp: 2,
+            ..Default::default()
+        }),
+        1.3,
+    );
+    assert_eq!(
+        eng.frame().warnings.as_slice(),
+        &[WarningId::TpmsMalfunction, WarningId::AdasScbsUnavailable]
+    );
+    assert_eq!(eng.frame().confirm_active, None);
+
+    // Clear 0x0120 TPMS cleanly -> ADAS fault stays intact.
+    eng.handle_input(
+        KodoInput::SafetyAdasUpdated(SafetyAdasEvent {
+            valid_mask: SAFETY_VALID_TPMS,
+            tpms_display: 0,
+            tpms_lamp: 0,
+            tpms_buzzer: 0,
+            ..Default::default()
+        }),
+        1.4,
+    );
+    assert_eq!(
+        eng.frame().warnings.as_slice(),
+        &[WarningId::AdasScbsUnavailable]
+    );
+
+    // ClearVehicleWarnings wipes all cached safety_adas / vehicle_warnings state.
+    eng.handle_input(KodoInput::ClearVehicleWarnings, 1.5);
+    assert!(eng.frame().warnings.is_empty());
+
+    // HEV 0x0143 TPMS System Malfunction over live CarPlay -> zero Critical modal.
+    eng.handle_input(
+        KodoInput::VehicleWarningsUpdated(VehicleWarningsEvent {
+            valid_mask: WARN_SRC_0143,
+            warning_bits_lo: WARN_TPMS,
+            tpms_state_raw: 3,
+            ..Default::default()
+        }),
+        1.6,
+    );
+    assert_eq!(eng.frame().confirm_active, None);
+    assert_eq!(
+        eng.frame().warnings.as_slice(),
+        &[WarningId::TpmsMalfunction]
+    );
 }
 
 #[test]

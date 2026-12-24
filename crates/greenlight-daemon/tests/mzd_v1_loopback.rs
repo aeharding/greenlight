@@ -48,11 +48,11 @@ use mzd_protocol::{
     GUEST_CAP_BOOT_UI, GUEST_CAP_REVERSE_RENDER, GnssFixObservation, GnssFixQuality,
     GuestStorageBacking, GuestStorageInfo, HAL_SOCK_FILE, HEALTHY_FILE, HalAck, HalCommand,
     HalEvent, HalFrame, HalHello, HalServer, INPUT_SOCK_FILE, IgnitionState, InputPhase,
-    InputServer, MzdFlags, MzdInputEvent, ReverseSource, RotaryId, STATE_SHM_FILE, SimInject,
-    StateShmWriter, StateSnapshot, TimeObservation, TimeSource, UsbBundleInfo, VehicleGear,
-    VehicleRegion, VehicleSettingDescriptor, VehicleSettingKey, VehicleSettingValue,
-    VehicleWarningsEvent, VideoStandard, VolumeEventOrigin, VolumeUiEvent, WARN_OIL_PRESSURE,
-    WARN_SRC_0143, WARN_SRC_0157, WARN_TPMS,
+    InputServer, MzdFlags, MzdInputEvent, ReverseSource, RotaryId, SAFETY_VALID_TPMS,
+    STATE_SHM_FILE, SafetyAdasEvent, SimInject, StateShmWriter, StateSnapshot, TimeObservation,
+    TimeSource, UsbBundleInfo, VehicleGear, VehicleRegion, VehicleSettingDescriptor,
+    VehicleSettingKey, VehicleSettingValue, VehicleWarningsEvent, VideoStandard, VolumeEventOrigin,
+    VolumeUiEvent, WARN_OIL_PRESSURE, WARN_SRC_0143, WARN_SRC_0157, WARN_TPMS,
 };
 use std::fs;
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -2895,10 +2895,89 @@ fn mzd_vm_cprxd_sim_greenlightd_three_process_e2e_loopback() {
         AckStatus::Ok,
         &mut events,
     );
-    wait_file_contains(
+    let gl_warn_clear1 = wait_file_contains(
         &gl_log_path,
         "MZD_VEHICLE_WARNINGS: active=0 mask=0x0 critical_modal=false",
         Duration::from_secs(4),
+    );
+    let clear_count_before_0120 = gl_warn_clear1
+        .matches("MZD_VEHICLE_WARNINGS: active=0 mask=0x0 critical_modal=false")
+        .count();
+
+    // Non-HEV `0x0120` indirect TPMS (`EvtSafetyAndAdas`, `SAFETY_VALID_TPMS`):
+    // `tpms_display=1` -> `Tpms` (`0x200`), `tpms_display=2` -> `TpmsMalfunction` (`0x400`),
+    // neither pops a Critical modal over live CarPlay, and clearing returns cleanly to `active=0`.
+    send_cmd_expect_ack(
+        &mut injector,
+        HalCommand::SimInject(SimInject::SafetyAndAdas(SafetyAdasEvent {
+            valid_mask: SAFETY_VALID_TPMS,
+            tpms_display: 1,
+            tpms_lamp: 1,
+            ..Default::default()
+        })),
+        AckStatus::Ok,
+        &mut events,
+    );
+    let gl_tpms_low = wait_file_contains(
+        &gl_log_path,
+        "MZD_VEHICLE_WARNINGS: active=1 mask=0x200 critical_modal=false",
+        Duration::from_secs(4),
+    );
+    assert!(
+        !gl_tpms_low.contains("UI_SCREEN: Some(CarPlay) ->"),
+        "0x0120 Low Tire Pressure must stay quiet in live CarPlay:\n{gl_tpms_low}"
+    );
+    send_cmd_expect_ack(
+        &mut injector,
+        HalCommand::SimInject(SimInject::SafetyAndAdas(SafetyAdasEvent {
+            valid_mask: SAFETY_VALID_TPMS,
+            tpms_display: 2,
+            tpms_lamp: 2,
+            ..Default::default()
+        })),
+        AckStatus::Ok,
+        &mut events,
+    );
+    let gl_tpms_malf = wait_file_contains(
+        &gl_log_path,
+        "MZD_VEHICLE_WARNINGS: active=1 mask=0x400 critical_modal=false",
+        Duration::from_secs(4),
+    );
+    assert!(
+        !gl_tpms_malf.contains("UI_SCREEN: Some(CarPlay) ->"),
+        "0x0120 TPMS System Malfunction must stay quiet in live CarPlay:\n{gl_tpms_malf}"
+    );
+    send_cmd_expect_ack(
+        &mut injector,
+        HalCommand::SimInject(SimInject::SafetyAndAdas(SafetyAdasEvent {
+            valid_mask: SAFETY_VALID_TPMS,
+            tpms_display: 0,
+            tpms_lamp: 0,
+            tpms_buzzer: 0,
+            ..Default::default()
+        })),
+        AckStatus::Ok,
+        &mut events,
+    );
+    let dl_clear = Instant::now() + Duration::from_secs(4);
+    let mut cleared_0120 = false;
+    while Instant::now() < dl_clear {
+        let txt = fs::read_to_string(&gl_log_path).unwrap_or_default();
+        if txt
+            .matches("MZD_VEHICLE_WARNINGS: active=0 mask=0x0 critical_modal=false")
+            .count()
+            > clear_count_before_0120
+        {
+            cleared_0120 = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        cleared_0120,
+        "timed out waiting for 0x0120 TPMS clear back to active=0 in {}:\n{}",
+        gl_log_path.display(),
+        fs::read_to_string(&gl_log_path).unwrap_or_default()
     );
 
     // Phase 3: Lazy `Take Screen` idle timeout (`GREENLIGHT_LAZY_TAKE_SCREEN_SECS=1`) -> real
