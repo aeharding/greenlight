@@ -27,7 +27,7 @@
 
 use greenlight_carplay::{
     ButtonRouterConfig, ContinuityCommand, ContinuityEnvelope, ContinuityEvent, ContinuityMessage,
-    ContinuityUnixConn, Entity,
+    ContinuityUnixConn, Entity, format_nmea_sentence,
 };
 use greenlight_compositor::projection_shm::{
     PROJECTION_H, PROJECTION_HEADER_BYTES, PROJECTION_MAGIC, PROJECTION_SHM_TOTAL_BYTES,
@@ -45,12 +45,12 @@ use greenlight_kodo::state::{
 use mzd_protocol::{
     AckStatus, AudioEqDescriptor, AudioEqParam, AudioStream as MzdAudioStream, CAM_SHM_FILE,
     CameraSignalState, CapabilitySupport, CarKey, DISPLAY_SHM_FILE, DisplayShmHost,
-    GUEST_CAP_BOOT_UI, GUEST_CAP_REVERSE_RENDER, GuestStorageBacking, GuestStorageInfo,
-    HAL_SOCK_FILE, HEALTHY_FILE, HalAck, HalCommand, HalEvent, HalFrame, HalHello, HalServer,
-    INPUT_SOCK_FILE, IgnitionState, InputPhase, InputServer, MzdFlags, MzdInputEvent,
-    ReverseSource, RotaryId, STATE_SHM_FILE, SimInject, StateShmWriter, StateSnapshot,
-    TimeObservation, TimeSource, UsbBundleInfo, VehicleGear, VehicleRegion,
-    VehicleSettingDescriptor, VehicleSettingKey, VehicleSettingValue, VideoStandard,
+    GUEST_CAP_BOOT_UI, GUEST_CAP_REVERSE_RENDER, GnssFixObservation, GnssFixQuality,
+    GuestStorageBacking, GuestStorageInfo, HAL_SOCK_FILE, HEALTHY_FILE, HalAck, HalCommand,
+    HalEvent, HalFrame, HalHello, HalServer, INPUT_SOCK_FILE, IgnitionState, InputPhase,
+    InputServer, MzdFlags, MzdInputEvent, ReverseSource, RotaryId, STATE_SHM_FILE, SimInject,
+    StateShmWriter, StateSnapshot, TimeObservation, TimeSource, UsbBundleInfo, VehicleGear,
+    VehicleRegion, VehicleSettingDescriptor, VehicleSettingKey, VehicleSettingValue, VideoStandard,
     VolumeEventOrigin, VolumeUiEvent,
 };
 use std::fs;
@@ -2302,7 +2302,7 @@ fn mzd_vm_cprxd_sim_greenlightd_three_process_e2e_loopback() {
         "expected STEALTH_DARK flag set after door-wake"
     );
 
-    // 2. Spawn Process 2: real `cprxd --sim v0.4.1` with `--start-audio-output-unready` & `--vpu-sock`.
+    // 2. Spawn Process 2: real `cprxd --sim v0.4.2` with `--start-audio-output-unready` & `--vpu-sock`.
     let cprxd_log_path = tmp.path().join("cprxd.log");
     let cprxd_log_file = fs::File::create(&cprxd_log_path).expect("create cprxd.log");
     let mut cprxd_cmd = Command::new(&cprxd_bin);
@@ -2581,6 +2581,252 @@ fn mzd_vm_cprxd_sim_greenlightd_three_process_e2e_loopback() {
         !gl_clock_final.contains("action=set_system_clock")
             && !gl_clock_final.contains("action=rtc_write"),
         "simulator must NEVER mutate host CLOCK_REALTIME or /dev/rtc0:\n{gl_clock_final}"
+    );
+
+    // Phase 2c: Real 3-process `EvtGnssFix -> LocationControl -> SendLocation` E2E (`cprxd#3`):
+    //           1. Inactive gating (zero TX before iOS `0xFFFA`)
+    //           2. Selective mask `gga rmc` (`$GNGGA`/`$GNRMC` -> `$GPGGA`/`$GPRMC`, omitting `$GPHDT`)
+    //           3. Full mask `gga+rmc+hdt` (synthesizes `$GPHDT` from `heading_mdeg`)
+    //           4. Void-fix fail-closed rejection (quality=0 / Void RMC never forwarded)
+    //           5. `location off` re-gating (zero TX leaks after iOS `0xFFFC`)
+    let wait_obs_night_mode_ack = |expected: bool, min_idx: usize, timeout: Duration| -> usize {
+        let dl = Instant::now() + timeout;
+        while Instant::now() < dl {
+            if let Ok(guard) = obs_events.lock() {
+                for (i, ev) in guard.iter().enumerate().skip(min_idx) {
+                    if matches!(ev, ContinuityEvent::NightModeAck { enabled } if *enabled == expected)
+                    {
+                        return i + 1;
+                    }
+                }
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        let dump = obs_events
+            .lock()
+            .map(|g| format!("{:?}", &g[min_idx.min(g.len())..]))
+            .unwrap_or_default();
+        panic!("timed out waiting for cprxd --sim NightModeAck(enabled={expected}), got: {dump}");
+    };
+
+    // Causal 3-process FIFO barrier (`mzd-vm -> greenlightd -> cprxd --sim -> observer`):
+    // toggling night mode after a `GNSS_FIX_STATE` log guarantees `greenlightd` has drained
+    // `outbox_continuity` and `cprxd --sim` has processed every prior byte on `control.sock`.
+    let night_barrier =
+        |injector: &mut MzdGuestClient, events: &mut Vec<HalEvent>, enabled: bool| {
+            let mark = obs_events.lock().map(|g| g.len()).unwrap_or(0);
+            send_cmd_expect_ack(
+                injector,
+                HalCommand::SimInject(SimInject::Illumination {
+                    night_mode: enabled,
+                    dimmer_level: if enabled { 10 } else { 100 },
+                }),
+                AckStatus::Ok,
+                events,
+            );
+            let _ = wait_obs_night_mode_ack(enabled, mark, Duration::from_secs(4));
+        };
+
+    let valid_gngga =
+        format_nmea_sentence("GNGGA,123519.00,4304.4820,N,08924.0720,W,1,09,0.9,266.0,M,-34.0,M,,")
+            .trim_end_matches(['\r', '\n'])
+            .to_string();
+    let valid_gnrmc = format_nmea_sentence(
+        "GNRMC,123519.00,A,4304.4820,N,08924.0720,W,012.5,180.5,231226,003.1,W,A",
+    )
+    .trim_end_matches(['\r', '\n'])
+    .to_string();
+    let valid_gnss_fix = GnssFixObservation {
+        observed_mono_ms: 0,
+        utc_ms: Some(1_765_315_210_000),
+        fix_quality: GnssFixQuality::Gps,
+        satellites: 9,
+        lat_e7: Some(430_747_000),
+        lon_e7: Some(-894_012_000),
+        alt_mm: Some(266_000),
+        geoid_sep_mm: Some(-34_000),
+        speed_cm_s: Some(643),
+        heading_mdeg: Some(180_500),
+        hdop_e2: Some(90),
+        nmea_sentences: vec![valid_gngga, valid_gnrmc],
+    };
+
+    let void_gngga = format_nmea_sentence("GNGGA,123520.00,,,,,0,00,99.99,,,,,,")
+        .trim_end_matches(['\r', '\n'])
+        .to_string();
+    let void_gnrmc = format_nmea_sentence("GNRMC,123520.00,V,,,,,,,231226,,,N")
+        .trim_end_matches(['\r', '\n'])
+        .to_string();
+    let void_gnss_fix = GnssFixObservation {
+        observed_mono_ms: 0,
+        utc_ms: Some(1_765_315_211_000),
+        fix_quality: GnssFixQuality::Invalid,
+        satellites: 0,
+        lat_e7: None,
+        lon_e7: None,
+        alt_mm: None,
+        geoid_sep_mm: None,
+        speed_cm_s: None,
+        heading_mdeg: None,
+        hdop_e2: Some(9_999),
+        nmea_sentences: vec![void_gngga, void_gnrmc],
+    };
+
+    // Step 1: Inactive gating before iOS `0xFFFA` (`location on`).
+    send_cmd_expect_ack(
+        &mut injector,
+        HalCommand::SimInject(SimInject::GnssFix(valid_gnss_fix.clone())),
+        AckStatus::Ok,
+        &mut events,
+    );
+    wait_file_contains(
+        &gl_log_path,
+        "GNSS_FIX_STATE: locked=true quality=Gps sats=9 nmea=2",
+        Duration::from_secs(4),
+    );
+    night_barrier(&mut injector, &mut events, true);
+    let cprxd_s1 = fs::read_to_string(&cprxd_log_path).unwrap_or_default();
+    assert!(
+        !cprxd_s1.contains("LOCATION_TX_ACTIVE")
+            && !cprxd_s1.contains("SIM_LOCATION_TX")
+            && !cprxd_s1.contains("LOCATION_TX_ERR"),
+        "expected zero location TX/err before iOS StartLocationInformation:\n{cprxd_s1}"
+    );
+
+    // Step 2: Selective mask `gga rmc` + `$GNGGA`/`$GNRMC` -> `$GPGGA`/`$GPRMC` normalization
+    //         (strictly omitting `$GPHDT` per active mask).
+    writeln!(cprxd_stdin, "location on gga rmc").unwrap();
+    cprxd_stdin.flush().unwrap();
+    wait_file_contains(
+        &gl_log_path,
+        "CARPLAY_LOCATION_CONTROL: active=true gpgga=true gprmc=true gpvtg=false gphdt=false",
+        Duration::from_secs(4),
+    );
+    send_cmd_expect_ack(
+        &mut injector,
+        HalCommand::SimInject(SimInject::GnssFix(valid_gnss_fix.clone())),
+        AckStatus::Ok,
+        &mut events,
+    );
+    wait_file_contains(
+        &cprxd_log_path,
+        "LOCATION_TX_ACTIVE: sim=true source=ipc sentences=2 kinds=GPGGA,GPRMC",
+        Duration::from_secs(4),
+    );
+    let cprxd_s2 = wait_file_contains(
+        &cprxd_log_path,
+        "SIM_LOCATION_TX: source=ipc sentences=2 kinds=GPGGA,GPRMC total_batches=1 total_sentences=2",
+        Duration::from_secs(4),
+    );
+    let step2_tx_at = Instant::now();
+    assert!(
+        !cprxd_s2.contains("LOCATION_TX_ERR"),
+        "expected zero LOCATION_TX_ERR in Step 2:\n{cprxd_s2}"
+    );
+
+    // Step 3: Full mask `gga+rmc+hdt` + synthesized `$GPHDT` from `heading_mdeg: Some(180_500)`.
+    writeln!(cprxd_stdin, "location on").unwrap();
+    cprxd_stdin.flush().unwrap();
+    wait_file_contains(
+        &gl_log_path,
+        "CARPLAY_LOCATION_CONTROL: active=true gpgga=true gprmc=true gpvtg=false gphdt=true",
+        Duration::from_secs(4),
+    );
+    // Respect `cprxd`'s 500 ms per-kind TX rate window so all three kinds (`GPGGA,GPRMC,GPHDT`)
+    // are due in the same batch.
+    if let Some(rem) = Duration::from_millis(550).checked_sub(step2_tx_at.elapsed()) {
+        thread::sleep(rem);
+    }
+    send_cmd_expect_ack(
+        &mut injector,
+        HalCommand::SimInject(SimInject::GnssFix(valid_gnss_fix.clone())),
+        AckStatus::Ok,
+        &mut events,
+    );
+    let cprxd_s3 = wait_file_contains(
+        &cprxd_log_path,
+        "SIM_LOCATION_TX: source=ipc sentences=3 kinds=GPGGA,GPRMC,GPHDT total_batches=2 total_sentences=5",
+        Duration::from_secs(4),
+    );
+    let step3_tx_at = Instant::now();
+    assert!(
+        !cprxd_s3.contains("LOCATION_TX_ERR"),
+        "expected zero LOCATION_TX_ERR in Step 3:\n{cprxd_s3}"
+    );
+
+    // Step 4: Void-fix fail-closed rejection (wait past 500 ms rate window so a leaked void fix
+    //         could never be masked by `cprxd`'s rate limiter).
+    if let Some(rem) = Duration::from_millis(550).checked_sub(step3_tx_at.elapsed()) {
+        thread::sleep(rem);
+    }
+    send_cmd_expect_ack(
+        &mut injector,
+        HalCommand::SimInject(SimInject::GnssFix(void_gnss_fix)),
+        AckStatus::Ok,
+        &mut events,
+    );
+    wait_file_contains(
+        &gl_log_path,
+        "GNSS_FIX_STATE: locked=false",
+        Duration::from_secs(4),
+    );
+    night_barrier(&mut injector, &mut events, false);
+    let cprxd_s4 = fs::read_to_string(&cprxd_log_path).unwrap_or_default();
+    assert_eq!(
+        cprxd_s4.matches("SIM_LOCATION_TX:").count(),
+        2,
+        "void GNSS fix must NOT increase SIM_LOCATION_TX count:\n{cprxd_s4}"
+    );
+    assert!(
+        !cprxd_s4.contains("LOCATION_TX_ERR"),
+        "expected zero LOCATION_TX_ERR in Step 4:\n{cprxd_s4}"
+    );
+
+    // Step 5: `location off` (`0xFFFC`) re-gating — fresh valid fix re-locks GNSS in greenlightd
+    //         without leaking any location TX to `cprxd`.
+    writeln!(cprxd_stdin, "location off").unwrap();
+    cprxd_stdin.flush().unwrap();
+    wait_file_contains(
+        &gl_log_path,
+        "CARPLAY_LOCATION_CONTROL: active=false gpgga=false gprmc=false gpvtg=false gphdt=false",
+        Duration::from_secs(4),
+    );
+    send_cmd_expect_ack(
+        &mut injector,
+        HalCommand::SimInject(SimInject::GnssFix(valid_gnss_fix)),
+        AckStatus::Ok,
+        &mut events,
+    );
+    let relock_dl = Instant::now() + Duration::from_secs(4);
+    let mut gl_relock = fs::read_to_string(&gl_log_path).unwrap_or_default();
+    while Instant::now() < relock_dl
+        && gl_relock
+            .matches("GNSS_FIX_STATE: locked=true quality=Gps sats=9 nmea=2")
+            .count()
+            < 2
+    {
+        thread::sleep(Duration::from_millis(15));
+        gl_relock = fs::read_to_string(&gl_log_path).unwrap_or_default();
+    }
+    assert!(
+        gl_relock
+            .matches("GNSS_FIX_STATE: locked=true quality=Gps sats=9 nmea=2")
+            .count()
+            >= 2,
+        "expected GNSS_FIX_STATE: locked=true re-acquisition in Step 5:\n{gl_relock}"
+    );
+    // Flush greenlightd -> cprxd FIFO and restore day illumination for Phase 3.
+    night_barrier(&mut injector, &mut events, true);
+    night_barrier(&mut injector, &mut events, false);
+    let cprxd_s5 = fs::read_to_string(&cprxd_log_path).unwrap_or_default();
+    assert_eq!(
+        cprxd_s5.matches("SIM_LOCATION_TX:").count(),
+        2,
+        "post-location-off valid GNSS fix must NOT leak into SIM_LOCATION_TX:\n{cprxd_s5}"
+    );
+    assert!(
+        !cprxd_s5.contains("LOCATION_TX_ERR"),
+        "expected zero LOCATION_TX_ERR in Step 5:\n{cprxd_s5}"
     );
 
     // Phase 3: Lazy `Take Screen` idle timeout (`GREENLIGHT_LAZY_TAKE_SCREEN_SECS=1`) -> real

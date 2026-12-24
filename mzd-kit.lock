@@ -6,5 +6,5 @@ base_sha256 = "c575c18b0583c191fd538cf830e936862e8e7bade7ee2da27b98591b07e66ea0"
 
 [[layers]]
 id = "cprxd"
-bundle = "cprxd-layer-0.4.1.tar.zst"
-sha256 = "e36f454771f705c07e133eba7504a3ef408f5c09d45735cb1fdda2abbd04ff10"
+bundle = "cprxd-layer-0.4.2.tar.zst"
+sha256 = "6deb0b1ab62e7343ccdb9137df245f9249b263d10c4a50ae6c65f7ffdae6363d"

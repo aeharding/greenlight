@@ -786,7 +786,7 @@ impl GuestSubsystems {
             last_hud_nav_log_key: None,
             bench_loc_feed,
             location_streaming: false,
-            location_mask: NmeaSentenceMask::default(),
+            location_mask: NmeaSentenceMask::empty(),
             gnss_fix_valid: false,
             last_real_gnss_ms: None,
             last_gnss_heading_deg: 0.0,
@@ -1779,6 +1779,8 @@ impl GuestSubsystems {
         self.explicit_connect_target = None;
         self.pending_carplay_foreground_since_ms = None;
         self.last_remote_screen_owner = None;
+        self.location_streaming = false;
+        self.location_mask = NmeaSentenceMask::empty();
         engine.clear_pending_carplay_foreground();
         self.push_hal(HalCommand::SetRadioCoex {
             wifi_priority: false,
@@ -2004,6 +2006,7 @@ impl GuestSubsystems {
             self.speech_active = false;
             self.alt_audio_active = false;
             self.location_streaming = false;
+            self.location_mask = NmeaSentenceMask::empty();
             self.suppress_call_borrow = false;
             self.suppress_speech_borrow = false;
             self.last_remote_screen_borrowed = false;
@@ -2422,8 +2425,22 @@ impl GuestSubsystems {
                 }
             }
             ContinuityEvent::LocationControl { active, mask } => {
-                self.location_streaming = active;
-                self.location_mask = mask;
+                let eff_mask = if active {
+                    mask
+                } else {
+                    NmeaSentenceMask::empty()
+                };
+                if self.location_streaming != active || self.location_mask != eff_mask {
+                    self.location_streaming = active;
+                    self.location_mask = eff_mask;
+                    gl_log!(
+                        "CARPLAY_LOCATION_CONTROL: active={active} gpgga={} gprmc={} gpvtg={} gphdt={}",
+                        eff_mask.gpgga,
+                        eff_mask.gprmc,
+                        eff_mask.gpvtg,
+                        eff_mask.gphdt
+                    );
+                }
             }
             ContinuityEvent::RadioPriority { wifi_priority } => {
                 if self.bt_pairing_active && wifi_priority {
@@ -8020,5 +8037,75 @@ mod tests {
             subsys.drain_phone_time_updates().collect::<Vec<_>>(),
             vec![PhoneTimeUpdate::Disconnected]
         );
+    }
+
+    #[test]
+    fn location_control_disconnect_clears_streaming_and_mask_fail_closed() {
+        let mut eng = KodoEngine::new_live();
+        let mut subsys = GuestSubsystems::new(ButtonRouterConfig::default(), None);
+
+        // Enable selective LocationControl even without an active CarPlay session, then drop
+        // `/run/cprxd/control.sock`: BOTH `location_streaming` and `location_mask` must reset!
+        subsys.on_continuity_event(
+            ContinuityEvent::LocationControl {
+                active: true,
+                mask: NmeaSentenceMask {
+                    gpgga: true,
+                    gprmc: true,
+                    gpvtg: false,
+                    gphdt: false,
+                },
+            },
+            1_000,
+            &mut eng,
+            1.0,
+        );
+        assert!(subsys.location_streaming);
+        assert!(subsys.location_mask.gpgga && subsys.location_mask.gprmc);
+
+        subsys.on_continuity_disconnected(1_500, &mut eng, 1.5);
+        assert!(!subsys.location_streaming);
+        assert_eq!(subsys.location_mask, NmeaSentenceMask::empty());
+
+        // Subsequent valid GNSS fix MUST NOT emit `SendLocation` after disconnect.
+        subsys.outbox_continuity.clear();
+        let obs = GnssFixObservation {
+            observed_mono_ms: 2_000,
+            utc_ms: Some(1_765_315_200_000),
+            fix_quality: MzdGnssFixQuality::Gps,
+            satellites: 9,
+            lat_e7: Some(430_747_000),
+            lon_e7: Some(-894_012_000),
+            alt_mm: Some(266_000),
+            geoid_sep_mm: Some(-34_000),
+            speed_cm_s: Some(640),
+            heading_mdeg: Some(180_500),
+            hdop_e2: Some(90),
+            nmea_sentences: Vec::new(),
+        };
+        assert!(matches!(
+            subsys.on_gnss_fix(&obs, 2_000),
+            GnssMapsAction::Fix { .. }
+        ));
+        assert!(
+            !subsys
+                .outbox_continuity
+                .iter()
+                .any(|c| matches!(c, ContinuityCommand::SendLocation { .. })),
+            "must not emit SendLocation after continuity disconnect"
+        );
+
+        // Re-enable LocationControl with active=false and bogus mask bits -> mask forced zero!
+        subsys.on_continuity_event(
+            ContinuityEvent::LocationControl {
+                active: false,
+                mask: NmeaSentenceMask::all(),
+            },
+            2_500,
+            &mut eng,
+            2.5,
+        );
+        assert!(!subsys.location_streaming);
+        assert_eq!(subsys.location_mask, NmeaSentenceMask::empty());
     }
 }
