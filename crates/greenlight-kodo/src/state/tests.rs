@@ -12240,6 +12240,25 @@ fn warnings_audit_regressions_paused_confirm_ignition_cycles_hardkeys_and_detail
             "Run -> Start -> Run cranking must NOT re-alert acknowledged Critical warnings"
         );
 
+        // Aborted re-crank (`Run -> Start -> Acc -> Run` and `Run -> Start -> Off -> Run`) MUST
+        // reset acks cleanly on the next Run!
+        for abort_state in [IgnitionState::Acc, IgnitionState::Off] {
+            eng.handle_input(KodoInput::IgnitionStateChanged(IgnitionState::Start), 1.5);
+            assert_eq!(eng.frame().confirm_active, None);
+            eng.handle_input(KodoInput::IgnitionStateChanged(abort_state), 1.6);
+            assert_eq!(eng.frame().confirm_active, None);
+            eng.handle_input(KodoInput::IgnitionStateChanged(IgnitionState::Run), 1.7);
+            assert_eq!(
+                eng.frame().confirm_active,
+                Some(ConfirmKind::CriticalWarning {
+                    id: WarningId::OilPressure
+                }),
+                "aborted re-crank Run -> Start -> {abort_state:?} -> Run must reset acks on next Run"
+            );
+            eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), 1.8);
+            assert_eq!(eng.frame().confirm_active, None);
+        }
+
         // Cold boot in ACC where warning arrives & is acked BEFORE first EvtPower(Acc):
         let mut eng_acc = wake_engine();
         eng_acc.handle_input(KodoInput::VehicleWarningsUpdated(crit_oil), 1.0);
@@ -12258,6 +12277,51 @@ fn warnings_audit_regressions_paused_confirm_ignition_cycles_hardkeys_and_detail
             eng_acc.frame().confirm_active,
             None,
             "initial ACC-only boot ack before EvtPower(Acc) must NOT double-alert on Acc -> Run"
+        );
+    }
+
+    // 7. Warnings List row tap requires down_row == up_row (drifting across a row boundary with
+    //    <= 4 warnings must NOT open the neighbor row!).
+    {
+        use crate::layout::vehicle_warnings_list_row_rect;
+
+        let mut eng = wake_engine();
+        eng.handle_input(
+            KodoInput::VehicleWarningsUpdated(VehicleWarningsEvent {
+                valid_mask: WARN_SRC_0157 | WARN_SRC_0143,
+                warning_bits_lo: WARN_OIL_PRESSURE | WARN_TPMS,
+                ..Default::default()
+            }),
+            1.0,
+        );
+        eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), 1.05);
+        eng.handle_input(KodoInput::GoScreen(Screen::Vehicle), 1.1);
+        eng.open_vehicle_warnings_list();
+        assert_eq!(eng.nav_route(), NavRoute::VehicleWarningsList);
+
+        let r0 = vehicle_warnings_list_row_rect(0, 2);
+        let r1 = vehicle_warnings_list_row_rect(1, 2);
+        // Touch down near bottom of row 0, drift 12 px down across border into top of row 1, release.
+        eng.handle_input(
+            KodoInput::Touch {
+                kind: TouchEventKind::Down,
+                x: r0.center().0,
+                y: r0.y1 - 6.0,
+            },
+            1.2,
+        );
+        eng.handle_input(
+            KodoInput::Touch {
+                kind: TouchEventKind::Up,
+                x: r1.center().0,
+                y: r1.y0 + 6.0,
+            },
+            1.22,
+        );
+        assert_eq!(
+            eng.nav_route(),
+            NavRoute::VehicleWarningsList,
+            "cross-border drift from row 0 into row 1 must NOT open row 1"
         );
     }
 }

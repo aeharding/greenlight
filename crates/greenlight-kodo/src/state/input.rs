@@ -535,7 +535,6 @@ impl KodoEngine {
                 }
             }
             KodoInput::IgnitionStateChanged(ignition) => {
-                let prev_ig = self.vehicle_tel.ignition;
                 self.vehicle_tel.ignition = ignition;
                 if ignition != IgnitionState::Run {
                     self.vehicle_maint_adjusting = false;
@@ -556,8 +555,7 @@ impl KodoEngine {
                         self.critical_acked_mask = 0;
                         self.sync_critical_warning_modal();
                     }
-                } else if prev_ig == IgnitionState::Run
-                    && matches!(ignition, IgnitionState::Off | IgnitionState::Acc)
+                } else if matches!(ignition, IgnitionState::Off | IgnitionState::Acc)
                     && self.ignition_run_observed
                 {
                     // Defer clearing the critical-warning acknowledgment set until the next
@@ -565,7 +563,8 @@ impl KodoEngine {
                     // never spuriously re-pops already-acknowledged telltales, cranking
                     // (`Run -> Start -> Run`) never re-alerts, and initial ACC-only boot never
                     // double-alerts on first start, while `Run -> Off -> Run`,
-                    // `Run -> Acc -> Off -> Run`, and `Run -> Acc -> Run` all reset cleanly.
+                    // `Run -> Acc -> Off -> Run`, `Run -> Acc -> Run`, and aborted re-cranks
+                    // (`Run -> Start -> Acc/Off -> Run`) all reset cleanly.
                     self.critical_ack_reset_on_next_run = true;
                 }
                 if ignition != IgnitionState::Run

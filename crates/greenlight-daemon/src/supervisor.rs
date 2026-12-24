@@ -683,13 +683,39 @@ fn dispatch_mzd_input_event<F>(
                     multitouch.reset();
                 }
                 if slot == 0 {
-                    let kind = match (down, *native_touch_down) {
-                        (true, false) => Some(TouchEventKind::Down),
-                        (true, true) => Some(TouchEventKind::Move),
-                        (false, true) => Some(TouchEventKind::Up),
-                        (false, false) => None,
+                    let kind = match InputPhase::try_from(inp.phase) {
+                        Ok(InputPhase::Down) => {
+                            *native_touch_down = true;
+                            Some(TouchEventKind::Down)
+                        }
+                        Ok(InputPhase::Move) => {
+                            if *native_touch_down {
+                                Some(TouchEventKind::Move)
+                            } else {
+                                // Drop orphan Move from a pre-modal CarPlay or wake-consumed touch
+                                // until a fresh finger Down arrives so an active finger cannot
+                                // fabricate a false tap on a newly surfaced CriticalWarning modal.
+                                None
+                            }
+                        }
+                        Ok(InputPhase::Up) => {
+                            if *native_touch_down {
+                                *native_touch_down = false;
+                                Some(TouchEventKind::Up)
+                            } else {
+                                None
+                            }
+                        }
+                        Ok(InputPhase::Cancel) => {
+                            if *native_touch_down {
+                                *native_touch_down = false;
+                                Some(TouchEventKind::Cancel)
+                            } else {
+                                None
+                            }
+                        }
+                        Err(_) => None,
                     };
-                    *native_touch_down = down;
                     if let Some(kind) = kind {
                         // Pass true monotonic hardware evdev timestamp (`ev_us`, 100 Hz LVDS)
                         // instead of 60 Hz frame-quantized `elapsed_s` so multiple touch moves
@@ -11484,5 +11510,191 @@ mod tests {
                 id: WarningId::OilPressure
             })
         );
+    }
+
+    #[test]
+    fn carplay_active_finger_drag_never_fabricates_touch_down_on_critical_warning_modal() {
+        use greenlight_kodo::layout::confirm_action_hit_rect;
+        use greenlight_kodo::state::WarningId;
+        use mzd_protocol::{VehicleWarningsEvent, WARN_OIL_PRESSURE, WARN_SRC_0157};
+
+        let mut engine = KodoEngine::new_live();
+        let mut subsys = GuestSubsystems::new(ButtonRouterConfig::default(), None);
+        subsys.on_continuity_connected();
+        subsys.on_continuity_event(
+            ContinuityEvent::SessionState {
+                connected: true,
+                device_name: Some("Test iPhone".into()),
+                wireless: true,
+            },
+            1_000,
+            &mut engine,
+            1.0,
+        );
+        engine.handle_input(KodoInput::CarPlayVideoReady(true), 1.0);
+        engine.handle_input(KodoInput::GoScreen(Screen::CarPlay), 1.0);
+        engine.step(1.0 / 60.0, 1.016);
+        let _ = engine.drain_actions().count();
+
+        let compute_live = |eng: &KodoEngine| -> bool {
+            let modal = eng.frame().confirm_active.is_some()
+                || !matches!(eng.frame().lifecycle_op_visible, LifecycleOpState::Idle);
+            !modal && eng.frame().screen == Screen::CarPlay && eng.frame().carplay_live
+        };
+        let mut touch_clock = TouchTimestampClock::new();
+        let mut multitouch = MultiTouchRouter::new();
+        let mut native_touch_down = false;
+        let mut carplay_hid = CarPlayHidState::default();
+        let hid_sender =
+            CarPlayHidSender::open_at(PathBuf::from("/tmp/gl-crit-warn-touch-unused.sock"));
+        let ui_rec = FlightEmitter::new("crit-warn-touch");
+        let now = Instant::now();
+        let mut in_live_carplay = compute_live(&engine);
+        assert!(in_live_carplay);
+
+        let (ok_x, ok_y) = confirm_action_hit_rect(2, 0).center();
+        let (ok_ix, ok_iy) = (ok_x as i16, ok_y as i16);
+
+        // 1. Driver is actively panning live CarPlay directly over the future `OK` button area.
+        for (ts_ms, phase, seq) in [
+            (1_100u32, InputPhase::Down, 1u32),
+            (1_110, InputPhase::Move, 2),
+        ] {
+            dispatch_mzd_input_event(
+                MzdInputEvent::touch(ts_ms, 0, phase, ok_ix, ok_iy, seq),
+                now,
+                u64::from(ts_ms),
+                f64::from(ts_ms) * 1e-3,
+                &mut in_live_carplay,
+                &mut touch_clock,
+                &mut multitouch,
+                None,
+                &mut native_touch_down,
+                &mut carplay_hid,
+                &hid_sender,
+                &ui_rec,
+                &mut subsys,
+                None,
+                &mut engine,
+                &compute_live,
+            );
+        }
+        assert!(!native_touch_down);
+
+        // 2. Unsolicited CriticalWarning arrives over live CarPlay while finger is STILL on glass!
+        engine.handle_input(
+            KodoInput::VehicleWarningsUpdated(VehicleWarningsEvent {
+                valid_mask: WARN_SRC_0157,
+                warning_bits_lo: WARN_OIL_PRESSURE,
+                ..Default::default()
+            }),
+            1.115,
+        );
+        in_live_carplay = compute_live(&engine);
+        assert!(!in_live_carplay);
+        assert_eq!(
+            engine.frame().confirm_active,
+            Some(ConfirmKind::CriticalWarning {
+                id: WarningId::OilPressure
+            })
+        );
+
+        // 3. Subsequent 100 Hz LVDS orphan Move + Up from the pre-modal CarPlay finger MUST NOT
+        //    fabricate a synthetic Down or silently dismiss `OK`!
+        for (ts_ms, phase, seq) in [
+            (1_120u32, InputPhase::Move, 3u32),
+            (1_130, InputPhase::Move, 4),
+            (1_150, InputPhase::Up, 5),
+        ] {
+            dispatch_mzd_input_event(
+                MzdInputEvent::touch(ts_ms, 0, phase, ok_ix, ok_iy, seq),
+                now,
+                u64::from(ts_ms),
+                f64::from(ts_ms) * 1e-3,
+                &mut in_live_carplay,
+                &mut touch_clock,
+                &mut multitouch,
+                None,
+                &mut native_touch_down,
+                &mut carplay_hid,
+                &hid_sender,
+                &ui_rec,
+                &mut subsys,
+                None,
+                &mut engine,
+                &compute_live,
+            );
+        }
+        assert!(
+            !native_touch_down,
+            "orphan pre-modal Move/Up must never arm native_touch_down"
+        );
+        assert_eq!(
+            engine.frame().confirm_active,
+            Some(ConfirmKind::CriticalWarning {
+                id: WarningId::OilPressure
+            }),
+            "pre-modal CarPlay drag + lift over OK must NOT silently dismiss CriticalWarning"
+        );
+
+        // 4. Genuine fresh Down + Cancel does NOT dismiss; fresh Down + Up on OK dismisses cleanly!
+        for (ts_ms, phase, seq) in [
+            (1_200u32, InputPhase::Down, 6u32),
+            (1_220, InputPhase::Cancel, 7),
+        ] {
+            dispatch_mzd_input_event(
+                MzdInputEvent::touch(ts_ms, 0, phase, ok_ix, ok_iy, seq),
+                now,
+                u64::from(ts_ms),
+                f64::from(ts_ms) * 1e-3,
+                &mut in_live_carplay,
+                &mut touch_clock,
+                &mut multitouch,
+                None,
+                &mut native_touch_down,
+                &mut carplay_hid,
+                &hid_sender,
+                &ui_rec,
+                &mut subsys,
+                None,
+                &mut engine,
+                &compute_live,
+            );
+        }
+        assert!(!native_touch_down);
+        assert_eq!(
+            engine.frame().confirm_active,
+            Some(ConfirmKind::CriticalWarning {
+                id: WarningId::OilPressure
+            }),
+            "InputPhase::Cancel must map to TouchEventKind::Cancel, not Up"
+        );
+
+        for (ts_ms, phase, seq) in [
+            (1_300u32, InputPhase::Down, 8u32),
+            (1_330, InputPhase::Up, 9),
+        ] {
+            dispatch_mzd_input_event(
+                MzdInputEvent::touch(ts_ms, 0, phase, ok_ix, ok_iy, seq),
+                now,
+                u64::from(ts_ms),
+                f64::from(ts_ms) * 1e-3,
+                &mut in_live_carplay,
+                &mut touch_clock,
+                &mut multitouch,
+                None,
+                &mut native_touch_down,
+                &mut carplay_hid,
+                &hid_sender,
+                &ui_rec,
+                &mut subsys,
+                None,
+                &mut engine,
+                &compute_live,
+            );
+        }
+        assert_eq!(engine.frame().confirm_active, None);
+        assert_eq!(engine.frame().screen, Screen::CarPlay);
+        assert!(in_live_carplay);
     }
 }

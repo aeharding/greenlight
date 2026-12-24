@@ -953,6 +953,8 @@ impl KodoEngine {
                                 total.saturating_sub(snap.list_scroll_top).min(vis_rows);
                             if let Some(vis_i) =
                                 vehicle_warnings_list_row_at(x, y, vis_count, total)
+                                && vehicle_warnings_list_row_at(d.x0, d.y0, vis_count, total)
+                                    == Some(vis_i)
                             {
                                 let abs_i = snap.list_scroll_top + vis_i;
                                 if let Some(&id) = snap.as_slice().get(abs_i) {
