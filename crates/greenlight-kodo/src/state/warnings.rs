@@ -704,12 +704,13 @@ pub fn compute_active_warning_mask(
     }
 
     // 3. Strictly non-overlapping `EvtBodyLightingWipers` (`0x001A`) fault indicators
-    //    (fail-closed on 0 = normal and 3+ = 2-bit SNA; never duplicates 0x0022 oil pressure).
+    //    (strictly `== 1` active/low; fail-closed on `0` normal, `2` unused/unequipped, and `3+` SNA;
+    //    never duplicates `0x0022` oil pressure).
     if (body.valid_mask & BODY_VALID_LIGHTS_WIPERS) != 0 {
-        if matches!(body.brake_fluid_level, 1 | 2) {
+        if body.brake_fluid_level == 1 {
             mask |= WarningId::BrakeFluidLow.bit();
         }
-        if matches!(body.washer_fluid_level, 1 | 2) {
+        if body.washer_fluid_level == 1 {
             mask |= WarningId::WasherFluidLow.bit();
         }
     }

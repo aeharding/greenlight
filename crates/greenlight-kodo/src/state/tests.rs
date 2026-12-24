@@ -11245,9 +11245,9 @@ fn warnings_catalog_covers_all_29_0x0022_7_adas_3_body_valid_mask_sna_and_sortin
         );
     }
 
-    // 4. All 3 non-overlapping `0x001A` body/fluid faults + strict SNA (`3`) & normal (`0`) fail-closed
-    //    + zero double-counting of `0x001A` `oil_pressure_warn`.
-    for raw_fail_closed in [0u8, 3u8, 4u8] {
+    // 4. All 3 non-overlapping `0x001A` body/fluid faults + strict fail-closed on `0` (normal),
+    //    `2` (unused/unequipped), and `3+` (SNA) + zero double-counting of `0x001A` `oil_pressure_warn`.
+    for raw_fail_closed in [0u8, 2u8, 3u8, 4u8] {
         let ev = BodyLightingWipersEvent {
             valid_mask: BODY_VALID_LIGHTS_WIPERS | BODY_VALID_FBCM,
             brake_fluid_level: raw_fail_closed,
@@ -11265,26 +11265,23 @@ fn warnings_catalog_covers_all_29_0x0022_7_adas_3_body_valid_mask_sna_and_sortin
             "brake/washer fluid raw={raw_fail_closed} & 0x001A oil_pressure_warn must remain inactive"
         );
     }
-    for active_raw in [1u8, 2u8] {
-        let ev = BodyLightingWipersEvent {
-            valid_mask: BODY_VALID_LIGHTS_WIPERS | BODY_VALID_FBCM,
-            brake_fluid_level: active_raw,
-            washer_fluid_level: active_raw,
-            exterior_lamp_mask: EXT_LAMP_HEADLIGHT_FAULT,
-            ..Default::default()
-        };
-        let mask = compute_active_warning_mask(
+    let active_body = BodyLightingWipersEvent {
+        valid_mask: BODY_VALID_LIGHTS_WIPERS | BODY_VALID_FBCM,
+        brake_fluid_level: 1,
+        washer_fluid_level: 1,
+        exterior_lamp_mask: EXT_LAMP_HEADLIGHT_FAULT,
+        ..Default::default()
+    };
+    assert_eq!(
+        compute_active_warning_mask(
             &VehicleWarningsEvent::default(),
             &SafetyAdasEvent::default(),
-            &ev,
-        );
-        assert_eq!(
-            mask,
-            WarningId::BrakeFluidLow.bit()
-                | WarningId::HeadlightFault.bit()
-                | WarningId::WasherFluidLow.bit()
-        );
-    }
+            &active_body,
+        ),
+        WarningId::BrakeFluidLow.bit()
+            | WarningId::HeadlightFault.bit()
+            | WarningId::WasherFluidLow.bit()
+    );
     // Without owning valid_mask bits, 0x001A stays 0.
     let unvalid_body = BodyLightingWipersEvent {
         valid_mask: 0,
