@@ -1203,6 +1203,13 @@ impl ButtonRouter {
         self.config = config;
     }
 
+    /// Cancel any in-flight `CarKey::Home` press/hold state so key-up or long-press timer expiry
+    /// cannot fire behind a modal overlay or lifecycle screen.
+    pub fn cancel_pending_home(&mut self) {
+        self.home_down_at_ms = None;
+        self.home_long_fired = false;
+    }
+
     /// Advances long-press timers; call periodically (~20–50 ms) while buttons may be held.
     /// Fires the `Home` long-press action as soon as `now_ms - home_down_at_ms >= long_press_ms`.
     pub fn tick(&mut self, now_ms: u64, modes: &ModeArbitrator) -> RouteAction {

@@ -2871,9 +2871,19 @@ impl GuestSubsystems {
             self.last_button_press = Some((key, now_ms));
         }
 
+        let modal_blocking = !self.reverse_borrowed
+            && (engine.frame().confirm_active.is_some()
+                || !matches!(engine.frame().lifecycle_op_visible, LifecycleOpState::Idle));
+
         if !pressed {
             if let Some(hk) = car_key_to_hard_key(key) {
                 self.push_directive(DaemonDirective::ForwardKeyReleaseToKodo(hk));
+            }
+            if modal_blocking {
+                // Cancel any pre-modal in-flight `Home` press so releasing `Home` while a modal
+                // or lifecycle overlay is visible cannot trigger navigation behind the overlay.
+                self.buttons.cancel_pending_home();
+                return;
             }
             let act = self.buttons.handle_button(key, false, now_ms, &self.modes);
             if is_logged_hard_button(key) && !matches!(act, RouteAction::None) {
@@ -2888,24 +2898,25 @@ impl GuestSubsystems {
             return;
         }
 
-        if !self.reverse_borrowed
-            && (engine.frame().confirm_active.is_some()
-                || !matches!(engine.frame().lifecycle_op_visible, LifecycleOpState::Idle))
-            && let Some(hk) = car_key_to_hard_key(key)
-        {
-            // While a Kodo confirmation modal or lifecycle overlay is visible (even over CarPlay),
-            // route Commander / navigation buttons directly to Kodo so Cancel/Try/Install & Back/Home
-            // operate the modal cleanly without leaking into CarPlay or disrupting SWC audio/calls.
-            if is_logged_hard_button(key) {
-                gl_log!(
-                    "BUTTON_ROUTE: key={key:?} pressed=true action=ModalForward({hk:?}) screen={:?} cp_conn={} main_audio={:?}",
-                    engine.frame().screen,
-                    self.modes.carplay_connected(),
-                    self.modes.main_audio_owner(),
-                );
+        if modal_blocking {
+            self.buttons.cancel_pending_home();
+            let modal_hk = car_key_to_hard_key(key)
+                .or_else(|| (key == CarKey::Favorites).then_some(HardKey::Back));
+            if let Some(hk) = modal_hk {
+                // While a Kodo confirmation modal or lifecycle overlay is visible (even over CarPlay),
+                // route Commander / console navigation buttons (including Favorites) directly to Kodo
+                // so overlays operate cleanly without leaking into CarPlay or disrupting SWC audio/calls.
+                if is_logged_hard_button(key) {
+                    gl_log!(
+                        "BUTTON_ROUTE: key={key:?} pressed=true action=ModalForward({hk:?}) screen={:?} cp_conn={} main_audio={:?}",
+                        engine.frame().screen,
+                        self.modes.carplay_connected(),
+                        self.modes.main_audio_owner(),
+                    );
+                }
+                self.push_directive(DaemonDirective::ForwardToKodo(hk));
+                return;
             }
-            self.push_directive(DaemonDirective::ForwardToKodo(hk));
-            return;
         }
 
         if !self.reverse_borrowed
@@ -3411,15 +3422,24 @@ impl GuestSubsystems {
             }
         }
 
-        let timed = self.buttons.tick(now_ms, &self.modes);
-        if !matches!(timed, RouteAction::None) {
-            gl_log!(
-                "BUTTON_ROUTE: key=Home pressed=hold action={timed:?} screen={:?} cp_conn={} main_audio={:?}",
-                engine.frame().screen,
-                self.modes.carplay_connected(),
-                self.modes.main_audio_owner(),
-            );
-            self.apply_route_action(timed, now_ms, engine, now_s);
+        if !self.reverse_borrowed
+            && (engine.frame().confirm_active.is_some()
+                || !matches!(engine.frame().lifecycle_op_visible, LifecycleOpState::Idle))
+        {
+            // Cancel any in-flight `Home` long-press timer while a modal or lifecycle overlay is
+            // active so 600 ms timer expiry cannot fire navigation behind the overlay.
+            self.buttons.cancel_pending_home();
+        } else {
+            let timed = self.buttons.tick(now_ms, &self.modes);
+            if !matches!(timed, RouteAction::None) {
+                gl_log!(
+                    "BUTTON_ROUTE: key=Home pressed=hold action={timed:?} screen={:?} cp_conn={} main_audio={:?}",
+                    engine.frame().screen,
+                    self.modes.carplay_connected(),
+                    self.modes.main_audio_owner(),
+                );
+                self.apply_route_action(timed, now_ms, engine, now_s);
+            }
         }
 
         if self.call_active {

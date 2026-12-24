@@ -531,11 +531,15 @@ impl KodoEngine {
             }
         }
 
-        // Step-3 pure-obsidian op screen takes priority over non-SSP confirm overlays.
-        if !matches!(next.op_state, LifecycleOpState::Idle)
-            && !matches!(self.confirm, Some(ConfirmKind::SspPasskey { .. }))
-        {
-            self.confirm = None;
+        // Step-3 pure-obsidian op screen takes priority over non-SSP confirm overlays (both active
+        // and any lower-priority confirm stashed behind a Critical warning).
+        if !matches!(next.op_state, LifecycleOpState::Idle) {
+            if !matches!(self.confirm, Some(ConfirmKind::SspPasskey { .. })) {
+                self.confirm = None;
+            }
+            if !matches!(self.paused_confirm, Some(ConfirmKind::SspPasskey { .. })) {
+                self.paused_confirm = None;
+            }
         }
         if matches!(next.op_state, LifecycleOpState::Idle) {
             self.sync_critical_warning_modal();
@@ -625,11 +629,17 @@ impl KodoEngine {
             self.replace_paused_confirm(Some(kind));
             return;
         }
-        if matches!(kind, ConfirmKind::CriticalWarning { .. })
-            && let Some(prev) = self.confirm
-            && !matches!(prev, ConfirmKind::CriticalWarning { .. })
-        {
-            self.replace_paused_confirm(Some(prev));
+        if matches!(kind, ConfirmKind::CriticalWarning { .. }) {
+            if let Some(prev) = self.confirm
+                && !matches!(prev, ConfirmKind::CriticalWarning { .. })
+            {
+                self.replace_paused_confirm(Some(prev));
+            }
+        } else {
+            // Opening any new non-critical confirm supersedes any previously stashed
+            // `paused_confirm` (e.g. a second `SspPasskey` arriving while an earlier one was
+            // paused during Reverse), cleanly declining any superseded SSP handshake.
+            self.replace_paused_confirm(None);
         }
         // Any blocking confirmation modal (Critical warning, USB OS bundle, SSP passkey, USB key)
         // immediately yields the Boot Veil so the modal renders cleanly over the underlying plane.

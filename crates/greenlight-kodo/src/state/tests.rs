@@ -12156,4 +12156,108 @@ fn warnings_audit_regressions_paused_confirm_ignition_cycles_hardkeys_and_detail
             "tapping x=672.0 boundary must trigger Next cleanly"
         );
     }
+
+    // 5. Paused non-SSP confirm MUST be cleared by LifecycleOpState::InProgress (zero stale
+    //    resurrection once op finishes & Critical clears), while a second SspPasskey arriving
+    //    during Reverse MUST decline the stashed earlier SspPasskey with zero ghost resurrection.
+    {
+        let mut eng = wake_engine();
+        eng.open_confirm(ConfirmKind::ClearPairings);
+        eng.handle_input(KodoInput::VehicleWarningsUpdated(crit_oil), 1.1);
+        assert_eq!(
+            eng.frame().confirm_active,
+            Some(ConfirmKind::CriticalWarning {
+                id: WarningId::OilPressure
+            })
+        );
+        let mut op_ui = eng.frame().lifecycle;
+        op_ui.op_state = LifecycleOpState::InProgress {
+            op: LifecycleOpKind::UsbUpdate,
+            progress_pct: Some(25),
+        };
+        eng.handle_input(KodoInput::SystemLifecycleUpdated(op_ui), 1.2);
+        assert_eq!(eng.frame().confirm_active, None);
+        eng.handle_input(KodoInput::VehicleWarningsUpdated(clear_oil), 1.3);
+        op_ui.op_state = LifecycleOpState::Idle;
+        eng.handle_input(KodoInput::SystemLifecycleUpdated(op_ui), 1.4);
+        assert_eq!(
+            eng.frame().confirm_active,
+            None,
+            "non-SSP ClearPairings stashed before LifecycleOpState::InProgress must NOT resurrect"
+        );
+
+        // Second SspPasskey(B) arriving during Reverse supersedes paused SspPasskey(A)!
+        let ssp_a = ConfirmKind::SspPasskey {
+            passkey: 111_111,
+            device_name: StackStr::from_str_trunc("Phone A"),
+        };
+        let ssp_b = ConfirmKind::SspPasskey {
+            passkey: 222_222,
+            device_name: StackStr::from_str_trunc("Phone B"),
+        };
+        let mut eng2 = wake_engine();
+        eng2.open_confirm(ssp_a);
+        eng2.handle_input(KodoInput::VehicleWarningsUpdated(crit_oil), 1.1);
+        eng2.handle_input(KodoInput::ReverseChanged { engaged: true }, 1.2);
+        eng2.handle_input(KodoInput::VehicleWarningsUpdated(clear_oil), 1.25);
+        let _ = eng2.drain_actions().count();
+        eng2.open_confirm(ssp_b);
+        let acts: Vec<_> = eng2.drain_actions().collect();
+        assert!(
+            acts.iter()
+                .any(|a| matches!(a, KodoAction::RespondSspConfirm { accepted: false })),
+            "opening SspPasskey(B) must decline superseded paused SspPasskey(A): {acts:?}"
+        );
+        // FMVSS 111 suppresses confirm_active visually while Reverse is engaged, then reveals B on exit!
+        assert_eq!(eng2.frame().confirm_active, None);
+        eng2.handle_input(KodoInput::ReverseChanged { engaged: false }, 1.3);
+        assert_eq!(eng2.frame().confirm_active, Some(ssp_b));
+        eng2.cancel_confirm();
+        assert_eq!(
+            eng2.frame().confirm_active,
+            None,
+            "closing SspPasskey(B) must NOT resurrect superseded ghost SspPasskey(A)"
+        );
+    }
+
+    // 6. IgnitionState::Start cranking (`Run -> Start -> Run`) MUST NOT re-pop acknowledged
+    //    critical warnings, and cold-boot ACC-only warning acknowledged before first EvtPower(Acc)
+    //    MUST NOT double-alert when starting the engine (`Acc -> Run`).
+    {
+        let mut eng = wake_engine();
+        eng.handle_input(KodoInput::IgnitionStateChanged(IgnitionState::Run), 1.0);
+        eng.handle_input(KodoInput::VehicleWarningsUpdated(crit_oil), 1.1);
+        eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), 1.2);
+        assert_eq!(eng.frame().confirm_active, None);
+
+        // Cranking / i-stop restart (`Run -> Start -> Run`) preserves ack!
+        eng.handle_input(KodoInput::IgnitionStateChanged(IgnitionState::Start), 1.3);
+        assert_eq!(eng.frame().confirm_active, None);
+        eng.handle_input(KodoInput::IgnitionStateChanged(IgnitionState::Run), 1.4);
+        assert_eq!(
+            eng.frame().confirm_active,
+            None,
+            "Run -> Start -> Run cranking must NOT re-alert acknowledged Critical warnings"
+        );
+
+        // Cold boot in ACC where warning arrives & is acked BEFORE first EvtPower(Acc):
+        let mut eng_acc = wake_engine();
+        eng_acc.handle_input(KodoInput::VehicleWarningsUpdated(crit_oil), 1.0);
+        assert_eq!(
+            eng_acc.frame().confirm_active,
+            Some(ConfirmKind::CriticalWarning {
+                id: WarningId::OilPressure
+            })
+        );
+        eng_acc.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), 1.1);
+        assert_eq!(eng_acc.frame().confirm_active, None);
+        eng_acc.handle_input(KodoInput::IgnitionStateChanged(IgnitionState::Acc), 1.2);
+        assert_eq!(eng_acc.frame().confirm_active, None);
+        eng_acc.handle_input(KodoInput::IgnitionStateChanged(IgnitionState::Run), 1.3);
+        assert_eq!(
+            eng_acc.frame().confirm_active,
+            None,
+            "initial ACC-only boot ack before EvtPower(Acc) must NOT double-alert on Acc -> Run"
+        );
+    }
 }

@@ -557,13 +557,15 @@ impl KodoEngine {
                         self.sync_critical_warning_modal();
                     }
                 } else if prev_ig == IgnitionState::Run
-                    && (self.ignition_run_observed || self.critical_acked_mask != 0)
+                    && matches!(ignition, IgnitionState::Off | IgnitionState::Acc)
+                    && self.ignition_run_observed
                 {
                     // Defer clearing the critical-warning acknowledgment set until the next
                     // `IgnitionState::Run` so engine shutdown (`Run -> Off` or `Run -> Acc -> Off`)
-                    // never spuriously re-pops already-acknowledged engine-off telltales while
-                    // still resetting cleanly across `Run -> Off -> Run`, `Run -> Acc -> Off -> Run`,
-                    // and `Run -> Acc -> Run` cycles (without double-alerting initial `Acc -> Run`).
+                    // never spuriously re-pops already-acknowledged telltales, cranking
+                    // (`Run -> Start -> Run`) never re-alerts, and initial ACC-only boot never
+                    // double-alerts on first start, while `Run -> Off -> Run`,
+                    // `Run -> Acc -> Off -> Run`, and `Run -> Acc -> Run` all reset cleanly.
                     self.critical_ack_reset_on_next_run = true;
                 }
                 if ignition != IgnitionState::Run

@@ -3757,6 +3757,7 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
     let mut last_vehicle_gear = VehicleGear::Unknown;
     let mut last_parking_brake = false;
     let mut last_ignition = IgnitionState::Run;
+    let mut ignition_observed = false;
     let mut pending_usb_update_cmd_id: Option<u32> = None;
     let mut pending_boot_menu_cmd_id: Option<u32> = None;
     let mut pending_reboot_stock_cmd_id: Option<u32> = None;
@@ -4074,6 +4075,7 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
         if was_mzd_connected && !mzd_connected_now {
             // HAL disconnected: clear cached read-only vehicle warnings & ack latches cleanly so
             // stale faults never persist across a `mzdd` restart or transport drop.
+            ignition_observed = false;
             engine.handle_input(KodoInput::ClearVehicleWarnings, elapsed_s);
         }
         was_mzd_connected = mzd_connected_now;
@@ -4116,6 +4118,7 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                         hal_ack_tracker.clear();
                         pending_maint_cmds.clear();
                         last_synced_maint_plan = None;
+                        ignition_observed = false;
                         engine.handle_input(KodoInput::ClearVehicleWarnings, elapsed_s);
                     }
                     let next_veh = mzd_hello_to_kodo_vehicle_state(&hello, &vehicle_state);
@@ -4318,7 +4321,8 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                                 elapsed_s,
                             );
                         }
-                        if ignition != last_ignition {
+                        if !ignition_observed || ignition != last_ignition {
+                            ignition_observed = true;
                             last_ignition = ignition;
                             engine
                                 .handle_input(KodoInput::IgnitionStateChanged(ignition), elapsed_s);
@@ -11289,6 +11293,196 @@ mod tests {
         assert!(
             subsys.modes.carplay_connected(),
             "CarPlay background session/audio must remain connected after opening Warning Details"
+        );
+    }
+
+    #[test]
+    fn critical_warning_modal_intercepts_favorites_and_cancels_inflight_home_hold() {
+        use greenlight_carplay::{Entity, FavoritesMapping};
+        use greenlight_kodo::state::WarningId;
+        use mzd_protocol::{
+            BODY_VALID_LIGHTS_WIPERS, BodyLightingWipersEvent, VehicleWarningsEvent,
+            WARN_OIL_PRESSURE, WARN_SRC_0157,
+        };
+
+        let crit_oil = VehicleWarningsEvent {
+            valid_mask: WARN_SRC_0157,
+            warning_bits_lo: WARN_OIL_PRESSURE,
+            ..Default::default()
+        };
+
+        // 1. `CarKey::Favorites` under BOTH `ToggleCarPlayGreenlight` AND `NativeFavorites` over
+        //    live CarPlay must dismiss/advance the CriticalWarning modal cleanly without leaving
+        //    CarPlay or switching to FM Radio underneath the modal!
+        for fav_map in [
+            FavoritesMapping::ToggleCarPlayGreenlight,
+            FavoritesMapping::NativeFavorites,
+        ] {
+            let mut engine = KodoEngine::new_live();
+            let cfg = ButtonRouterConfig {
+                favorites_mapping: fav_map,
+                ..ButtonRouterConfig::default()
+            };
+            let mut subsys = GuestSubsystems::new(cfg, None);
+            subsys.on_continuity_connected();
+            subsys.on_continuity_event(
+                ContinuityEvent::SessionState {
+                    connected: true,
+                    device_name: Some("Test iPhone".into()),
+                    wireless: true,
+                },
+                1_000,
+                &mut engine,
+                1.0,
+            );
+            engine.handle_input(KodoInput::CarPlayVideoReady(true), 1.0);
+            engine.handle_input(KodoInput::GoScreen(Screen::CarPlay), 1.0);
+            engine.step(1.0 / 60.0, 1.016);
+            let _ = engine.drain_actions().count();
+
+            let compute_live = |eng: &KodoEngine| -> bool {
+                let modal = eng.frame().confirm_active.is_some()
+                    || !matches!(eng.frame().lifecycle_op_visible, LifecycleOpState::Idle);
+                !modal && eng.frame().screen == Screen::CarPlay && eng.frame().carplay_live
+            };
+            let mut touch_clock = TouchTimestampClock::new();
+            let mut multitouch = MultiTouchRouter::new();
+            let mut native_touch_down = false;
+            let mut carplay_hid = CarPlayHidState::default();
+            let hid_sender =
+                CarPlayHidSender::open_at(PathBuf::from("/tmp/gl-crit-warn-fav-unused.sock"));
+            let ui_rec = FlightEmitter::new("crit-warn-fav");
+            let now = Instant::now();
+
+            // Queue 2 critical warnings over live CarPlay
+            engine.handle_input(KodoInput::VehicleWarningsUpdated(crit_oil), 1.1);
+            engine.handle_input(
+                KodoInput::BodyLightingWipersUpdated(BodyLightingWipersEvent {
+                    valid_mask: BODY_VALID_LIGHTS_WIPERS,
+                    brake_fluid_level: 1,
+                    ..Default::default()
+                }),
+                1.12,
+            );
+            let mut in_live_carplay = compute_live(&engine);
+            assert!(!in_live_carplay);
+
+            // Press #1 Favorites -> advances OilPressure -> BrakeFluidLow, stays on CarPlay!
+            dispatch_mzd_input_event(
+                MzdInputEvent::button(1_200, MzdCarKey::Favorites, true, 1),
+                now,
+                1_200,
+                1.2,
+                &mut in_live_carplay,
+                &mut touch_clock,
+                &mut multitouch,
+                None,
+                &mut native_touch_down,
+                &mut carplay_hid,
+                &hid_sender,
+                &ui_rec,
+                &mut subsys,
+                None,
+                &mut engine,
+                &compute_live,
+            );
+            assert_eq!(
+                engine.frame().confirm_active,
+                Some(ConfirmKind::CriticalWarning {
+                    id: WarningId::BrakeFluidLow
+                }),
+                "Favorites ({fav_map:?}) must advance to 2nd Critical warning"
+            );
+            assert_eq!(engine.frame().screen, Screen::CarPlay);
+            assert_eq!(subsys.modes.screen_owner(), Entity::Controller);
+
+            // Press #2 Favorites -> dismisses BrakeFluidLow cleanly and restores live CarPlay!
+            dispatch_mzd_input_event(
+                MzdInputEvent::button(1_400, MzdCarKey::Favorites, true, 2),
+                now,
+                1_400,
+                1.4,
+                &mut in_live_carplay,
+                &mut touch_clock,
+                &mut multitouch,
+                None,
+                &mut native_touch_down,
+                &mut carplay_hid,
+                &hid_sender,
+                &ui_rec,
+                &mut subsys,
+                None,
+                &mut engine,
+                &compute_live,
+            );
+            assert_eq!(engine.frame().confirm_active, None);
+            assert_eq!(engine.frame().screen, Screen::CarPlay);
+            assert_eq!(subsys.modes.screen_owner(), Entity::Controller);
+            assert!(
+                in_live_carplay,
+                "Favorites ({fav_map:?}) must restore live CarPlay with 0 screen drop"
+            );
+        }
+
+        // 2. In-flight `CarKey::Home` pressed BEFORE CriticalWarning arrives: neither 600 ms
+        //    long-press timer (`subsys.tick`) nor Home key-up (`pressed = false`) may leak
+        //    navigation or `AcHomePulse` behind the modal!
+        let mut engine = KodoEngine::new_live();
+        let mut subsys = GuestSubsystems::new(ButtonRouterConfig::default(), None);
+        subsys.on_continuity_connected();
+        subsys.on_continuity_event(
+            ContinuityEvent::SessionState {
+                connected: true,
+                device_name: Some("Test iPhone".into()),
+                wireless: true,
+            },
+            1_000,
+            &mut engine,
+            1.0,
+        );
+        engine.handle_input(KodoInput::CarPlayVideoReady(true), 1.0);
+        engine.handle_input(KodoInput::GoScreen(Screen::CarPlay), 1.0);
+        engine.step(1.0 / 60.0, 1.016);
+        let _ = engine.drain_actions().count();
+
+        // Driver starts holding CarKey::Home while on live CarPlay (t = 1_500 ms).
+        subsys.handle_button(MzdCarKey::Home, true, 1_500, &mut engine, 1.5);
+
+        // CriticalWarning arrives 100 ms later while Home is still held down!
+        engine.handle_input(KodoInput::VehicleWarningsUpdated(crit_oil), 1.6);
+        assert_eq!(
+            engine.frame().confirm_active,
+            Some(ConfirmKind::CriticalWarning {
+                id: WarningId::OilPressure
+            })
+        );
+        subsys.outbox_continuity.clear();
+        subsys.outbox_directives.clear();
+
+        // Advance past 600 ms long-press threshold (`t = 2_300 ms`): tick MUST cancel pending Home!
+        subsys.tick(2_300, &mut engine, 2.3);
+        assert_eq!(engine.frame().screen, Screen::CarPlay);
+        assert_eq!(
+            engine.frame().confirm_active,
+            Some(ConfirmKind::CriticalWarning {
+                id: WarningId::OilPressure
+            })
+        );
+        assert!(
+            subsys.outbox_directives.is_empty(),
+            "in-flight Home hold tick must not emit directives behind CriticalWarning: {:?}",
+            subsys.outbox_directives
+        );
+
+        // Release Home (`pressed = false`) while modal is still open -> zero Screen::Home switch!
+        subsys.handle_button(MzdCarKey::Home, false, 2_350, &mut engine, 2.35);
+        assert_eq!(engine.frame().screen, Screen::CarPlay);
+        assert_eq!(subsys.modes.screen_owner(), Entity::Controller);
+        assert_eq!(
+            engine.frame().confirm_active,
+            Some(ConfirmKind::CriticalWarning {
+                id: WarningId::OilPressure
+            })
         );
     }
 }
