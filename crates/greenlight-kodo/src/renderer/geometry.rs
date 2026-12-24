@@ -348,6 +348,39 @@ impl RibbonBatcher {
         );
     }
 
+    /// Four-corner interpolated quad (`falloff = 0.0`, zero heap allocations) for 2D feathered
+    /// silk washes that melt smoothly to `0.0` alpha along both vertical and horizontal edges.
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_quad_4col(
+        &mut self,
+        tl_xy: (f32, f32),
+        tr_xy: (f32, f32),
+        bl_xy: (f32, f32),
+        br_xy: (f32, f32),
+        tl_col: [f32; 4],
+        tr_col: [f32; 4],
+        bl_col: [f32; 4],
+        br_col: [f32; 4],
+    ) {
+        let mk = |(x, y): (f32, f32), c: [f32; 4]| RibbonVertex {
+            x,
+            y,
+            dx: 0.0,
+            dy: 0.0,
+            falloff: 0.0,
+            r: c[0],
+            g: c[1],
+            b: c[2],
+            a: c[3],
+        };
+        self.push_quad(
+            mk(tl_xy, tl_col),
+            mk(tr_xy, tr_col),
+            mk(bl_xy, bl_col),
+            mk(br_xy, br_col),
+        );
+    }
+
     /// Anti-aliased crisp filled circle (`z = -aa_norm`).
     pub fn push_disc(&mut self, cx: f32, cy: f32, radius: f32, color: [f32; 4]) {
         if radius <= 0.05 || color[3] <= 0.002 {

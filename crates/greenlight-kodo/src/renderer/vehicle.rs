@@ -23,16 +23,19 @@ use core::fmt::Write;
 use std::f32::consts::{PI, TAU};
 
 use super::KodoRenderer;
+use super::telltales::{push_horizontal_wash, push_telltale_icon, warning_severity_palette};
 use crate::layout::{
     VEHICLE_MAINT_DIVIDER_X, VEHICLE_MAINT_SLIDER_X0, VEHICLE_MAINT_SLIDER_X1,
-    vehicle_maint_edit_row_y, vehicle_maint_row_y,
+    VEHICLE_MAINT_WARNINGS_ROW, vehicle_maint_edit_row_y, vehicle_maint_row_y,
+    vehicle_warnings_list_metrics,
 };
 use crate::msdf::{FontWeight, TextAlign};
 use crate::renderer::geometry::{RibbonBatcher, StackStr, smoothstep};
 use crate::state::{
     Direct12vSub, EconomyChartView, IeloopElectricalState, KM_PER_MILE, KodoEngine, KodoFrameState,
     KodoMaintenanceSchedules, MaintenanceEditRowKind, MaintenanceHealth, MaintenanceServiceEval,
-    MaintenanceServiceId, OilLevelTone, SKYLINE_BUCKET_COUNT, VehicleTab, VehicleZone,
+    MaintenanceServiceId, NavRoute, OilLevelTone, SKYLINE_BUCKET_COUNT, VehicleTab, VehicleZone,
+    WarningIconKind, WarningId,
 };
 use crate::tokens::{
     RGB_AMBER_FOCUS, RGB_CRIMSON_DANGER, RGB_MINT_CONNECTED, RGB_SLATE_LIGHT, RGB_WHITE, rgba,
@@ -974,6 +977,7 @@ fn push_top_down_mazda_chassis(
     cy: f32,
     sc: f32,
     eval: &MaintenanceServiceEval,
+    warnings_focus: Option<([f32; 3], bool)>,
     time_s: f32,
     reset_wave: f32,
     vis: f32,
@@ -982,17 +986,30 @@ fn push_top_down_mazda_chassis(
     let tx = |x: f32| cx + x * sc;
     let ty = |y: f32| cy + y * sc;
     let pal = maint_palette(eval.health);
-    let pulse = if eval.health == MaintenanceHealth::Overdue {
+    let warn_focus = warnings_focus.is_some();
+    let (warn_rgb, warn_active) = warnings_focus.unwrap_or((RGB_SLATE_LIGHT, false));
+    let pulse = if (!warn_focus && eval.health == MaintenanceHealth::Overdue)
+        || (warn_focus && warn_active)
+    {
         0.5 + 0.5 * (time_s * 4.5).sin()
     } else {
         0.5 + 0.5 * (time_s * 2.2).sin()
     };
-    let oil_focus = eval.id == MaintenanceServiceId::Oil;
-    let tire_focus = eval.id == MaintenanceServiceId::Tires;
-    let sched_focus = eval.id == MaintenanceServiceId::Scheduled;
+    let oil_focus = !warn_focus && eval.id == MaintenanceServiceId::Oil;
+    let tire_focus = !warn_focus && eval.id == MaintenanceServiceId::Tires;
+    let sched_focus = !warn_focus && eval.id == MaintenanceServiceId::Scheduled;
 
     // 1. Ambient zone glow underneath chassis
-    if oil_focus {
+    if warn_focus {
+        let base_a = if warn_active {
+            0.20 + pulse * 0.05
+        } else {
+            0.10
+        };
+        let a = (base_a * vis * day_boost).min(1.0);
+        r.push_radial_glow(tx(0.0), ty(-46.0), 106.0 * sc, 0.024, rgba(warn_rgb, a));
+        r.push_radial_glow(tx(0.0), ty(46.0), 106.0 * sc, 0.024, rgba(warn_rgb, a));
+    } else if oil_focus {
         let a = if eval.health == MaintenanceHealth::Overdue {
             0.34
         } else {
@@ -1074,9 +1091,11 @@ fn push_top_down_mazda_chassis(
         }
     }
 
-    // 3. Body outline stroke (illuminates on Scheduled focus!)
+    // 3. Body outline stroke (illuminates on Scheduled focus or active Warnings focus!)
     let body_stroke = if sched_focus {
         rgba(pal.main, ((0.78 + 0.16 * pulse) * vis).min(1.0))
+    } else if warn_focus && warn_active {
+        rgba(warn_rgb, ((0.68 + 0.14 * pulse) * vis).min(1.0))
     } else {
         [204.0 / 255.0, 222.0 / 255.0, 242.0 / 255.0, 0.48 * vis]
     };
@@ -1161,7 +1180,15 @@ fn push_top_down_mazda_chassis(
         6,
         body_stroke,
     );
-    r.stroke_path(if sched_focus { 2.2 } else { 1.6 }, true, false);
+    r.stroke_path(
+        if sched_focus || (warn_focus && warn_active) {
+            2.2
+        } else {
+            1.6
+        },
+        true,
+        false,
+    );
 
     // 4. Side mirrors
     let mirror_col = [200.0 / 255.0, 216.0 / 255.0, 236.0 / 255.0, 0.34 * vis];
@@ -1366,20 +1393,34 @@ impl KodoRenderer {
         self.text.clear();
 
         // Top-bar tabs now live in `overlays.rs::draw_top_bar` at `y = 34` (beam `y = 54`)
-        // giving all 3 tabs +44 px of extra vertical breathing room!
-        let active_tab = if !f.vehicle_ieloop_equipped && f.vehicle_tab == VehicleTab::IEloop {
-            VehicleTab::Economy
-        } else {
-            f.vehicle_tab
-        };
-
-        match active_tab {
-            VehicleTab::IEloop => self.draw_vehicle_ieloop_tab(f, veh_vis, text_a, day_boost),
-            VehicleTab::Economy => {
-                self.draw_vehicle_economy_tab(engine, f, veh_vis, text_a, day_boost);
+        // giving all 3 tabs +44 px of extra vertical breathing room! Full-width Warnings drill-down
+        // sub-pages route directly from `f.nav_route` beneath the unified top bar.
+        match f.nav_route {
+            NavRoute::VehicleWarningsList => {
+                self.draw_vehicle_warnings_list(f, veh_vis, text_a, day_boost);
             }
-            VehicleTab::Maintenance => {
-                self.draw_vehicle_maintenance_tab(engine, f, veh_vis, text_a, day_boost);
+            NavRoute::VehicleWarningDetail(id) => {
+                self.draw_vehicle_warning_detail(f, id, veh_vis, text_a, day_boost);
+            }
+            _ => {
+                let active_tab =
+                    if !f.vehicle_ieloop_equipped && f.vehicle_tab == VehicleTab::IEloop {
+                        VehicleTab::Economy
+                    } else {
+                        f.vehicle_tab
+                    };
+
+                match active_tab {
+                    VehicleTab::IEloop => {
+                        self.draw_vehicle_ieloop_tab(f, veh_vis, text_a, day_boost)
+                    }
+                    VehicleTab::Economy => {
+                        self.draw_vehicle_economy_tab(engine, f, veh_vis, text_a, day_boost);
+                    }
+                    VehicleTab::Maintenance => {
+                        self.draw_vehicle_maintenance_tab(engine, f, veh_vis, text_a, day_boost);
+                    }
+                }
             }
         }
 
@@ -2866,8 +2907,16 @@ impl KodoRenderer {
             tel.evaluate_maint_service(MaintenanceServiceId::Tires),
             tel.evaluate_maint_service(MaintenanceServiceId::Scheduled),
         ];
-        let focus_idx = f.vehicle_maint_focus_row.min(2);
-        let focus_eval = &evals[focus_idx];
+        let focus_idx = f.vehicle_maint_focus_row.min(VEHICLE_MAINT_WARNINGS_ROW);
+        let focus_eval = &evals[focus_idx.min(2)];
+        let warnings_focus = (!f.vehicle_maint_editing && focus_idx == VEHICLE_MAINT_WARNINGS_ROW)
+            .then(|| {
+                let warn_rgb = f
+                    .warnings
+                    .highest_severity
+                    .map_or(RGB_SLATE_LIGHT, |s| warning_severity_palette(s).0);
+                (warn_rgb, !f.warnings.is_empty())
+            });
 
         // 1. Left Half: Architectural Top-Down BM Mazda3 Line Sculpture (`x=180, y=274, sc=0.88`)
         push_top_down_mazda_chassis(
@@ -2876,6 +2925,7 @@ impl KodoRenderer {
             274.0,
             0.88,
             focus_eval,
+            warnings_focus,
             f.time_s,
             f.vehicle_maint_reset_wave,
             vis,
@@ -2996,7 +3046,7 @@ impl KodoRenderer {
         let mut status_tag = "";
 
         if !f.vehicle_maint_editing {
-            // 3. Right Half: 3 Clean Silk-Bar Service Rows (`x=368..750`, `y=166, 270, 374`)
+            // 3. Right Half: 4 Deterministic Concept C Rows (`x=368..750`, `y=136, 224, 312, 400`)
             let in_actions = f.vehicle_zone == VehicleZone::Actions;
             for (i, ev) in evals.iter().enumerate() {
                 let y = vehicle_maint_row_y(i);
@@ -3011,20 +3061,20 @@ impl KodoRenderer {
                 );
 
                 if foc {
-                    let hi_a = (if in_actions { 0.09 } else { 0.06 }) * vis * day_boost;
+                    let hi_a = (if in_actions { 0.085 } else { 0.06 }) * vis * day_boost;
                     self.ribbons.push_gradient_rect(
-                        352.0,
-                        y - 42.0,
-                        768.0,
-                        y + 3.0,
+                        354.0,
+                        y - 38.0,
+                        766.0,
+                        y + 2.0,
                         [pal.main[0], pal.main[1], pal.main[2], 0.0],
                         rgba(pal.main, hi_a),
                     );
                     self.ribbons.push_gradient_rect(
-                        352.0,
-                        y + 3.0,
-                        768.0,
-                        y + 48.0,
+                        354.0,
+                        y + 2.0,
+                        766.0,
+                        y + 40.0,
                         rgba(pal.main, hi_a),
                         [pal.main[0], pal.main[1], pal.main[2], 0.0],
                     );
@@ -3039,7 +3089,7 @@ impl KodoRenderer {
                     } else {
                         FontWeight::Regular
                     },
-                    if foc { 25.0 } else { 22.0 },
+                    if foc { 24.0 } else { 22.0 },
                     TextAlign::Left,
                     if foc {
                         rgba(RGB_WHITE, text_a)
@@ -3063,7 +3113,7 @@ impl KodoRenderer {
                     } else {
                         FontWeight::Medium
                     },
-                    if foc { 28.0 } else { 23.0 },
+                    if foc { 26.0 } else { 22.0 },
                     TextAlign::Right,
                     big_col,
                 );
@@ -3072,20 +3122,20 @@ impl KodoRenderer {
                     sub_buf.as_str(),
                     286.0,
                     368.0,
-                    y + 16.0,
+                    y + 14.0,
                     FontWeight::Regular,
-                    20.0,
+                    19.0,
                     TextAlign::Left,
-                    rgba(RGB_SLATE_TEXT, (if foc { 0.84 } else { 0.66 }) * text_a),
+                    rgba(RGB_SLATE_TEXT, (if foc { 0.84 } else { 0.64 }) * text_a),
                 );
 
                 if !status_tag.is_empty() {
                     self.text.push_text(
                         status_tag,
                         750.0,
-                        y + 16.0,
+                        y + 14.0,
                         FontWeight::Regular,
-                        20.0,
+                        19.0,
                         TextAlign::Right,
                         rgba(pal.text, text_a),
                     );
@@ -3093,11 +3143,11 @@ impl KodoRenderer {
                     self.text.push_text(
                         "Options ›",
                         750.0,
-                        y + 16.0,
+                        y + 14.0,
                         FontWeight::Regular,
-                        20.0,
+                        19.0,
                         TextAlign::Right,
-                        rgba(RGB_SKY_BRIGHT, 0.82 * text_a),
+                        rgba(RGB_SKY_BRIGHT, 0.86 * text_a),
                     );
                 }
 
@@ -3105,13 +3155,244 @@ impl KodoRenderer {
                     &mut self.ribbons,
                     368.0,
                     750.0,
-                    y + 38.0,
+                    y + 33.0,
                     ev,
                     foc,
                     f.time_s,
                     if foc { f.vehicle_maint_reset_wave } else { 0.0 },
                     vis,
                     day_boost,
+                );
+            }
+
+            // Row 3 (`y = 400`): Deterministic 4th row — `Warnings`
+            let wy = vehicle_maint_row_y(VEHICLE_MAINT_WARNINGS_ROW);
+            let w_foc = focus_idx == VEHICLE_MAINT_WARNINGS_ROW;
+            let warn_count = f.warnings.count();
+            let has_warnings = warn_count > 0;
+            let warn_pal = f.warnings.highest_severity.map(warning_severity_palette);
+            let sev_rgb = warn_pal.map_or(RGB_SLATE_LIGHT, |(rgb, _)| rgb);
+
+            if w_foc {
+                let wash_a = (if has_warnings {
+                    if in_actions { 0.14 } else { 0.09 }
+                } else if in_actions {
+                    0.08
+                } else {
+                    0.055
+                }) * vis
+                    * day_boost;
+                push_horizontal_wash(
+                    &mut self.ribbons,
+                    358.0,
+                    wy - 36.0,
+                    762.0,
+                    wy + 36.0,
+                    rgba(sev_rgb, wash_a),
+                    [sev_rgb[0], sev_rgb[1], sev_rgb[2], 0.0],
+                );
+            }
+
+            if let Some((pal_rgb, pal_warm)) = warn_pal {
+                if w_foc {
+                    self.ribbons.push_radial_glow(
+                        364.0,
+                        wy,
+                        18.0,
+                        0.06,
+                        rgba(pal_rgb, (0.24 * vis * day_boost).min(1.0)),
+                    );
+                }
+                let (spine_half_h, spine_w) = if w_foc { (26.0, 3.2) } else { (18.0, 2.4) };
+                self.ribbons.push_rounded_rect_fill(
+                    356.0,
+                    wy - spine_half_h,
+                    356.0 + spine_w,
+                    wy + spine_half_h,
+                    1.6,
+                    rgba(pal_rgb, vis),
+                );
+                push_telltale_icon(
+                    &mut self.ribbons,
+                    WarningIconKind::WarningTriangle,
+                    377.0,
+                    wy - 12.0,
+                    18.0,
+                    2.0,
+                    rgba(pal_rgb, vis),
+                );
+                self.text.push_text(
+                    "Warnings",
+                    396.0,
+                    wy - 12.0,
+                    FontWeight::Semibold,
+                    if w_foc { 24.0 } else { 22.0 },
+                    TextAlign::Left,
+                    if w_foc {
+                        rgba(RGB_WHITE, text_a)
+                    } else {
+                        [244.0 / 255.0, 247.0 / 255.0, 251.0 / 255.0, 0.88 * text_a]
+                    },
+                );
+
+                big_buf.clear();
+                let _ = write!(big_buf, "{warn_count} Active");
+                self.text.push_text(
+                    big_buf.as_str(),
+                    750.0,
+                    wy - 12.0,
+                    FontWeight::Semibold,
+                    if w_foc { 25.0 } else { 22.0 },
+                    TextAlign::Right,
+                    rgba(pal_warm, text_a),
+                );
+
+                sub_buf.clear();
+                let max_sub_w = if w_foc { 308.0 } else { 378.0 };
+                if let Some(top_id) = f.warnings.top_warning() {
+                    let top_title = top_id.spec().title;
+                    if warn_count > 1 {
+                        let _ = write!(sub_buf, "{top_title} · +{} more", warn_count - 1);
+                        if self
+                            .text
+                            .measure_width(sub_buf.as_str(), FontWeight::Regular, 19.0)
+                            > max_sub_w
+                        {
+                            let mut suffix = StackStr::<20>::new();
+                            let _ = write!(suffix, "… · +{} more", warn_count - 1);
+                            let suf_w =
+                                self.text
+                                    .measure_width(suffix.as_str(), FontWeight::Regular, 19.0);
+                            let title_budget = (max_sub_w - suf_w).max(40.0);
+                            let mut end_byte = 0usize;
+                            for (b_idx, ch) in top_title.char_indices() {
+                                let next_end = b_idx + ch.len_utf8();
+                                if self.text.measure_width(
+                                    &top_title[..next_end],
+                                    FontWeight::Regular,
+                                    19.0,
+                                ) <= title_budget
+                                {
+                                    end_byte = next_end;
+                                } else {
+                                    break;
+                                }
+                            }
+                            let trimmed = top_title[..end_byte].trim_end();
+                            sub_buf.clear();
+                            let _ = write!(sub_buf, "{trimmed}{}", suffix.as_str());
+                        }
+                    } else {
+                        let _ = write!(sub_buf, "{top_title}");
+                    }
+                }
+                self.text.push_truncated(
+                    sub_buf.as_str(),
+                    max_sub_w,
+                    368.0,
+                    wy + 15.0,
+                    FontWeight::Regular,
+                    19.0,
+                    TextAlign::Left,
+                    rgba(pal_warm, (if w_foc { 0.90 } else { 0.72 }) * text_a),
+                );
+
+                if w_foc {
+                    self.text.push_text(
+                        "View ›",
+                        750.0,
+                        wy + 15.0,
+                        FontWeight::Medium,
+                        19.0,
+                        TextAlign::Right,
+                        rgba(RGB_SKY_BRIGHT, 0.92 * text_a),
+                    );
+                }
+
+                self.ribbons.push_tapered_h_beam(
+                    559.0,
+                    wy + 34.0,
+                    191.0,
+                    1.3,
+                    1.8,
+                    1.2,
+                    rgba(pal_rgb, (if w_foc { 0.35 } else { 0.18 }) * vis),
+                    20,
+                );
+            } else {
+                // 0 Active (Clear): completely calm, zero crimson/amber noise
+                self.text.push_text(
+                    "Warnings",
+                    368.0,
+                    wy - 12.0,
+                    if w_foc {
+                        FontWeight::Semibold
+                    } else {
+                        FontWeight::Regular
+                    },
+                    if w_foc { 24.0 } else { 22.0 },
+                    TextAlign::Left,
+                    if w_foc {
+                        rgba(RGB_WHITE, text_a)
+                    } else {
+                        [232.0 / 255.0, 240.0 / 255.0, 248.0 / 255.0, 0.72 * text_a]
+                    },
+                );
+
+                self.text.push_text(
+                    "Clear",
+                    750.0,
+                    wy - 12.0,
+                    if w_foc {
+                        FontWeight::Medium
+                    } else {
+                        FontWeight::Regular
+                    },
+                    if w_foc { 24.0 } else { 22.0 },
+                    TextAlign::Right,
+                    if w_foc {
+                        rgba(RGB_SLATE_TEXT, text_a)
+                    } else {
+                        rgba(RGB_SLATE_LIGHT, 0.76 * text_a)
+                    },
+                );
+
+                self.text.push_truncated(
+                    "No active vehicle warnings",
+                    if w_foc { 294.0 } else { 378.0 },
+                    368.0,
+                    wy + 15.0,
+                    FontWeight::Regular,
+                    19.0,
+                    TextAlign::Left,
+                    if w_foc {
+                        rgba(RGB_SLATE_LIGHT, 0.86 * text_a)
+                    } else {
+                        rgba(RGB_SLATE_DIM, 0.82 * text_a)
+                    },
+                );
+
+                if w_foc {
+                    self.text.push_text(
+                        "View ›",
+                        750.0,
+                        wy + 15.0,
+                        FontWeight::Regular,
+                        19.0,
+                        TextAlign::Right,
+                        rgba(RGB_SKY_BRIGHT, 0.86 * text_a),
+                    );
+                }
+
+                self.ribbons.push_tapered_h_beam(
+                    559.0,
+                    wy + 34.0,
+                    191.0,
+                    1.0,
+                    1.4,
+                    1.0,
+                    [1.0, 1.0, 1.0, (if w_foc { 0.16 } else { 0.08 }) * vis],
+                    20,
                 );
             }
         } else {
@@ -3453,6 +3734,421 @@ impl KodoRenderer {
                     }
                 }
             }
+        }
+    }
+
+    /// Serene empty-state body shared by `Warnings List` (0 active) and fallback `Warning Detail`.
+    fn draw_empty_warnings_body(&mut self, vis: f32, text_a: f32, day_boost: f32) {
+        self.ribbons.push_radial_glow(
+            400.0,
+            222.0,
+            130.0,
+            0.025,
+            rgba(RGB_EMERALD_BRIGHT, (0.10 * vis * day_boost).min(1.0)),
+        );
+        self.ribbons.push_arc_stroke(
+            400.0,
+            214.0,
+            26.0,
+            0.0,
+            TAU,
+            2.0,
+            rgba(RGB_EMERALD_BRIGHT, 0.65 * vis),
+            32,
+            false,
+        );
+        let check_col = rgba(RGB_EMERALD_BRIGHT, vis);
+        self.ribbons.begin_path(390.0, 215.0, check_col);
+        self.ribbons.path_line_to(397.0, 222.0, check_col);
+        self.ribbons.path_line_to(411.0, 206.0, check_col);
+        self.ribbons.stroke_path(2.6, false, true);
+
+        self.text.push_text(
+            "No active warnings",
+            400.0,
+            284.0,
+            FontWeight::Semibold,
+            28.0,
+            TextAlign::Center,
+            [248.0 / 255.0, 250.0 / 255.0, 252.0 / 255.0, text_a],
+        );
+        self.text.push_text(
+            "All monitored systems normal",
+            400.0,
+            324.0,
+            FontWeight::Regular,
+            22.0,
+            TextAlign::Center,
+            rgba(RGB_SLATE_LIGHT, 0.82 * text_a),
+        );
+    }
+
+    /// Proposal B full-width `Warnings List` (`NavRoute::VehicleWarningsList`).
+    ///
+    /// Uses full `800×480` below the unified top bar (zero car diagram, zero speed lockout),
+    /// adaptive row density (`3` spacious rows at `148 / 98` when `<= 3`; `4` windowed rows at
+    /// `118 / 82` + right scroll filament when `>= 4`), and zero heap allocations.
+    fn draw_vehicle_warnings_list(
+        &mut self,
+        f: &KodoFrameState,
+        vis: f32,
+        text_a: f32,
+        day_boost: f32,
+    ) {
+        self.ribbons.push_tapered_h_beam(
+            400.0,
+            66.0,
+            368.0,
+            1.0,
+            1.2,
+            1.0,
+            [1.0, 1.0, 1.0, 0.12 * vis],
+            24,
+        );
+
+        let count = f.warnings.count();
+        if count == 0 {
+            self.draw_empty_warnings_body(vis, text_a, day_boost);
+            return;
+        }
+
+        let ids = f.warnings.as_slice();
+        let (row_top, row_pitch, vis_rows) = vehicle_warnings_list_metrics(count);
+        let max_scroll = count.saturating_sub(vis_rows);
+        let scroll_top = f.warnings.list_scroll_top.min(max_scroll);
+        let sel_idx = f.warnings.list_idx.min(count - 1);
+        let visible_end = (scroll_top + vis_rows).min(count);
+
+        // Focused row atmospheric halo, melted horizontal wash, and left severity spine
+        if sel_idx >= scroll_top && sel_idx < visible_end {
+            let slot = sel_idx - scroll_top;
+            let sel_cy = row_top + (slot as f32) * row_pitch;
+            let (foc_rgb, _) = warning_severity_palette(ids[sel_idx].spec().severity);
+            let wash_half_h = (row_pitch * 0.39).min(38.0);
+            let spine_half_h = (row_pitch * 0.29).min(28.0);
+
+            self.ribbons.push_radial_glow(
+                210.0,
+                sel_cy,
+                220.0,
+                0.024,
+                rgba(foc_rgb, (0.085 * vis * day_boost).min(1.0)),
+            );
+            push_horizontal_wash(
+                &mut self.ribbons,
+                42.0,
+                sel_cy - wash_half_h,
+                748.0,
+                sel_cy + wash_half_h,
+                rgba(foc_rgb, (0.13 * vis * day_boost).min(1.0)),
+                [foc_rgb[0], foc_rgb[1], foc_rgb[2], 0.0],
+            );
+            self.ribbons.push_radial_glow(
+                52.0,
+                sel_cy,
+                22.0,
+                0.055,
+                rgba(foc_rgb, (0.24 * vis * day_boost).min(1.0)),
+            );
+            self.ribbons.push_rounded_rect_fill(
+                40.0,
+                sel_cy - spine_half_h,
+                43.5,
+                sel_cy + spine_half_h,
+                1.8,
+                rgba(foc_rgb, vis),
+            );
+        }
+
+        let compact = count >= 4;
+        let title_dy = if compact { -11.0 } else { -13.0 };
+        let action_dy = if compact { 14.0 } else { 16.0 };
+
+        for (slot, &id) in ids[scroll_top..visible_end].iter().enumerate() {
+            let idx = scroll_top + slot;
+            let cy = row_top + (slot as f32) * row_pitch;
+            let foc = idx == sel_idx;
+            let spec = id.spec();
+            let (pal_rgb, pal_warm) = warning_severity_palette(spec.severity);
+
+            if !foc {
+                self.ribbons.push_rounded_rect_fill(
+                    40.0,
+                    cy - 14.0,
+                    42.5,
+                    cy + 14.0,
+                    1.2,
+                    rgba(pal_rgb, 0.52 * vis),
+                );
+            }
+
+            push_telltale_icon(
+                &mut self.ribbons,
+                spec.icon,
+                78.0,
+                cy,
+                if compact { 26.0 } else { 28.0 },
+                if foc { 2.2 } else { 1.9 },
+                rgba(pal_rgb, (if foc { 1.0 } else { 0.68 }) * vis),
+            );
+
+            self.text.push_truncated(
+                spec.title,
+                504.0,
+                114.0,
+                cy + title_dy,
+                if foc {
+                    FontWeight::Semibold
+                } else {
+                    FontWeight::Medium
+                },
+                if foc {
+                    if compact { 24.0 } else { 25.0 }
+                } else if compact {
+                    22.0
+                } else {
+                    23.0
+                },
+                TextAlign::Left,
+                if foc {
+                    rgba(RGB_WHITE, text_a)
+                } else {
+                    rgba(RGB_SILVER_COOL, 0.74 * text_a)
+                },
+            );
+
+            self.text.push_truncated(
+                spec.action,
+                512.0,
+                114.0,
+                cy + action_dy,
+                FontWeight::Regular,
+                19.5,
+                TextAlign::Left,
+                if foc {
+                    rgba(pal_warm, text_a)
+                } else {
+                    rgba(RGB_SLATE_LIGHT, 0.78 * text_a)
+                },
+            );
+
+            self.text.push_text(
+                spec.severity.tag(),
+                722.0,
+                cy,
+                FontWeight::Semibold,
+                16.0,
+                TextAlign::Right,
+                rgba(pal_rgb, (if foc { 1.0 } else { 0.56 }) * text_a),
+            );
+
+            self.text.push_text(
+                "›",
+                754.0,
+                cy,
+                FontWeight::Regular,
+                26.0,
+                TextAlign::Right,
+                if foc {
+                    rgba(RGB_WHITE, 0.88 * text_a)
+                } else {
+                    rgba(RGB_SLATE_LIGHT, 0.42 * text_a)
+                },
+            );
+
+            if slot + 1 < visible_end - scroll_top {
+                let sep_y = cy + row_pitch * 0.5;
+                let sep_col = [1.0, 1.0, 1.0, 0.06 * vis];
+                self.ribbons
+                    .push_gradient_rect(54.0, sep_y, 754.0, sep_y + 1.0, sep_col, sep_col);
+            }
+        }
+
+        // Subtle right-edge scroll filament when > 4 warnings are active
+        if count > vis_rows {
+            let track_y0 = 84.0;
+            let track_h = 330.0;
+            self.ribbons.push_rounded_rect_fill(
+                773.0,
+                track_y0,
+                776.0,
+                track_y0 + track_h,
+                1.5,
+                [1.0, 1.0, 1.0, 0.12 * vis],
+            );
+            let thumb_h = (track_h * (vis_rows as f32 / count as f32)).clamp(36.0, track_h);
+            let frac = (scroll_top as f32) / (max_scroll.max(1) as f32);
+            let thumb_y0 = track_y0 + frac * (track_h - thumb_h);
+            self.ribbons.push_rounded_rect_fill(
+                773.0,
+                thumb_y0,
+                776.0,
+                thumb_y0 + thumb_h,
+                1.5,
+                rgba(RGB_SILVER_COOL, 0.68 * vis),
+            );
+        }
+
+        // Bottom quiet guidance hint (zero speed lockout)
+        self.str_buf.clear();
+        if count > vis_rows {
+            let _ = write!(
+                self.str_buf,
+                "{} of {}  ·  Rotate or swipe to scroll",
+                sel_idx + 1,
+                count
+            );
+        } else {
+            let _ = write!(self.str_buf, "Push OK or tap any warning for full guidance");
+        }
+        self.text.push_text(
+            self.str_buf.as_str(),
+            400.0,
+            442.0,
+            FontWeight::Regular,
+            18.0,
+            TextAlign::Center,
+            rgba(RGB_SLATE_DIM, 0.86 * text_a),
+        );
+    }
+
+    /// Proposal B full-width `Warning Detail` (`NavRoute::VehicleWarningDetail(id)`).
+    fn draw_vehicle_warning_detail(
+        &mut self,
+        f: &KodoFrameState,
+        id: WarningId,
+        vis: f32,
+        text_a: f32,
+        day_boost: f32,
+    ) {
+        self.ribbons.push_tapered_h_beam(
+            400.0,
+            66.0,
+            368.0,
+            1.0,
+            1.2,
+            1.0,
+            [1.0, 1.0, 1.0, 0.12 * vis],
+            24,
+        );
+
+        if f.warnings.is_empty() || !f.warnings.contains(id) {
+            self.draw_empty_warnings_body(vis, text_a, day_boost);
+            return;
+        }
+
+        let spec = id.spec();
+        let (pal_rgb, pal_warm) = warning_severity_palette(spec.severity);
+
+        // Ambient severity bloom behind header
+        self.ribbons.push_radial_glow(
+            260.0,
+            180.0,
+            290.0,
+            0.022,
+            rgba(pal_rgb, (0.095 * vis * day_boost).min(1.0)),
+        );
+
+        // Left severity vertical spine + glow
+        self.ribbons.push_radial_glow(
+            62.0,
+            172.0,
+            32.0,
+            0.045,
+            rgba(pal_rgb, (0.20 * vis * day_boost).min(1.0)),
+        );
+        self.ribbons
+            .push_rounded_rect_fill(52.0, 102.0, 55.5, 236.0, 1.8, rgba(pal_rgb, vis));
+
+        // 42 px procedural vector telltale + severity eyebrow + bold 28 px title
+        push_telltale_icon(
+            &mut self.ribbons,
+            spec.icon,
+            94.0,
+            130.0,
+            42.0,
+            2.3,
+            rgba(pal_rgb, vis),
+        );
+        self.text.push_text(
+            spec.eyebrow,
+            132.0,
+            114.0,
+            FontWeight::Semibold,
+            18.0,
+            TextAlign::Left,
+            rgba(pal_rgb, text_a),
+        );
+        self.text.push_truncated(
+            spec.title,
+            620.0,
+            132.0,
+            148.0,
+            FontWeight::Semibold,
+            28.0,
+            TextAlign::Left,
+            rgba(RGB_WHITE, text_a),
+        );
+
+        // Always-readable prominent Action Directive block (zero > 5 mph lockout!)
+        self.text.push_truncated(
+            spec.action,
+            672.0,
+            76.0,
+            212.0,
+            FontWeight::Semibold,
+            24.0,
+            TextAlign::Left,
+            rgba(pal_warm, text_a),
+        );
+
+        // Severity-tinted horizontal tapered hairline
+        self.ribbons.push_tapered_h_beam(
+            406.0,
+            250.0,
+            330.0,
+            1.2,
+            1.6,
+            1.2,
+            rgba(pal_rgb, 0.26 * vis),
+            24,
+        );
+
+        // Clean-room owner guidance copy wrapped cleanly within 4 lines (zero heap allocation!)
+        self.text.push_wrapped(
+            spec.guidance,
+            668.0,
+            4,
+            31.0,
+            76.0,
+            282.0,
+            FontWeight::Regular,
+            22.0,
+            TextAlign::Left,
+            rgba(RGB_SILVER_COOL, 0.90 * text_a),
+        );
+
+        // Bottom subsystem label & Prev / Next Commander scrubbing hint
+        self.text.push_truncated(
+            spec.subsystem,
+            440.0,
+            76.0,
+            438.0,
+            FontWeight::Regular,
+            18.0,
+            TextAlign::Left,
+            rgba(RGB_SLATE_LIGHT, 0.82 * text_a),
+        );
+        if f.warnings.count() > 1 {
+            self.text.push_text(
+                "‹ Prev   ·   Next ›",
+                744.0,
+                438.0,
+                FontWeight::Medium,
+                18.0,
+                TextAlign::Right,
+                rgba(RGB_SKY_BRIGHT, 0.88 * text_a),
+            );
         }
     }
 }

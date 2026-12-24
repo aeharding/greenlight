@@ -413,13 +413,21 @@ impl KodoEngine {
         self.frame.vehicle_ieloop_equipped = self.vehicle_tel.ieloop_equipped();
         self.frame.vehicle_eco_chart_view = self.vehicle_eco_chart_view;
         self.frame.vehicle_fuel_unit = self.vehicle_tel.fuel_unit(&self.vehicle_state);
-        self.frame.vehicle_maint_focus_row = self.vehicle_maint_focus_row.min(2);
+        self.frame.vehicle_maint_focus_row = self
+            .vehicle_maint_focus_row
+            .min(crate::layout::VEHICLE_MAINT_ROW_COUNT - 1);
         self.frame.vehicle_maint_editing = self.vehicle_maint_editing;
         self.frame.vehicle_maint_edit_row = self.vehicle_maint_edit_row;
         self.frame.vehicle_maint_adjusting = self.vehicle_maint_adjusting;
         self.frame.vehicle_maint_reset_wave = self.vehicle_maint_reset_wave;
         self.frame.vehicle_tel = self.vehicle_tel;
         self.frame.vehicle_imperial = self.vehicle_tel.is_imperial_units(&self.vehicle_state);
+        self.frame.warnings = super::warnings::build_active_warnings_snapshot(
+            self.warnings_active_mask,
+            self.warnings_list_idx,
+            self.warnings_list_scroll_top,
+            self.warnings_detail_id,
+        );
     }
 
     pub(super) fn sync_frame_from_state(&mut self, poses: ComputedPoses, audio_rms: f32) {

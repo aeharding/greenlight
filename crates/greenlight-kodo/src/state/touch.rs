@@ -32,14 +32,16 @@ use crate::layout::{
     HIT_MAPS_ZOOM_PLUS, HIT_MID_CALL_TIMER, HIT_OVERLAY_ACTION_BAND, HIT_PAIRING_HORIZON_CTA,
     HIT_SETTINGS_RAIL, HIT_STANDBY_DEVICE_LIST, HIT_STANDBY_FAULT_CTA, HIT_STANDBY_PAIRING_CTA,
     HIT_SUB_CARPLAY_STATUS, HIT_TOP_BACK, HIT_TOP_BACK_GROUP_TITLE, HIT_USB_TAB,
-    HIT_VEHICLE_ECO_CHART_TOGGLE, HIT_VEHICLE_ECO_RESET, HIT_VEHICLE_TABS, HIT_VOL_CRESCENT,
+    HIT_VEHICLE_ECO_CHART_TOGGLE, HIT_VEHICLE_ECO_RESET, HIT_VEHICLE_SUBPAGE_BACK,
+    HIT_VEHICLE_TABS, HIT_VOL_CRESCENT, HIT_WARNING_DETAIL_NEXT, HIT_WARNING_DETAIL_PREV,
     HOME_TAP_LEFT_MAX_X, HOME_TAP_RIGHT_MIN_X, PHONE_INLINE_DISMISS_BELOW_DY,
     SETTINGS_ROW_HALF_HIT_H, SLIDER_REST_HIT_X0, SLIDER_REST_HIT_X1, VEHICLE_MAINT_SLIDER_HIT_X0,
-    VEHICLE_MAINT_SLIDER_HIT_X1, audio_wave_x_to_frac, confirm_touch_action_idx,
-    device_dot_index_at, home_bead_index_at_x, phone_inline_action_band, slider_expand_x_to_norm,
-    slider_expanded_hit_rect, slider_rest_x_to_norm, top_back_hit_rect, usb_track_index_at_x,
-    vehicle_maint_action_at, vehicle_maint_chassis_service_at, vehicle_maint_edit_row_at,
-    vehicle_maint_slider_x_to_norm, vehicle_tab_index_at_x_for,
+    VEHICLE_MAINT_SLIDER_HIT_X1, VEHICLE_MAINT_WARNINGS_ROW, audio_wave_x_to_frac,
+    confirm_touch_action_idx, device_dot_index_at, home_bead_index_at_x, phone_inline_action_band,
+    slider_expand_x_to_norm, slider_expanded_hit_rect, slider_rest_x_to_norm, top_back_hit_rect,
+    usb_track_index_at_x, vehicle_maint_action_at, vehicle_maint_chassis_service_at,
+    vehicle_maint_edit_row_at, vehicle_maint_slider_x_to_norm, vehicle_tab_index_at_x_for,
+    vehicle_warnings_list_metrics, vehicle_warnings_list_row_at,
 };
 use crate::tokens::SCREEN_CENTER_X;
 
@@ -53,6 +55,7 @@ pub(crate) enum DragMode {
     SetScroll,
     SetSlider,
     VehMaintSlider,
+    WarnListScroll,
     FmWave,
     MapPan,
 }
@@ -540,6 +543,24 @@ impl KodoEngine {
                 }
                 drag.mode = DragMode::SetScroll;
                 drag.moved = true;
+            } else if self.screen == Screen::Vehicle
+                && self.nav_stack.top() == NavRoute::VehicleWarningsList
+                && drag.y0 >= 66.0
+                && dy.abs() > dx.abs() * 1.1
+            {
+                let total = super::warnings::build_active_warnings_snapshot(
+                    self.warnings_active_mask,
+                    self.warnings_list_idx,
+                    self.warnings_list_scroll_top,
+                    None,
+                )
+                .count();
+                let (_, _, vis_rows) = vehicle_warnings_list_metrics(total);
+                if total > vis_rows {
+                    drag.mode = DragMode::WarnListScroll;
+                    drag.scroll_start_y = self.warnings_list_scroll_top as f32;
+                    drag.moved = true;
+                }
             }
         }
 
@@ -623,6 +644,26 @@ impl KodoEngine {
             self.springs.set_scroll_y.target = next_y;
             self.springs.set_scroll_y.vel = 0.0;
             self.set_scroll_inertia_vy = 0.0;
+        }
+
+        if drag.mode == DragMode::WarnListScroll {
+            let total = super::warnings::build_active_warnings_snapshot(
+                self.warnings_active_mask,
+                self.warnings_list_idx,
+                self.warnings_list_scroll_top,
+                None,
+            )
+            .count();
+            let (_, row_pitch, vis_rows) = vehicle_warnings_list_metrics(total);
+            let max_top = total.saturating_sub(vis_rows) as i32;
+            let delta_rows = (-dy / row_pitch).round() as i32;
+            let next_top = ((drag.scroll_start_y as i32) + delta_rows).clamp(0, max_top) as usize;
+            self.warnings_list_scroll_top = next_top;
+            if self.warnings_list_idx < next_top {
+                self.warnings_list_idx = next_top;
+            } else if self.warnings_list_idx >= next_top + vis_rows {
+                self.warnings_list_idx = next_top + vis_rows - 1;
+            }
         }
 
         self.drag = Some(drag);
@@ -730,6 +771,7 @@ impl KodoEngine {
                 self.vehicle_maint_adjusting = false;
                 return;
             }
+            DragMode::WarnListScroll => return,
             DragMode::FmWave if d.moved => return,
             DragMode::FmWave | DragMode::Tap => {}
         }
@@ -890,8 +932,57 @@ impl KodoEngine {
                     self.go_screen(Screen::CarPlay);
                     return;
                 }
+                match self.nav_stack.top() {
+                    NavRoute::VehicleWarningsList => {
+                        if HIT_VEHICLE_SUBPAGE_BACK.contains_half_open(d.x0, d.y0)
+                            && HIT_VEHICLE_SUBPAGE_BACK.contains_half_open(x, y)
+                        {
+                            self.navigate_back();
+                            return;
+                        }
+                        let snap = super::warnings::build_active_warnings_snapshot(
+                            self.warnings_active_mask,
+                            self.warnings_list_idx,
+                            self.warnings_list_scroll_top,
+                            self.warnings_detail_id,
+                        );
+                        let total = snap.count();
+                        if total > 0 {
+                            let (_, _, vis_rows) = vehicle_warnings_list_metrics(total);
+                            let vis_count =
+                                total.saturating_sub(snap.list_scroll_top).min(vis_rows);
+                            if let Some(vis_i) =
+                                vehicle_warnings_list_row_at(x, y, vis_count, total)
+                            {
+                                let abs_i = snap.list_scroll_top + vis_i;
+                                if let Some(&id) = snap.as_slice().get(abs_i) {
+                                    self.open_vehicle_warning_detail(id);
+                                }
+                            }
+                        }
+                        return;
+                    }
+                    NavRoute::VehicleWarningDetail(_) => {
+                        if HIT_VEHICLE_SUBPAGE_BACK.contains_half_open(d.x0, d.y0)
+                            && HIT_VEHICLE_SUBPAGE_BACK.contains_half_open(x, y)
+                        {
+                            self.navigate_back();
+                            return;
+                        }
+                        if HIT_WARNING_DETAIL_PREV.contains(x, y) {
+                            self.step_warning_detail(-1);
+                            return;
+                        }
+                        if HIT_WARNING_DETAIL_NEXT.contains(x, y) {
+                            self.step_warning_detail(1);
+                            return;
+                        }
+                        return;
+                    }
+                    _ => {}
+                }
                 // Single-row top-bar Vehicle tabs (equipment-honest 3-tab or 2-tab layout;
-                // tapping Maintenance while in detail pops cleanly back to the 3 Maintenance rows!)
+                // tapping Maintenance while in detail pops cleanly back to the 4 Maintenance rows!)
                 if HIT_VEHICLE_TABS.contains(x, y) {
                     if let Some(tab_idx) = vehicle_tab_index_at_x_for(x, self.vehicle_has_ieloop())
                     {
@@ -936,7 +1027,13 @@ impl KodoEngine {
                                 self.activate_maint_edit_row(svc, er);
                             }
                         } else if let Some(idx) = vehicle_maint_action_at(x, y) {
-                            self.open_vehicle_maint_detail(MaintenanceServiceId::from_index(idx));
+                            if idx == VEHICLE_MAINT_WARNINGS_ROW {
+                                self.open_vehicle_warnings_list();
+                            } else {
+                                self.open_vehicle_maint_detail(MaintenanceServiceId::from_index(
+                                    idx,
+                                ));
+                            }
                         }
                     }
                 }

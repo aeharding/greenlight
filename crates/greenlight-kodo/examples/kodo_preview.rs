@@ -281,9 +281,13 @@ mod macos_preview {
         let wave30_only = args.get(1).map(String::as_str) == Some("--wave30");
         let wave32_only = args.get(1).map(String::as_str) == Some("--wave32");
         let wave32b_only = args.get(1).map(String::as_str) == Some("--wave32b");
-        let out_dir = if wave29_only || wave30_only || wave32_only || wave32b_only {
+        let warnings_only = args.get(1).map(String::as_str) == Some("--warnings");
+        let out_dir = if wave29_only || wave30_only || wave32_only || wave32b_only || warnings_only
+        {
             args.get(2).map(PathBuf::from).unwrap_or_else(|| {
-                PathBuf::from(if wave32b_only {
+                PathBuf::from(if warnings_only {
+                    "/tmp/warnings-ui-gpu-snaps"
+                } else if wave32b_only {
                     "/tmp/kodo-preview-wave32b"
                 } else if wave32_only {
                     "/tmp/kodo-preview-wave32"
@@ -1278,6 +1282,262 @@ mod macos_preview {
                 NavRoute::VehicleMaintDetail(MaintenanceServiceId::Oil)
             );
             shot("01-maint-detail-single-back", &e, &mut renderer)?;
+            return Ok(());
+        }
+
+        if warnings_only {
+            use greenlight_kodo::state::{
+                ConfirmKind, KodoMaintenanceSchedules, MaintenanceScheduleSlot, NavRoute, WarningId,
+            };
+            use mzd_protocol::{
+                BODY_VALID_LIGHTS_WIPERS, BodyLightingWipersEvent, EEM_VALID_CLUSTER_AVG,
+                EEM_VALID_FUEL_EQUIP, EEM_VALID_IELOOP_BARS, EEM_VALID_IELOOP_FLOW,
+                EEM_VALID_IELOOP_TOTALS, EEM_VALID_IELOOP_WARN, EEM_VALID_PULSES,
+                EEM_VALID_REGEN_EQUIP, EEM_VALID_UNITS, EnergyEconomyEvent, IgnitionState,
+                MAINT_VALID_MAINT_WRENCH, MAINT_VALID_OIL_DTR_ACTIVE, MAINT_VALID_OIL_DTR_PCT,
+                MAINT_VALID_OIL_LEVEL_MONITOR, MAINT_VALID_OLS_VARIANT, MaintenanceEvent,
+                PowertrainTelemetry, VehicleGear, VehicleWarningsEvent, WARN_OIL_PRESSURE,
+                WARN_SRC_0143, WARN_SRC_0157, WARN_TPMS,
+            };
+
+            let make_base_vehicle = |wt: &mut f64| -> KodoEngine {
+                let mut e = KodoEngine::new_live();
+                e.handle_input(
+                    KodoInput::ClockSync {
+                        hour_24: 10,
+                        minute: 42,
+                        date_label: StackStr::from_str_trunc("WED · DEC 23"),
+                        clock_valid: true,
+                        outside_temp_f: Some(68),
+                    },
+                    *wt,
+                );
+                e.handle_input(KodoInput::CarPlayConnected(true), *wt);
+                e.handle_input(KodoInput::CarPlayVideoReady(true), *wt);
+                e.handle_input(KodoInput::IgnitionStateChanged(IgnitionState::Run), *wt);
+                e.handle_input(
+                    KodoInput::VehicleMotionUpdated {
+                        speed_kph_x10: 0,
+                        gear: VehicleGear::Park,
+                        parking_brake: true,
+                    },
+                    *wt,
+                );
+                e.handle_input(KodoInput::UtcDayUpdated(Some(20_800)), *wt);
+                e.handle_input(
+                    KodoInput::PowertrainUpdated(PowertrainTelemetry {
+                        odometer_km: Some(98_420),
+                        fuel_level_raw: Some(124),
+                        ..PowertrainTelemetry::default()
+                    }),
+                    *wt,
+                );
+                e.handle_input(
+                    KodoInput::EnergyEconomyUpdated(EnergyEconomyEvent {
+                        valid_mask: EEM_VALID_CLUSTER_AVG
+                            | EEM_VALID_PULSES
+                            | EEM_VALID_UNITS
+                            | EEM_VALID_REGEN_EQUIP
+                            | EEM_VALID_FUEL_EQUIP
+                            | EEM_VALID_IELOOP_FLOW
+                            | EEM_VALID_IELOOP_TOTALS
+                            | EEM_VALID_IELOOP_WARN
+                            | EEM_VALID_IELOOP_BARS,
+                        cluster_avg_fuel_raw: 715,
+                        dist_unit_cfg: 2,
+                        regen_type: 2,
+                        fuel_type: 10,
+                        ..EnergyEconomyEvent::default()
+                    }),
+                    *wt,
+                );
+                e.handle_input(
+                    KodoInput::MaintenanceUpdated(MaintenanceEvent {
+                        valid_mask: MAINT_VALID_OIL_DTR_PCT
+                            | MAINT_VALID_OIL_DTR_ACTIVE
+                            | MAINT_VALID_OIL_LEVEL_MONITOR
+                            | MAINT_VALID_MAINT_WRENCH
+                            | MAINT_VALID_OLS_VARIANT,
+                        oil_deterioration_pct: 70,
+                        oil_deterioration_active: 1,
+                        oil_level_monitor: 4,
+                        maint_wrench_active: 0,
+                        ols_variant: 0,
+                        ..MaintenanceEvent::default()
+                    }),
+                    *wt,
+                );
+                e.handle_input(
+                    KodoInput::MaintenanceSchedulesLoaded(KodoMaintenanceSchedules {
+                        oil_flexible: false,
+                        oil: MaintenanceScheduleSlot {
+                            enabled: true,
+                            interval_km: 12_070,
+                            interval_months: 6,
+                            last_reset_odo_km: Some(98_420 - 3_620),
+                            last_reset_utc_day: Some(20_740),
+                        },
+                        tires: MaintenanceScheduleSlot {
+                            enabled: true,
+                            interval_km: 12_070,
+                            interval_months: 0,
+                            last_reset_odo_km: Some(98_420 - (12_070 - 5_504)),
+                            last_reset_utc_day: Some(20_650),
+                        },
+                        scheduled: MaintenanceScheduleSlot {
+                            enabled: true,
+                            interval_km: 24_140,
+                            interval_months: 12,
+                            last_reset_odo_km: Some(98_420 - (24_140 - 15_932)),
+                            last_reset_utc_day: Some(20_620),
+                        },
+                    }),
+                    *wt,
+                );
+                e.handle_input(KodoInput::GoScreen(Screen::Vehicle), *wt);
+                step_settled(&mut e, 10, wt);
+                e.handle_input(KodoInput::CommanderRotate(2), *wt); // Tabs -> Maintenance
+                step_settled(&mut e, 30, wt);
+                e
+            };
+
+            let inject_3_warnings = |e: &mut KodoEngine, wt: f64| {
+                e.handle_input(
+                    KodoInput::VehicleWarningsUpdated(VehicleWarningsEvent {
+                        valid_mask: WARN_SRC_0157 | WARN_SRC_0143,
+                        warning_bits_lo: WARN_OIL_PRESSURE | WARN_TPMS,
+                        ..Default::default()
+                    }),
+                    wt,
+                );
+                e.handle_input(
+                    KodoInput::BodyLightingWipersUpdated(BodyLightingWipersEvent {
+                        valid_mask: BODY_VALID_LIGHTS_WIPERS,
+                        washer_fluid_level: 1,
+                        ..Default::default()
+                    }),
+                    wt + 0.01,
+                );
+            };
+
+            let mut wt = 10.0f64;
+
+            // 1. `01_maint_3_active.png`: Maintenance 4-row Concept C with 3 active warnings & row 3 focused
+            let mut e1 = make_base_vehicle(&mut wt);
+            inject_3_warnings(&mut e1, wt);
+            e1.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), wt); // dismiss Critical modal via OK
+            assert_eq!(e1.frame().confirm_active, None);
+            e1.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), wt); // Tabs -> Actions
+            e1.handle_input(KodoInput::CommanderRotate(3), wt); // Row 3 = Warnings
+            step_settled(&mut e1, 60, &mut wt);
+            shot("01_maint_3_active", &e1, &mut renderer)?;
+
+            // 2. `02_maint_clear.png`: Maintenance 4-row Concept C clear (0 warnings, row 3 calm slate)
+            let mut e2 = make_base_vehicle(&mut wt);
+            e2.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), wt); // Tabs -> Actions
+            e2.handle_input(KodoInput::CommanderRotate(3), wt); // Row 3 = Warnings (Clear)
+            step_settled(&mut e2, 60, &mut wt);
+            shot("02_maint_clear", &e2, &mut renderer)?;
+
+            // 3. `03_list_3_active.png`: Proposal B full-width Warnings List (3 active warnings)
+            let mut e3 = e1.clone();
+            e3.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), wt); // open Warnings List
+            assert_eq!(e3.nav_route(), NavRoute::VehicleWarningsList);
+            step_settled(&mut e3, 45, &mut wt);
+            shot("03_list_3_active", &e3, &mut renderer)?;
+
+            // 4. `04_list_empty.png`: Proposal B Warnings List serene emerald empty state
+            let mut e4 = e2.clone();
+            e4.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), wt); // open empty Warnings List
+            assert_eq!(e4.nav_route(), NavRoute::VehicleWarningsList);
+            step_settled(&mut e4, 45, &mut wt);
+            shot("04_list_empty", &e4, &mut renderer)?;
+
+            // 5. `05_detail_oil_pressure.png`: Proposal B Warning Detail (`1 / 3`, Oil Pressure)
+            let mut e5 = e3.clone();
+            e5.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), wt); // open Detail(OilPressure)
+            assert_eq!(
+                e5.nav_route(),
+                NavRoute::VehicleWarningDetail(WarningId::OilPressure)
+            );
+            step_settled(&mut e5, 45, &mut wt);
+            shot("05_detail_oil_pressure", &e5, &mut renderer)?;
+
+            // 6. `06_critical_modal.png`: Native Pass-3 Kawase-blurred Critical Modal over live CarPlay Maps
+            let mut dark_cp_rgba = vec![0u8; (SCREEN_W * SCREEN_H * 4) as usize];
+            for y in 0..SCREEN_H {
+                for x in 0..SCREEN_W {
+                    let fx = x as f32;
+                    let fy = y as f32;
+                    // Dark CarPlay Maps canvas (#0D1522)
+                    let mut r = 13u8;
+                    let mut g = 21u8;
+                    let mut b = 34u8;
+                    // Subtle water bay upper-right
+                    if fx > 620.0 + (fy * 0.02).sin() * 18.0 && fy < 240.0 {
+                        r = 17;
+                        g = 34;
+                        b = 56;
+                    }
+                    // Dark arterial road grid
+                    if ((x + 18) % 88 < 6) || ((y + 12) % 76 < 5) {
+                        r = 30;
+                        g = 44;
+                        b = 66;
+                    }
+                    // Luminous Apple Maps blue route spine
+                    let route_x = 300.0 + (480.0 - fy) * 0.45 + (fy * 0.012).sin() * 24.0;
+                    if (fx - route_x).abs() < 6.5 {
+                        r = 56;
+                        g = 189;
+                        b = 248;
+                    }
+                    // Top-left guidance card
+                    if (102..378).contains(&x) && (18..102).contains(&y) {
+                        r = 22;
+                        g = 30;
+                        b = 42;
+                    }
+                    // Right-side Now Playing card
+                    if (524..780).contains(&x) && (240..458).contains(&y) {
+                        r = 26;
+                        g = 32;
+                        b = 44;
+                    }
+                    // Left CarPlay sidebar dock
+                    if x < 84 {
+                        r = 18;
+                        g = 22;
+                        b = 30;
+                    }
+                    let off = ((y * SCREEN_W + x) * 4) as usize;
+                    dark_cp_rgba[off] = r;
+                    dark_cp_rgba[off + 1] = g;
+                    dark_cp_rgba[off + 2] = b;
+                    dark_cp_rgba[off + 3] = 255;
+                }
+            }
+            renderer.upload_carplay_rgba(&dark_cp_rgba);
+            let mut e6 = make_base_vehicle(&mut wt);
+            e6.handle_input(KodoInput::GoScreen(Screen::CarPlay), wt);
+            for _ in 0..35 {
+                wt += 1.0 / 60.0;
+                e6.step(1.0 / 60.0, wt);
+                renderer.render_frame(&e6, target_fbo);
+            }
+            inject_3_warnings(&mut e6, wt);
+            assert_eq!(
+                e6.frame().confirm_active,
+                Some(ConfirmKind::CriticalWarning {
+                    id: WarningId::OilPressure
+                })
+            );
+            for _ in 0..45 {
+                wt += 1.0 / 60.0;
+                e6.step(1.0 / 60.0, wt);
+                renderer.render_frame(&e6, target_fbo);
+            }
+            shot("06_critical_modal", &e6, &mut renderer)?;
             return Ok(());
         }
 

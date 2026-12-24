@@ -6965,3 +6965,149 @@ fn wave32b_grouped_vehicle_settings_subpages_and_system_units_zero_vbo_grow() {
     eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), now);
     check(&mut eng, &mut now, "W32B/SystemUnits");
 }
+
+#[test]
+fn warnings_ui_all_states_render_zero_vbo_grow_and_pass3_carplay_modal() {
+    use crate::state::{
+        ConfirmKind, HardKey, KodoEngine, KodoInput, NavRoute, Screen, VehicleTab, WarningId,
+    };
+    use mzd_protocol::{
+        BODY_VALID_LIGHTS_WIPERS, BodyLightingWipersEvent, VehicleWarningsEvent, WARN_AWD_4X4,
+        WARN_BMS, WARN_DPF, WARN_EPB_MALFUNCTION, WARN_ETC, WARN_EVP_MALFUNCTION,
+        WARN_FUEL_CAP_OFF, WARN_FUEL_FILTER, WARN_GLOWPLUG, WARN_LOW_FUEL, WARN_MIL,
+        WARN_OIL_DETERIORATE, WARN_OIL_LEVEL, WARN_OIL_PRESSURE, WARN_SRC_0102, WARN_SRC_0106,
+        WARN_SRC_0143, WARN_SRC_0157, WARN_TPMS,
+    };
+
+    let _guard = mock_gl::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    mock_gl::reset_counters();
+    let mut ren = KodoRenderer::new(
+        mock_gl::make_gl(mock_gl::MODE_GLES2_GC2000),
+        MsdfAtlas::builtin(),
+    )
+    .expect("GLES2 GC2000 renderer");
+    let mut eng = KodoEngine::new_live();
+    let mut now = 1.0f64;
+
+    // Warm renderer once so VBOs and deferred shaders are pre-allocated cleanly.
+    for _ in 0..60 {
+        now += 1.0 / 60.0;
+        eng.step(1.0 / 60.0, now);
+        ren.render_frame(&eng, 0);
+    }
+    while ren.warm_next_deferred() {}
+    mock_gl::reset_counters();
+
+    let mut check = |eng: &mut KodoEngine, now: &mut f64, tag: &str| {
+        for _ in 0..8 {
+            *now += 1.0 / 60.0;
+            eng.step(1.0 / 60.0, *now);
+            ren.render_frame(eng, 0);
+            let st = ren.last_stats();
+            assert_eq!(st.vbo_grow_count, 0, "[{tag}] unexpected VBO grow");
+            assert!(st.draw_calls > 0, "[{tag}] expected active draw calls");
+        }
+    };
+
+    // 1. Maintenance clear (0 warnings, row 3 Warnings focused)
+    eng.handle_input(KodoInput::GoScreen(Screen::Vehicle), now);
+    eng.select_vehicle_tab(VehicleTab::Maintenance);
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), now); // focus rows
+    eng.handle_input(KodoInput::CommanderRotate(3), now); // row 3 = Warnings
+    check(&mut eng, &mut now, "Warnings/MaintClear");
+
+    // 2. Empty Warnings List
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), now);
+    assert_eq!(eng.nav_route(), NavRoute::VehicleWarningsList);
+    check(&mut eng, &mut now, "Warnings/ListEmpty");
+
+    // 3. Inject 3 mixed-severity warnings (Critical + Caution + Info) -> Critical modal over Vehicle
+    eng.handle_input(
+        KodoInput::VehicleWarningsUpdated(VehicleWarningsEvent {
+            valid_mask: WARN_SRC_0157 | WARN_SRC_0143,
+            warning_bits_lo: WARN_OIL_PRESSURE | WARN_TPMS,
+            ..Default::default()
+        }),
+        now,
+    );
+    eng.handle_input(
+        KodoInput::BodyLightingWipersUpdated(BodyLightingWipersEvent {
+            valid_mask: BODY_VALID_LIGHTS_WIPERS,
+            washer_fluid_level: 1,
+            ..Default::default()
+        }),
+        now,
+    );
+    assert_eq!(
+        eng.frame().confirm_active,
+        Some(ConfirmKind::CriticalWarning {
+            id: WarningId::OilPressure
+        })
+    );
+    check(&mut eng, &mut now, "Warnings/CriticalModalOverVehicle");
+
+    // 4. Hit OK -> Warnings List (3 active) -> Detail (OilPressure) -> Maintenance (3 active)
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), now);
+    assert_eq!(eng.frame().confirm_active, None);
+    check(&mut eng, &mut now, "Warnings/List3Active");
+
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), now);
+    assert_eq!(
+        eng.nav_route(),
+        NavRoute::VehicleWarningDetail(WarningId::OilPressure)
+    );
+    check(&mut eng, &mut now, "Warnings/DetailOilPressure");
+
+    eng.handle_input(KodoInput::KeyPress(HardKey::Back), now); // -> List
+    eng.handle_input(KodoInput::KeyPress(HardKey::Back), now); // -> Maintenance row 3
+    check(&mut eng, &mut now, "Warnings/Maint3Active");
+
+    // 5. 15 active warnings scrolled list (> 4 rows + scroll filament)
+    eng.handle_input(
+        KodoInput::VehicleWarningsUpdated(VehicleWarningsEvent {
+            valid_mask: WARN_SRC_0157 | WARN_SRC_0106 | WARN_SRC_0143 | WARN_SRC_0102,
+            warning_bits_lo: WARN_OIL_PRESSURE
+                | WARN_TPMS
+                | WARN_MIL
+                | WARN_ETC
+                | WARN_EPB_MALFUNCTION
+                | WARN_EVP_MALFUNCTION
+                | WARN_OIL_LEVEL
+                | WARN_OIL_DETERIORATE
+                | WARN_LOW_FUEL
+                | WARN_BMS
+                | WARN_AWD_4X4
+                | WARN_DPF
+                | WARN_FUEL_FILTER
+                | WARN_FUEL_CAP_OFF
+                | WARN_GLOWPLUG,
+            ..Default::default()
+        }),
+        now,
+    );
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), now); // open WarningsList
+    eng.handle_input(KodoInput::CommanderRotate(6), now); // scroll mid-window
+    check(&mut eng, &mut now, "Warnings/List14Scrolled");
+
+    // 6. Critical Warning modal over live CarPlay backdrop (Pass-3 Kawase blur + single composite!)
+    eng.handle_input(KodoInput::ClearVehicleWarnings, now);
+    eng.handle_input(KodoInput::CarPlayConnected(true), now);
+    eng.handle_input(KodoInput::CarPlayVideoReady(true), now);
+    eng.handle_input(KodoInput::GoScreen(Screen::CarPlay), now);
+    check(&mut eng, &mut now, "Warnings/LiveCarPlay");
+    eng.handle_input(
+        KodoInput::VehicleWarningsUpdated(VehicleWarningsEvent {
+            valid_mask: WARN_SRC_0157,
+            warning_bits_lo: WARN_OIL_PRESSURE,
+            ..Default::default()
+        }),
+        now,
+    );
+    assert_eq!(
+        eng.frame().confirm_active,
+        Some(ConfirmKind::CriticalWarning {
+            id: WarningId::OilPressure
+        })
+    );
+    check(&mut eng, &mut now, "Warnings/CriticalModalOverCarPlay");
+}

@@ -660,12 +660,24 @@ pub const HIT_VEHICLE_ECO_RESET: HitRect = HitRect::from_bounds(468.0, 246.0, 57
 /// Economy tab `"Recent Drives ›"` / `"15-Min Skyline ›"` chart view toggle hit-rect (`192×50 px`).
 pub const HIT_VEHICLE_ECO_CHART_TOGGLE: HitRect = HitRect::from_bounds(572.0, 246.0, 764.0, 296.0);
 
-/// Maintenance tab Concept C geometry (`v3.0`): left chassis sculpture + vertical light seam + right 3-row summary / inline editor.
+/// Maintenance tab Concept C geometry (`4` deterministic rows: Oil, Tires, Scheduled, Warnings).
 pub const VEHICLE_MAINT_DIVIDER_X: f32 = 344.0;
-pub const VEHICLE_MAINT_ROW_TOP: f32 = 166.0;
-pub const VEHICLE_MAINT_ROW_PITCH: f32 = 104.0;
-pub const VEHICLE_MAINT_ROW_X0: f32 = 360.0;
+pub const VEHICLE_MAINT_ROW_COUNT: usize = 4;
+pub const VEHICLE_MAINT_WARNINGS_ROW: usize = 3;
+pub const VEHICLE_MAINT_ROW_TOP: f32 = 136.0;
+pub const VEHICLE_MAINT_ROW_PITCH: f32 = 88.0;
+pub const VEHICLE_MAINT_ROW_X0: f32 = 356.0;
 pub const VEHICLE_MAINT_ROW_X1: f32 = 762.0;
+/// Extended top-bar `< Maintenance` / `< Warnings` back touch target inside Warnings sub-pages
+/// (`x = 0..220, y = 0..64`, strictly clear of centered title `x = 400`).
+pub const HIT_VEHICLE_SUBPAGE_BACK: HitRect = HitRect::from_bounds(0.0, 0.0, 220.0, 64.0);
+/// Proposal B Warnings List interactive horizontal span (`x = 34..766`).
+pub const WARNINGS_LIST_ROW_X0: f32 = 34.0;
+pub const WARNINGS_LIST_ROW_X1: f32 = 766.0;
+pub const WARNINGS_LIST_VISIBLE_ROWS: usize = 4;
+/// Proposal B Warning Detail bottom-right `‹ Prev` & `Next ›` touch hit-rects (`>= 100×56 px`).
+pub const HIT_WARNING_DETAIL_PREV: HitRect = HitRect::from_bounds(552.0, 412.0, 652.0, 468.0);
+pub const HIT_WARNING_DETAIL_NEXT: HitRect = HitRect::from_bounds(654.0, 412.0, 764.0, 468.0);
 /// Inline drill-down Distance/Time slider track X endpoints (`124 px` wide, exact `v3.0` match).
 pub const VEHICLE_MAINT_SLIDER_X0: f32 = 516.0;
 pub const VEHICLE_MAINT_SLIDER_X1: f32 = 640.0;
@@ -674,28 +686,69 @@ pub const VEHICLE_MAINT_SLIDER_HIT_X1: f32 = 664.0;
 /// Left-half top-down Mazda3 chassis touch zone (`x = 56..328`, `y = 112..448`).
 pub const HIT_VEHICLE_MAINT_CHASSIS: HitRect = HitRect::from_bounds(56.0, 112.0, 328.0, 448.0);
 
-/// Center Y coordinate of Maintenance tab summary row `idx` (`0..3`: Oil, Tires, Scheduled).
+/// Center Y coordinate of Maintenance tab summary row `idx` (`0..4`: Oil, Tires, Scheduled, Warnings).
 #[inline]
 pub fn vehicle_maint_row_y(idx: usize) -> f32 {
     VEHICLE_MAINT_ROW_TOP + (idx as f32) * VEHICLE_MAINT_ROW_PITCH
 }
 
-/// Touch hit-rect for Maintenance tab summary row `idx` (`402×96 px`).
+/// Touch hit-rect for Maintenance tab summary row `idx` (`406×84 px`).
 #[inline]
 pub fn vehicle_maint_action_rect(idx: usize) -> HitRect {
-    let cy = vehicle_maint_row_y(idx.min(2));
+    let cy = vehicle_maint_row_y(idx.min(VEHICLE_MAINT_ROW_COUNT - 1));
     HitRect::from_bounds(
         VEHICLE_MAINT_ROW_X0,
-        cy - 48.0,
+        cy - 42.0,
         VEHICLE_MAINT_ROW_X1,
-        cy + 48.0,
+        cy + 42.0,
     )
 }
 
-/// Hit-test a tap `(x, y)` against the 3 Maintenance tab summary rows (`0..3`).
+/// Hit-test a tap `(x, y)` against the 4 Maintenance tab summary rows (`0..4`).
 #[inline]
 pub fn vehicle_maint_action_at(x: f32, y: f32) -> Option<usize> {
-    (0..3).find(|&idx| vehicle_maint_action_rect(idx).contains(x, y))
+    (0..VEHICLE_MAINT_ROW_COUNT).find(|&idx| vehicle_maint_action_rect(idx).contains(x, y))
+}
+
+/// Shared vertical layout metrics `(row_top, row_pitch, visible_rows)` for Proposal B Warnings List.
+///
+/// Uses spacious `98 px` pitch (`y = 148, 246, 344`) when `<= 3` warnings are active, and crisp
+/// `82 px` 4-row scroll window (`y = 118, 200, 282, 364`) when `>= 4` warnings are active so rows
+/// never overlap the top divider (`y = 66`) or bottom hint (`y = 442`).
+#[inline]
+pub const fn vehicle_warnings_list_metrics(total_count: usize) -> (f32, f32, usize) {
+    if total_count <= 3 {
+        (148.0, 98.0, 3)
+    } else {
+        (118.0, 82.0, WARNINGS_LIST_VISIBLE_ROWS)
+    }
+}
+
+/// Touch hit-rect for visible Proposal B Warnings List slot `vis_idx` (`0..visible_rows`).
+#[inline]
+pub fn vehicle_warnings_list_row_rect(vis_idx: usize, total_count: usize) -> HitRect {
+    let (row_top, row_pitch, _) = vehicle_warnings_list_metrics(total_count);
+    let cy = row_top + (vis_idx as f32) * row_pitch;
+    let half_h = row_pitch * 0.5;
+    HitRect::from_bounds(
+        WARNINGS_LIST_ROW_X0,
+        cy - half_h,
+        WARNINGS_LIST_ROW_X1,
+        cy + half_h,
+    )
+}
+
+/// Hit-test a tap `(x, y)` against visible Proposal B Warnings List rows (`0..visible_count`).
+#[inline]
+pub fn vehicle_warnings_list_row_at(
+    x: f32,
+    y: f32,
+    visible_count: usize,
+    total_count: usize,
+) -> Option<usize> {
+    (0..visible_count).find(|&vis_i| {
+        vehicle_warnings_list_row_rect(vis_i, total_count).contains_x_incl_y_excl(x, y)
+    })
 }
 
 /// Center Y coordinate of Concept C inline drill-down row `row_idx` out of `row_count` (`1..=5`).
@@ -767,11 +820,14 @@ mod tests {
     fn all_hit_rects_fit_800x480_and_meet_automotive_min_target_size() {
         // Every interactive touch hit-rect on the 7" 133-PPI LVDS dash must fit inside 800x480
         // and satisfy ISO 15008 comfortable finger-target dimensions (>= 48 px in both axes).
-        let rects: [(&str, HitRect); 29] = [
+        let rects: [(&str, HitRect); 32] = [
             ("HIT_TOP_BACK", HIT_TOP_BACK),
             ("HIT_TOP_BACK_GROUP_TITLE", HIT_TOP_BACK_GROUP_TITLE),
             ("HIT_TOP_BACK_MAPS", HIT_TOP_BACK_MAPS),
             ("HIT_TOP_BACK_FM", HIT_TOP_BACK_FM),
+            ("HIT_VEHICLE_SUBPAGE_BACK", HIT_VEHICLE_SUBPAGE_BACK),
+            ("HIT_WARNING_DETAIL_PREV", HIT_WARNING_DETAIL_PREV),
+            ("HIT_WARNING_DETAIL_NEXT", HIT_WARNING_DETAIL_NEXT),
             ("HIT_HOME_CARPLAY_STATUS", HIT_HOME_CARPLAY_STATUS),
             ("HIT_MID_CALL_TIMER", HIT_MID_CALL_TIMER),
             ("HIT_SUB_CARPLAY_STATUS", HIT_SUB_CARPLAY_STATUS),
@@ -1004,12 +1060,33 @@ mod tests {
             assert_eq!(vehicle_tab_index_at_x_for(tx, false), Some(i));
         }
         assert_eq!(HIT_VEHICLE_ECO_RESET.x1, HIT_VEHICLE_ECO_CHART_TOGGLE.x0);
-        for i in 0..3 {
+        for i in 0..VEHICLE_MAINT_ROW_COUNT {
             let r = vehicle_maint_action_rect(i);
             assert!(r.within_viewport());
             assert!(r.width() >= TOUCH_TARGET_MIN && r.height() >= TOUCH_TARGET_MIN);
             let (cx, cy) = r.center();
             assert_eq!(vehicle_maint_action_at(cx, cy), Some(i));
+        }
+        for count in [1usize, 3, 4, 10] {
+            let (_, _, vis_rows) = vehicle_warnings_list_metrics(count);
+            let visible_count = vis_rows.min(count);
+            for slot in 0..visible_count {
+                let r = vehicle_warnings_list_row_rect(slot, count);
+                assert!(r.within_viewport());
+                assert!(r.width() >= TOUCH_TARGET_MIN && r.height() >= TOUCH_TARGET_MIN);
+                let (cx, cy) = r.center();
+                assert_eq!(
+                    vehicle_warnings_list_row_at(cx, cy, visible_count, count),
+                    Some(slot)
+                );
+            }
+        }
+        assert!(HIT_VEHICLE_SUBPAGE_BACK.within_viewport());
+        const {
+            assert!(
+                HIT_WARNING_DETAIL_PREV.x1 <= HIT_WARNING_DETAIL_NEXT.x0,
+                "Warning detail Prev and Next hit rects must not overlap"
+            );
         }
         for count in [1usize, 3, 4, 5] {
             for r_i in 0..count {

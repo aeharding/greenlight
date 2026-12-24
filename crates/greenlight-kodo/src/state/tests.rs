@@ -9323,6 +9323,96 @@ fn back_key_and_top_back_touch_never_diverge() {
         let e_fault = assert_back_equiv(&e_fault, "CarPlayStandby/Fault", t + 0.1);
         assert_eq!(e_fault.frame().screen, Screen::Home);
     }
+
+    // 6. Vehicle Warnings drill-down (`WarningDetail` -> `WarningsList` -> `Maintenance(row 3)` -> `Home`)
+    //    + Empty `WarningsList` -> `Maintenance(row 3)` + Critical Warning modal over Vehicle!
+    {
+        use mzd_protocol::{
+            VehicleWarningsEvent, WARN_OIL_PRESSURE, WARN_SRC_0143, WARN_SRC_0157, WARN_TPMS,
+        };
+
+        // 6a. Populated Warnings Detail -> List -> Maintenance(row 3) -> Home
+        let mut e = base.clone();
+        e.handle_input(
+            KodoInput::VehicleWarningsUpdated(VehicleWarningsEvent {
+                valid_mask: WARN_SRC_0157 | WARN_SRC_0143,
+                warning_bits_lo: WARN_OIL_PRESSURE | WARN_TPMS,
+                ..Default::default()
+            }),
+            t,
+        );
+        // Critical modal is open over Home -> dismiss via OK first, then test back on modal over Vehicle
+        assert_eq!(
+            e.frame().confirm_active,
+            Some(ConfirmKind::CriticalWarning {
+                id: WarningId::OilPressure
+            })
+        );
+        e.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), t + 0.02);
+        assert_eq!(e.frame().confirm_active, None);
+
+        e.handle_input(KodoInput::GoScreen(Screen::Vehicle), t + 0.04);
+        e.select_vehicle_tab(VehicleTab::Maintenance);
+        e.open_vehicle_warning_detail(WarningId::OilPressure);
+        assert_eq!(
+            e.nav_route(),
+            NavRoute::VehicleWarningDetail(WarningId::OilPressure)
+        );
+        assert_eq!(e.nav_stack().depth(), 4);
+
+        let e = assert_back_equiv(&e, "Vehicle/WarningDetail", t + 0.1);
+        assert_eq!(e.nav_route(), NavRoute::VehicleWarningsList);
+        assert_eq!(e.nav_stack().depth(), 3);
+
+        let e = assert_back_equiv(&e, "Vehicle/WarningsListPopulated", t + 0.2);
+        assert_eq!(e.nav_route(), NavRoute::Vehicle(VehicleTab::Maintenance));
+        assert_eq!(
+            e.frame().vehicle_maint_focus_row,
+            crate::layout::VEHICLE_MAINT_WARNINGS_ROW
+        );
+        assert_eq!(e.nav_stack().depth(), 2);
+
+        let e = assert_back_equiv(&e, "Vehicle/MaintPostWarnings", t + 0.3);
+        assert_eq!(e.frame().screen, Screen::Home);
+        assert_eq!(e.nav_route(), NavRoute::Home);
+
+        // 6b. Empty Warnings List -> Maintenance(row 3)
+        let mut e_empty = base.clone();
+        e_empty.handle_input(KodoInput::GoScreen(Screen::Vehicle), t + 0.04);
+        e_empty.select_vehicle_tab(VehicleTab::Maintenance);
+        e_empty.open_vehicle_warnings_list();
+        assert_eq!(e_empty.nav_route(), NavRoute::VehicleWarningsList);
+        let e_empty = assert_back_equiv(&e_empty, "Vehicle/WarningsListEmpty", t + 0.1);
+        assert_eq!(
+            e_empty.nav_route(),
+            NavRoute::Vehicle(VehicleTab::Maintenance)
+        );
+        assert_eq!(
+            e_empty.frame().vehicle_maint_focus_row,
+            crate::layout::VEHICLE_MAINT_WARNINGS_ROW
+        );
+
+        // 6c. Critical Warning modal open over Vehicle -> Back and top-left '<' both dismiss (ack) cleanly
+        let mut e_crit = base.clone();
+        e_crit.handle_input(KodoInput::GoScreen(Screen::Vehicle), t + 0.04);
+        e_crit.handle_input(
+            KodoInput::VehicleWarningsUpdated(VehicleWarningsEvent {
+                valid_mask: WARN_SRC_0157,
+                warning_bits_lo: WARN_OIL_PRESSURE,
+                ..Default::default()
+            }),
+            t + 0.06,
+        );
+        assert_eq!(
+            e_crit.frame().confirm_active,
+            Some(ConfirmKind::CriticalWarning {
+                id: WarningId::OilPressure
+            })
+        );
+        let e_crit = assert_back_equiv(&e_crit, "Vehicle/CriticalWarningModal", t + 0.1);
+        assert_eq!(e_crit.frame().confirm_active, None);
+        assert_eq!(e_crit.frame().screen, Screen::Vehicle);
+    }
     let _ = t;
 }
 
@@ -10910,4 +11000,844 @@ fn touch_down_on_carplay_return_pills_preserves_pending_carplay_foreground_while
         10.15,
     );
     assert!(!eng.is_pending_carplay_foreground());
+}
+
+#[test]
+fn warnings_catalog_covers_all_29_0x0022_7_adas_3_body_valid_mask_sna_and_sorting() {
+    use mzd_protocol::{
+        ADAS_FAULT_ACC_FAIL, ADAS_FAULT_CAM_OVERTEMP, ADAS_FAULT_DRSS_FAIL, ADAS_FAULT_PCS_FAIL,
+        ADAS_FAULT_RADAR_BLOCKED, ADAS_FAULT_SCBS_BLOCKED, ADAS_FAULT_SCBS_UNAVAIL,
+        BODY_VALID_FBCM, BODY_VALID_LIGHTS_WIPERS, BodyLightingWipersEvent,
+        EXT_LAMP_HEADLIGHT_FAULT, SAFETY_VALID_CCM, SAFETY_VALID_SCBS, SAFETY_VALID_SMARTBRAKE,
+        SafetyAdasEvent, VehicleWarningsEvent, WARN_ACTIVE_BONNET, WARN_AFTER_RUN_COOL,
+        WARN_AWD_4X4, WARN_BATTERY_CHARGING, WARN_BMS, WARN_BRAKE_SW_FAIL, WARN_COOLANT_TEMP_HIGH,
+        WARN_DPF, WARN_EPB_MALFUNCTION, WARN_EPB_RED, WARN_ETC, WARN_EVP_MALFUNCTION,
+        WARN_FREEZE_ICE, WARN_FUEL_CAP_OFF, WARN_FUEL_FILTER, WARN_GLOBAL_CONFIG, WARN_GLOWPLUG,
+        WARN_LOW_FUEL, WARN_MIL, WARN_OIL_DETERIORATE, WARN_OIL_LEVEL, WARN_OIL_LEVEL_PT,
+        WARN_OIL_PRESSURE, WARN_OIL_PSOL, WARN_OVER_REV, WARN_REGEN_BRK_FAIL, WARN_RUNFLAT,
+        WARN_SEDIMENT, WARN_SRC_0102, WARN_SRC_0106, WARN_SRC_0143, WARN_SRC_0157, WARN_SRC_0158,
+        WARN_TPMS,
+    };
+
+    // 1. Catalog structural invariants: 39 entries, index == discriminant, monotonic severity order,
+    //    non-empty original clean-room strings, and 100% embedded MSDF glyph coverage (zero tofu boxes!).
+    let atlas = crate::msdf::MsdfAtlas::builtin();
+    assert_eq!(WARNING_CATALOG.len(), WARNING_CATALOG_LEN);
+    let mut prev_sev = WarningSeverity::Critical;
+    for (idx, spec) in WARNING_CATALOG.iter().enumerate() {
+        assert_eq!(spec.id.index(), idx, "catalog index mismatch at {idx}");
+        assert!(
+            spec.severity >= prev_sev,
+            "catalog must be sorted Critical < Caution < Info at {idx}"
+        );
+        prev_sev = spec.severity;
+        for (field, text) in [
+            ("title", spec.title),
+            ("action", spec.action),
+            ("guidance", spec.guidance),
+            ("subsystem", spec.subsystem),
+            ("eyebrow", spec.eyebrow),
+        ] {
+            assert!(!text.is_empty(), "empty {field} at {idx}");
+            for ch in text.chars() {
+                if ch == ' ' {
+                    continue;
+                }
+                assert!(
+                    atlas
+                        .lookup_exact(crate::msdf::FontWeight::Regular, ch)
+                        .is_some()
+                        && atlas
+                            .lookup_exact(crate::msdf::FontWeight::Semibold, ch)
+                            .is_some(),
+                    "warning {idx} ({}) field {field} contains missing MSDF glyph '{ch}' (U+{:04X})",
+                    spec.title,
+                    ch as u32
+                );
+            }
+        }
+    }
+    for ch in "Saved in Maintenance › Warnings"
+        .chars()
+        .filter(|&c| c != ' ')
+    {
+        assert!(
+            atlas
+                .lookup_exact(crate::msdf::FontWeight::Regular, ch)
+                .is_some(),
+            "modal footer contains missing MSDF glyph '{ch}' (U+{:04X})",
+            ch as u32
+        );
+    }
+
+    // 2. All 29 `0x0022` WARN_* bits strictly gated by their owning WARN_SRC_* frame bit.
+    let warn_0x0022_cases: &[(u32, u64, WarningId)] = &[
+        (WARN_SRC_0157, WARN_OIL_PRESSURE, WarningId::OilPressure),
+        (
+            WARN_SRC_0157,
+            WARN_BATTERY_CHARGING,
+            WarningId::BatteryCharging,
+        ),
+        (WARN_SRC_0157, WARN_MIL, WarningId::CheckEngine),
+        (WARN_SRC_0157, WARN_ETC, WarningId::ElectronicThrottle),
+        (WARN_SRC_0157, WARN_OIL_LEVEL, WarningId::OilLevel),
+        (
+            WARN_SRC_0157,
+            WARN_OIL_DETERIORATE,
+            WarningId::OilDeteriorate,
+        ),
+        (WARN_SRC_0157, WARN_DPF, WarningId::ParticulateFilter),
+        (WARN_SRC_0157, WARN_FUEL_FILTER, WarningId::FuelFilter),
+        (WARN_SRC_0157, WARN_SEDIMENT, WarningId::FuelSediment),
+        (WARN_SRC_0157, WARN_FUEL_CAP_OFF, WarningId::FuelCapOff),
+        (WARN_SRC_0157, WARN_GLOWPLUG, WarningId::GlowPlug),
+        (
+            WARN_SRC_0157,
+            WARN_AFTER_RUN_COOL,
+            WarningId::AfterRunCooling,
+        ),
+        (WARN_SRC_0106, WARN_GLOBAL_CONFIG, WarningId::GlobalConfig),
+        (WARN_SRC_0106, WARN_OIL_PSOL, WarningId::OilPressureSolenoid),
+        (
+            WARN_SRC_0106,
+            WARN_BRAKE_SW_FAIL,
+            WarningId::BrakeSwitchFail,
+        ),
+        (WARN_SRC_0106, WARN_BMS, WarningId::BatteryManagement),
+        (
+            WARN_SRC_0106,
+            WARN_REGEN_BRK_FAIL,
+            WarningId::RegenBrakeFail,
+        ),
+        (
+            WARN_SRC_0143,
+            WARN_COOLANT_TEMP_HIGH,
+            WarningId::CoolantTempHigh,
+        ),
+        (WARN_SRC_0143, WARN_FREEZE_ICE, WarningId::FreezeIce),
+        (WARN_SRC_0143, WARN_LOW_FUEL, WarningId::LowFuel),
+        (WARN_SRC_0143, WARN_TPMS, WarningId::Tpms),
+        (WARN_SRC_0143, WARN_AWD_4X4, WarningId::AwdSystem),
+        (WARN_SRC_0102, WARN_EPB_RED, WarningId::EpbRed),
+        (
+            WARN_SRC_0102,
+            WARN_EPB_MALFUNCTION,
+            WarningId::EpbMalfunction,
+        ),
+        (WARN_SRC_0102, WARN_ACTIVE_BONNET, WarningId::ActiveBonnet),
+        (
+            WARN_SRC_0102,
+            WARN_EVP_MALFUNCTION,
+            WarningId::BrakeBoosterVacuum,
+        ),
+        (WARN_SRC_0102, WARN_RUNFLAT, WarningId::RunFlatTire),
+        (
+            WARN_SRC_0158,
+            WARN_OIL_LEVEL_PT,
+            WarningId::OilLevelPowertrain,
+        ),
+        (WARN_SRC_0158, WARN_OVER_REV, WarningId::EngineOverRev),
+    ];
+    assert_eq!(warn_0x0022_cases.len(), 29);
+
+    let all_src = WARN_SRC_0157 | WARN_SRC_0106 | WARN_SRC_0143 | WARN_SRC_0102 | WARN_SRC_0158;
+    for &(src, bit, expected_id) in warn_0x0022_cases {
+        // Without owning source valid bit -> MUST stay 0!
+        let wrong_src = VehicleWarningsEvent {
+            valid_mask: all_src & !src,
+            warning_bits_lo: bit,
+            ..Default::default()
+        };
+        assert_eq!(
+            compute_active_warning_mask(
+                &wrong_src,
+                &SafetyAdasEvent::default(),
+                &BodyLightingWipersEvent::default(),
+            ),
+            0,
+            "{expected_id:?} must stay masked when its WARN_SRC bit is clear"
+        );
+        // With owning source valid bit -> exact single WarningId bit!
+        let valid_ev = VehicleWarningsEvent {
+            valid_mask: src,
+            warning_bits_lo: bit,
+            ..Default::default()
+        };
+        assert_eq!(
+            compute_active_warning_mask(
+                &valid_ev,
+                &SafetyAdasEvent::default(),
+                &BodyLightingWipersEvent::default(),
+            ),
+            expected_id.bit(),
+            "{expected_id:?} must map cleanly when its WARN_SRC bit is set"
+        );
+    }
+
+    // 3. All 7 `0x001B` ADAS_FAULT_* bits strictly gated per owning group valid bit.
+    let adas_cases: &[(u32, u8, WarningId)] = &[
+        (
+            SAFETY_VALID_SCBS,
+            ADAS_FAULT_SCBS_UNAVAIL,
+            WarningId::AdasScbsUnavailable,
+        ),
+        (
+            SAFETY_VALID_SCBS,
+            ADAS_FAULT_SCBS_BLOCKED,
+            WarningId::AdasScbsBlocked,
+        ),
+        (
+            SAFETY_VALID_SCBS,
+            ADAS_FAULT_CAM_OVERTEMP,
+            WarningId::AdasCameraOvertemp,
+        ),
+        (
+            SAFETY_VALID_SMARTBRAKE,
+            ADAS_FAULT_PCS_FAIL,
+            WarningId::AdasPreCollisionFault,
+        ),
+        (
+            SAFETY_VALID_SMARTBRAKE,
+            ADAS_FAULT_ACC_FAIL,
+            WarningId::AdasCruiseFault,
+        ),
+        (
+            SAFETY_VALID_CCM,
+            ADAS_FAULT_RADAR_BLOCKED,
+            WarningId::AdasRadarBlocked,
+        ),
+        (
+            SAFETY_VALID_CCM,
+            ADAS_FAULT_DRSS_FAIL,
+            WarningId::AdasDistanceFault,
+        ),
+    ];
+    assert_eq!(adas_cases.len(), 7);
+    let all_adas_valid = SAFETY_VALID_SCBS | SAFETY_VALID_SMARTBRAKE | SAFETY_VALID_CCM;
+    for &(grp, fault_bit, expected_id) in adas_cases {
+        let wrong_grp = SafetyAdasEvent {
+            valid_mask: all_adas_valid & !grp,
+            adas_fault_flags: fault_bit,
+            ..Default::default()
+        };
+        assert_eq!(
+            compute_active_warning_mask(
+                &VehicleWarningsEvent::default(),
+                &wrong_grp,
+                &BodyLightingWipersEvent::default(),
+            ),
+            0,
+            "{expected_id:?} must stay masked when its SAFETY_VALID group is clear"
+        );
+        let right_grp = SafetyAdasEvent {
+            valid_mask: grp,
+            adas_fault_flags: fault_bit,
+            ..Default::default()
+        };
+        assert_eq!(
+            compute_active_warning_mask(
+                &VehicleWarningsEvent::default(),
+                &right_grp,
+                &BodyLightingWipersEvent::default(),
+            ),
+            expected_id.bit(),
+            "{expected_id:?} must activate when its SAFETY_VALID group is set"
+        );
+    }
+
+    // 4. All 3 non-overlapping `0x001A` body/fluid faults + strict SNA (`3`) & normal (`0`) fail-closed
+    //    + zero double-counting of `0x001A` `oil_pressure_warn`.
+    for raw_fail_closed in [0u8, 3u8, 4u8] {
+        let ev = BodyLightingWipersEvent {
+            valid_mask: BODY_VALID_LIGHTS_WIPERS | BODY_VALID_FBCM,
+            brake_fluid_level: raw_fail_closed,
+            washer_fluid_level: raw_fail_closed,
+            oil_pressure_warn: 1, // MUST NOT double-count 0x0022 WARN_OIL_PRESSURE!
+            ..Default::default()
+        };
+        assert_eq!(
+            compute_active_warning_mask(
+                &VehicleWarningsEvent::default(),
+                &SafetyAdasEvent::default(),
+                &ev,
+            ),
+            0,
+            "brake/washer fluid raw={raw_fail_closed} & 0x001A oil_pressure_warn must remain inactive"
+        );
+    }
+    for active_raw in [1u8, 2u8] {
+        let ev = BodyLightingWipersEvent {
+            valid_mask: BODY_VALID_LIGHTS_WIPERS | BODY_VALID_FBCM,
+            brake_fluid_level: active_raw,
+            washer_fluid_level: active_raw,
+            exterior_lamp_mask: EXT_LAMP_HEADLIGHT_FAULT,
+            ..Default::default()
+        };
+        let mask = compute_active_warning_mask(
+            &VehicleWarningsEvent::default(),
+            &SafetyAdasEvent::default(),
+            &ev,
+        );
+        assert_eq!(
+            mask,
+            WarningId::BrakeFluidLow.bit()
+                | WarningId::HeadlightFault.bit()
+                | WarningId::WasherFluidLow.bit()
+        );
+    }
+    // Without owning valid_mask bits, 0x001A stays 0.
+    let unvalid_body = BodyLightingWipersEvent {
+        valid_mask: 0,
+        brake_fluid_level: 1,
+        washer_fluid_level: 1,
+        exterior_lamp_mask: EXT_LAMP_HEADLIGHT_FAULT,
+        ..Default::default()
+    };
+    assert_eq!(
+        compute_active_warning_mask(
+            &VehicleWarningsEvent::default(),
+            &SafetyAdasEvent::default(),
+            &unvalid_body,
+        ),
+        0
+    );
+
+    // 5. Priority sorting check: Info + Caution + Critical -> Critical first, Caution second, Info last.
+    let snap = build_active_warnings_snapshot(
+        WarningId::WasherFluidLow.bit() | WarningId::Tpms.bit() | WarningId::OilPressure.bit(),
+        0,
+        0,
+        None,
+    );
+    assert_eq!(
+        snap.as_slice(),
+        &[
+            WarningId::OilPressure,
+            WarningId::Tpms,
+            WarningId::WasherFluidLow,
+        ]
+    );
+    assert_eq!(snap.highest_severity, Some(WarningSeverity::Critical));
+}
+
+#[test]
+fn warnings_critical_modal_dedup_queue_can_clear_reverse_preemption_and_paused_confirm() {
+    use mzd_protocol::{
+        BODY_VALID_LIGHTS_WIPERS, BodyLightingWipersEvent, IgnitionState, VehicleWarningsEvent,
+        WARN_COOLANT_TEMP_HIGH, WARN_OIL_PRESSURE, WARN_SRC_0143, WARN_SRC_0157, WARN_TPMS,
+    };
+
+    let mut eng = wake_engine();
+    eng.handle_input(KodoInput::CarPlayConnected(true), 1.0);
+    eng.handle_input(KodoInput::CarPlayVideoReady(true), 1.0);
+    eng.handle_input(KodoInput::GoScreen(Screen::CarPlay), 1.0);
+    let _ = eng.drain_actions().count();
+    assert_eq!(eng.frame().screen, Screen::CarPlay);
+
+    // 1. Caution + Info warnings MUST NEVER open a modal takeover over CarPlay!
+    eng.handle_input(
+        KodoInput::VehicleWarningsUpdated(VehicleWarningsEvent {
+            valid_mask: WARN_SRC_0143,
+            warning_bits_lo: WARN_TPMS,
+            ..Default::default()
+        }),
+        2.0,
+    );
+    eng.handle_input(
+        KodoInput::BodyLightingWipersUpdated(BodyLightingWipersEvent {
+            valid_mask: BODY_VALID_LIGHTS_WIPERS,
+            washer_fluid_level: 1,
+            ..Default::default()
+        }),
+        2.02,
+    );
+    assert_eq!(eng.frame().warnings.count(), 2);
+    assert_eq!(
+        eng.frame().warnings.highest_severity,
+        Some(WarningSeverity::Caution)
+    );
+    assert_eq!(eng.frame().confirm_active, None);
+
+    // 2. Rising-edge Critical (OilPressure) opens native Pass-3 CriticalWarning modal over CarPlay
+    //    with default focus `OK` (idx 0), keeping Screen::CarPlay intact behind blur!
+    eng.handle_input(
+        KodoInput::VehicleWarningsUpdated(VehicleWarningsEvent {
+            valid_mask: WARN_SRC_0157 | WARN_SRC_0143,
+            warning_bits_lo: WARN_OIL_PRESSURE | WARN_TPMS,
+            ..Default::default()
+        }),
+        3.0,
+    );
+    assert_eq!(eng.frame().screen, Screen::CarPlay);
+    assert_eq!(
+        eng.frame().confirm_active,
+        Some(ConfirmKind::CriticalWarning {
+            id: WarningId::OilPressure
+        })
+    );
+    assert_eq!(eng.frame().confirm_focus_idx, 0); // OK default
+
+    // 3. 1-push OK dismisses modal cleanly with 0 CarPlay drop & dedups identical repeat CAN frames.
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), 3.1);
+    assert_eq!(eng.frame().confirm_active, None);
+    assert_eq!(eng.frame().screen, Screen::CarPlay);
+    assert!(
+        eng.drain_actions()
+            .all(|a| !matches!(a, KodoAction::ReturnFromCarPlay)),
+        "OK dismissal must keep CarPlay foreground active"
+    );
+    eng.handle_input(
+        KodoInput::VehicleWarningsUpdated(VehicleWarningsEvent {
+            valid_mask: WARN_SRC_0157 | WARN_SRC_0143,
+            warning_bits_lo: WARN_OIL_PRESSURE | WARN_TPMS,
+            ..Default::default()
+        }),
+        3.5,
+    );
+    assert_eq!(
+        eng.frame().confirm_active,
+        None,
+        "continuously asserted Critical warning must remain deduped after OK"
+    );
+
+    // 4. CAN clear resets the ack latch -> subsequent rising edge re-triggers the Critical modal!
+    eng.handle_input(
+        KodoInput::VehicleWarningsUpdated(VehicleWarningsEvent {
+            valid_mask: WARN_SRC_0157 | WARN_SRC_0143,
+            warning_bits_lo: WARN_TPMS,
+            ..Default::default()
+        }),
+        4.0,
+    );
+    eng.handle_input(
+        KodoInput::VehicleWarningsUpdated(VehicleWarningsEvent {
+            valid_mask: WARN_SRC_0157 | WARN_SRC_0143,
+            warning_bits_lo: WARN_OIL_PRESSURE | WARN_TPMS,
+            ..Default::default()
+        }),
+        4.5,
+    );
+    assert_eq!(
+        eng.frame().confirm_active,
+        Some(ConfirmKind::CriticalWarning {
+            id: WarningId::OilPressure
+        })
+    );
+
+    // 5. Multi-critical queue + CAN-clear auto-advance + 0 ms FMVSS 111 Reverse preemption!
+    eng.handle_input(
+        KodoInput::BodyLightingWipersUpdated(BodyLightingWipersEvent {
+            valid_mask: BODY_VALID_LIGHTS_WIPERS,
+            brake_fluid_level: 1,
+            washer_fluid_level: 1,
+            ..Default::default()
+        }),
+        4.6,
+    );
+    // OilPressure is still showing (priority 0 < BrakeFluidLow priority 1).
+    assert_eq!(
+        eng.frame().confirm_active,
+        Some(ConfirmKind::CriticalWarning {
+            id: WarningId::OilPressure
+        })
+    );
+    // Reverse engages -> 0 ms preemption WITHOUT acknowledging OilPressure!
+    eng.handle_input(KodoInput::ReverseChanged { engaged: true }, 4.7);
+    assert_eq!(eng.frame().screen, Screen::Reverse);
+    assert_eq!(eng.frame().confirm_active, None);
+    // Reverse exits while OilPressure is still active -> re-surfaces immediately!
+    eng.handle_input(KodoInput::ReverseChanged { engaged: false }, 5.0);
+    assert_eq!(eng.frame().screen, Screen::CarPlay);
+    assert_eq!(
+        eng.frame().confirm_active,
+        Some(ConfirmKind::CriticalWarning {
+            id: WarningId::OilPressure
+        })
+    );
+    // CAN clears OilPressure while modal is open -> auto-advances immediately to BrakeFluidLow!
+    eng.handle_input(
+        KodoInput::VehicleWarningsUpdated(VehicleWarningsEvent {
+            valid_mask: WARN_SRC_0157 | WARN_SRC_0143,
+            warning_bits_lo: WARN_TPMS,
+            ..Default::default()
+        }),
+        5.2,
+    );
+    assert_eq!(
+        eng.frame().confirm_active,
+        Some(ConfirmKind::CriticalWarning {
+            id: WarningId::BrakeFluidLow
+        })
+    );
+    // Reverse engages, BrakeFluidLow clears on CAN during Reverse, Reverse exits -> stays closed!
+    eng.handle_input(KodoInput::ReverseChanged { engaged: true }, 5.3);
+    assert_eq!(eng.frame().confirm_active, None);
+    eng.handle_input(
+        KodoInput::BodyLightingWipersUpdated(BodyLightingWipersEvent {
+            valid_mask: BODY_VALID_LIGHTS_WIPERS,
+            brake_fluid_level: 0,
+            washer_fluid_level: 1,
+            ..Default::default()
+        }),
+        5.4,
+    );
+    eng.handle_input(KodoInput::ReverseChanged { engaged: false }, 5.5);
+    assert_eq!(eng.frame().confirm_active, None);
+
+    // 6. Non-destructive paused_confirm stash & restore on OK!
+    eng.open_confirm(ConfirmKind::ClearPairings);
+    assert_eq!(eng.frame().confirm_active, Some(ConfirmKind::ClearPairings));
+    eng.handle_input(
+        KodoInput::VehicleWarningsUpdated(VehicleWarningsEvent {
+            valid_mask: WARN_SRC_0157 | WARN_SRC_0143,
+            warning_bits_lo: WARN_OIL_PRESSURE | WARN_TPMS,
+            ..Default::default()
+        }),
+        6.0,
+    );
+    assert_eq!(
+        eng.frame().confirm_active,
+        Some(ConfirmKind::CriticalWarning {
+            id: WarningId::OilPressure
+        })
+    );
+    // OK dismisses Critical -> restores ClearPairings cleanly!
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), 6.1);
+    assert_eq!(eng.frame().confirm_active, Some(ConfirmKind::ClearPairings));
+    eng.cancel_confirm();
+    assert_eq!(eng.frame().confirm_active, None);
+
+    // 7. Ignition Run -> Off resets ack set so next Ignition Run alerts again cleanly.
+    eng.handle_input(KodoInput::IgnitionStateChanged(IgnitionState::Run), 6.2);
+    eng.handle_input(KodoInput::IgnitionStateChanged(IgnitionState::Off), 6.3);
+    eng.handle_input(
+        KodoInput::VehicleWarningsUpdated(VehicleWarningsEvent {
+            valid_mask: WARN_SRC_0157 | WARN_SRC_0143,
+            warning_bits_lo: WARN_OIL_PRESSURE | WARN_TPMS,
+            ..Default::default()
+        }),
+        6.4,
+    );
+    assert_eq!(
+        eng.frame().confirm_active,
+        Some(ConfirmKind::CriticalWarning {
+            id: WarningId::OilPressure
+        })
+    );
+
+    // 8. `Details` action over live CarPlay with 2 active criticals + paused SSP:
+    //    - drops paused SSP with RespondSspConfirm(false)
+    //    - acks currently active criticals so subsequent CAN heartbeats do NOT hijack Detail
+    //    - emits ReturnFromCarPlay and lands on VehicleWarningDetail(OilPressure)
+    //    - brand-new 3rd Critical (CoolantTempHigh) still triggers a fresh modal!
+    eng.open_confirm(ConfirmKind::SspPasskey {
+        passkey: 123_456,
+        device_name: StackStr::from_str_trunc("Test iPhone"),
+    });
+    // Incoming SSP while CriticalWarning is active is stashed in paused_confirm!
+    assert_eq!(
+        eng.frame().confirm_active,
+        Some(ConfirmKind::CriticalWarning {
+            id: WarningId::OilPressure
+        })
+    );
+    eng.handle_input(
+        KodoInput::BodyLightingWipersUpdated(BodyLightingWipersEvent {
+            valid_mask: BODY_VALID_LIGHTS_WIPERS,
+            brake_fluid_level: 1,
+            washer_fluid_level: 1,
+            ..Default::default()
+        }),
+        6.45,
+    );
+    let _ = eng.drain_actions().count();
+    eng.handle_input(KodoInput::CommanderRotate(1), 6.5); // focus `Details` (idx 1)
+    assert_eq!(eng.frame().confirm_focus_idx, 1);
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), 6.55);
+    let acts: Vec<_> = eng.drain_actions().collect();
+    assert!(
+        acts.iter()
+            .any(|a| matches!(a, KodoAction::RespondSspConfirm { accepted: false })),
+        "Details must decline any paused SSP passkey cleanly: {acts:?}"
+    );
+    assert!(
+        acts.iter()
+            .any(|a| matches!(a, KodoAction::ReturnFromCarPlay)),
+        "Details from CarPlay must emit ReturnFromCarPlay: {acts:?}"
+    );
+    assert_eq!(eng.frame().screen, Screen::Vehicle);
+    assert_eq!(
+        eng.nav_route(),
+        NavRoute::VehicleWarningDetail(WarningId::OilPressure)
+    );
+    assert_eq!(eng.nav_stack().depth(), 4);
+    assert_eq!(eng.frame().confirm_active, None);
+
+    // Identical heartbeat does NOT ambush the Detail screen with BrakeFluidLow!
+    eng.handle_input(
+        KodoInput::VehicleWarningsUpdated(VehicleWarningsEvent {
+            valid_mask: WARN_SRC_0157 | WARN_SRC_0143,
+            warning_bits_lo: WARN_OIL_PRESSURE | WARN_TPMS,
+            ..Default::default()
+        }),
+        6.8,
+    );
+    assert_eq!(eng.frame().confirm_active, None);
+
+    // Brand-new rising-edge Critical (CoolantTempHigh) STILL alerts!
+    eng.handle_input(
+        KodoInput::VehicleWarningsUpdated(VehicleWarningsEvent {
+            valid_mask: WARN_SRC_0157 | WARN_SRC_0143,
+            warning_bits_lo: WARN_OIL_PRESSURE | WARN_COOLANT_TEMP_HIGH | WARN_TPMS,
+            ..Default::default()
+        }),
+        7.0,
+    );
+    assert_eq!(
+        eng.frame().confirm_active,
+        Some(ConfirmKind::CriticalWarning {
+            id: WarningId::CoolantTempHigh
+        })
+    );
+
+    // 9. WakeSleep(false) clears active warnings & modal & ack latches cleanly.
+    eng.handle_input(KodoInput::WakeSleep { awake: false }, 7.5);
+    assert_eq!(eng.frame().warnings.count(), 0);
+    assert_eq!(eng.frame().confirm_active, None);
+    assert_eq!(eng.nav_route(), NavRoute::VehicleWarningsList);
+}
+
+#[test]
+fn warnings_list_detail_scroll_windowing_live_mutations_and_zero_speed_lockout() {
+    use crate::layout::{
+        HIT_WARNING_DETAIL_NEXT, HIT_WARNING_DETAIL_PREV, VEHICLE_MAINT_WARNINGS_ROW,
+        vehicle_maint_action_rect, vehicle_warnings_list_row_rect,
+    };
+    use mzd_protocol::{
+        VehicleGear, VehicleWarningsEvent, WARN_AWD_4X4, WARN_BMS, WARN_DPF, WARN_EPB_MALFUNCTION,
+        WARN_ETC, WARN_EVP_MALFUNCTION, WARN_FUEL_CAP_OFF, WARN_FUEL_FILTER, WARN_GLOWPLUG,
+        WARN_LOW_FUEL, WARN_MIL, WARN_OIL_DETERIORATE, WARN_OIL_LEVEL, WARN_OIL_PRESSURE,
+        WARN_RUNFLAT, WARN_SEDIMENT, WARN_SRC_0102, WARN_SRC_0106, WARN_SRC_0143, WARN_SRC_0157,
+        WARN_TPMS,
+    };
+
+    let mut eng = wake_engine();
+    // Simulate highway driving (`100 km/h`, Drive) — Warnings List & Detail MUST have ZERO lockout!
+    eng.handle_input(
+        KodoInput::VehicleMotionUpdated {
+            speed_kph_x10: 1000,
+            gear: VehicleGear::Drive,
+            parking_brake: false,
+        },
+        1.0,
+    );
+    eng.handle_input(
+        KodoInput::VehicleWarningsUpdated(VehicleWarningsEvent {
+            valid_mask: WARN_SRC_0157 | WARN_SRC_0143,
+            warning_bits_lo: WARN_TPMS | WARN_MIL | WARN_LOW_FUEL,
+            ..Default::default()
+        }),
+        1.1,
+    );
+
+    // Enter Vehicle -> Maintenance and tap row 3 (`Warnings`) at 100 km/h!
+    eng.handle_input(KodoInput::GoScreen(Screen::Vehicle), 1.2);
+    eng.select_vehicle_tab(VehicleTab::Maintenance);
+    assert_eq!(VehicleTab::Maintenance.action_count(), 4);
+    let (wx, wy) = vehicle_maint_action_rect(VEHICLE_MAINT_WARNINGS_ROW).center();
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Down,
+            x: wx,
+            y: wy,
+        },
+        1.3,
+    );
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Up,
+            x: wx,
+            y: wy,
+        },
+        1.32,
+    );
+    assert_eq!(eng.nav_route(), NavRoute::VehicleWarningsList);
+    assert_eq!(eng.frame().warnings.count(), 3);
+
+    // Open row 0 (`Tpms`) via touch tap in Warnings List.
+    let (rx, ry) = vehicle_warnings_list_row_rect(0, 3).center();
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Down,
+            x: rx,
+            y: ry,
+        },
+        1.4,
+    );
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Up,
+            x: rx,
+            y: ry,
+        },
+        1.42,
+    );
+    assert_eq!(
+        eng.nav_route(),
+        NavRoute::VehicleWarningDetail(WarningId::Tpms)
+    );
+
+    // Live higher-priority warning (`OilPressure`) arrives while viewing `Tpms` Detail:
+    // Detail MUST remain pinned to `WarningId::Tpms` even though its index shifted from 0 -> 1!
+    eng.handle_input(
+        KodoInput::VehicleWarningsUpdated(VehicleWarningsEvent {
+            valid_mask: WARN_SRC_0157 | WARN_SRC_0143,
+            warning_bits_lo: WARN_OIL_PRESSURE | WARN_TPMS | WARN_MIL | WARN_LOW_FUEL,
+            ..Default::default()
+        }),
+        1.5,
+    );
+    // Dismiss the Critical modal via OK -> still pinned cleanly to Tpms at list_idx == 1!
+    eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), 1.55);
+    assert_eq!(
+        eng.nav_route(),
+        NavRoute::VehicleWarningDetail(WarningId::Tpms)
+    );
+    assert_eq!(eng.frame().warnings.list_idx, 1);
+
+    // Scrub Prev/Next via Commander rotary AND touch Prev/Next buttons!
+    eng.handle_input(KodoInput::CommanderRotate(1), 1.6);
+    assert_eq!(
+        eng.nav_route(),
+        NavRoute::VehicleWarningDetail(WarningId::CheckEngine)
+    );
+    let (px, py) = HIT_WARNING_DETAIL_PREV.center();
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Down,
+            x: px,
+            y: py,
+        },
+        1.7,
+    );
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Up,
+            x: px,
+            y: py,
+        },
+        1.72,
+    );
+    assert_eq!(
+        eng.nav_route(),
+        NavRoute::VehicleWarningDetail(WarningId::Tpms)
+    );
+    let (nx, ny) = HIT_WARNING_DETAIL_NEXT.center();
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Down,
+            x: nx,
+            y: ny,
+        },
+        1.8,
+    );
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Up,
+            x: nx,
+            y: ny,
+        },
+        1.82,
+    );
+    assert_eq!(
+        eng.nav_route(),
+        NavRoute::VehicleWarningDetail(WarningId::CheckEngine)
+    );
+
+    // Live clear of currently viewed warning (`CheckEngine`) -> pops cleanly back to `WarningsList`!
+    eng.handle_input(
+        KodoInput::VehicleWarningsUpdated(VehicleWarningsEvent {
+            valid_mask: WARN_SRC_0157 | WARN_SRC_0143,
+            warning_bits_lo: WARN_OIL_PRESSURE | WARN_TPMS | WARN_LOW_FUEL,
+            ..Default::default()
+        }),
+        1.9,
+    );
+    assert_eq!(eng.nav_route(), NavRoute::VehicleWarningsList);
+
+    // Scroll windowing test with 15 simultaneous active Caution/Info warnings (> 4 visible rows!).
+    let many_bits = WARN_TPMS
+        | WARN_MIL
+        | WARN_ETC
+        | WARN_EPB_MALFUNCTION
+        | WARN_EVP_MALFUNCTION
+        | WARN_OIL_LEVEL
+        | WARN_OIL_DETERIORATE
+        | WARN_LOW_FUEL
+        | WARN_BMS
+        | WARN_AWD_4X4
+        | WARN_RUNFLAT
+        | WARN_DPF
+        | WARN_FUEL_FILTER
+        | WARN_SEDIMENT
+        | WARN_FUEL_CAP_OFF
+        | WARN_GLOWPLUG;
+    eng.handle_input(
+        KodoInput::VehicleWarningsUpdated(VehicleWarningsEvent {
+            valid_mask: WARN_SRC_0157 | WARN_SRC_0106 | WARN_SRC_0143 | WARN_SRC_0102,
+            warning_bits_lo: many_bits,
+            ..Default::default()
+        }),
+        2.0,
+    );
+    assert_eq!(eng.frame().warnings.count(), 16);
+    assert_eq!(eng.frame().warnings.list_scroll_top, 0);
+    let start_idx = eng.frame().warnings.list_idx;
+
+    // Rotate CW 7 detents -> list_idx advances by 7 and scroll_top shifts cleanly to keep row in view!
+    for step in 0..7 {
+        eng.handle_input(KodoInput::CommanderRotate(1), 2.1 + f64::from(step) * 0.02);
+    }
+    let expected_idx = (start_idx + 7).min(15);
+    assert_eq!(eng.frame().warnings.list_idx, expected_idx);
+    let scroll_before_drag = eng.frame().warnings.list_scroll_top;
+    assert_eq!(scroll_before_drag, expected_idx + 1 - 4);
+
+    // Vertical touch drag down (scroll upward by 2 rows) -> clamps cleanly without panic.
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Down,
+            x: 400.0,
+            y: 160.0,
+        },
+        2.5,
+    );
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Move,
+            x: 400.0,
+            y: 340.0,
+        },
+        2.55,
+    );
+    eng.handle_input(
+        KodoInput::Touch {
+            kind: TouchEventKind::Up,
+            x: 400.0,
+            y: 340.0,
+        },
+        2.58,
+    );
+    assert!(
+        eng.frame().warnings.list_scroll_top < scroll_before_drag,
+        "downward drag should scroll Warnings List back toward top"
+    );
+
+    // Back from WarningsList lands on Maintenance with row 3 (`Warnings`) still focused!
+    eng.handle_input(KodoInput::KeyPress(HardKey::Back), 2.7);
+    assert_eq!(eng.nav_route(), NavRoute::Vehicle(VehicleTab::Maintenance));
+    assert_eq!(
+        eng.frame().vehicle_maint_focus_row,
+        VEHICLE_MAINT_WARNINGS_ROW
+    );
 }

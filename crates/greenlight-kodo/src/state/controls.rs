@@ -99,6 +99,17 @@ impl KodoEngine {
                 self.disarm_boot_auto_launch();
                 self.pending_carplay_foreground = false;
                 self.ripple_energy = 1.0;
+                match self.nav_stack.top() {
+                    NavRoute::VehicleWarningsList => {
+                        self.step_warnings_list(delta);
+                        return;
+                    }
+                    NavRoute::VehicleWarningDetail(_) => {
+                        self.step_warning_detail(delta);
+                        return;
+                    }
+                    _ => {}
+                }
                 match self.vehicle_zone {
                     VehicleZone::Tabs => {
                         self.step_vehicle_tab(delta);
@@ -129,8 +140,9 @@ impl KodoEngine {
                                         ((row_idx as i32) + delta).clamp(0, max_r) as usize;
                                 }
                             } else {
+                                let max_row = (crate::layout::VEHICLE_MAINT_ROW_COUNT - 1) as i32;
                                 let clamped = ((self.vehicle_maint_focus_row as i32) + delta)
-                                    .clamp(0, 2)
+                                    .clamp(0, max_row)
                                     as usize;
                                 self.vehicle_maint_focus_row = clamped;
                                 self.vehicle_action_idx = clamped;
@@ -398,12 +410,32 @@ impl KodoEngine {
             Screen::Vehicle => {
                 self.disarm_boot_auto_launch();
                 self.pending_carplay_foreground = false;
+                match self.nav_stack.top() {
+                    NavRoute::VehicleWarningsList => {
+                        let snap = super::warnings::build_active_warnings_snapshot(
+                            self.warnings_active_mask,
+                            self.warnings_list_idx,
+                            self.warnings_list_scroll_top,
+                            self.warnings_detail_id,
+                        );
+                        if let Some(&id) = snap.as_slice().get(snap.list_idx) {
+                            self.open_vehicle_warning_detail(id);
+                        }
+                        return;
+                    }
+                    NavRoute::VehicleWarningDetail(_) => {
+                        return;
+                    }
+                    _ => {}
+                }
                 match self.vehicle_zone {
                     VehicleZone::Tabs => {
                         if self.vehicle_tab.action_count() > 0 {
                             self.vehicle_zone = VehicleZone::Actions;
                             self.vehicle_action_idx = match self.vehicle_tab {
-                                VehicleTab::Maintenance => self.vehicle_maint_focus_row.min(2),
+                                VehicleTab::Maintenance => self
+                                    .vehicle_maint_focus_row
+                                    .min(crate::layout::VEHICLE_MAINT_ROW_COUNT - 1),
                                 _ => 0,
                             };
                         }
@@ -421,9 +453,16 @@ impl KodoEngine {
                         }
                         VehicleTab::Maintenance => {
                             if !self.vehicle_maint_editing {
-                                let svc =
-                                    MaintenanceServiceId::from_index(self.vehicle_maint_focus_row);
-                                self.open_vehicle_maint_detail(svc);
+                                if self.vehicle_maint_focus_row
+                                    == crate::layout::VEHICLE_MAINT_WARNINGS_ROW
+                                {
+                                    self.open_vehicle_warnings_list();
+                                } else {
+                                    let svc = MaintenanceServiceId::from_index(
+                                        self.vehicle_maint_focus_row,
+                                    );
+                                    self.open_vehicle_maint_detail(svc);
+                                }
                             } else if self.vehicle_maint_adjusting {
                                 self.vehicle_maint_adjusting = false;
                             } else {
@@ -642,6 +681,18 @@ impl KodoEngine {
                     self.go_screen(Screen::Home);
                 }
             }
+            NavRoute::VehicleWarningDetail(_) => {
+                self.warnings_detail_id = None;
+                let _ = self.nav_stack.pop();
+            }
+            NavRoute::VehicleWarningsList => {
+                self.warnings_detail_id = None;
+                self.vehicle_tab = VehicleTab::Maintenance;
+                self.vehicle_zone = VehicleZone::Actions;
+                self.vehicle_maint_focus_row = crate::layout::VEHICLE_MAINT_WARNINGS_ROW;
+                self.vehicle_action_idx = crate::layout::VEHICLE_MAINT_WARNINGS_ROW;
+                let _ = self.nav_stack.pop();
+            }
             NavRoute::VehicleMaintDetail(_) => {
                 if self.vehicle_maint_adjusting {
                     self.vehicle_maint_adjusting = false;
@@ -706,13 +757,14 @@ impl KodoEngine {
         }
     }
 
-    /// Switch active `Screen::Vehicle` tab cleanly, popping any open Maintenance drill-down first.
+    /// Switch active `Screen::Vehicle` tab cleanly, popping any open Maintenance or Warnings drill-down first.
     pub(crate) fn select_vehicle_tab(&mut self, tab: VehicleTab) {
         self.vehicle_tab = tab;
         self.vehicle_zone = VehicleZone::Tabs;
         self.vehicle_action_idx = 0;
         self.vehicle_maint_editing = false;
         self.vehicle_maint_adjusting = false;
+        self.warnings_detail_id = None;
         self.nav_stack.reset_to(NavRoute::Vehicle(tab));
     }
 
@@ -891,16 +943,28 @@ impl KodoEngine {
                 } else if self.screen == Screen::Settings && self.expanded_phone_idx.is_some() {
                     // Stay focused on inline action strip while expanded
                 } else if self.screen == Screen::Vehicle {
-                    if self.vehicle_zone == VehicleZone::Tabs {
-                        if self.vehicle_tab.action_count() > 0 {
-                            self.vehicle_zone = VehicleZone::Actions;
-                            self.vehicle_action_idx = match self.vehicle_tab {
-                                VehicleTab::Maintenance => self.vehicle_maint_focus_row.min(2),
-                                _ => 0,
-                            };
+                    match self.nav_stack.top() {
+                        NavRoute::VehicleWarningsList => {
+                            self.step_warnings_list(1);
                         }
-                    } else if !self.vehicle_maint_adjusting {
-                        self.cmd_rotate(1);
+                        NavRoute::VehicleWarningDetail(_) => {
+                            self.step_warning_detail(1);
+                        }
+                        _ if self.vehicle_zone == VehicleZone::Tabs => {
+                            if self.vehicle_tab.action_count() > 0 {
+                                self.vehicle_zone = VehicleZone::Actions;
+                                self.vehicle_action_idx = match self.vehicle_tab {
+                                    VehicleTab::Maintenance => self
+                                        .vehicle_maint_focus_row
+                                        .min(crate::layout::VEHICLE_MAINT_ROW_COUNT - 1),
+                                    _ => 0,
+                                };
+                            }
+                        }
+                        _ if !self.vehicle_maint_adjusting => {
+                            self.cmd_rotate(1);
+                        }
+                        _ => {}
                     }
                 } else {
                     self.cmd_rotate(1);
@@ -940,28 +1004,38 @@ impl KodoEngine {
                 {
                     self.set_zone = SettingsZone::Rail;
                 } else if self.screen == Screen::Vehicle {
-                    if self.vehicle_zone == VehicleZone::Actions {
-                        if self.vehicle_tab == VehicleTab::Maintenance && self.vehicle_maint_editing
-                        {
-                            if self.vehicle_maint_adjusting {
-                                self.vehicle_maint_adjusting = false;
-                            } else if self.vehicle_maint_edit_row == 0 {
-                                self.close_vehicle_maint_detail();
-                            } else {
-                                self.vehicle_maint_edit_row -= 1;
-                            }
-                        } else if self.vehicle_tab == VehicleTab::Maintenance {
-                            if self.vehicle_maint_focus_row == 0 {
+                    match self.nav_stack.top() {
+                        NavRoute::VehicleWarningsList => {
+                            self.step_warnings_list(-1);
+                        }
+                        NavRoute::VehicleWarningDetail(_) => {
+                            self.step_warning_detail(-1);
+                        }
+                        _ if self.vehicle_zone == VehicleZone::Actions => {
+                            if self.vehicle_tab == VehicleTab::Maintenance
+                                && self.vehicle_maint_editing
+                            {
+                                if self.vehicle_maint_adjusting {
+                                    self.vehicle_maint_adjusting = false;
+                                } else if self.vehicle_maint_edit_row == 0 {
+                                    self.close_vehicle_maint_detail();
+                                } else {
+                                    self.vehicle_maint_edit_row -= 1;
+                                }
+                            } else if self.vehicle_tab == VehicleTab::Maintenance {
+                                if self.vehicle_maint_focus_row == 0 {
+                                    self.vehicle_zone = VehicleZone::Tabs;
+                                } else {
+                                    self.vehicle_maint_focus_row -= 1;
+                                    self.vehicle_action_idx = self.vehicle_maint_focus_row;
+                                }
+                            } else if self.vehicle_action_idx == 0 {
                                 self.vehicle_zone = VehicleZone::Tabs;
                             } else {
-                                self.vehicle_maint_focus_row -= 1;
-                                self.vehicle_action_idx = self.vehicle_maint_focus_row;
+                                self.vehicle_action_idx -= 1;
                             }
-                        } else if self.vehicle_action_idx == 0 {
-                            self.vehicle_zone = VehicleZone::Tabs;
-                        } else {
-                            self.vehicle_action_idx -= 1;
                         }
+                        _ => {}
                     }
                 } else {
                     self.cmd_rotate(-1);
@@ -996,7 +1070,11 @@ impl KodoEngine {
                         self.step_settings_category(-1);
                     }
                 } else if self.screen == Screen::Vehicle {
-                    self.step_vehicle_tab(-1);
+                    match self.nav_stack.top() {
+                        NavRoute::VehicleWarningDetail(_) => self.step_warning_detail(-1),
+                        NavRoute::VehicleWarningsList => {}
+                        _ => self.step_vehicle_tab(-1),
+                    }
                 } else {
                     self.cmd_rotate(-1);
                 }
@@ -1030,7 +1108,11 @@ impl KodoEngine {
                         self.step_settings_category(1);
                     }
                 } else if self.screen == Screen::Vehicle {
-                    self.step_vehicle_tab(1);
+                    match self.nav_stack.top() {
+                        NavRoute::VehicleWarningDetail(_) => self.step_warning_detail(1),
+                        NavRoute::VehicleWarningsList => {}
+                        _ => self.step_vehicle_tab(1),
+                    }
                 } else {
                     self.cmd_rotate(1);
                 }

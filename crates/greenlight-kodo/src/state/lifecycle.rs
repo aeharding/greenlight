@@ -1,11 +1,19 @@
 //! Zero-SD dual-boot lifecycle state, safety interlocks, and reusable Zero-Box Confirm Overlays (#28, #29, #54, #55).
 
-use mzd_protocol::{IgnitionState, MAINT_ACTION_RESET_AVG_FUEL, MaintenanceAction, VehicleGear};
+use mzd_protocol::{
+    BodyLightingWipersEvent, IgnitionState, MAINT_ACTION_RESET_AVG_FUEL, MaintenanceAction,
+    SafetyAdasEvent, VehicleGear, VehicleWarningsEvent,
+};
 
+use super::nav::NavRoute;
+use super::warnings::{
+    WarningId, active_critical_mask, build_active_warnings_snapshot, clamp_warnings_list_window,
+    compute_active_warning_mask, first_unacked_critical,
+};
 use super::{
     ConfirmKind, InterlockBlockReason, KodoAction, KodoEngine, LifecycleOpKind, LifecycleOpState,
     MaintenanceServiceId, Screen, SettingCategoryId, SettingRowId, SettingsZone,
-    SystemLifecycleUiState, UsbKeyKind, UsbOsBundleUi, UsbUpdateMode, VehicleTab,
+    SystemLifecycleUiState, UsbKeyKind, UsbOsBundleUi, UsbUpdateMode, VehicleTab, VehicleZone,
 };
 
 impl KodoEngine {
@@ -93,6 +101,12 @@ impl KodoEngine {
                 if matches!(self.confirm, Some(ConfirmKind::UsbOsBundlePrompt { .. })) {
                     self.confirm = None;
                 }
+                if matches!(
+                    self.paused_confirm,
+                    Some(ConfirmKind::UsbOsBundlePrompt { .. })
+                ) {
+                    self.paused_confirm = None;
+                }
             }
             Some(bundle) => {
                 let swapped_bundle = prev.is_some_and(|p| p.fingerprint != bundle.fingerprint);
@@ -101,12 +115,24 @@ impl KodoEngine {
                     if matches!(self.confirm, Some(ConfirmKind::UsbOsBundlePrompt { .. })) {
                         self.confirm = None;
                     }
+                    if matches!(
+                        self.paused_confirm,
+                        Some(ConfirmKind::UsbOsBundlePrompt { .. })
+                    ) {
+                        self.paused_confirm = None;
+                    }
                 } else if matches!(self.confirm, Some(ConfirmKind::UsbOsBundlePrompt { .. }))
                     && prev != Some(bundle)
                 {
                     // Refresh live metadata (e.g. `can_install` flipped) safely with `Cancel` default.
                     self.open_confirm(ConfirmKind::UsbOsBundlePrompt { bundle });
                     return;
+                } else if matches!(
+                    self.paused_confirm,
+                    Some(ConfirmKind::UsbOsBundlePrompt { .. })
+                ) && prev != Some(bundle)
+                {
+                    self.paused_confirm = Some(ConfirmKind::UsbOsBundlePrompt { bundle });
                 }
                 self.maybe_present_usb_os_bundle_prompt();
             }
@@ -130,6 +156,17 @@ impl KodoEngine {
                 )
             ) {
                 self.confirm = None;
+            }
+            if matches!(
+                self.paused_confirm,
+                Some(
+                    ConfirmKind::UsbOsBundlePrompt { .. }
+                        | ConfirmKind::UsbKeyPrompt { .. }
+                        | ConfirmKind::UsbUpdateConfirm { .. }
+                        | ConfirmKind::MaintenanceReset { .. }
+                )
+            ) {
+                self.paused_confirm = None;
             }
         } else {
             self.maybe_present_usb_os_bundle_prompt();
@@ -348,6 +385,14 @@ impl KodoEngine {
         if live_usb_try && matches!(self.confirm, Some(ConfirmKind::UsbOsBundlePrompt { .. })) {
             self.confirm = None;
         }
+        if live_usb_try
+            && matches!(
+                self.paused_confirm,
+                Some(ConfirmKind::UsbOsBundlePrompt { .. })
+            )
+        {
+            self.paused_confirm = None;
+        }
         self.sync_frame_immediate();
     }
 
@@ -384,15 +429,29 @@ impl KodoEngine {
         {
             self.confirm = None;
         }
-
-        // Auto-dismiss passive USB Key prompt / USB Update confirm at 0 ms on unplug or motion!
-        if !usb_now_present
+        if next.live_usb_try
             && matches!(
-                self.confirm,
-                Some(ConfirmKind::UsbKeyPrompt { .. } | ConfirmKind::UsbUpdateConfirm { .. })
+                self.paused_confirm,
+                Some(ConfirmKind::UsbOsBundlePrompt { .. })
             )
         {
-            self.confirm = None;
+            self.paused_confirm = None;
+        }
+
+        // Auto-dismiss passive USB Key prompt / USB Update confirm at 0 ms on unplug or motion!
+        if !usb_now_present {
+            if matches!(
+                self.confirm,
+                Some(ConfirmKind::UsbKeyPrompt { .. } | ConfirmKind::UsbUpdateConfirm { .. })
+            ) {
+                self.confirm = None;
+            }
+            if matches!(
+                self.paused_confirm,
+                Some(ConfirmKind::UsbKeyPrompt { .. } | ConfirmKind::UsbUpdateConfirm { .. })
+            ) {
+                self.paused_confirm = None;
+            }
         }
 
         // If vehicle starts moving or an interlock trips mid-confirm -> 0 ms abort!
@@ -402,10 +461,24 @@ impl KodoEngine {
             {
                 self.confirm = None;
             }
+            if matches!(
+                self.paused_confirm,
+                Some(ConfirmKind::MaintenanceReset { .. })
+            ) && self.maintenance_action_disabled_badge().is_some()
+            {
+                self.paused_confirm = None;
+            }
             if matches!(self.confirm, Some(ConfirmKind::UsbOsBundlePrompt { .. }))
                 && self.effective_usb_bundle_interlock_block(false).is_some()
             {
                 self.confirm = None;
+            }
+            if matches!(
+                self.paused_confirm,
+                Some(ConfirmKind::UsbOsBundlePrompt { .. })
+            ) && self.effective_usb_bundle_interlock_block(false).is_some()
+            {
+                self.paused_confirm = None;
             }
             if let Some(ConfirmKind::UsbKeyPrompt { kind: usb_kind, .. }) = self.confirm
                 && (next.is_moving_or_unparked()
@@ -415,6 +488,15 @@ impl KodoEngine {
                             .is_some()))
             {
                 self.confirm = None;
+            }
+            if let Some(ConfirmKind::UsbKeyPrompt { kind: usb_kind, .. }) = self.paused_confirm
+                && (next.is_moving_or_unparked()
+                    || (usb_kind == UsbKeyKind::Update
+                        && self
+                            .effective_interlock_block(LifecycleOpKind::UsbUpdate)
+                            .is_some()))
+            {
+                self.paused_confirm = None;
             }
             if matches!(self.confirm, Some(ConfirmKind::UsbUpdateConfirm { .. }))
                 && let Some(reason) = self.effective_interlock_block(LifecycleOpKind::UsbUpdate)
@@ -434,6 +516,19 @@ impl KodoEngine {
                     );
                 }
             }
+            if (matches!(
+                self.paused_confirm,
+                Some(ConfirmKind::UsbUpdateConfirm { .. })
+            ) && self
+                .effective_interlock_block(LifecycleOpKind::UsbUpdate)
+                .is_some())
+                || (self.paused_confirm == Some(ConfirmKind::RebootToStock)
+                    && self
+                        .effective_interlock_block(LifecycleOpKind::RebootToStock)
+                        .is_some())
+            {
+                self.paused_confirm = None;
+            }
         }
 
         // Step-3 pure-obsidian op screen takes priority over non-SSP confirm overlays.
@@ -441,6 +536,9 @@ impl KodoEngine {
             && !matches!(self.confirm, Some(ConfirmKind::SspPasskey { .. }))
         {
             self.confirm = None;
+        }
+        if matches!(next.op_state, LifecycleOpState::Idle) {
+            self.sync_critical_warning_modal();
         }
 
         // Calm zero-driving-hijack passive USB Key auto-prompt (ONLY when freshly inserted after boot,
@@ -480,6 +578,7 @@ impl KodoEngine {
         if matches!(self.lifecycle.op_state, LifecycleOpState::Failed { .. }) {
             self.lifecycle.op_state = LifecycleOpState::Idle;
             self.push_action(KodoAction::DismissLifecycleFailure);
+            self.sync_critical_warning_modal();
             self.sync_frame_immediate();
             true
         } else {
@@ -507,12 +606,33 @@ impl KodoEngine {
     }
 
     /// Open the Reusable Zero-Box Focus Confirmation Overlay (0 ms preempted by hardware Reverse!).
+    ///
+    /// Precedence contract:
+    /// - FMVSS 111 Reverse always preempts every modal at 0 ms.
+    /// - [`ConfirmKind::CriticalWarning`] supersedes non-critical overlays non-destructively by
+    ///   stashing any active lower-priority overlay in `paused_confirm` and restoring it once all
+    ///   queued Critical warnings are acknowledged via `OK`/`Back`.
+    /// - If a [`ConfirmKind::CriticalWarning`] is currently displayed, any incoming lower-priority
+    ///   overlay (such as `SspPasskey` or `UsbOsBundlePrompt`) is parked cleanly in `paused_confirm`
+    ///   rather than replacing the Critical safety alert.
     pub fn open_confirm(&mut self, kind: ConfirmKind) {
         if self.hw_reverse_engaged && !matches!(kind, ConfirmKind::SspPasskey { .. }) {
             return;
         }
-        // Any blocking confirmation modal (USB OS bundle, SSP passkey, USB key) immediately yields
-        // the Boot Veil so the modal renders cleanly over Home.
+        if !matches!(kind, ConfirmKind::CriticalWarning { .. })
+            && matches!(self.confirm, Some(ConfirmKind::CriticalWarning { .. }))
+        {
+            self.replace_paused_confirm(Some(kind));
+            return;
+        }
+        if matches!(kind, ConfirmKind::CriticalWarning { .. })
+            && let Some(prev) = self.confirm
+            && !matches!(prev, ConfirmKind::CriticalWarning { .. })
+        {
+            self.replace_paused_confirm(Some(prev));
+        }
+        // Any blocking confirmation modal (Critical warning, USB OS bundle, SSP passkey, USB key)
+        // immediately yields the Boot Veil so the modal renders cleanly over the underlying plane.
         self.cancel_boot_veil_immediate();
         let default_idx = kind.default_focus_idx();
         // Cancel any in-flight Home/Map finger drag cleanly so async modals never pin scroll springs.
@@ -530,11 +650,7 @@ impl KodoEngine {
             ));
         self.springs
             .confirm_danger
-            .snap(if kind.is_destructive_action(default_idx) {
-                1.0
-            } else {
-                0.0
-            });
+            .snap(kind.beam_danger_target(default_idx));
         self.sync_frame_immediate();
     }
 
@@ -551,8 +667,13 @@ impl KodoEngine {
                 ConfirmKind::UsbOsBundlePrompt { bundle } => {
                     self.usb_os_bundle_dismissed_fp = Some(bundle.fingerprint);
                 }
+                ConfirmKind::CriticalWarning { id } => {
+                    self.acknowledge_critical_warning(id, false);
+                    return;
+                }
                 _ => {}
             }
+            self.sync_critical_warning_modal();
         }
         self.sync_frame_immediate();
     }
@@ -717,7 +838,395 @@ impl KodoEngine {
                     }
                 }
             }
+            ConfirmKind::CriticalWarning { id } => {
+                self.acknowledge_critical_warning(id, accepted);
+                return;
+            }
+        }
+        self.sync_critical_warning_modal();
+        self.sync_frame_immediate();
+    }
+
+    // -----------------------------------------------------------------------
+    // Read-Only Vehicle Warnings Aggregation, Navigation & Critical Modal
+    // -----------------------------------------------------------------------
+
+    /// Merge a normalized `EvtVehicleWarnings` (`0x0022`) snapshot (or reset when `valid_mask == 0`).
+    pub(crate) fn apply_vehicle_warnings(&mut self, ev: VehicleWarningsEvent) {
+        if ev.valid_mask == 0 {
+            self.raw_vehicle_warnings = VehicleWarningsEvent::default();
+        } else {
+            self.raw_vehicle_warnings.merge_from(&ev);
+        }
+        self.recompute_warnings();
+    }
+
+    /// Merge a normalized `EvtSafetyAndAdas` (`0x001B`) snapshot (or reset when `valid_mask == 0`).
+    pub(crate) fn apply_safety_adas(&mut self, ev: SafetyAdasEvent) {
+        if ev.valid_mask == 0 {
+            self.raw_safety_adas = SafetyAdasEvent::default();
+        } else {
+            self.raw_safety_adas.merge_from(&ev);
+        }
+        self.recompute_warnings();
+    }
+
+    /// Merge a normalized `EvtBodyLightingWipers` (`0x001A`) snapshot (or reset when `valid_mask == 0`).
+    pub(crate) fn apply_body_lighting_wipers(&mut self, ev: BodyLightingWipersEvent) {
+        if ev.valid_mask == 0 {
+            self.raw_body_lighting = BodyLightingWipersEvent::default();
+        } else {
+            self.raw_body_lighting.merge_from(&ev);
+        }
+        self.recompute_warnings();
+    }
+
+    /// Clear all cached warning snapshots and reset ignition-cycle acknowledgments cleanly
+    /// (called on HAL disconnect/reconnect or ACC-off/sleep).
+    pub(crate) fn clear_vehicle_warnings(&mut self) {
+        self.raw_vehicle_warnings = VehicleWarningsEvent::default();
+        self.raw_safety_adas = SafetyAdasEvent::default();
+        self.raw_body_lighting = BodyLightingWipersEvent::default();
+        self.warnings_active_mask = 0;
+        self.critical_acked_mask = 0;
+        self.warnings_list_idx = 0;
+        self.warnings_list_scroll_top = 0;
+        self.warnings_detail_id = None;
+        if matches!(self.nav_stack.top(), NavRoute::VehicleWarningDetail(_)) {
+            let _ = self.nav_stack.pop();
+        }
+        if matches!(self.confirm, Some(ConfirmKind::CriticalWarning { .. })) {
+            self.confirm = None;
+            self.try_restore_paused_confirm();
         }
         self.sync_frame_immediate();
+    }
+
+    /// Recompute active warning bitmask, reconcile live List/Detail navigation without jumps or
+    /// panics, reset CAN-cleared acknowledgment latches, and update any Critical modal takeover.
+    fn recompute_warnings(&mut self) {
+        let next_mask = compute_active_warning_mask(
+            &self.raw_vehicle_warnings,
+            &self.raw_safety_adas,
+            &self.raw_body_lighting,
+        );
+        self.warnings_active_mask = next_mask;
+        // Clearing a warning on CAN resets its acknowledgment latch so a future recurrence re-alerts,
+        // while keeping continuously-asserted warnings suppressed after dismissal.
+        self.critical_acked_mask &= next_mask;
+
+        let snap = build_active_warnings_snapshot(
+            next_mask,
+            self.warnings_list_idx,
+            self.warnings_list_scroll_top,
+            self.warnings_detail_id,
+        );
+        let (_, _, vis_rows) = crate::layout::vehicle_warnings_list_metrics(snap.count());
+
+        if let NavRoute::VehicleWarningDetail(cur_id) = self.nav_stack.top() {
+            if let Some(pos) = snap.position(cur_id) {
+                // Keep Detail pinned to the exact same `WarningId` even if sibling warnings arrived/cleared!
+                let (idx, top) = clamp_warnings_list_window(
+                    pos,
+                    self.warnings_list_scroll_top,
+                    snap.count(),
+                    vis_rows,
+                );
+                self.warnings_list_idx = idx;
+                self.warnings_list_scroll_top = top;
+                self.warnings_detail_id = Some(cur_id);
+            } else {
+                // The currently viewed warning cleared on CAN: return cleanly to Warnings List.
+                let _ = self.nav_stack.pop();
+                self.warnings_detail_id = None;
+                let (idx, top) = clamp_warnings_list_window(
+                    self.warnings_list_idx,
+                    self.warnings_list_scroll_top,
+                    snap.count(),
+                    vis_rows,
+                );
+                self.warnings_list_idx = idx;
+                self.warnings_list_scroll_top = top;
+            }
+        } else {
+            let (idx, top) = clamp_warnings_list_window(
+                self.warnings_list_idx,
+                self.warnings_list_scroll_top,
+                snap.count(),
+                vis_rows,
+            );
+            self.warnings_list_idx = idx;
+            self.warnings_list_scroll_top = top;
+            if let Some(cur_id) = self.warnings_detail_id
+                && !snap.contains(cur_id)
+            {
+                self.warnings_detail_id = None;
+            }
+        }
+
+        self.sync_critical_warning_modal();
+        self.sync_frame_immediate();
+    }
+
+    /// Reconcile the Pass-3 Critical Warning Alert modal against active unacknowledged Critical
+    /// warnings, Reverse preemption, sleep state, lifecycle ops, and paused lower-priority confirms.
+    pub(crate) fn sync_critical_warning_modal(&mut self) {
+        let can_show = !self.hw_reverse_engaged
+            && self.screen != Screen::Reverse
+            && self.awake
+            && !self.is_lifecycle_op_blocking_input();
+
+        if let Some(ConfirmKind::CriticalWarning { id }) = self.confirm {
+            let still_unacked_active = (self.warnings_active_mask & id.bit()) != 0
+                && (self.critical_acked_mask & id.bit()) == 0;
+            if !can_show {
+                // Suppressed by Reverse / sleep / lifecycle op without marking acknowledged.
+                self.confirm = None;
+                return;
+            }
+            if !still_unacked_active {
+                if let Some(next_id) =
+                    first_unacked_critical(self.warnings_active_mask, self.critical_acked_mask)
+                {
+                    self.open_confirm(ConfirmKind::CriticalWarning { id: next_id });
+                } else {
+                    self.confirm = None;
+                    self.try_restore_paused_confirm();
+                }
+            }
+            return;
+        }
+
+        if !can_show {
+            return;
+        }
+
+        if let Some(next_id) =
+            first_unacked_critical(self.warnings_active_mask, self.critical_acked_mask)
+        {
+            self.open_confirm(ConfirmKind::CriticalWarning { id: next_id });
+        }
+    }
+
+    /// Acknowledge a Critical warning dismissed from the Pass-3 modal (`OK`/`Back` vs `Details`).
+    pub(crate) fn acknowledge_critical_warning(&mut self, id: WarningId, open_details: bool) {
+        self.critical_acked_mask |= id.bit();
+        if open_details {
+            // Driver explicitly requested Details: mark all currently active Critical warnings
+            // acknowledged so subsequent CAN heartbeats do not re-ambush the driver while reading
+            // Warnings Detail (`1 / N` + `Prev / Next` exposes every active warning), while any
+            // brand-new Critical rising edge or CAN-cleared-then-reasserted fault still alerts.
+            self.critical_acked_mask |= active_critical_mask(self.warnings_active_mask);
+            self.replace_paused_confirm(None);
+            self.open_warning_detail_from_modal(id);
+            self.sync_frame_immediate();
+            return;
+        }
+        if let Some(next_id) =
+            first_unacked_critical(self.warnings_active_mask, self.critical_acked_mask)
+        {
+            self.open_confirm(ConfirmKind::CriticalWarning { id: next_id });
+        } else {
+            self.confirm = None;
+            self.try_restore_paused_confirm();
+            self.sync_frame_immediate();
+        }
+    }
+
+    fn replace_paused_confirm(&mut self, next: Option<ConfirmKind>) {
+        let prev = self.paused_confirm.replace_with_opt(next);
+        if let Some(ConfirmKind::SspPasskey { .. }) = prev {
+            // Never leave an unresponded BlueZ SSP handshake dangling if superseded/dropped.
+            if !matches!(next, Some(ConfirmKind::SspPasskey { .. })) {
+                self.push_action(KodoAction::RespondSspConfirm { accepted: false });
+            }
+        }
+    }
+
+    fn try_restore_paused_confirm(&mut self) {
+        if self.confirm.is_some()
+            || self.hw_reverse_engaged
+            || self.screen == Screen::Reverse
+            || !self.awake
+            || self.is_lifecycle_op_blocking_input()
+        {
+            return;
+        }
+        let Some(paused) = self.paused_confirm.take() else {
+            return;
+        };
+        let still_valid = match paused {
+            ConfirmKind::SspPasskey { .. } | ConfirmKind::ClearPairings => true,
+            ConfirmKind::RebootToStock => self
+                .effective_interlock_block(LifecycleOpKind::RebootToStock)
+                .is_none(),
+            ConfirmKind::UsbKeyPrompt { kind, .. } => {
+                self.lifecycle.usb_key.is_some()
+                    && !self.lifecycle.is_moving_or_unparked()
+                    && (kind == UsbKeyKind::Reinstall
+                        || self
+                            .effective_interlock_block(LifecycleOpKind::UsbUpdate)
+                            .is_none())
+            }
+            ConfirmKind::UsbUpdateConfirm { .. } => {
+                self.lifecycle.usb_key.is_some()
+                    && self
+                        .effective_interlock_block(LifecycleOpKind::UsbUpdate)
+                        .is_none()
+            }
+            ConfirmKind::UsbOsBundlePrompt { bundle } => {
+                !self.lifecycle.live_usb_try
+                    && self.usb_os_bundle == Some(bundle)
+                    && self.effective_usb_bundle_interlock_block(false).is_none()
+            }
+            ConfirmKind::MaintenanceReset { .. } => {
+                self.maintenance_action_disabled_badge().is_none()
+            }
+            ConfirmKind::CriticalWarning { .. } => false,
+        };
+        if still_valid {
+            self.open_confirm(paused);
+        }
+    }
+
+    /// Push `NavRoute::VehicleWarningsList` under `Vehicle(Maintenance)`.
+    pub(crate) fn open_vehicle_warnings_list(&mut self) {
+        self.vehicle_tab = VehicleTab::Maintenance;
+        self.vehicle_zone = VehicleZone::Actions;
+        self.vehicle_maint_focus_row = crate::layout::VEHICLE_MAINT_WARNINGS_ROW;
+        self.vehicle_action_idx = crate::layout::VEHICLE_MAINT_WARNINGS_ROW;
+        self.vehicle_maint_editing = false;
+        self.vehicle_maint_adjusting = false;
+        let snap = build_active_warnings_snapshot(
+            self.warnings_active_mask,
+            self.warnings_list_idx,
+            self.warnings_list_scroll_top,
+            None,
+        );
+        let (_, _, vis_rows) = crate::layout::vehicle_warnings_list_metrics(snap.count());
+        let (idx, top) = clamp_warnings_list_window(
+            self.warnings_list_idx,
+            self.warnings_list_scroll_top,
+            snap.count(),
+            vis_rows,
+        );
+        self.warnings_list_idx = idx;
+        self.warnings_list_scroll_top = top;
+        self.warnings_detail_id = None;
+        self.nav_stack.reset_two_under_home(
+            NavRoute::Vehicle(VehicleTab::Maintenance),
+            NavRoute::VehicleWarningsList,
+        );
+    }
+
+    /// Push `NavRoute::VehicleWarningDetail(id)` under `VehicleWarningsList`.
+    pub(crate) fn open_vehicle_warning_detail(&mut self, id: WarningId) {
+        let snap = build_active_warnings_snapshot(
+            self.warnings_active_mask,
+            self.warnings_list_idx,
+            self.warnings_list_scroll_top,
+            Some(id),
+        );
+        let Some(pos) = snap.position(id) else {
+            self.open_vehicle_warnings_list();
+            return;
+        };
+        let (_, _, vis_rows) = crate::layout::vehicle_warnings_list_metrics(snap.count());
+        let (idx, top) =
+            clamp_warnings_list_window(pos, self.warnings_list_scroll_top, snap.count(), vis_rows);
+        self.vehicle_tab = VehicleTab::Maintenance;
+        self.vehicle_zone = VehicleZone::Actions;
+        self.vehicle_maint_focus_row = crate::layout::VEHICLE_MAINT_WARNINGS_ROW;
+        self.vehicle_action_idx = crate::layout::VEHICLE_MAINT_WARNINGS_ROW;
+        self.vehicle_maint_editing = false;
+        self.vehicle_maint_adjusting = false;
+        self.warnings_list_idx = idx;
+        self.warnings_list_scroll_top = top;
+        self.warnings_detail_id = Some(id);
+        self.nav_stack.reset_three_under_home(
+            NavRoute::Vehicle(VehicleTab::Maintenance),
+            NavRoute::VehicleWarningsList,
+            NavRoute::VehicleWarningDetail(id),
+        );
+    }
+
+    /// Navigate directly from a Critical Warning modal's `Details` button into
+    /// `Vehicle -> Maintenance -> Warnings -> Detail(id)` (exiting CarPlay cleanly if active).
+    pub(crate) fn open_warning_detail_from_modal(&mut self, id: WarningId) {
+        self.disarm_boot_auto_launch();
+        self.pending_carplay_foreground = false;
+        self.vehicle_tab = VehicleTab::Maintenance;
+        self.vehicle_zone = VehicleZone::Actions;
+        self.vehicle_maint_focus_row = crate::layout::VEHICLE_MAINT_WARNINGS_ROW;
+        self.vehicle_action_idx = crate::layout::VEHICLE_MAINT_WARNINGS_ROW;
+        self.vehicle_maint_editing = false;
+        self.vehicle_maint_adjusting = false;
+        self.go_screen(Screen::Vehicle);
+        self.open_vehicle_warning_detail(id);
+    }
+
+    /// Step Warnings List focus/scroll cursor by `delta` rows (`1..=39` supported cleanly).
+    pub(crate) fn step_warnings_list(&mut self, delta: i32) {
+        if delta == 0 {
+            return;
+        }
+        let snap = build_active_warnings_snapshot(
+            self.warnings_active_mask,
+            self.warnings_list_idx,
+            self.warnings_list_scroll_top,
+            self.warnings_detail_id,
+        );
+        let len = snap.count();
+        if len == 0 {
+            return;
+        }
+        let (_, _, vis_rows) = crate::layout::vehicle_warnings_list_metrics(len);
+        let next = ((self.warnings_list_idx as i32) + delta).clamp(0, (len - 1) as i32) as usize;
+        let (idx, top) =
+            clamp_warnings_list_window(next, self.warnings_list_scroll_top, len, vis_rows);
+        self.warnings_list_idx = idx;
+        self.warnings_list_scroll_top = top;
+    }
+
+    /// Scrub Prev / Next active warning right inside `NavRoute::VehicleWarningDetail` without backing out.
+    pub(crate) fn step_warning_detail(&mut self, delta: i32) {
+        if delta == 0 {
+            return;
+        }
+        let snap = build_active_warnings_snapshot(
+            self.warnings_active_mask,
+            self.warnings_list_idx,
+            self.warnings_list_scroll_top,
+            self.warnings_detail_id,
+        );
+        let len = snap.count();
+        if len <= 1 {
+            return;
+        }
+        let cur_idx = self
+            .warnings_detail_id
+            .and_then(|id| snap.position(id))
+            .unwrap_or(self.warnings_list_idx.min(len - 1));
+        let next_idx = ((cur_idx as i32) + delta).rem_euclid(len as i32) as usize;
+        let next_id = snap.as_slice()[next_idx];
+        let (_, _, vis_rows) = crate::layout::vehicle_warnings_list_metrics(len);
+        let (idx, top) =
+            clamp_warnings_list_window(next_idx, self.warnings_list_scroll_top, len, vis_rows);
+        self.warnings_list_idx = idx;
+        self.warnings_list_scroll_top = top;
+        self.warnings_detail_id = Some(next_id);
+        self.nav_stack
+            .replace_top(NavRoute::VehicleWarningDetail(next_id));
+    }
+}
+
+trait OptionReplaceExt<T> {
+    fn replace_with_opt(&mut self, next: Option<T>) -> Option<T>;
+}
+
+impl<T> OptionReplaceExt<T> for Option<T> {
+    #[inline]
+    fn replace_with_opt(&mut self, next: Option<T>) -> Option<T> {
+        core::mem::replace(self, next)
     }
 }

@@ -22,6 +22,7 @@ mod overlays;
 mod settings;
 pub mod shaders;
 mod standby;
+mod telltales;
 mod vehicle;
 
 #[cfg(test)]

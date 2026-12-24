@@ -8,6 +8,7 @@
 use super::data::SettingCategoryId;
 use super::types::{Screen, VehicleTab};
 use super::vehicle::MaintenanceServiceId;
+use super::warnings::WarningId;
 
 /// Maximum hierarchical navigation depth (`Home -> App -> SubPage -> SubModal`, strictly zero-alloc).
 pub const NAV_STACK_CAP: usize = 4;
@@ -21,6 +22,8 @@ pub enum NavRoute {
     Maps,
     Vehicle(VehicleTab),
     VehicleMaintDetail(MaintenanceServiceId),
+    VehicleWarningsList,
+    VehicleWarningDetail(WarningId),
     Settings(SettingCategoryId),
     /// Extensible sub-page route for Settings sub-groups / detail views (ready for Wave 32B).
     SettingsGroup(u8),
@@ -36,7 +39,10 @@ impl NavRoute {
             Self::CarPlay => Screen::CarPlay,
             Self::Fm => Screen::Fm,
             Self::Maps => Screen::Maps,
-            Self::Vehicle(_) | Self::VehicleMaintDetail(_) => Screen::Vehicle,
+            Self::Vehicle(_)
+            | Self::VehicleMaintDetail(_)
+            | Self::VehicleWarningsList
+            | Self::VehicleWarningDetail(_) => Screen::Vehicle,
             Self::Settings(_) | Self::SettingsGroup(_) => Screen::Settings,
             Self::CarPlayStandby => Screen::CarPlayStandby,
         }
@@ -170,5 +176,15 @@ impl NavStack {
         self.entries[1] = parent;
         self.entries[2] = child;
         self.len = 3;
+    }
+
+    /// Set the stack cleanly to `[Home, a, b, c]` (4-level route hierarchy).
+    #[inline]
+    pub fn reset_three_under_home(&mut self, a: NavRoute, b: NavRoute, c: NavRoute) {
+        self.entries[0] = NavRoute::Home;
+        self.entries[1] = a;
+        self.entries[2] = b;
+        self.entries[3] = c;
+        self.len = 4;
     }
 }

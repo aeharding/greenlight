@@ -4,6 +4,9 @@ use core::fmt::Write;
 use std::f32::consts::PI;
 
 use super::geometry::{concept7_motion, concept7_night_accent, smoothstep};
+use super::telltales::{
+    RGB_WARN_CRIT_SPINE, RGB_WARN_CRIT_TEXT, push_telltale_icon, warning_severity_palette,
+};
 use super::{KodoRenderer, ORTHO_800X480, day_mix, format_mm_ss};
 use crate::SCREEN_H;
 use crate::layout::{
@@ -179,8 +182,18 @@ impl KodoRenderer {
         }
 
         // 2. Whisper-fine tapered vertical spatial divider unsheathing from center (`scaleY 0 -> 1`)
-        let div_span = CONFIRM_B3_DIVIDER_SPAN * div_t;
+        let is_critical_warning = matches!(kind, ConfirmKind::CriticalWarning { .. });
+        let div_span = if is_critical_warning {
+            112.0 * div_t
+        } else {
+            CONFIRM_B3_DIVIDER_SPAN * div_t
+        };
         if div_t > 0.02 && div_span > 1.0 {
+            let div_col = if is_critical_warning {
+                [0.988, 0.725, 0.725, (0.28 * div_t * day_boost).min(1.0)]
+            } else {
+                [0.941, 0.969, 1.0, (0.22 * div_t * day_boost).min(1.0)]
+            };
             self.ribbons.push_tapered_v_beam(
                 CONFIRM_B3_DIVIDER_X,
                 240.0,
@@ -188,7 +201,7 @@ impl KodoRenderer {
                 1.65,
                 1.8,
                 1.60,
-                [0.941, 0.969, 1.0, (0.22 * div_t * day_boost).min(1.0)],
+                div_col,
                 20,
             );
         }
@@ -429,6 +442,84 @@ impl KodoRenderer {
                     meta_col,
                 );
             }
+            ConfirmKind::CriticalWarning { id } => {
+                let spec = id.spec();
+                // Subtle crimson atmospheric whisper + icon halo on left column (zero boxes!)
+                self.ribbons.push_radial_glow(
+                    168.0,
+                    224.0,
+                    210.0,
+                    0.024,
+                    rgba(RGB_WARN_CRIT_SPINE, (0.11 * a * day_boost).min(1.0)),
+                );
+                self.ribbons.push_radial_glow(
+                    78.0,
+                    152.0,
+                    36.0,
+                    0.09,
+                    rgba(RGB_WARN_CRIT_SPINE, (0.28 * a * day_boost).min(1.0)),
+                );
+                push_telltale_icon(
+                    &mut self.ribbons,
+                    spec.icon,
+                    78.0,
+                    152.0,
+                    36.0,
+                    2.3,
+                    rgba(RGB_WARN_CRIT_SPINE, a),
+                );
+                self.text.push_truncated(
+                    spec.eyebrow,
+                    276.0,
+                    110.0,
+                    153.0,
+                    FontWeight::Semibold,
+                    18.0,
+                    TextAlign::Left,
+                    rgba(RGB_WARN_CRIT_SPINE, a),
+                );
+                let left_max_w = CONFIRM_B3_LEFT_MAX_W + 12.0; // x=56..388 (24 px clear of divider)
+                let title_w = self
+                    .text
+                    .measure_width(spec.title, FontWeight::Semibold, 26.0);
+                let title_px = if title_w <= left_max_w {
+                    26.0
+                } else {
+                    (26.0 * (left_max_w / title_w)).floor().clamp(22.0, 26.0)
+                };
+                self.text.push_truncated(
+                    spec.title,
+                    left_max_w,
+                    CONFIRM_B3_LEFT_X,
+                    206.0,
+                    FontWeight::Semibold,
+                    title_px,
+                    TextAlign::Left,
+                    rgba(RGB_WHITE, a),
+                );
+                self.text.push_wrapped(
+                    spec.action,
+                    left_max_w,
+                    2,
+                    30.0,
+                    CONFIRM_B3_LEFT_X,
+                    250.0,
+                    FontWeight::Regular,
+                    FONT_MICRO,
+                    TextAlign::Left,
+                    rgba(RGB_WARN_CRIT_TEXT, 0.92 * a),
+                );
+                self.text.push_truncated(
+                    "Saved in Maintenance › Warnings",
+                    left_max_w,
+                    CONFIRM_B3_LEFT_X,
+                    330.0,
+                    FontWeight::Regular,
+                    18.0,
+                    TextAlign::Left,
+                    [148.0 / 255.0, 163.0 / 255.0, 184.0 / 255.0, 0.76 * a],
+                );
+            }
         }
 
         // 4. Right column (x=469..744): spacious 78 px vertical rotary rows (29 px Med / 25 px Reg)
@@ -460,6 +551,7 @@ impl KodoRenderer {
                 ..
             } => ["Cancel", "Reinstall", ""],
             ConfirmKind::MaintenanceReset { .. } => ["Cancel", "Reset", ""],
+            ConfirmKind::CriticalWarning { .. } => ["OK", "Details", ""],
         };
 
         // Continuous Gaussian proximity morph (`25 -> 29 px`, `0.62 -> 1.0` alpha, ZERO X-shift!)
@@ -1063,78 +1155,161 @@ impl KodoRenderer {
             }
         }
 
-        // 5. Wave 30 Vehicle App integrated single-row top-bar tabs (`y = 34`, tapered cyan beam `y = 54`)
+        // 5. Vehicle App integrated single-row top-bar tabs (`y = 34`, tapered cyan beam `y = 54`)
+        //    or Proposal B Warnings List / Detail sub-header when drilled into Warnings.
         if vw > 0.02 {
             let a = vis * vw;
             let day_boost = 1.0 + 0.12 * f.day_w;
-            let has_ieloop = f.vehicle_ieloop_equipped;
-            let in_tabs = f.vehicle_zone == VehicleZone::Tabs;
-            let dim_tab = day_mix(0.62, 0.78, f.day_w);
-            let tabs_all: &[VehicleTab] = if has_ieloop {
-                &[
-                    VehicleTab::IEloop,
-                    VehicleTab::Economy,
-                    VehicleTab::Maintenance,
-                ]
-            } else {
-                &[VehicleTab::Economy, VehicleTab::Maintenance]
-            };
-            for &tab in tabs_all {
-                let tx = vehicle_tab_x_for(tab.index(), has_ieloop);
-                let is_active = f.vehicle_tab == tab;
-                let sz = if is_active { 23.0 } else { 22.0 };
-                let weight = if is_active {
-                    FontWeight::Medium
-                } else {
-                    FontWeight::Regular
-                };
-                let col = if is_active {
-                    rgba(RGB_WHITE, (if in_tabs { 1.0 } else { 0.90 }) * a)
-                } else {
-                    [226.0 / 255.0, 232.0 / 255.0, 240.0 / 255.0, dim_tab * a]
-                };
-                self.text.push_text(
-                    tab.title(),
-                    tx,
-                    VEHICLE_TAB_Y,
-                    weight,
-                    sz,
-                    TextAlign::Center,
-                    col,
-                );
+            match f.nav_route {
+                NavRoute::VehicleWarningsList => {
+                    self.text.push_text(
+                        "Maintenance",
+                        60.0,
+                        TOP_BAR_Y,
+                        FontWeight::Regular,
+                        22.0,
+                        TextAlign::Left,
+                        [203.0 / 255.0, 213.0 / 255.0, 225.0 / 255.0, 0.84 * a],
+                    );
+                    self.text.push_text(
+                        "Warnings",
+                        SCREEN_CENTER_X,
+                        TOP_BAR_Y,
+                        FontWeight::Semibold,
+                        24.0,
+                        TextAlign::Center,
+                        rgba(RGB_WHITE, a),
+                    );
+                    if let Some(sev) = f.warnings.highest_severity {
+                        let (_, text_rgb) = warning_severity_palette(sev);
+                        self.str_buf.clear();
+                        let _ = write!(self.str_buf, "{} Active", f.warnings.count());
+                        self.text.push_text(
+                            self.str_buf.as_str(),
+                            sub_dot_x - 20.0,
+                            TOP_BAR_Y,
+                            FontWeight::Semibold,
+                            21.0,
+                            TextAlign::Right,
+                            rgba(text_rgb, a),
+                        );
+                    }
+                }
+                NavRoute::VehicleWarningDetail(detail_id) => {
+                    self.text.push_text(
+                        "Warnings",
+                        60.0,
+                        TOP_BAR_Y,
+                        FontWeight::Medium,
+                        22.0,
+                        TextAlign::Left,
+                        [226.0 / 255.0, 232.0 / 255.0, 240.0 / 255.0, 0.88 * a],
+                    );
+                    let total = f.warnings.count();
+                    if total > 0 {
+                        let pos = f.warnings.position(detail_id).unwrap_or(0);
+                        self.str_buf.clear();
+                        let _ = write!(self.str_buf, "{} / {}", pos + 1, total);
+                        self.text.push_text(
+                            self.str_buf.as_str(),
+                            SCREEN_CENTER_X,
+                            TOP_BAR_Y,
+                            FontWeight::Medium,
+                            22.0,
+                            TextAlign::Center,
+                            [148.0 / 255.0, 163.0 / 255.0, 184.0 / 255.0, 0.88 * a],
+                        );
+                    }
+                }
+                _ => {
+                    let has_ieloop = f.vehicle_ieloop_equipped;
+                    let in_tabs = f.vehicle_zone == VehicleZone::Tabs;
+                    let dim_tab = day_mix(0.62, 0.78, f.day_w);
+                    let tabs_all: &[VehicleTab] = if has_ieloop {
+                        &[
+                            VehicleTab::IEloop,
+                            VehicleTab::Economy,
+                            VehicleTab::Maintenance,
+                        ]
+                    } else {
+                        &[VehicleTab::Economy, VehicleTab::Maintenance]
+                    };
+                    for &tab in tabs_all {
+                        let tx = vehicle_tab_x_for(tab.index(), has_ieloop);
+                        let is_active = f.vehicle_tab == tab;
+                        let sz = if is_active { 23.0 } else { 22.0 };
+                        let weight = if is_active {
+                            FontWeight::Medium
+                        } else {
+                            FontWeight::Regular
+                        };
+                        let col = if is_active {
+                            rgba(RGB_WHITE, (if in_tabs { 1.0 } else { 0.90 }) * a)
+                        } else {
+                            [226.0 / 255.0, 232.0 / 255.0, 240.0 / 255.0, dim_tab * a]
+                        };
+                        self.text.push_text(
+                            tab.title(),
+                            tx,
+                            VEHICLE_TAB_Y,
+                            weight,
+                            sz,
+                            TextAlign::Center,
+                            col,
+                        );
+                        // Quiet 6 px status dot beside Maintenance ONLY when active_warning_count > 0
+                        // (zero tab width shift; 100% invisible when 0 warnings active!).
+                        if tab == VehicleTab::Maintenance
+                            && let Some(sev) = f.warnings.highest_severity
+                        {
+                            let (dot_rgb, _) = warning_severity_palette(sev);
+                            let label_w = self.text.measure_width(tab.title(), weight, sz);
+                            let dot_x = tx + label_w * 0.5 + 10.0;
+                            let dot_y = VEHICLE_TAB_Y - 6.0;
+                            self.ribbons.push_radial_glow(
+                                dot_x,
+                                dot_y,
+                                10.0,
+                                0.14,
+                                rgba(dot_rgb, (0.34 * a * day_boost).min(1.0)),
+                            );
+                            self.ribbons.push_disc(dot_x, dot_y, 3.2, rgba(dot_rgb, a));
+                        }
+                    }
+                    // Tapered sky-cyan focus beam gliding cleanly under the active top-bar tab (`y = 54`, `half_w = 52`)
+                    let beam_a = (if in_tabs { 0.92 } else { 0.56 }) * a * day_boost;
+                    self.ribbons.push_tapered_h_beam(
+                        f.vehicle_tab_x,
+                        VEHICLE_TAB_BEAM_Y,
+                        52.0,
+                        1.45,
+                        5.4,
+                        0.55,
+                        [
+                            56.0 / 255.0,
+                            189.0 / 255.0,
+                            248.0 / 255.0,
+                            (0.34 * beam_a).min(1.0),
+                        ],
+                        24,
+                    );
+                    self.ribbons.push_tapered_h_beam(
+                        f.vehicle_tab_x,
+                        VEHICLE_TAB_BEAM_Y,
+                        48.0,
+                        1.35,
+                        3.2,
+                        1.25,
+                        [
+                            186.0 / 255.0,
+                            230.0 / 255.0,
+                            253.0 / 255.0,
+                            (0.92 * beam_a).min(1.0),
+                        ],
+                        24,
+                    );
+                }
             }
-            // Tapered sky-cyan focus beam gliding cleanly under the active top-bar tab (`y = 54`, `half_w = 52`)
-            let beam_a = (if in_tabs { 0.92 } else { 0.56 }) * a * day_boost;
-            self.ribbons.push_tapered_h_beam(
-                f.vehicle_tab_x,
-                VEHICLE_TAB_BEAM_Y,
-                52.0,
-                1.45,
-                5.4,
-                0.55,
-                [
-                    56.0 / 255.0,
-                    189.0 / 255.0,
-                    248.0 / 255.0,
-                    (0.34 * beam_a).min(1.0),
-                ],
-                24,
-            );
-            self.ribbons.push_tapered_h_beam(
-                f.vehicle_tab_x,
-                VEHICLE_TAB_BEAM_Y,
-                48.0,
-                1.35,
-                3.2,
-                1.25,
-                [
-                    186.0 / 255.0,
-                    230.0 / 255.0,
-                    253.0 / 255.0,
-                    (0.92 * beam_a).min(1.0),
-                ],
-                24,
-            );
         }
 
         self.flush_ribbons(&ORTHO_800X480, false);

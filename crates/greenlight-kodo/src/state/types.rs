@@ -2,8 +2,9 @@
 
 use greenlight_compositor::HudManeuver;
 use mzd_protocol::{
-    AudioEqParam, EnergyEconomyEvent, IgnitionState, MaintenanceAction, MaintenanceEvent,
-    PowertrainTelemetry, UsbUpdateMode, VehicleGear, VehicleSettingKey, VehicleSettingValue,
+    AudioEqParam, BodyLightingWipersEvent, EnergyEconomyEvent, IgnitionState, MaintenanceAction,
+    MaintenanceEvent, PowertrainTelemetry, SafetyAdasEvent, UsbUpdateMode, VehicleGear,
+    VehicleSettingKey, VehicleSettingValue, VehicleWarningsEvent,
 };
 
 use super::data::{
@@ -16,6 +17,7 @@ use super::vehicle::{
     EconomyChartView, FuelEconomyUnit, KodoMaintenanceSchedules, KodoVehicleTelemetry,
     MaintenanceServiceId, RecentDriveEntry,
 };
+use super::warnings::{ActiveWarningsSnapshot, WarningId};
 
 pub const MORPH_N: usize = 48;
 pub use crate::layout::{
@@ -278,13 +280,13 @@ impl VehicleTab {
         }
     }
 
-    /// Number of interactive items on this tab in summary view (`0`, `2`, or `3`).
+    /// Number of interactive items on this tab in summary view (`0`, `2`, or `4`).
     #[inline]
     pub const fn action_count(self) -> usize {
         match self {
             Self::IEloop => 0,
             Self::Economy => 2,
-            Self::Maintenance => 3,
+            Self::Maintenance => 4,
         }
     }
 }
@@ -774,6 +776,9 @@ pub enum ConfirmKind {
         title: &'static str,
         detail: &'static str,
     },
+    /// Rising-edge Critical vehicle warning takeover (Pass-3 Z-depth optical-zoom modal).
+    /// Actions: `OK` (focused default, idx 0) · `Details` (idx 1).
+    CriticalWarning { id: WarningId },
 }
 
 impl ConfirmKind {
@@ -785,7 +790,7 @@ impl ConfirmKind {
         }
     }
 
-    /// Default focused action index when the overlay opens (`0` = leftmost `Cancel`, `1` = `Pair`).
+    /// Default focused action index when the overlay opens (`0` = leftmost `Cancel`/`OK`, `1` = `Pair`).
     pub const fn default_focus_idx(self) -> u8 {
         match self {
             Self::SspPasskey { .. } => 1,
@@ -793,7 +798,7 @@ impl ConfirmKind {
         }
     }
 
-    /// Default action focus when the overlay opens (`true` = Right/second action, `false` = Cancel).
+    /// Default action focus when the overlay opens (`true` = Right/second action, `false` = Cancel/OK).
     pub const fn default_focus_right(self) -> bool {
         self.default_focus_idx() > 0
     }
@@ -801,6 +806,24 @@ impl ConfirmKind {
     /// True ONLY when action `idx` is destructive (shifts the unclipped Kodo Luminous Beam to crimson).
     pub const fn is_destructive_action(self, idx: u8) -> bool {
         matches!(self, Self::ClearPairings) && idx == 1
+    }
+
+    /// Continuous crimson accent target (`0.0..=1.0`) for the Pass-3 right-column Kodo Luminous Beam.
+    ///
+    /// Critical warning alerts keep a crimson beam on `OK` (`1.0`) blending smoothly to a warm
+    /// crimson-ice mix (`0.55`) on `Details`; `ClearPairings` shifts crimson strictly on `Clear All`.
+    pub const fn beam_danger_target(self, idx: u8) -> f32 {
+        match self {
+            Self::CriticalWarning { .. } => {
+                if idx == 0 {
+                    1.0
+                } else {
+                    0.55
+                }
+            }
+            Self::ClearPairings if idx == 1 => 1.0,
+            _ => 0.0,
+        }
     }
 }
 
@@ -1061,6 +1084,15 @@ pub enum KodoInput {
     /// hold the outgoing native screen crisp and emit `KodoAction::FocusCarPlay` instead of
     /// flashing the stale pre-take texture.
     SetCarPlayPostIdrGate(bool),
+    /// Normalized read-only vehicle telltale aggregation (`EvtVehicleWarnings`, `0x0022`).
+    VehicleWarningsUpdated(VehicleWarningsEvent),
+    /// Normalized restraint, BSM/RCTA, ABS/DSC, and ADAS status (`EvtSafetyAndAdas`, `0x001B`).
+    SafetyAdasUpdated(SafetyAdasEvent),
+    /// Normalized cabin lighting, wiper, and fluid status (`EvtBodyLightingWipers`, `0x001A`).
+    BodyLightingWipersUpdated(BodyLightingWipersEvent),
+    /// Clear all cached vehicle warning snapshots and reset ignition-cycle modal acknowledgments
+    /// (called on HAL disconnect/reconnect or ACC-off/sleep).
+    ClearVehicleWarnings,
 }
 
 /// Zero-allocation `Copy` payload mirroring `mzd_protocol::VehicleSettingValue` for [`KodoAction`].
@@ -1527,6 +1559,7 @@ pub struct KodoFrameState {
     pub vehicle_maint_reset_wave: f32,
     pub vehicle_tel: KodoVehicleTelemetry,
     pub vehicle_imperial: bool,
+    pub warnings: ActiveWarningsSnapshot,
 
     // Top bar telemetry
     pub clock_hour_24: u8,
@@ -1701,6 +1734,7 @@ impl Default for KodoFrameState {
             vehicle_maint_reset_wave: 0.0,
             vehicle_tel: KodoVehicleTelemetry::default(),
             vehicle_imperial: true,
+            warnings: ActiveWarningsSnapshot::default(),
             clock_hour_24: 9,
             clock_min: 41,
             clock_valid: true,

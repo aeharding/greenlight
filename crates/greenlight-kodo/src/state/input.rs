@@ -24,9 +24,48 @@ impl KodoEngine {
                     | KodoInput::SspConfirmRequest { .. }
                     | KodoInput::UsbOsBundleChanged(Some(_))
                     | KodoInput::CarPlayConnected(true)
+                    | KodoInput::VehicleWarningsUpdated(_)
+                    | KodoInput::BodyLightingWipersUpdated(_)
             )
         {
-            self.begin_cold_boot_reveal();
+            // Only lift cold-boot reveal on warning events when a Critical warning is actually
+            // asserting; non-critical/clear frames keep pure-black Frame 0 untouched.
+            let should_reveal = match &input {
+                KodoInput::VehicleWarningsUpdated(ev) => {
+                    let mut next = self.raw_vehicle_warnings;
+                    if ev.valid_mask == 0 {
+                        next = mzd_protocol::VehicleWarningsEvent::default();
+                    } else {
+                        next.merge_from(ev);
+                    }
+                    let mask = super::warnings::compute_active_warning_mask(
+                        &next,
+                        &self.raw_safety_adas,
+                        &self.raw_body_lighting,
+                    );
+                    super::warnings::first_unacked_critical(mask, self.critical_acked_mask)
+                        .is_some()
+                }
+                KodoInput::BodyLightingWipersUpdated(ev) => {
+                    let mut next = self.raw_body_lighting;
+                    if ev.valid_mask == 0 {
+                        next = mzd_protocol::BodyLightingWipersEvent::default();
+                    } else {
+                        next.merge_from(ev);
+                    }
+                    let mask = super::warnings::compute_active_warning_mask(
+                        &self.raw_vehicle_warnings,
+                        &self.raw_safety_adas,
+                        &next,
+                    );
+                    super::warnings::first_unacked_critical(mask, self.critical_acked_mask)
+                        .is_some()
+                }
+                _ => true,
+            };
+            if should_reveal {
+                self.begin_cold_boot_reveal();
+            }
         }
         match input {
             KodoInput::CommanderRotate(delta) => self.cmd_rotate(delta as i32),
@@ -106,6 +145,10 @@ impl KodoEngine {
             KodoInput::SspConfirmCleared => {
                 if matches!(self.confirm, Some(ConfirmKind::SspPasskey { .. })) {
                     self.confirm = None;
+                    self.sync_critical_warning_modal();
+                }
+                if matches!(self.paused_confirm, Some(ConfirmKind::SspPasskey { .. })) {
+                    self.paused_confirm = None;
                 }
             }
             KodoInput::WakeSleep { awake } => self.set_awake(awake),
@@ -369,7 +412,10 @@ impl KodoEngine {
                 let in_vehicle = self.screen == Screen::Vehicle
                     || matches!(
                         self.nav_stack.top(),
-                        super::NavRoute::Vehicle(_) | super::NavRoute::VehicleMaintDetail(_)
+                        super::NavRoute::Vehicle(_)
+                            | super::NavRoute::VehicleMaintDetail(_)
+                            | super::NavRoute::VehicleWarningsList
+                            | super::NavRoute::VehicleWarningDetail(_)
                     );
                 if now_ieloop && !was_ieloop && !in_vehicle {
                     self.vehicle_tab = VehicleTab::IEloop;
@@ -464,6 +510,17 @@ impl KodoEngine {
                     ) {
                         self.confirm = None;
                     }
+                    if matches!(
+                        self.paused_confirm,
+                        Some(
+                            ConfirmKind::UsbOsBundlePrompt { .. }
+                                | ConfirmKind::UsbKeyPrompt { .. }
+                                | ConfirmKind::UsbUpdateConfirm { .. }
+                                | ConfirmKind::MaintenanceReset { .. }
+                        )
+                    ) {
+                        self.paused_confirm = None;
+                    }
                     // If driver was mid-Adjust on a parked-only Vehicle setting and shifted into
                     // Drive or rolled forward, exit Adjust cleanly!
                     if self.screen == Screen::Settings
@@ -478,12 +535,23 @@ impl KodoEngine {
                 }
             }
             KodoInput::IgnitionStateChanged(ignition) => {
+                let prev_ig = self.vehicle_tel.ignition;
                 self.vehicle_tel.ignition = ignition;
                 if ignition != IgnitionState::Run {
                     self.vehicle_maint_adjusting = false;
                     if matches!(self.confirm, Some(ConfirmKind::MaintenanceReset { .. })) {
                         self.confirm = None;
                     }
+                    if matches!(
+                        self.paused_confirm,
+                        Some(ConfirmKind::MaintenanceReset { .. })
+                    ) {
+                        self.paused_confirm = None;
+                    }
+                }
+                if prev_ig == IgnitionState::Run && ignition == IgnitionState::Off {
+                    self.critical_acked_mask = 0;
+                    self.sync_critical_warning_modal();
                 }
                 if ignition != IgnitionState::Run
                     && self.screen == Screen::Settings
@@ -496,6 +564,18 @@ impl KodoEngine {
             }
             KodoInput::SetCarPlayPostIdrGate(active) => {
                 self.carplay_post_idr_gate = active;
+            }
+            KodoInput::VehicleWarningsUpdated(ev) => {
+                self.apply_vehicle_warnings(ev);
+            }
+            KodoInput::SafetyAdasUpdated(ev) => {
+                self.apply_safety_adas(ev);
+            }
+            KodoInput::BodyLightingWipersUpdated(ev) => {
+                self.apply_body_lighting_wipers(ev);
+            }
+            KodoInput::ClearVehicleWarnings => {
+                self.clear_vehicle_warnings();
             }
         }
 

@@ -53,12 +53,12 @@ use greenlight_daemon::realtime_input::RealtimeInputBridge;
 use greenlight_kodo::state::KodoFrameState;
 use greenlight_kodo::state::{
     AudioSource, AudioStream as KodoAudioStream, CARPLAY_ROW_COMMANDER_HOME, CAT_CARPLAY,
-    CAT_DISPLAY, DISPLAY_ROW_AUDIO_BREATH, DISPLAY_ROW_AUTO_SCREEN_OFF, DISPLAY_ROW_ILLUMINATION,
-    DISPLAY_ROW_NIGHT_TRIM, DISPLAY_ROW_TIME_FORMAT, DISPLAY_ROW_TIMEZONE,
-    DISPLAY_ROW_WAKE_FOR_NAV, KodoAction, KodoEngine, KodoInput, KodoSettingValue,
-    KodoVehicleState, LifecycleOpState, MaintenanceClusterSyncPlan, MapOrientation, PairedDeviceUi,
-    RECENT_DRIVES_MAX, RecentDriveEntry, ReverseExitPhase, Screen, SettingRowId, TouchEventKind,
-    VolHudPhase,
+    CAT_DISPLAY, ConfirmKind, DISPLAY_ROW_AUDIO_BREATH, DISPLAY_ROW_AUTO_SCREEN_OFF,
+    DISPLAY_ROW_ILLUMINATION, DISPLAY_ROW_NIGHT_TRIM, DISPLAY_ROW_TIME_FORMAT,
+    DISPLAY_ROW_TIMEZONE, DISPLAY_ROW_WAKE_FOR_NAV, KodoAction, KodoEngine, KodoInput,
+    KodoSettingValue, KodoVehicleState, LifecycleOpState, MaintenanceClusterSyncPlan,
+    MapOrientation, PairedDeviceUi, RECENT_DRIVES_MAX, RecentDriveEntry, ReverseExitPhase, Screen,
+    SettingRowId, TouchEventKind, VolHudPhase,
 };
 use greenlight_maps::{GeoCoord, GpsFix};
 use greenlight_recorder::{FlightEmitter, FlightEvent};
@@ -3788,6 +3788,8 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
     let mut demand_flip = DemandFlipState::new(engine.frame().night_scrim_alpha);
     let mut vehicle_echo_guard = VehicleStateEchoGuard::default();
     let mut clock_sync = ClockSyncController::for_runtime(mzd.run_dir());
+    let mut was_mzd_connected = mzd.is_connected();
+    let mut last_warnings_log_sig: (u64, bool) = (0, false);
 
     while !STOP_REQUESTED.load(Ordering::SeqCst) {
         let now = Instant::now();
@@ -4068,6 +4070,13 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
 
         // 5c. Drain binary `/run/mzd/hal.sock` events (semantic VolumeUi, capabilities, BT, RDS, shutdown).
         mzd.drain_hal(&mut hal_batch);
+        let mzd_connected_now = mzd.is_connected();
+        if was_mzd_connected && !mzd_connected_now {
+            // HAL disconnected: clear cached read-only vehicle warnings & ack latches cleanly so
+            // stale faults never persist across a `mzdd` restart or transport drop.
+            engine.handle_input(KodoInput::ClearVehicleWarnings, elapsed_s);
+        }
+        was_mzd_connected = mzd_connected_now;
         for frame in hal_batch.drain(..) {
             match frame {
                 HalFrame::Hello(hello) => {
@@ -4101,12 +4110,13 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                     let was_not_guest_ready = !mzd.is_guest_ready_sent();
                     if was_not_guest_ready {
                         // Authoritative full reconnect resync after `mzdd` restart (or late
-                        // initial connect): drop pre-reconnect optimistic guards so subsequent
-                        // hardware Audio/VehicleSetting snapshots hydrate cleanly.
+                        // initial connect): drop pre-reconnect optimistic guards & cached warnings
+                        // so subsequent hardware snapshots hydrate cleanly.
                         vehicle_echo_guard.clear_pending();
                         hal_ack_tracker.clear();
                         pending_maint_cmds.clear();
                         last_synced_maint_plan = None;
+                        engine.handle_input(KodoInput::ClearVehicleWarnings, elapsed_s);
                     }
                     let next_veh = mzd_hello_to_kodo_vehicle_state(&hello, &vehicle_state);
                     subsys.on_bose_amp_changed(next_veh.bose_amp_present, now_ms);
@@ -4575,6 +4585,15 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                         if clock_sync.on_hal_time_observation(obs, now_ms, hal_mono_ms) {
                             clock_sync.sync_if_needed(now_ms);
                         }
+                    }
+                    HalEvent::VehicleWarnings(ev) => {
+                        engine.handle_input(KodoInput::VehicleWarningsUpdated(ev), elapsed_s);
+                    }
+                    HalEvent::SafetyAndAdas(ev) => {
+                        engine.handle_input(KodoInput::SafetyAdasUpdated(ev), elapsed_s);
+                    }
+                    HalEvent::BodyLightingWipers(ev) => {
+                        engine.handle_input(KodoInput::BodyLightingWipersUpdated(ev), elapsed_s);
                     }
                     _ => {}
                 },
@@ -6064,6 +6083,23 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
         }
         while let Some(cmd) = subsys.outbox_hal.pop_front() {
             let _ = send_hal_cmd_tracked(&mut mzd, &mut hal_ack_tracker, cmd);
+        }
+
+        let warn_sig = (
+            engine.frame().warnings.active_mask,
+            matches!(
+                engine.frame().confirm_active,
+                Some(ConfirmKind::CriticalWarning { .. })
+            ),
+        );
+        if warn_sig != last_warnings_log_sig {
+            last_warnings_log_sig = warn_sig;
+            gl_log!(
+                "MZD_VEHICLE_WARNINGS: active={} mask=0x{:x} critical_modal={}",
+                engine.frame().warnings.count(),
+                warn_sig.0,
+                warn_sig.1,
+            );
         }
 
         // Re-sync live CarPlay HID/RT-touch focus right after `engine.step()` + `KodoAction`
@@ -11093,5 +11129,166 @@ mod tests {
         df.note_present_rx(500_000);
         assert_eq!(df.take_present_rx(), Some(500_000));
         assert_eq!(df.take_present_rx(), None);
+    }
+
+    #[test]
+    fn critical_warning_modal_over_live_carplay_intercepts_input_ok_and_details_cleanly() {
+        use greenlight_kodo::state::{NavRoute, WarningId};
+        use mzd_protocol::{VehicleWarningsEvent, WARN_OIL_PRESSURE, WARN_SRC_0157};
+
+        let mut engine = KodoEngine::new_live();
+        let mut subsys = GuestSubsystems::new(ButtonRouterConfig::default(), None);
+        subsys.on_continuity_connected();
+        subsys.on_continuity_event(
+            ContinuityEvent::SessionState {
+                connected: true,
+                device_name: Some("Test iPhone".into()),
+                wireless: true,
+            },
+            1_000,
+            &mut engine,
+            1.0,
+        );
+        engine.handle_input(KodoInput::CarPlayVideoReady(true), 1.0);
+        engine.handle_input(KodoInput::GoScreen(Screen::CarPlay), 1.0);
+        engine.step(1.0 / 60.0, 1.016);
+        let _ = engine.drain_actions().count();
+
+        let compute_live = |eng: &KodoEngine| -> bool {
+            let modal = eng.frame().confirm_active.is_some()
+                || !matches!(eng.frame().lifecycle_op_visible, LifecycleOpState::Idle);
+            !modal && eng.frame().screen == Screen::CarPlay && eng.frame().carplay_live
+        };
+
+        let mut touch_clock = TouchTimestampClock::new();
+        let mut multitouch = MultiTouchRouter::new();
+        let mut native_touch_down = false;
+        let mut carplay_hid = CarPlayHidState::default();
+        let hid_sender = CarPlayHidSender::open_at(PathBuf::from("/tmp/gl-crit-warn-unused.sock"));
+        let ui_rec = FlightEmitter::new("crit-warn-test");
+        let now = Instant::now();
+
+        let mut in_live_carplay = compute_live(&engine);
+        assert!(in_live_carplay);
+
+        // 1. Critical warning arrives over live CarPlay -> modal opens, in_live_carplay becomes false!
+        engine.handle_input(
+            KodoInput::VehicleWarningsUpdated(VehicleWarningsEvent {
+                valid_mask: WARN_SRC_0157,
+                warning_bits_lo: WARN_OIL_PRESSURE,
+                ..Default::default()
+            }),
+            1.1,
+        );
+        assert_eq!(
+            engine.frame().confirm_active,
+            Some(ConfirmKind::CriticalWarning {
+                id: WarningId::OilPressure
+            })
+        );
+        in_live_carplay = compute_live(&engine);
+        assert!(
+            !in_live_carplay,
+            "Critical warning modal must disarm live CarPlay HID immediately"
+        );
+
+        // 2. CommanderPush hits OK (idx 0) -> dismisses modal & restores in_live_carplay with 0 CarPlay drop!
+        dispatch_mzd_input_event(
+            MzdInputEvent::button(1_200, MzdCarKey::CommanderPush, true, 1),
+            now,
+            1_200,
+            1.2,
+            &mut in_live_carplay,
+            &mut touch_clock,
+            &mut multitouch,
+            None,
+            &mut native_touch_down,
+            &mut carplay_hid,
+            &hid_sender,
+            &ui_rec,
+            &mut subsys,
+            None,
+            &mut engine,
+            &compute_live,
+        );
+        assert_eq!(engine.frame().confirm_active, None);
+        assert_eq!(engine.frame().screen, Screen::CarPlay);
+        assert!(
+            in_live_carplay,
+            "OK must restore live CarPlay immediately with 0 screen drop"
+        );
+
+        // 3. Clear + re-trigger -> Rotate CW (`Details`) + Push -> jumps to Warning Detail & calls ReturnFromCarPlay!
+        engine.handle_input(KodoInput::ClearVehicleWarnings, 1.3);
+        engine.handle_input(
+            KodoInput::VehicleWarningsUpdated(VehicleWarningsEvent {
+                valid_mask: WARN_SRC_0157,
+                warning_bits_lo: WARN_OIL_PRESSURE,
+                ..Default::default()
+            }),
+            1.4,
+        );
+        in_live_carplay = compute_live(&engine);
+        assert!(!in_live_carplay);
+
+        dispatch_mzd_input_event(
+            MzdInputEvent::rotary(1_500, RotaryId::Commander, 1, 2),
+            now,
+            1_500,
+            1.5,
+            &mut in_live_carplay,
+            &mut touch_clock,
+            &mut multitouch,
+            None,
+            &mut native_touch_down,
+            &mut carplay_hid,
+            &hid_sender,
+            &ui_rec,
+            &mut subsys,
+            None,
+            &mut engine,
+            &compute_live,
+        );
+        assert_eq!(engine.frame().confirm_focus_idx, 1);
+
+        dispatch_mzd_input_event(
+            MzdInputEvent::button(1_600, MzdCarKey::CommanderPush, true, 3),
+            now,
+            1_600,
+            1.6,
+            &mut in_live_carplay,
+            &mut touch_clock,
+            &mut multitouch,
+            None,
+            &mut native_touch_down,
+            &mut carplay_hid,
+            &hid_sender,
+            &ui_rec,
+            &mut subsys,
+            None,
+            &mut engine,
+            &compute_live,
+        );
+        assert_eq!(engine.frame().confirm_active, None);
+        assert_eq!(engine.frame().screen, Screen::Vehicle);
+        assert_eq!(
+            engine.nav_route(),
+            NavRoute::VehicleWarningDetail(WarningId::OilPressure)
+        );
+        let acts: Vec<_> = engine.drain_actions().collect();
+        assert!(
+            acts.iter()
+                .any(|a| matches!(a, KodoAction::ReturnFromCarPlay))
+        );
+        subsys.return_from_carplay(1_600, &mut engine, 1.6);
+        assert_eq!(
+            engine.nav_route(),
+            NavRoute::VehicleWarningDetail(WarningId::OilPressure),
+            "subsys.return_from_carplay must preserve VehicleWarningDetail route"
+        );
+        assert!(
+            subsys.modes.carplay_connected(),
+            "CarPlay background session/audio must remain connected after opening Warning Details"
+        );
     }
 }

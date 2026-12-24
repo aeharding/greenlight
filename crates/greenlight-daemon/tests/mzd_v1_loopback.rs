@@ -50,8 +50,9 @@ use mzd_protocol::{
     HalEvent, HalFrame, HalHello, HalServer, INPUT_SOCK_FILE, IgnitionState, InputPhase,
     InputServer, MzdFlags, MzdInputEvent, ReverseSource, RotaryId, STATE_SHM_FILE, SimInject,
     StateShmWriter, StateSnapshot, TimeObservation, TimeSource, UsbBundleInfo, VehicleGear,
-    VehicleRegion, VehicleSettingDescriptor, VehicleSettingKey, VehicleSettingValue, VideoStandard,
-    VolumeEventOrigin, VolumeUiEvent,
+    VehicleRegion, VehicleSettingDescriptor, VehicleSettingKey, VehicleSettingValue,
+    VehicleWarningsEvent, VideoStandard, VolumeEventOrigin, VolumeUiEvent, WARN_OIL_PRESSURE,
+    WARN_SRC_0143, WARN_SRC_0157, WARN_TPMS,
 };
 use std::fs;
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -2827,6 +2828,77 @@ fn mzd_vm_cprxd_sim_greenlightd_three_process_e2e_loopback() {
     assert!(
         !cprxd_s5.contains("LOCATION_TX_ERR"),
         "expected zero LOCATION_TX_ERR in Step 5:\n{cprxd_s5}"
+    );
+
+    // Phase 2d: Real 3-process `SimInject::VehicleWarnings` (`0x0022`) -> Critical Warning modal
+    //           takeover over live CarPlay, 1-push `OK` dismiss with zero CarPlay drop, and clean
+    //           CAN clear back to 0 active warnings!
+    send_cmd_expect_ack(
+        &mut injector,
+        HalCommand::SimInject(SimInject::VehicleWarnings(VehicleWarningsEvent {
+            valid_mask: WARN_SRC_0157 | WARN_SRC_0143,
+            warning_bits_lo: WARN_OIL_PRESSURE | WARN_TPMS,
+            ..Default::default()
+        })),
+        AckStatus::Ok,
+        &mut events,
+    );
+    let gl_warn_open = wait_file_contains(
+        &gl_log_path,
+        "MZD_VEHICLE_WARNINGS: active=2 mask=0x201 critical_modal=true",
+        Duration::from_secs(4),
+    );
+    assert!(
+        !gl_warn_open.contains("UI_SCREEN: Some(CarPlay) ->"),
+        "Critical warning modal over live CarPlay must NOT drop or leave CarPlay screen:\n{gl_warn_open}"
+    );
+    // Commander Push hits default-focused `OK` (idx 0): dismisses modal cleanly & returns to live CarPlay!
+    send_cmd_expect_ack(
+        &mut injector,
+        HalCommand::SimInject(SimInject::Input(MzdInputEvent::button(
+            1_800,
+            CarKey::CommanderPush,
+            true,
+            8,
+        ))),
+        AckStatus::Ok,
+        &mut events,
+    );
+    send_cmd_expect_ack(
+        &mut injector,
+        HalCommand::SimInject(SimInject::Input(MzdInputEvent::button(
+            1_820,
+            CarKey::CommanderPush,
+            false,
+            9,
+        ))),
+        AckStatus::Ok,
+        &mut events,
+    );
+    let gl_warn_acked = wait_file_contains(
+        &gl_log_path,
+        "MZD_VEHICLE_WARNINGS: active=2 mask=0x201 critical_modal=false",
+        Duration::from_secs(4),
+    );
+    assert!(
+        !gl_warn_acked.contains("UI_SCREEN: Some(CarPlay) ->"),
+        "Dismissing Critical warning modal via OK must stay in live CarPlay with 0 screen drop:\n{gl_warn_acked}"
+    );
+    // Clear both warnings on CAN -> `greenlightd` transitions cleanly back to 0 active warnings.
+    send_cmd_expect_ack(
+        &mut injector,
+        HalCommand::SimInject(SimInject::VehicleWarnings(VehicleWarningsEvent {
+            valid_mask: WARN_SRC_0157 | WARN_SRC_0143,
+            warning_bits_lo: 0,
+            ..Default::default()
+        })),
+        AckStatus::Ok,
+        &mut events,
+    );
+    wait_file_contains(
+        &gl_log_path,
+        "MZD_VEHICLE_WARNINGS: active=0 mask=0x0 critical_modal=false",
+        Duration::from_secs(4),
     );
 
     // Phase 3: Lazy `Take Screen` idle timeout (`GREENLIGHT_LAZY_TAKE_SCREEN_SECS=1`) -> real

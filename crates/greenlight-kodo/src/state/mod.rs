@@ -19,6 +19,7 @@ mod step;
 mod touch;
 mod types;
 pub mod vehicle;
+pub mod warnings;
 
 #[cfg(test)]
 mod tests;
@@ -53,9 +54,10 @@ pub use greenlight_maps::{
     GeoCoord, PIXELS_PER_TILE, ViewportCamera, fractional_tile_to_geo, geo_to_fractional_tile,
 };
 pub use mzd_protocol::{
-    AudioEqDescriptor, AudioEqParam, CapabilitySupport, EnergyEconomyEvent, HalHello,
-    IgnitionState, MaintenanceAction, MaintenanceEvent, PowertrainTelemetry, UsbUpdateMode,
-    VehicleGear, VehicleSettingDescriptor, VehicleSettingKey, VehicleSettingValue,
+    AudioEqDescriptor, AudioEqParam, BodyLightingWipersEvent, CapabilitySupport,
+    EnergyEconomyEvent, HalHello, IgnitionState, MaintenanceAction, MaintenanceEvent,
+    PowertrainTelemetry, SafetyAdasEvent, UsbUpdateMode, VehicleGear, VehicleSettingDescriptor,
+    VehicleSettingKey, VehicleSettingValue, VehicleWarningsEvent,
 };
 pub use nav::{NAV_STACK_CAP, NavRoute, NavStack};
 pub use pose::{
@@ -70,6 +72,7 @@ pub use springs::{
 };
 pub use types::*;
 pub use vehicle::*;
+pub use warnings::*;
 
 use touch::TouchDrag;
 
@@ -187,6 +190,7 @@ pub struct KodoEngine {
     // Reusable Zero-Box Focus Confirmation Overlay (#28, #29, #55)
     pub(crate) confirm: Option<ConfirmKind>,
     pub(crate) confirm_visual: Option<ConfirmKind>,
+    pub(crate) paused_confirm: Option<ConfirmKind>,
     pub(crate) confirm_focus_right: bool,
     pub(crate) confirm_focus_idx: u8,
     pub(crate) status_notice: StackStr<64>,
@@ -232,6 +236,16 @@ pub struct KodoEngine {
     pub(crate) vehicle_maint_adjusting: bool,
     pub(crate) vehicle_maint_reset_wave: f32,
     pub(crate) vehicle_tel: KodoVehicleTelemetry,
+
+    // Read-only Vehicle Warnings (`0x0022`, `0x001B`, `0x001A`) & Critical modal dedup state
+    pub(crate) raw_vehicle_warnings: VehicleWarningsEvent,
+    pub(crate) raw_safety_adas: SafetyAdasEvent,
+    pub(crate) raw_body_lighting: BodyLightingWipersEvent,
+    pub(crate) warnings_active_mask: u64,
+    pub(crate) critical_acked_mask: u64,
+    pub(crate) warnings_list_idx: usize,
+    pub(crate) warnings_list_scroll_top: usize,
+    pub(crate) warnings_detail_id: Option<WarningId>,
 
     // FM / USB Audio
     pub(crate) audio_source: AudioSource,
@@ -401,6 +415,7 @@ impl KodoEngine {
             phone_inline_action: 0,
             confirm: None,
             confirm_visual: None,
+            paused_confirm: None,
             confirm_focus_right: false,
             confirm_focus_idx: 0,
             status_notice: StackStr::new(),
@@ -439,6 +454,14 @@ impl KodoEngine {
             vehicle_maint_adjusting: false,
             vehicle_maint_reset_wave: 0.0,
             vehicle_tel: KodoVehicleTelemetry::default(),
+            raw_vehicle_warnings: VehicleWarningsEvent::default(),
+            raw_safety_adas: SafetyAdasEvent::default(),
+            raw_body_lighting: BodyLightingWipersEvent::default(),
+            warnings_active_mask: 0,
+            critical_acked_mask: 0,
+            warnings_list_idx: 0,
+            warnings_list_scroll_top: 0,
+            warnings_detail_id: None,
             audio_source: AudioSource::Fm,
             usb_drive_state: UsbDriveState::Ready,
             fm_mode: FmMode::Presets,

@@ -145,6 +145,7 @@ impl KodoEngine {
         if awake {
             self.pending_sleep_after_reverse = false;
             self.deep_sleep_requested = false;
+            self.sync_critical_warning_modal();
             self.maybe_present_usb_os_bundle_prompt();
             if !was_awake {
                 let blocked_by_reverse = self.hw_reverse_engaged || self.screen == Screen::Reverse;
@@ -198,6 +199,15 @@ impl KodoEngine {
             ) {
                 self.confirm = None;
             }
+            if matches!(
+                self.paused_confirm,
+                Some(ConfirmKind::UsbKeyPrompt { .. } | ConfirmKind::UsbOsBundlePrompt { .. })
+            ) {
+                self.paused_confirm = None;
+            }
+            // ACC-off / sleep clears active vehicle warnings and resets the ignition-cycle
+            // critical-warning acknowledgment set cleanly.
+            self.clear_vehicle_warnings();
             self.pending_carplay_foreground = false;
             self.drag = None;
             self.home_dragging = false;
@@ -296,7 +306,9 @@ impl KodoEngine {
             // crisp at 1.0 alpha while `greenlight-daemon` reclaims `Take(Controller)` + requests
             // a fresh IDR, instead of immediately flashing the stale pre-take buffer.
             self.disarm_boot_auto_launch();
-            if self.confirm.is_some() {
+            if self.confirm.is_some()
+                && !matches!(self.confirm, Some(ConfirmKind::CriticalWarning { .. }))
+            {
                 self.confirm = None;
             }
             self.pending_carplay_foreground = true;
@@ -343,6 +355,7 @@ impl KodoEngine {
             if scr == Screen::Vehicle {
                 self.vehicle_maint_editing = false;
                 self.vehicle_maint_adjusting = false;
+                self.warnings_detail_id = None;
                 self.ensure_valid_vehicle_tab(true);
             }
         }
@@ -405,7 +418,9 @@ impl KodoEngine {
                 self.cp_enter_wait_s = 0.0;
                 self.cp_unblur_elapsed_s = 0.0;
             }
-            if self.confirm.is_some() {
+            if self.confirm.is_some()
+                && !matches!(self.confirm, Some(ConfirmKind::CriticalWarning { .. }))
+            {
                 self.confirm = None;
             }
         } else if was_carplay && scr != Screen::CarPlay && scr != Screen::Reverse {
@@ -525,6 +540,13 @@ impl KodoEngine {
                         NavRoute::Vehicle(VehicleTab::Maintenance),
                         NavRoute::VehicleMaintDetail(svc),
                     );
+                } else if self.vehicle_tab == VehicleTab::Maintenance
+                    && matches!(
+                        self.nav_stack.top(),
+                        NavRoute::VehicleWarningsList | NavRoute::VehicleWarningDetail(_)
+                    )
+                {
+                    // Preserve active Warnings List / Detail hierarchy on in-place sync.
                 } else {
                     self.nav_stack.reset_to(NavRoute::Vehicle(self.vehicle_tab));
                 }
@@ -658,6 +680,7 @@ impl KodoEngine {
                 self.pending_sleep_after_reverse = false;
                 self.set_awake(false);
             } else {
+                self.sync_critical_warning_modal();
                 self.maybe_present_usb_os_bundle_prompt();
             }
         }
@@ -728,6 +751,8 @@ impl KodoEngine {
             self.set_awake(true);
         }
         // FMVSS 111: dismiss any non-SSP confirmation overlay & inline phone expansion at 0 ms!
+        // Note: `CriticalWarning` is suppressed WITHOUT marking acknowledged, so if it remains
+        // active on CAN when Reverse disengages, `sync_critical_warning_modal()` re-surfaces it!
         self.collapse_expanded_phone(true);
         if matches!(
             self.confirm,
@@ -738,9 +763,13 @@ impl KodoEngine {
                     | ConfirmKind::UsbUpdateConfirm { .. }
                     | ConfirmKind::UsbOsBundlePrompt { .. }
                     | ConfirmKind::MaintenanceReset { .. }
+                    | ConfirmKind::CriticalWarning { .. }
             )
         ) {
             self.confirm = None;
+        }
+        if !matches!(self.paused_confirm, Some(ConfirmKind::SspPasskey { .. })) {
+            self.paused_confirm = None;
         }
         if self.screen != Screen::Reverse {
             self.prev_screen = self.screen;
@@ -905,6 +934,7 @@ impl KodoEngine {
                 self.springs.rev_w.snap(0.0);
             }
         }
+        self.sync_critical_warning_modal();
     }
 
     pub(super) fn snap_native_plane_weights(&mut self, dest: Screen) {

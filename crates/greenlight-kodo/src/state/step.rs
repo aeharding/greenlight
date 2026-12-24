@@ -441,12 +441,7 @@ impl KodoEngine {
         if let Some(kind) = self.confirm {
             self.springs.confirm_focus_y.target =
                 crate::layout::confirm_action_y(kind.action_count(), self.confirm_focus_idx);
-            self.springs.confirm_danger.target =
-                if kind.is_destructive_action(self.confirm_focus_idx) {
-                    1.0
-                } else {
-                    0.0
-                };
+            self.springs.confirm_danger.target = kind.beam_danger_target(self.confirm_focus_idx);
         }
 
         // Safety Rule (FMVSS 111): Reverse suppresses all modals/inline actions at 0 ms; `rev_w` is driven
