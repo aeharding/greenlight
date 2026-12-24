@@ -549,9 +549,22 @@ impl KodoEngine {
                         self.paused_confirm = None;
                     }
                 }
-                if prev_ig == IgnitionState::Run && ignition == IgnitionState::Off {
-                    self.critical_acked_mask = 0;
-                    self.sync_critical_warning_modal();
+                if ignition == IgnitionState::Run {
+                    self.ignition_run_observed = true;
+                    if self.critical_ack_reset_on_next_run {
+                        self.critical_ack_reset_on_next_run = false;
+                        self.critical_acked_mask = 0;
+                        self.sync_critical_warning_modal();
+                    }
+                } else if prev_ig == IgnitionState::Run
+                    && (self.ignition_run_observed || self.critical_acked_mask != 0)
+                {
+                    // Defer clearing the critical-warning acknowledgment set until the next
+                    // `IgnitionState::Run` so engine shutdown (`Run -> Off` or `Run -> Acc -> Off`)
+                    // never spuriously re-pops already-acknowledged engine-off telltales while
+                    // still resetting cleanly across `Run -> Off -> Run`, `Run -> Acc -> Off -> Run`,
+                    // and `Run -> Acc -> Run` cycles (without double-alerting initial `Acc -> Run`).
+                    self.critical_ack_reset_on_next_run = true;
                 }
                 if ignition != IgnitionState::Run
                     && self.screen == Screen::Settings

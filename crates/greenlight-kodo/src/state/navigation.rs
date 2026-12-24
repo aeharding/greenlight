@@ -853,6 +853,7 @@ impl KodoEngine {
                     ReverseExitPhase::Idle
                 };
                 self.springs.rev_w.snap(0.0);
+                self.sync_critical_warning_modal();
                 return;
             }
             self.screen = Screen::CarPlay;

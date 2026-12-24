@@ -889,6 +889,8 @@ impl KodoEngine {
         self.raw_body_lighting = BodyLightingWipersEvent::default();
         self.warnings_active_mask = 0;
         self.critical_acked_mask = 0;
+        self.ignition_run_observed = false;
+        self.critical_ack_reset_on_next_run = false;
         self.warnings_list_idx = 0;
         self.warnings_list_scroll_top = 0;
         self.warnings_detail_id = None;
@@ -1005,6 +1007,8 @@ impl KodoEngine {
             first_unacked_critical(self.warnings_active_mask, self.critical_acked_mask)
         {
             self.open_confirm(ConfirmKind::CriticalWarning { id: next_id });
+        } else {
+            self.try_restore_paused_confirm();
         }
     }
 

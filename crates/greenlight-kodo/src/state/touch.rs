@@ -969,11 +969,15 @@ impl KodoEngine {
                             self.navigate_back();
                             return;
                         }
-                        if HIT_WARNING_DETAIL_PREV.contains(x, y) {
+                        if HIT_WARNING_DETAIL_PREV.contains_half_open(d.x0, d.y0)
+                            && HIT_WARNING_DETAIL_PREV.contains_half_open(x, y)
+                        {
                             self.step_warning_detail(-1);
                             return;
                         }
-                        if HIT_WARNING_DETAIL_NEXT.contains(x, y) {
+                        if HIT_WARNING_DETAIL_NEXT.contains_half_open(d.x0, d.y0)
+                            && HIT_WARNING_DETAIL_NEXT.contains_half_open(x, y)
+                        {
                             self.step_warning_detail(1);
                             return;
                         }

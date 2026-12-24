@@ -11507,17 +11507,16 @@ fn warnings_critical_modal_dedup_queue_can_clear_reverse_preemption_and_paused_c
     eng.cancel_confirm();
     assert_eq!(eng.frame().confirm_active, None);
 
-    // 7. Ignition Run -> Off resets ack set so next Ignition Run alerts again cleanly.
+    // 7. Ignition shutdown (`Run -> Off`) MUST NOT spuriously re-pop an acked warning while awake;
+    //    the next `IgnitionState::Run` resets the ack set cleanly and re-alerts if still active.
     eng.handle_input(KodoInput::IgnitionStateChanged(IgnitionState::Run), 6.2);
     eng.handle_input(KodoInput::IgnitionStateChanged(IgnitionState::Off), 6.3);
-    eng.handle_input(
-        KodoInput::VehicleWarningsUpdated(VehicleWarningsEvent {
-            valid_mask: WARN_SRC_0157 | WARN_SRC_0143,
-            warning_bits_lo: WARN_OIL_PRESSURE | WARN_TPMS,
-            ..Default::default()
-        }),
-        6.4,
+    assert_eq!(
+        eng.frame().confirm_active,
+        None,
+        "Run -> Off while awake must NOT spuriously re-pop an acknowledged Critical warning"
     );
+    eng.handle_input(KodoInput::IgnitionStateChanged(IgnitionState::Run), 6.35);
     assert_eq!(
         eng.frame().confirm_active,
         Some(ConfirmKind::CriticalWarning {
@@ -11840,4 +11839,321 @@ fn warnings_list_detail_scroll_windowing_live_mutations_and_zero_speed_lockout()
         eng.frame().vehicle_maint_focus_row,
         VEHICLE_MAINT_WARNINGS_ROW
     );
+}
+
+#[test]
+fn warnings_audit_regressions_paused_confirm_ignition_cycles_hardkeys_and_detail_touch() {
+    use crate::layout::{HIT_WARNING_DETAIL_NEXT, HIT_WARNING_DETAIL_PREV};
+    use mzd_protocol::{
+        BODY_VALID_LIGHTS_WIPERS, BodyLightingWipersEvent, IgnitionState, VehicleWarningsEvent,
+        WARN_OIL_PRESSURE, WARN_SRC_0143, WARN_SRC_0157, WARN_TPMS,
+    };
+
+    let ssp = ConfirmKind::SspPasskey {
+        passkey: 482_910,
+        device_name: StackStr::from_str_trunc("Driver iPhone"),
+    };
+    let crit_oil = VehicleWarningsEvent {
+        valid_mask: WARN_SRC_0157,
+        warning_bits_lo: WARN_OIL_PRESSURE,
+        ..Default::default()
+    };
+    let clear_oil = VehicleWarningsEvent {
+        valid_mask: WARN_SRC_0157,
+        warning_bits_lo: 0,
+        ..Default::default()
+    };
+
+    // 1a. Paused SspPasskey across Reverse preemption when Critical clears during Reverse
+    //     (both normal CarPlay return and `!carplay_live` fallback return path).
+    for carplay_drops_in_reverse in [false, true] {
+        let mut eng = wake_engine();
+        eng.handle_input(KodoInput::CarPlayConnected(true), 1.0);
+        eng.handle_input(KodoInput::CarPlayVideoReady(true), 1.0);
+        eng.handle_input(KodoInput::GoScreen(Screen::CarPlay), 1.0);
+        eng.open_confirm(ssp);
+        eng.handle_input(KodoInput::VehicleWarningsUpdated(crit_oil), 1.1);
+        assert_eq!(
+            eng.frame().confirm_active,
+            Some(ConfirmKind::CriticalWarning {
+                id: WarningId::OilPressure
+            })
+        );
+        eng.handle_input(KodoInput::ReverseChanged { engaged: true }, 1.2);
+        assert_eq!(eng.frame().confirm_active, None);
+        if carplay_drops_in_reverse {
+            eng.handle_input(KodoInput::CarPlayConnected(false), 1.25);
+        }
+        eng.handle_input(KodoInput::VehicleWarningsUpdated(clear_oil), 1.3);
+        eng.handle_input(KodoInput::ReverseChanged { engaged: false }, 1.4);
+        assert_eq!(
+            eng.frame().confirm_active,
+            Some(ssp),
+            "paused SspPasskey must restore on Reverse exit (cp_drop={carplay_drops_in_reverse})"
+        );
+    }
+
+    // 1b. Paused SspPasskey across LifecycleOpState::InProgress -> Idle preemption.
+    {
+        let mut eng = wake_engine();
+        eng.open_confirm(ssp);
+        eng.handle_input(KodoInput::VehicleWarningsUpdated(crit_oil), 1.1);
+        assert_eq!(
+            eng.frame().confirm_active,
+            Some(ConfirmKind::CriticalWarning {
+                id: WarningId::OilPressure
+            })
+        );
+        let mut op_ui = eng.frame().lifecycle;
+        op_ui.op_state = LifecycleOpState::InProgress {
+            op: LifecycleOpKind::UsbUpdate,
+            progress_pct: Some(50),
+        };
+        eng.handle_input(KodoInput::SystemLifecycleUpdated(op_ui), 1.2);
+        assert_eq!(eng.frame().confirm_active, None);
+        eng.handle_input(KodoInput::VehicleWarningsUpdated(clear_oil), 1.3);
+        op_ui.op_state = LifecycleOpState::Idle;
+        eng.handle_input(KodoInput::SystemLifecycleUpdated(op_ui), 1.4);
+        assert_eq!(
+            eng.frame().confirm_active,
+            Some(ssp),
+            "paused SspPasskey must restore once LifecycleOpState returns to Idle"
+        );
+    }
+
+    // 1c. Paused SspPasskey across WakeSleep(false) -> WakeSleep(true).
+    {
+        let mut eng = wake_engine();
+        eng.open_confirm(ssp);
+        eng.handle_input(KodoInput::VehicleWarningsUpdated(crit_oil), 1.1);
+        eng.handle_input(KodoInput::WakeSleep { awake: false }, 1.2);
+        assert_eq!(eng.frame().confirm_active, None);
+        eng.handle_input(KodoInput::WakeSleep { awake: true }, 1.5);
+        assert_eq!(
+            eng.frame().confirm_active,
+            Some(ssp),
+            "paused SspPasskey must restore cleanly on wake after sleep cleared CriticalWarning"
+        );
+    }
+
+    // 2. Ignition cycles: initial Unknown/Acc -> Run must NOT double-alert; Run -> Off / Run -> Acc
+    //    must NOT spuriously pop while shutting down; Run -> Off -> Run, Run -> Acc -> Off -> Run,
+    //    and Run -> Acc -> Run MUST all reset acks on the next Run!
+    {
+        let mut eng = wake_engine();
+        eng.handle_input(KodoInput::IgnitionStateChanged(IgnitionState::Acc), 1.0);
+        eng.handle_input(KodoInput::VehicleWarningsUpdated(crit_oil), 1.1);
+        assert_eq!(
+            eng.frame().confirm_active,
+            Some(ConfirmKind::CriticalWarning {
+                id: WarningId::OilPressure
+            })
+        );
+        eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), 1.2);
+        assert_eq!(eng.frame().confirm_active, None);
+
+        // Initial Acc -> Run (never previously Run): must NOT double-alert!
+        eng.handle_input(KodoInput::IgnitionStateChanged(IgnitionState::Run), 1.3);
+        assert_eq!(eng.frame().confirm_active, None);
+
+        // Cycle A: Run -> Off (no spurious popup!) -> Run (resets & re-alerts!).
+        eng.handle_input(KodoInput::IgnitionStateChanged(IgnitionState::Off), 1.4);
+        assert_eq!(eng.frame().confirm_active, None);
+        eng.handle_input(KodoInput::IgnitionStateChanged(IgnitionState::Run), 1.5);
+        assert_eq!(
+            eng.frame().confirm_active,
+            Some(ConfirmKind::CriticalWarning {
+                id: WarningId::OilPressure
+            })
+        );
+        eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), 1.6);
+        assert_eq!(eng.frame().confirm_active, None);
+
+        // Cycle B: Run -> Acc -> Off (no spurious popup at Acc or Off!) -> Run (resets & re-alerts!).
+        eng.handle_input(KodoInput::IgnitionStateChanged(IgnitionState::Acc), 1.7);
+        assert_eq!(eng.frame().confirm_active, None);
+        eng.handle_input(KodoInput::IgnitionStateChanged(IgnitionState::Off), 1.8);
+        assert_eq!(eng.frame().confirm_active, None);
+        eng.handle_input(KodoInput::IgnitionStateChanged(IgnitionState::Run), 1.9);
+        assert_eq!(
+            eng.frame().confirm_active,
+            Some(ConfirmKind::CriticalWarning {
+                id: WarningId::OilPressure
+            })
+        );
+        eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), 2.0);
+        assert_eq!(eng.frame().confirm_active, None);
+
+        // Cycle C: Run -> Acc -> Run (stall / refuel restart without Off -> resets & re-alerts!).
+        eng.handle_input(KodoInput::IgnitionStateChanged(IgnitionState::Acc), 2.1);
+        assert_eq!(eng.frame().confirm_active, None);
+        eng.handle_input(KodoInput::IgnitionStateChanged(IgnitionState::Run), 2.2);
+        assert_eq!(
+            eng.frame().confirm_active,
+            Some(ConfirmKind::CriticalWarning {
+                id: WarningId::OilPressure
+            })
+        );
+    }
+
+    // 3. HardKey::Nav & HardKey::Music with 1 and 2 queued Critical warnings over live CarPlay:
+    //    MUST dismiss/advance modal cleanly without emitting FocusCarPlay/ReturnFromCarPlay or
+    //    switching screen underneath the modal!
+    for key in [HardKey::Nav, HardKey::Music] {
+        // 3a. 1 active Critical warning over live CarPlay
+        let mut eng = wake_engine();
+        eng.handle_input(KodoInput::CarPlayConnected(true), 1.0);
+        eng.handle_input(KodoInput::CarPlayVideoReady(true), 1.0);
+        eng.handle_input(KodoInput::GoScreen(Screen::CarPlay), 1.0);
+        eng.handle_input(KodoInput::VehicleWarningsUpdated(crit_oil), 1.1);
+        let _ = eng.drain_actions().count();
+        eng.handle_input(KodoInput::KeyPress(key), 1.2);
+        let acts: Vec<_> = eng.drain_actions().collect();
+        assert_eq!(
+            eng.frame().confirm_active,
+            None,
+            "{key:?} must dismiss modal"
+        );
+        assert_eq!(
+            eng.frame().screen,
+            Screen::CarPlay,
+            "{key:?} dismissing Critical modal must keep Screen::CarPlay"
+        );
+        assert!(
+            acts.iter().all(|a| !matches!(
+                a,
+                KodoAction::ReturnFromCarPlay | KodoAction::FocusCarPlay { .. }
+            )),
+            "{key:?} dismissing Critical modal must not leak CarPlay navigation: {acts:?}"
+        );
+
+        // 3b. 2 queued Critical warnings over live CarPlay
+        let mut eng2 = wake_engine();
+        eng2.handle_input(KodoInput::CarPlayConnected(true), 1.0);
+        eng2.handle_input(KodoInput::CarPlayVideoReady(true), 1.0);
+        eng2.handle_input(KodoInput::GoScreen(Screen::CarPlay), 1.0);
+        eng2.handle_input(KodoInput::VehicleWarningsUpdated(crit_oil), 1.1);
+        eng2.handle_input(
+            KodoInput::BodyLightingWipersUpdated(BodyLightingWipersEvent {
+                valid_mask: BODY_VALID_LIGHTS_WIPERS,
+                brake_fluid_level: 1,
+                ..Default::default()
+            }),
+            1.15,
+        );
+        let _ = eng2.drain_actions().count();
+        eng2.handle_input(KodoInput::KeyPress(key), 1.2);
+        let acts2: Vec<_> = eng2.drain_actions().collect();
+        assert_eq!(
+            eng2.frame().confirm_active,
+            Some(ConfirmKind::CriticalWarning {
+                id: WarningId::BrakeFluidLow
+            }),
+            "{key:?} must advance to next queued Critical warning"
+        );
+        assert_eq!(
+            eng2.frame().screen,
+            Screen::CarPlay,
+            "{key:?} must not switch screen underneath queued Critical warning"
+        );
+        assert!(
+            acts2.iter().all(|a| !matches!(
+                a,
+                KodoAction::ReturnFromCarPlay | KodoAction::FocusCarPlay { .. }
+            )),
+            "{key:?} must not emit CarPlay actions under queued Critical warning: {acts2:?}"
+        );
+    }
+
+    // 4. Warning Detail Prev/Next touch geometry (right edge of `"‹ Prev"` at x=654.0 + dot split
+    //    at x=672.0) and Down==Up guard rejecting cross-drags from Prev to Next!
+    {
+        let mut eng = wake_engine();
+        eng.handle_input(
+            KodoInput::VehicleWarningsUpdated(VehicleWarningsEvent {
+                valid_mask: WARN_SRC_0157 | WARN_SRC_0143,
+                warning_bits_lo: WARN_OIL_PRESSURE | WARN_TPMS,
+                ..Default::default()
+            }),
+            1.0,
+        );
+        eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), 1.05); // OK
+        eng.handle_input(KodoInput::GoScreen(Screen::Vehicle), 1.1);
+        eng.open_vehicle_warning_detail(WarningId::OilPressure);
+        assert_eq!(
+            eng.nav_route(),
+            NavRoute::VehicleWarningDetail(WarningId::OilPressure)
+        );
+
+        // Drag starting inside Prev and ending inside Next -> MUST NOT fire Next or Prev!
+        let (px, py) = HIT_WARNING_DETAIL_PREV.center();
+        let (nx, ny) = HIT_WARNING_DETAIL_NEXT.center();
+        eng.handle_input(
+            KodoInput::Touch {
+                kind: TouchEventKind::Down,
+                x: px,
+                y: py,
+            },
+            1.2,
+        );
+        eng.handle_input(
+            KodoInput::Touch {
+                kind: TouchEventKind::Up,
+                x: nx,
+                y: ny,
+            },
+            1.22,
+        );
+        assert_eq!(
+            eng.nav_route(),
+            NavRoute::VehicleWarningDetail(WarningId::OilPressure),
+            "cross-drag from Prev to Next must not trigger navigation"
+        );
+
+        // Tap right edge of `"‹ Prev"` glyph (`x = 654.0`, `y = 438.0`) -> steps Prev cleanly!
+        eng.handle_input(
+            KodoInput::Touch {
+                kind: TouchEventKind::Down,
+                x: 654.0,
+                y: 438.0,
+            },
+            1.3,
+        );
+        eng.handle_input(
+            KodoInput::Touch {
+                kind: TouchEventKind::Up,
+                x: 654.0,
+                y: 438.0,
+            },
+            1.32,
+        );
+        assert_eq!(
+            eng.nav_route(),
+            NavRoute::VehicleWarningDetail(WarningId::Tpms),
+            "tapping right edge of '‹ Prev' at x=654 must trigger Prev"
+        );
+
+        // Tap separator center (`x = 672.0`, `y = 438.0`) -> belongs cleanly to Next!
+        eng.handle_input(
+            KodoInput::Touch {
+                kind: TouchEventKind::Down,
+                x: 672.0,
+                y: 438.0,
+            },
+            1.4,
+        );
+        eng.handle_input(
+            KodoInput::Touch {
+                kind: TouchEventKind::Up,
+                x: 672.0,
+                y: 438.0,
+            },
+            1.42,
+        );
+        assert_eq!(
+            eng.nav_route(),
+            NavRoute::VehicleWarningDetail(WarningId::OilPressure),
+            "tapping x=672.0 boundary must trigger Next cleanly"
+        );
+    }
 }

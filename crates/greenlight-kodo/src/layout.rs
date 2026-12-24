@@ -675,9 +675,10 @@ pub const HIT_VEHICLE_SUBPAGE_BACK: HitRect = HitRect::from_bounds(0.0, 0.0, 220
 pub const WARNINGS_LIST_ROW_X0: f32 = 34.0;
 pub const WARNINGS_LIST_ROW_X1: f32 = 766.0;
 pub const WARNINGS_LIST_VISIBLE_ROWS: usize = 4;
-/// Proposal B Warning Detail bottom-right `‹ Prev` & `Next ›` touch hit-rects (`>= 100×56 px`).
-pub const HIT_WARNING_DETAIL_PREV: HitRect = HitRect::from_bounds(552.0, 412.0, 652.0, 468.0);
-pub const HIT_WARNING_DETAIL_NEXT: HitRect = HitRect::from_bounds(654.0, 412.0, 764.0, 468.0);
+/// Proposal B Warning Detail bottom-right `‹ Prev` & `Next ›` touch hit-rects (`120×56` / `100×56 px`),
+/// split cleanly at the `·` separator center (`x = 672.0`) between `"‹ Prev"` (`602..655`) and `"Next ›"` (`691..744`).
+pub const HIT_WARNING_DETAIL_PREV: HitRect = HitRect::from_bounds(552.0, 412.0, 672.0, 468.0);
+pub const HIT_WARNING_DETAIL_NEXT: HitRect = HitRect::from_bounds(672.0, 412.0, 772.0, 468.0);
 /// Inline drill-down Distance/Time slider track X endpoints (`124 px` wide, exact `v3.0` match).
 pub const VEHICLE_MAINT_SLIDER_X0: f32 = 516.0;
 pub const VEHICLE_MAINT_SLIDER_X1: f32 = 640.0;
@@ -1088,6 +1089,14 @@ mod tests {
                 "Warning detail Prev and Next hit rects must not overlap"
             );
         }
+        // Verify exact visual glyph spans of `"‹ Prev   ·   Next ›"` (`18 px Medium`, right @ 744)
+        // land cleanly inside their respective half-open touch targets without clipping.
+        assert!(HIT_WARNING_DETAIL_PREV.contains_half_open(602.3, 438.0));
+        assert!(HIT_WARNING_DETAIL_PREV.contains_half_open(654.8, 438.0));
+        assert!(!HIT_WARNING_DETAIL_PREV.contains_half_open(672.0, 438.0));
+        assert!(HIT_WARNING_DETAIL_NEXT.contains_half_open(672.0, 438.0));
+        assert!(HIT_WARNING_DETAIL_NEXT.contains_half_open(690.7, 438.0));
+        assert!(HIT_WARNING_DETAIL_NEXT.contains_half_open(744.0, 438.0));
         for count in [1usize, 3, 4, 5] {
             for r_i in 0..count {
                 let r = vehicle_maint_edit_row_rect(r_i, count);

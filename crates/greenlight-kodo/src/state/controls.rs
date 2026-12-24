@@ -2,12 +2,12 @@
 
 use super::nav::NavRoute;
 use super::{
-    AudioSource, AudioStream, BootVeilPhase, EconomyChartView, FM_PRESETS, FmMode, HOME_ITEMS,
-    HOME_STOP_CARPLAY, HOME_STOP_FM, HOME_STOP_MAPS, HOME_STOP_SETTINGS, HOME_STOP_VEHICLE,
-    HardKey, KM_PER_MILE, KodoAction, KodoEngine, KodoMaintenanceSchedules, LifecycleOpState,
-    MaintenanceAction, MaintenanceEditRowKind, MaintenanceServiceId, MapGuidanceUiState,
-    PAIRING_WINDOW_SECS, Screen, SettingKind, SettingsRowAction, SettingsZone, StandbyMode,
-    VehicleTab, VehicleZone,
+    AudioSource, AudioStream, BootVeilPhase, ConfirmKind, EconomyChartView, FM_PRESETS, FmMode,
+    HOME_ITEMS, HOME_STOP_CARPLAY, HOME_STOP_FM, HOME_STOP_MAPS, HOME_STOP_SETTINGS,
+    HOME_STOP_VEHICLE, HardKey, KM_PER_MILE, KodoAction, KodoEngine, KodoMaintenanceSchedules,
+    LifecycleOpState, MaintenanceAction, MaintenanceEditRowKind, MaintenanceServiceId,
+    MapGuidanceUiState, PAIRING_WINDOW_SECS, Screen, SettingKind, SettingsRowAction, SettingsZone,
+    StandbyMode, VehicleTab, VehicleZone,
 };
 
 impl KodoEngine {
@@ -843,7 +843,12 @@ impl KodoEngine {
                     return;
                 }
                 if self.confirm.is_some() {
+                    let was_critical =
+                        matches!(self.confirm, Some(ConfirmKind::CriticalWarning { .. }));
                     self.cancel_confirm();
+                    if was_critical || self.confirm.is_some() {
+                        return;
+                    }
                 }
                 self.dismiss_boot_veil_to_home(true);
                 self.disarm_boot_auto_launch();
@@ -886,7 +891,12 @@ impl KodoEngine {
                     return;
                 }
                 if self.confirm.is_some() {
+                    let was_critical =
+                        matches!(self.confirm, Some(ConfirmKind::CriticalWarning { .. }));
                     self.cancel_confirm();
+                    if was_critical || self.confirm.is_some() {
+                        return;
+                    }
                 }
                 self.dismiss_boot_veil_to_home(true);
                 self.disarm_boot_auto_launch();
