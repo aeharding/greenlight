@@ -11697,4 +11697,89 @@ mod tests {
         assert_eq!(engine.frame().screen, Screen::CarPlay);
         assert!(in_live_carplay);
     }
+
+    #[test]
+    fn ssp_request_b_during_reverse_does_not_reject_brand_new_pending_ssp_addr() {
+        use greenlight_kodo::state::WarningId;
+        use mzd_protocol::{VehicleWarningsEvent, WARN_OIL_PRESSURE, WARN_SRC_0157};
+
+        let mut engine = KodoEngine::new_live();
+        // 1. Phone A SSP arrives -> pending_ssp_addr = "AA:AA"
+        let mut pending_ssp_addr = Some("AA:AA".to_string());
+        assert_eq!(pending_ssp_addr.as_deref(), Some("AA:AA"));
+        apply_bt_ssp_to_kodo(&mut engine, "Phone A", 111_111, 1.0);
+        let _ = engine.drain_actions().count();
+
+        // 2. CriticalWarning arrives (stashes Phone A in paused_confirm), then Reverse engages!
+        engine.handle_input(
+            KodoInput::VehicleWarningsUpdated(VehicleWarningsEvent {
+                valid_mask: WARN_SRC_0157,
+                warning_bits_lo: WARN_OIL_PRESSURE,
+                ..Default::default()
+            }),
+            1.1,
+        );
+        assert_eq!(
+            engine.frame().confirm_active,
+            Some(ConfirmKind::CriticalWarning {
+                id: WarningId::OilPressure
+            })
+        );
+        engine.handle_input(KodoInput::ReverseChanged { engaged: true }, 1.2);
+        engine.handle_input(
+            KodoInput::VehicleWarningsUpdated(VehicleWarningsEvent {
+                valid_mask: WARN_SRC_0157,
+                warning_bits_lo: 0,
+                ..Default::default()
+            }),
+            1.25,
+        );
+        let _ = engine.drain_actions().count();
+
+        // 3. Brand-new Phone B SSP arrives during Reverse: supervisor overwrites pending_ssp_addr
+        //    to "BB:BB" BEFORE calling apply_bt_ssp_to_kodo!
+        pending_ssp_addr = Some("BB:BB".to_string());
+        apply_bt_ssp_to_kodo(&mut engine, "Phone B", 222_222, 1.3);
+
+        // Drain actions exactly as supervisor.rs:5856 does: MUST NOT pop/reject "BB:BB"!
+        for act in engine.drain_actions() {
+            if let KodoAction::RespondSspConfirm { accepted } = act {
+                let addr = pending_ssp_addr.take();
+                panic!(
+                    "brand-new BtSspRequest(B) must NEVER emit RespondSspConfirm(accepted={accepted}) for addr={addr:?}"
+                );
+            }
+        }
+        assert_eq!(
+            pending_ssp_addr.as_deref(),
+            Some("BB:BB"),
+            "pending_ssp_addr for Phone B must stay intact for user confirmation after Reverse exits"
+        );
+
+        // 4. Reverse exits -> Phone B passkey appears cleanly; user accepts -> sends accepted=true for "BB:BB"!
+        engine.handle_input(KodoInput::ReverseChanged { engaged: false }, 1.4);
+        assert!(
+            matches!(
+                engine.frame().confirm_active,
+                Some(ConfirmKind::SspPasskey {
+                    passkey: 222_222,
+                    device_name,
+                }) if device_name.as_str() == "Phone B"
+            ),
+            "expected Phone B SspPasskey after Reverse exit, got {:?}",
+            engine.frame().confirm_active
+        );
+        engine.handle_input(KodoInput::CommanderRotate(1), 1.5); // focus Pair
+        engine.handle_input(
+            KodoInput::KeyPress(greenlight_kodo::state::HardKey::CommanderPush),
+            1.55,
+        );
+        let mut responded = None;
+        for act in engine.drain_actions() {
+            if let KodoAction::RespondSspConfirm { accepted } = act {
+                responded = Some((pending_ssp_addr.take(), accepted));
+            }
+        }
+        assert_eq!(responded, Some((Some("BB:BB".to_string()), true)));
+    }
 }

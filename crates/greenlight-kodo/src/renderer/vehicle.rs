@@ -3937,7 +3937,7 @@ impl KodoRenderer {
                 722.0,
                 cy,
                 FontWeight::Semibold,
-                16.0,
+                18.0,
                 TextAlign::Right,
                 rgba(pal_rgb, (if foc { 1.0 } else { 0.56 }) * text_a),
             );

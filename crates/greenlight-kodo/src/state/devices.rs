@@ -141,8 +141,12 @@ impl KodoEngine {
             self.connecting_hold = Some((dev.name, CONNECT_HANDOFF_HOLD_SECS));
             self.carplay_device_name = dev.name;
         }
+        if matches!(self.paused_confirm, Some(ConfirmKind::SspPasskey { .. })) {
+            self.paused_confirm = None;
+        }
         if matches!(self.confirm, Some(ConfirmKind::SspPasskey { .. })) {
             self.confirm = None;
+            self.sync_critical_warning_modal();
         }
         if self.pairing_horizon_open {
             self.home_idx = HOME_STOP_CARPLAY;
@@ -594,8 +598,12 @@ impl KodoEngine {
                 d.connecting = false;
             }
             self.standby_wait_elapsed_s = 0.0;
+            if matches!(self.paused_confirm, Some(ConfirmKind::SspPasskey { .. })) {
+                self.paused_confirm = None;
+            }
             if matches!(self.confirm, Some(ConfirmKind::SspPasskey { .. })) {
                 self.confirm = None;
+                self.sync_critical_warning_modal();
             }
             // Simplified Zero-Hijack Boot Auto-Launch Latch (Drive #8):
             // Open live CarPlay automatically ONLY when:

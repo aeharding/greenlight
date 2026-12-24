@@ -311,6 +311,9 @@ impl KodoEngine {
             {
                 self.confirm = None;
             }
+            if self.screen != Screen::Reverse {
+                self.replace_paused_confirm(None);
+            }
             self.pending_carplay_foreground = true;
             self.push_action(KodoAction::FocusCarPlay {
                 deep_link_maps: false,
@@ -422,6 +425,9 @@ impl KodoEngine {
                 && !matches!(self.confirm, Some(ConfirmKind::CriticalWarning { .. }))
             {
                 self.confirm = None;
+            }
+            if prev_screen != Screen::Reverse {
+                self.replace_paused_confirm(None);
             }
         } else if was_carplay && scr != Screen::CarPlay && scr != Screen::Reverse {
             // Symmetric `320 ms easeOutCubic` CarPlay -> Greenlight exit:

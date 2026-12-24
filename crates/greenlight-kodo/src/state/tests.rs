@@ -12202,8 +12202,8 @@ fn warnings_audit_regressions_paused_confirm_ignition_cycles_hardkeys_and_detail
         let acts: Vec<_> = eng2.drain_actions().collect();
         assert!(
             acts.iter()
-                .any(|a| matches!(a, KodoAction::RespondSspConfirm { accepted: false })),
-            "opening SspPasskey(B) must decline superseded paused SspPasskey(A): {acts:?}"
+                .all(|a| !matches!(a, KodoAction::RespondSspConfirm { accepted: false })),
+            "opening SspPasskey(B) must NOT emit RespondSspConfirm(false) that would decline brand-new B: {acts:?}"
         );
         // FMVSS 111 suppresses confirm_active visually while Reverse is engaged, then reveals B on exit!
         assert_eq!(eng2.frame().confirm_active, None);
@@ -12215,6 +12215,24 @@ fn warnings_audit_regressions_paused_confirm_ignition_cycles_hardkeys_and_detail
             None,
             "closing SspPasskey(B) must NOT resurrect superseded ghost SspPasskey(A)"
         );
+
+        // Conversely, opening a non-SSP confirm while SspPasskey(A) is paused (e.g. during sleep)
+        // MUST emit RespondSspConfirm(false) so BlueZ is not left dangling!
+        let mut eng3 = wake_engine();
+        eng3.open_confirm(ssp_a);
+        eng3.handle_input(KodoInput::VehicleWarningsUpdated(crit_oil), 1.1);
+        eng3.handle_input(KodoInput::WakeSleep { awake: false }, 1.2);
+        let _ = eng3.drain_actions().count();
+        eng3.open_confirm(ConfirmKind::ClearPairings);
+        let acts3: Vec<_> = eng3.drain_actions().collect();
+        assert!(
+            acts3
+                .iter()
+                .any(|a| matches!(a, KodoAction::RespondSspConfirm { accepted: false })),
+            "non-SSP confirm superseding paused SspPasskey(A) must decline A cleanly: {acts3:?}"
+        );
+        eng3.cancel_confirm();
+        assert_eq!(eng3.frame().confirm_active, None);
     }
 
     // 6. IgnitionState::Start cranking (`Run -> Start -> Run`) MUST NOT re-pop acknowledged
@@ -12320,5 +12338,62 @@ fn warnings_audit_regressions_paused_confirm_ignition_cycles_hardkeys_and_detail
             NavRoute::VehicleWarningsList,
             "cross-border drift from row 0 into row 1 must NOT open row 1"
         );
+    }
+
+    // 8. Pairing completion (`on_new_bt_device_paired_named`) & `CarPlayConnected(true)` MUST
+    //    clear any stashed `SspPasskey` in `paused_confirm` so dismissing a CriticalWarning never
+    //    resurrects a dead pairing prompt.
+    {
+        let mut eng = wake_engine();
+        eng.open_confirm(ssp);
+        eng.handle_input(KodoInput::VehicleWarningsUpdated(crit_oil), 1.1);
+        eng.on_new_bt_device_paired_named(Some("Driver iPhone"));
+        eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), 1.2); // OK
+        assert_eq!(
+            eng.frame().confirm_active,
+            None,
+            "completed BT pairing must clear paused SspPasskey without resurrecting it"
+        );
+
+        let mut eng2 = wake_engine();
+        eng2.open_confirm(ssp);
+        eng2.handle_input(KodoInput::VehicleWarningsUpdated(crit_oil), 1.1);
+        eng2.handle_input(KodoInput::CarPlayConnected(true), 1.2);
+        eng2.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), 1.3); // OK
+        assert_eq!(
+            eng2.frame().confirm_active,
+            None,
+            "CarPlayConnected(true) must clear paused SspPasskey without resurrecting it"
+        );
+    }
+
+    // 9. Entering `Screen::CarPlay` (both direct and post-IDR gated) while `CriticalWarning` is
+    //    open MUST clear screen-scoped modals (`ClearPairings`, `MaintenanceReset`) from
+    //    `paused_confirm` so dismissing `CriticalWarning` never pops them over live CarPlay!
+    {
+        for post_idr_gate in [false, true] {
+            let mut eng = wake_engine();
+            eng.handle_input(KodoInput::CarPlayConnected(true), 1.0);
+            eng.handle_input(KodoInput::CarPlayVideoReady(true), 1.0);
+            eng.handle_input(KodoInput::GoScreen(Screen::Settings), 1.0);
+            eng.open_confirm(ConfirmKind::ClearPairings);
+            eng.handle_input(KodoInput::VehicleWarningsUpdated(crit_oil), 1.1);
+            assert_eq!(
+                eng.frame().confirm_active,
+                Some(ConfirmKind::CriticalWarning {
+                    id: WarningId::OilPressure
+                })
+            );
+            if post_idr_gate {
+                eng.handle_input(KodoInput::SetCarPlayPostIdrGate(true), 1.15);
+            }
+            eng.handle_input(KodoInput::GoScreen(Screen::CarPlay), 1.2);
+            eng.handle_input(KodoInput::KeyPress(HardKey::CommanderPush), 1.3); // OK
+            assert_eq!(
+                eng.frame().confirm_active,
+                None,
+                "screen-scoped ClearPairings must NOT resurrect over CarPlay (post_idr={post_idr_gate})"
+            );
+        }
     }
 }

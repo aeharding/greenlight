@@ -635,10 +635,15 @@ impl KodoEngine {
             {
                 self.replace_paused_confirm(Some(prev));
             }
+        } else if matches!(kind, ConfirmKind::SspPasskey { .. }) {
+            // `supervisor.rs` / BlueZ holds a single active SSP address slot and already replaced
+            // it before calling `open_confirm(SspPasskey)`; clear any stashed earlier SSP passkey
+            // directly without emitting `RespondSspConfirm { accepted: false }`, which would
+            // silently reject the brand-new passkey!
+            self.paused_confirm = None;
         } else {
-            // Opening any new non-critical confirm supersedes any previously stashed
-            // `paused_confirm` (e.g. a second `SspPasskey` arriving while an earlier one was
-            // paused during Reverse), cleanly declining any superseded SSP handshake.
+            // Opening any other non-critical confirm supersedes any stashed `paused_confirm`,
+            // cleanly declining any superseded SSP handshake.
             self.replace_paused_confirm(None);
         }
         // Any blocking confirmation modal (Critical warning, USB OS bundle, SSP passkey, USB key)
@@ -1047,7 +1052,7 @@ impl KodoEngine {
         }
     }
 
-    fn replace_paused_confirm(&mut self, next: Option<ConfirmKind>) {
+    pub(crate) fn replace_paused_confirm(&mut self, next: Option<ConfirmKind>) {
         let prev = self.paused_confirm.replace_with_opt(next);
         if let Some(ConfirmKind::SspPasskey { .. }) = prev {
             // Never leave an unresponded BlueZ SSP handshake dangling if superseded/dropped.
