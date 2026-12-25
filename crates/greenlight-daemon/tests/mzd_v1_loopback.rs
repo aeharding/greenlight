@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Fast (`< 5 s`) Fork A / B / C loopback integration suite for `greenlightd` against `mzd-kit` v1
-//! (`mzd-protocol 0.4.2` + `mzd-vm`) and `cprxd` `IPC_V1`:
+//! (`mzd-protocol 0.4.3` + `mzd-vm`) and `cprxd` `IPC_V1`:
 //!
 //! 1. `fork_abc_in_process_loopback`: always runs (macOS, Linux, isolated CI/Docker) against an
 //!    in-process mock `mzdd` (`/run/mzd/*`) + mock `cprxd` (`/run/cprxd/{control,hid}.sock`).
@@ -2259,7 +2259,7 @@ fn mzd_vm_cprxd_sim_greenlightd_three_process_e2e_loopback() {
         }
     });
 
-    // 1. Spawn Process 1: real `mzd-vm 0.4.2` (interactive stdin kept open), then put it into
+    // 1. Spawn Process 1: real `mzd-vm 0.4.3` (interactive stdin kept open), then put it into
     //    real Door-Open Stealth Pre-Wake (`acc off` + `door-wake`) BEFORE `greenlightd` boots!
     let mut vm_cmd = Command::new(&vm_bin);
     vm_cmd
@@ -2521,7 +2521,7 @@ fn mzd_vm_cprxd_sim_greenlightd_three_process_e2e_loopback() {
         "expected 0 HID_PARSE_ERR in real cprxd --sim log:\n{cprxd_txt}"
     );
 
-    // Phase 2b: Real 3-process Clock Sync (`cprxd --sim` Phone Time -> `mzd-vm 0.4.2` GNSS
+    // Phase 2b: Real 3-process Clock Sync (`cprxd --sim` Phone Time -> `mzd-vm 0.4.3` GNSS
     //           `EvtTimeObservation` promote -> GNSS invalidate fallback to Phone; zero host clock
     //           or `/dev/rtc0` mutation!).
     writeln!(cprxd_stdin, "time 1765315200000 -360 0").unwrap();
