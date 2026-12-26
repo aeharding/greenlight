@@ -241,17 +241,29 @@ impl KodoRenderer {
             }
         }
 
-        // 3. 48-point twin-contour morphing focal glyph at (400, 144) (Stage 2: +14 -> 0 px upward lift!)
+        // 3. Stage 2 lifts the active Home emblem into place.
         if glyph_a > 0.015 {
-            self.ribbons.push_morphing_glyph(
-                &f.glyph_a,
-                &f.glyph_b,
-                400.0,
-                144.0 + glyph_wake_lift - dive_travel * 32.0,
-                f.home_scroll,
-                glyph_a,
-                f.time_s,
-            );
+            let cy = 144.0 + glyph_wake_lift - dive_travel * 32.0;
+            // The ring, radio waves and compass share one continuous pair of arcs.
+            if f.audio_source == AudioSource::Fm && f.home_scroll < HOME_STOP_MAPS as f32 {
+                self.ribbons.push_radio_transition(
+                    SCREEN_CENTER_X,
+                    cy,
+                    f.home_scroll.max(0.0),
+                    f.time_s,
+                    glyph_a,
+                );
+            } else {
+                self.ribbons.push_morphing_glyph(
+                    &f.glyph_a,
+                    &f.glyph_b,
+                    SCREEN_CENTER_X,
+                    cy,
+                    f.home_scroll,
+                    glyph_a,
+                    f.time_s,
+                );
+            }
         }
 
         // 4. LAYER A: Home arc destinations (Stop 0 shows "CarPlay" and morphs smoothly upward

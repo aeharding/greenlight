@@ -355,12 +355,15 @@ fn morphing_glyph_48_points_endpoints_and_smoothstep_midpoint() {
     assert_eq!(shapes[0].a.len(), MORPH_N + 1);
     assert_eq!(shapes[0].b.len(), MORPH_N + 1);
 
-    // Stop 0 CarPlay superellipse starts at (+16, 0) and closes smoothly
-    assert!((shapes[0].a[0][0] - 16.0).abs() < 1e-4);
-    assert!(shapes[0].a[0][1].abs() < 1e-4);
-    assert!((shapes[0].a[MORPH_N][0] - 16.0).abs() < 1e-4);
+    // The CarPlay ring leaves a 72° gap, centered on the positive X axis.
+    let end_angle = std::f32::consts::PI / 5.0;
+    let [x, y] = shapes[0].a[0];
+    assert!((x - 14.6 * end_angle.cos()).abs() < 1e-4);
+    assert!((y - 14.6 * end_angle.sin()).abs() < 1e-4);
+    assert!((shapes[0].a[MORPH_N][0] - x).abs() < 1e-4);
+    assert!((shapes[0].a[MORPH_N][1] + y).abs() < 1e-4);
 
-    // Stop 1 FM/USB wave spans x = -19..+19 and zeroes at ends via sin(u*pi) envelope
+    // The USB wave spans x = -19..+19 and zeroes at both ends.
     assert!((shapes[1].a[0][0] - (-19.0)).abs() < 1e-4);
     assert!(shapes[1].a[0][1].abs() < 1e-4);
     assert!((shapes[1].a[MORPH_N][0] - 19.0).abs() < 1e-4);

@@ -89,28 +89,135 @@ pub(super) fn push_telltale_icon(
 
     match kind {
         WarningIconKind::Oil => {
-            // Classic automotive oil can body + angled spout + rear handle + top filler cap + drop
-            r.begin_path(px(-6.5), py(-1.0), color);
-            r.path_line_to(px(3.2), py(-1.0), color);
-            r.path_line_to(px(6.4), py(-3.8), color);
-            r.path_line_to(px(10.0), py(-2.6), color);
-            r.path_line_to(px(5.2), py(4.2), color);
-            r.path_line_to(px(-6.0), py(4.2), color);
-            r.stroke_path(lw, true, true);
-
-            // Rear loop handle
-            r.begin_path(px(-6.5), py(-0.8), color);
-            r.path_line_to(px(-10.2), py(-3.6), color);
-            r.path_line_to(px(-7.4), py(-6.0), color);
-            r.path_line_to(px(-4.6), py(-3.2), color);
-            r.stroke_path(lw * 0.92, false, true);
-
-            // Filler cap on top
-            r.push_segment(px(-2.4), py(-4.0), px(1.6), py(-4.0), lw, color, true);
-            r.push_segment(px(-0.4), py(-4.0), px(-0.4), py(-1.0), lw, color, true);
-
-            // Falling oil droplet below spout tip
-            r.push_disc(px(10.2), py(2.8), (1.8 * s).max(1.4), color);
+            // Angled handle and shallow spout. Use round joins so the switchbacks stay intact.
+            // Make taller negative spaces in the list, where the can is only 26 px across.
+            let sy = s * if size < 34.0 { 1.26 } else { 1.10 };
+            let py = |v: f32| cy + v * sy;
+            let stroke = (1.21 * s).max(1.48);
+            let line = |r: &mut RibbonBatcher, pts: &[(f32, f32)]| {
+                for p in pts.windows(2) {
+                    r.push_segment(
+                        px(p[0].0),
+                        py(p[0].1),
+                        px(p[1].0),
+                        py(p[1].1),
+                        stroke,
+                        color,
+                        true,
+                    );
+                }
+            };
+            line(
+                r,
+                &[
+                    (-7.0, 1.55),
+                    (-10.85, -0.36),
+                    (-9.8, -3.15),
+                    (-7.0, -2.0),
+                    (-7.0, 3.98),
+                    (2.1, 3.98),
+                    (8.88, -3.15),
+                    (10.1, -1.6),
+                ],
+            );
+            line(
+                r,
+                &[(-7.0, -1.20), (-0.88, -1.20), (0.76, 0.0), (8.88, -3.15)],
+            );
+            r.push_segment(
+                px(-3.3),
+                py(-1.2),
+                px(-3.3),
+                py(-3.0),
+                stroke * 1.12,
+                color,
+                false,
+            );
+            r.push_rounded_rect_fill(px(-5.1), py(-4.85), px(-1.5), py(-2.75), 0.58 * s, color);
+            let dx = if size < 34.0 {
+                px(10.28).floor() + 0.5
+            } else {
+                px(10.28).round()
+            };
+            let base = py(2.42).floor() + 0.5;
+            let radius = (1.25 * s).max(1.96);
+            let top = py(-0.36);
+            for i in 0..=5 {
+                let t = i as f32 * 0.2;
+                r.push_disc(
+                    dx,
+                    top + 0.48 + t * (base - top - 0.48),
+                    0.50 + t * (radius - 0.50),
+                    color,
+                );
+            }
+        }
+        WarningIconKind::GlowPlug => {
+            // One continuous resistance wire. Both hanging loops cross the top arch.
+            let stroke = (0.90 * s).max(1.28);
+            r.push_arc_stroke(cx, cy, 11.0 * s, 0.0, TAU, stroke, color, 44, false);
+            r.begin_path(px(-7.16), py(-3.9), color);
+            r.path_cubic_to(
+                px(-3.9),
+                py(-6.0),
+                px(-0.96),
+                py(-2.5),
+                px(-0.96),
+                py(1.22),
+                15,
+                color,
+            );
+            r.path_cubic_to(
+                px(-0.96),
+                py(5.83),
+                px(-4.3),
+                py(5.83),
+                px(-4.3),
+                py(1.45),
+                13,
+                color,
+            );
+            r.path_cubic_to(
+                px(-4.3),
+                py(-1.52),
+                px(-2.60),
+                py(-4.65),
+                cx,
+                py(-4.65),
+                14,
+                color,
+            );
+            r.path_cubic_to(
+                px(2.60),
+                py(-4.65),
+                px(4.3),
+                py(-1.52),
+                px(4.3),
+                py(1.45),
+                14,
+                color,
+            );
+            r.path_cubic_to(
+                px(4.3),
+                py(5.83),
+                px(0.96),
+                py(5.83),
+                px(0.96),
+                py(1.22),
+                13,
+                color,
+            );
+            r.path_cubic_to(
+                px(0.96),
+                py(-2.5),
+                px(3.9),
+                py(-6.0),
+                px(7.16),
+                py(-3.9),
+                15,
+                color,
+            );
+            r.stroke_path(stroke, false, true);
         }
         WarningIconKind::Coolant => {
             // Thermometer stem + bulb + 3 graduated marks + wavy coolant horizon
@@ -273,21 +380,64 @@ pub(super) fn push_telltale_icon(
             }
         }
         WarningIconKind::Washer => {
-            // Curved windshield glass + twin spray arcs + droplets
-            r.begin_path(px(-9.4), py(-3.8), color);
-            r.path_quad_to(px(0.0), py(-8.2), px(9.4), py(-3.8), 8, color);
-            r.path_line_to(px(6.4), py(5.6), color);
-            r.path_quad_to(px(0.0), py(3.0), px(-6.4), py(5.6), 8, color);
-            r.stroke_path(lw, true, true);
+            // Fan-shaped glass with a single blade on the lower pivot.
+            let stroke = (0.85 * s).max(1.34);
+            r.begin_path(px(-10.9), cy, color);
+            r.path_quad_to(cx, py(-7.7), px(10.9), cy, 20, color);
+            r.stroke_path(stroke, false, true);
+            for sign in [-1.0, 1.0] {
+                r.push_segment(
+                    px(10.9 * sign),
+                    cy,
+                    px(4.25 * sign),
+                    py(6.42),
+                    stroke,
+                    color,
+                    true,
+                );
+            }
+            r.begin_path(px(-4.25), py(6.42), color);
+            r.path_quad_to(cx, py(3.93), px(4.25), py(6.42), 12, color);
+            r.stroke_path(stroke, false, true);
+            r.push_segment(
+                cx,
+                py(8.15),
+                px(-5.55),
+                py(-1.25),
+                stroke * 1.09,
+                color,
+                true,
+            );
+            r.push_disc(cx, py(8.15), s * 1.12, color);
 
-            // Twin spray arcs rising from center cowl
-            r.begin_path(px(0.0), py(5.4), color);
-            r.path_quad_to(px(-3.6), py(0.4), px(-4.8), py(-2.0), 5, color);
-            r.stroke_path(lw * 0.82, false, true);
-            r.begin_path(px(0.0), py(5.4), color);
-            r.path_quad_to(px(3.6), py(0.4), px(4.8), py(-2.0), 5, color);
-            r.stroke_path(lw * 0.82, false, true);
-            r.push_disc(px(0.0), py(-2.2), (1.3 * s).max(1.1), color);
+            // Thin out the spray at list size so the jets stay dotted.
+            let small = size < 34.0;
+            let dot = if small { 1.05 } else { 1.10 };
+
+            // Snap the spray to pairs of pixels, keeping both arcs even at 28 px.
+            let spray = |r: &mut RibbonBatcher, dx: f32, dy: f32| {
+                r.push_disc(px(dx).round(), py(dy).round(), dot, color);
+            };
+            spray(r, 0.0, -5.95);
+            let jets: &[(f32, f32)] = if small {
+                &[(1.80, -8.60), (4.26, -9.60), (6.75, -8.60), (7.44, -6.0)]
+            } else {
+                &[
+                    (1.12, -7.95),
+                    (2.65, -9.1),
+                    (4.45, -9.1),
+                    (6.0, -7.95),
+                    (6.7, -5.95),
+                ]
+            };
+            for &(dx, dy) in jets {
+                spray(r, dx, dy);
+                spray(r, -dx, dy);
+            }
+            let count = if small { 3 } else { 4 };
+            for i in 0..count {
+                spray(r, 0.0, -1.80 + 4.86 * i as f32 / (count - 1) as f32);
+            }
         }
         WarningIconKind::WarningTriangle => {
             // Crisp automotive warning triangle + exclamation mark
