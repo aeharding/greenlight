@@ -82,6 +82,8 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+mod fm;
+
 static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
 
 extern "C" fn on_term_signal(_sig: libc::c_int) {
@@ -991,7 +993,9 @@ fn drain_subsys_directives(
                 }
             }
             DaemonDirective::ResumeNativeUsbAudio => {
-                if let Some(ap) = audio_player.as_deref_mut() {
+                if engine.frame().audio_source == AudioSource::Usb
+                    && let Some(ap) = audio_player.as_deref_mut()
+                {
                     ap.on_transient_focus_regained();
                 }
             }
@@ -3673,6 +3677,8 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
     // `CmdGuestReady` lifts the backlight so physical LEDs start smoothly from 0 (28% Day /
     // 65% Night over 380 ms on Boot Veil; 100% over 280 ms on 0-phone Home; 100% instant on Reverse).
     let mut hal_ack_tracker = PendingHalAckTracker::default();
+    let fm_opt_in = std::env::var("GREENLIGHT_NATIVE_FM").as_deref() == Ok("1");
+    let mut native_fm = fm::NativeFm::default();
     let stealth_prewake_boot = power_sync.initial_should_sleep() && !init_rev;
     let mut backlight_scale = BacklightScaleSync::new();
     if let Some(cmd) = backlight_scale.initial_cold_boot_cmd(
@@ -4083,6 +4089,7 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
             );
         }
         let live_usb_try_now = snap.is_live_usb();
+        let live_fm = fm_opt_in && live_usb_try_now;
         if live_usb_try_now != last_live_usb_try {
             last_live_usb_try = live_usb_try_now;
             engine.set_live_usb_try(last_live_usb_try);
@@ -4099,6 +4106,7 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
         mzd.drain_hal(&mut hal_batch);
         let mzd_connected_now = mzd.is_connected();
         if was_mzd_connected && !mzd_connected_now {
+            native_fm.reset_hal();
             // HAL disconnected: clear cached read-only vehicle warnings & ack latches cleanly so
             // stale faults never persist across a `mzdd` restart or transport drop.
             ignition_observed = false;
@@ -4137,6 +4145,7 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                     last_max_vol = hello.max_volume.max(1);
                     let was_not_guest_ready = !mzd.is_guest_ready_sent();
                     if was_not_guest_ready {
+                        native_fm.reset_hal();
                         // Authoritative full reconnect resync after `mzdd` restart (or late
                         // initial connect): drop pre-reconnect optimistic guards & cached warnings
                         // so subsequent hardware snapshots hydrate cleanly.
@@ -4402,6 +4411,14 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                         stereo,
                         ..
                     } => {
+                        // Zero means the live radio has not reported a station yet.
+                        // Never clamp that sentinel to the bottom of the FM dial.
+                        if live_fm && !native_fm.on_station(freq_khz, &mut engine) {
+                            continue;
+                        }
+                        if freq_khz == 0 {
+                            continue;
+                        }
                         let prev_freq = (engine.frame().tuned_freq * 1000.0).round() as u32;
                         if prev_freq != freq_khz {
                             engine.set_tuned_freq_silent(freq_khz);
@@ -4629,6 +4646,9 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                 },
                 HalFrame::Ack { id, ack } => {
                     let ack_cmd_label = hal_ack_tracker.take(id);
+                    if live_fm {
+                        native_fm.on_ack(id, &ack, now_ms, &mut engine);
+                    }
                     if ack.status != AckStatus::Ok {
                         gl_warn!(
                             "MZD_HAL_CMD_NACK: id={id} cmd={} status={:?} detail={}",
@@ -5317,7 +5337,7 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                 UiEvent::SetRadioMode(on) => {
                     if on
                         && let Some(ref mut ap) = audio_player
-                        && ap.is_playing()
+                        && (live_fm || ap.is_playing())
                     {
                         ap.stop();
                     }
@@ -5554,6 +5574,8 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
         engine.step(dt, elapsed_s);
         kodo_actions.clear();
         kodo_actions.extend(engine.drain_actions());
+        let mut audio_selection = None;
+        let mut fm_frequency = None;
         for act in kodo_actions.drain(..) {
             match act {
                 KodoAction::FocusCarPlay { deep_link_maps } => {
@@ -5563,6 +5585,10 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                     subsys.return_from_carplay(now_ms, &mut engine, elapsed_s);
                 }
                 KodoAction::SetFmFrequencyKhz(freq_khz) => {
+                    if live_fm {
+                        fm_frequency = Some(freq_khz);
+                        continue;
+                    }
                     let _ = send_hal_cmd_tracked(
                         &mut mzd,
                         &mut hal_ack_tracker,
@@ -5573,9 +5599,10 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                     );
                 }
                 KodoAction::SetAudioSource(src) => {
+                    audio_selection = Some(src);
                     if src != AudioSource::Usb
                         && let Some(ref mut ap) = audio_player
-                        && ap.is_playing()
+                        && (live_fm || ap.is_playing())
                     {
                         ap.stop();
                     }
@@ -6074,6 +6101,31 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
             }
         }
 
+        if live_fm
+            && let Some(request) = native_fm.update(
+                &mut engine,
+                &mut subsys,
+                audio_selection,
+                fm_frequency,
+                now_ms,
+            )
+        {
+            match mzd.hello() {
+                Some(hello) if hello.has_tuner => {
+                    let id =
+                        send_hal_cmd_tracked(&mut mzd, &mut hal_ack_tracker, request.command());
+                    native_fm.dispatched(id, now_ms, &mut engine);
+                }
+                Some(_) if matches!(request, fm::Request::Media { .. }) => {
+                    native_fm.complete_without_tuner();
+                }
+                _ => {
+                    gl_warn!("FM_UNAVAILABLE request={request:?}");
+                    native_fm.dispatched(None, now_ms, &mut engine);
+                }
+            }
+        }
+
         // Sync Volume HUD hold state with `mzdd` (keeps Nav/Voice/Call latched during ~3 s HUD)
         // and sync Bose Ch-0 LEFT hold with `cprxd` (80 ms release tail after `SetVolumeHudHold(false)`
         // so Bose drops `0x0187` BEFORE `cprxd` crossfades Music back onto Ch 0 LEFT!).
@@ -6108,10 +6160,30 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
         }
         if let Some(ref mut ap) = audio_player {
             for acmd in ap.drain_hal_commands() {
+                // A background USB worker can finish resuming after the FM tab was
+                // selected. Its stale focus request must not cancel the new tune.
+                if live_fm
+                    && engine.frame().audio_source == AudioSource::Fm
+                    && matches!(
+                        acmd,
+                        HalCommand::SetAudioFocus {
+                            stream: MzdAudioStream::Media,
+                            active: true
+                        }
+                    )
+                {
+                    continue;
+                }
                 let _ = send_hal_cmd_tracked(&mut mzd, &mut hal_ack_tracker, acmd);
             }
         }
         while let Some(cmd) = subsys.outbox_hal.pop_front() {
+            if let HalCommand::SeekRadio { up } = cmd
+                && live_fm
+            {
+                native_fm.seek(up, &mut engine);
+                continue;
+            }
             let _ = send_hal_cmd_tracked(&mut mzd, &mut hal_ack_tracker, cmd);
         }
 

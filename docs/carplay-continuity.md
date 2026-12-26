@@ -34,6 +34,16 @@ Every continuity message is wrapped in `ContinuityEnvelope { v: 1, ts_ms, cmd | 
   4. `BorrowReason::NavPrompt` (`40`) / `TransientUi` (`20`)
 - **Mutual Exclusion (`turnByTurn`)**: Starting a route on CarPlay emits `CancelNativeNavigation`; starting a native OSM route emits `ClearHudGuidance` + `SendModeChange` so two navigation engines never talk over each other.
 
+### Native FM handoff in Live USB Try
+
+The experimental path requires `GREENLIGHT_NATIVE_FM=1` in the guest environment and a matching Live USB HAL with FM enabled. Leave it unset for released kits. The guest uses the existing V1 commands and never sends vehicle bus messages directly.
+
+- Entering the FM page requests the current dial position even when FM was already the selected tab. Further detents replace the queued target. A successful command acknowledgment only means queued. Greenlight waits for a matching `EvtTuner` station before requesting accessory main audio. Steering seek requires a confirmed station.
+- Explicit CarPlay return or a permanent phone main-audio takeover requests `SetAudioFocus(Media, true)`. The HAL reports frequency zero when it has released FM. Greenlight waits for that response before returning main audio to the phone. Selecting USB also releases FM and keeps accessory ownership.
+- Opening Maps, temporary screen borrows and guidance do not request permanent phone audio. Reverse, calls, speech, navigation prompts and unavailable output defer source changes. The guest surfaces rejected or unconfirmed requests and retains the wireless session.
+
+Validate actual reception, phone handoff, mute and restoration after prompts on the vehicle. Disable the guest and matching HAL opt-ins together to restore the previous behavior.
+
 ### Smart Physical Button Routing (`ButtonRouter`, Issue #2)
 
 | Mazda Commander Key | Inside CarPlay (`screen = Controller`) | Outside CarPlay (`screen = Accessory`) |

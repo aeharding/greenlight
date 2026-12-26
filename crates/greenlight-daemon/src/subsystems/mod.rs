@@ -650,6 +650,11 @@ pub struct GuestSubsystems {
     explicit_connect_target: Option<ExplicitConnectTarget>,
     /// Single-source-of-truth CarPlay screen focus state (`#33 #2`).
     carplay_focus: CarPlayFocus,
+    // A media request is distinct from a temporary screen borrow or opening Maps.
+    carplay_media_requested: bool,
+    // Ignore our own `request_main_audio(Controller)` reply so a delayed `ModesChanged`
+    // echo cannot cancel a subsequent FM selection.
+    pending_controller_main_audio_until_ms: Option<u64>,
     /// Monotonic timestamp (`ms`) when `SessionState(true)` armed foreground CarPlay while waiting
     /// for the first real H.264 IDR frame (`!carplay_video_ready`) so the native screen stays crisp
     /// at `1.0` alpha until one unbroken `320 ms` sweep into live video.
@@ -756,6 +761,8 @@ impl GuestSubsystems {
             pairing_handoff: None,
             explicit_connect_target: None,
             carplay_focus: CarPlayFocus::default(),
+            carplay_media_requested: false,
+            pending_controller_main_audio_until_ms: None,
             pending_carplay_foreground_since_ms: None,
             last_carplay_device: None,
             suppress_call_borrow: false,
@@ -873,6 +880,39 @@ impl GuestSubsystems {
 
     pub const fn carplay_focus(&self) -> CarPlayFocus {
         self.carplay_focus
+    }
+
+    pub fn take_carplay_media_request(&mut self) -> bool {
+        std::mem::take(&mut self.carplay_media_requested)
+    }
+
+    pub fn can_switch_main_audio(&self) -> bool {
+        self.audio_output_ready
+            && !self.reverse_borrowed
+            && !self.speech_active
+            && !self.call_active
+            && !self.alt_audio_active
+            && !self.carplay_focus.is_borrowed_by_controller()
+            && !self.modes.is_borrowed(ResourceKind::MainAudio)
+    }
+
+    /// Only transfer main audio. Keep video, calls and guidance in the same session.
+    pub fn request_main_audio(&mut self, entity: Entity, now_ms: u64) {
+        if self.modes.carplay_connected() {
+            self.pending_controller_main_audio_until_ms = if entity == Entity::Controller
+                && self.modes.main_audio_permanent_owner() != Entity::Controller
+            {
+                Some(now_ms.saturating_add(3_000))
+            } else {
+                None
+            };
+            self.push_continuity(ContinuityCommand::ChangeModes {
+                request: ModeChangeRequest {
+                    main_audio: Some(take_anytime(entity)),
+                    ..Default::default()
+                },
+            });
+        }
     }
 
     pub const fn is_carplay_backgrounded(&self) -> bool {
@@ -1859,6 +1899,8 @@ impl GuestSubsystems {
             self.modes.on_carplay_disconnected()
         };
         if !connected {
+            self.carplay_media_requested = false;
+            self.pending_controller_main_audio_until_ms = None;
             self.pending_carplay_foreground_since_ms = None;
             self.lazy_take.reset();
             engine.clear_pending_carplay_foreground();
@@ -2198,6 +2240,23 @@ impl GuestSubsystems {
                 let _ = self.modes.set_phone_call(snapshot.phone_call);
                 let _ = self.modes.set_speech(snapshot.speech);
                 if !self.bt_pairing_active && snapshot.carplay_connected {
+                    if snapshot.main_audio_permanent_owner == Entity::Controller
+                        && self.modes.main_audio_permanent_owner() != Entity::Controller
+                        && !snapshot.main_audio_borrowed
+                    {
+                        let expected_echo = self
+                            .pending_controller_main_audio_until_ms
+                            .take()
+                            .is_some_and(|until| now_ms < until);
+                        if !expected_echo {
+                            self.carplay_media_requested = true;
+                        }
+                    } else if self
+                        .pending_controller_main_audio_until_ms
+                        .is_some_and(|until| now_ms >= until)
+                    {
+                        self.pending_controller_main_audio_until_ms = None;
+                    }
                     self.modes.sync_main_audio_snapshot(
                         snapshot.main_audio_permanent_owner,
                         snapshot.main_audio_owner,
@@ -2610,6 +2669,7 @@ impl GuestSubsystems {
                 };
                 return;
             }
+            self.carplay_media_requested = true;
             let grace_ms = if engine.frame().screen == Screen::CarPlay {
                 // Caller already moved `engine` onto `Screen::CarPlay` — never arm
                 // `AwaitingPostIdrReveal` + `pending_carplay_foreground` while already on
@@ -2772,6 +2832,9 @@ impl GuestSubsystems {
             };
             engine.handle_input(KodoInput::GoScreen(Screen::CarPlayStandby), now_s);
             return;
+        }
+        if !deep_link_maps {
+            self.carplay_media_requested = true;
         }
         let target_grace_until = now_ms.saturating_add(CARPLAY_FOCUS_GRACE_MS);
         if !deep_link_maps
