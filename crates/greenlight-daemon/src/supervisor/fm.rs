@@ -63,6 +63,21 @@ impl NativeFm {
         };
     }
 
+    fn leaving_fm(&self) -> bool {
+        matches!(self.queued, Some(Request::Media { .. }))
+            || matches!(
+                self.sent.as_ref().map(|p| p.request),
+                Some(Request::Media { .. })
+            )
+    }
+
+    fn notice(engine: &mut KodoEngine, message: &str, secs: f32) {
+        let frame = engine.frame();
+        if frame.awake && frame.screen != Screen::Reverse {
+            engine.set_status_notice_for(message, secs);
+        }
+    }
+
     fn select(&mut self, request: Request) {
         if matches!(request, Request::Media { .. }) || self.handoff == Some(Entity::Controller) {
             self.handoff = None;
@@ -79,8 +94,19 @@ impl NativeFm {
             && self.queued.is_none()
         {
             self.select(Request::Seek(up));
-        } else if engine.frame().screen != Screen::Reverse {
-            engine.set_status_notice_for("Wait for FM reception", 2.0);
+        } else {
+            Self::notice(engine, "Wait for FM reception", 2.0);
+        }
+    }
+
+    pub(super) fn complete_without_tuner(&mut self) {
+        if let Some(Request::Media { carplay }) = self.queued.take() {
+            self.confirmed = None;
+            self.accepted = None;
+            self.retry_at_ms = None;
+            if self.sent.is_none() {
+                self.handoff = carplay.then_some(Entity::Controller);
+            }
         }
     }
 
@@ -101,20 +127,14 @@ impl NativeFm {
 
     fn failed(&mut self, request: Request, now_ms: u64, engine: &mut KodoEngine, message: &str) {
         // Retry an interrupted return once. Never replay a seek or supersede a newer intent.
-        if self.queued.is_none()
-            && matches!(request, Request::Media { .. })
-            && self.retry_at_ms.is_none()
-        {
+        let idle = self.queued.is_none() && self.sent.is_none();
+        if idle && matches!(request, Request::Media { .. }) && self.retry_at_ms.is_none() {
             self.queued = Some(request);
             self.retry_at_ms = Some(now_ms.saturating_add(500));
-        } else if self.queued.is_none()
-            && let Some(previous) = self.confirmed
-        {
+        } else if idle && let Some(previous) = self.confirmed {
             engine.set_tuned_freq_silent(previous);
         }
-        if engine.frame().screen != Screen::Reverse {
-            engine.set_status_notice_for(message, 3.0);
-        }
+        Self::notice(engine, message, 3.0);
     }
 
     pub(super) fn on_ack(&mut self, id: u32, ack: &HalAck, now_ms: u64, engine: &mut KodoEngine) {
@@ -156,9 +176,7 @@ impl NativeFm {
                             carplay: engine.frame().audio_source != AudioSource::Usb,
                         });
                     }
-                    if engine.frame().screen != Screen::Reverse {
-                        engine.set_status_notice_for("FM signal unconfirmed", 3.0);
-                    }
+                    Self::notice(engine, "FM signal unconfirmed", 3.0);
                 }
                 _ => {}
             }
@@ -169,10 +187,11 @@ impl NativeFm {
             match pending.request {
                 Request::Media { .. } => return false,
                 Request::Tune(target) if target != khz => return false,
+                Request::Seek(_) if self.confirmed == Some(khz) => return false,
                 _ => {}
             }
             self.accepted = None;
-            if self.confirmed.is_none() && !self.phone_yielded {
+            if !self.leaving_fm() && !self.phone_yielded {
                 self.handoff = Some(Entity::Accessory);
             }
             self.confirmed = Some(khz);
@@ -214,10 +233,13 @@ impl NativeFm {
             }
         }
 
-        if let Some(p) = self
-            .sent
-            .take_if(|p| now_ms >= p.deadline_ms)
-            .or_else(|| self.accepted.take_if(|p| now_ms >= p.deadline_ms))
+        if let Some(p) = self.sent.take_if(|p| now_ms >= p.deadline_ms) {
+            gl_warn!("FM_CONFIRM_TIMEOUT id={} request={:?}", p.id, p.request);
+            self.failed(p.request, now_ms, engine, "Audio change unconfirmed");
+        }
+        if let Some(p) = self.accepted.take_if(|p| now_ms >= p.deadline_ms)
+            && self.sent.is_none()
+            && self.queued.is_none()
         {
             gl_warn!("FM_CONFIRM_TIMEOUT id={} request={:?}", p.id, p.request);
             self.failed(p.request, now_ms, engine, "Audio change unconfirmed");
@@ -239,7 +261,7 @@ impl NativeFm {
             && self.accepted.is_none()
             && let Some(owner) = self.handoff.take()
         {
-            subsys.request_main_audio(owner);
+            subsys.request_main_audio(owner, now_ms);
             self.phone_yielded = owner == Entity::Accessory;
             self.expected_owner = Some((owner, now_ms.saturating_add(3_000)));
         }
@@ -249,7 +271,7 @@ impl NativeFm {
             } else if now_ms >= deadline {
                 self.expected_owner = None;
                 gl_warn!("FM_MAIN_AUDIO_UNCONFIRMED expected={owner:?}");
-                engine.set_status_notice_for("CarPlay audio change unconfirmed", 3.0);
+                Self::notice(engine, "CarPlay audio change unconfirmed", 3.0);
             }
         }
         if self.sent.is_some() || self.retry_at_ms.is_some_and(|at| now_ms < at) {

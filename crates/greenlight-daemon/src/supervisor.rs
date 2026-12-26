@@ -6110,13 +6110,20 @@ pub fn run_cmu_supervisor(exit_on_shutdown: bool) {
                 now_ms,
             )
         {
-            let id = if mzd.hello().is_some_and(|hello| hello.has_tuner) {
-                send_hal_cmd_tracked(&mut mzd, &mut hal_ack_tracker, request.command())
-            } else {
-                gl_warn!("FM_UNAVAILABLE request={request:?}");
-                None
-            };
-            native_fm.dispatched(id, now_ms, &mut engine);
+            match mzd.hello() {
+                Some(hello) if hello.has_tuner => {
+                    let id =
+                        send_hal_cmd_tracked(&mut mzd, &mut hal_ack_tracker, request.command());
+                    native_fm.dispatched(id, now_ms, &mut engine);
+                }
+                Some(_) if matches!(request, fm::Request::Media { .. }) => {
+                    native_fm.complete_without_tuner();
+                }
+                _ => {
+                    gl_warn!("FM_UNAVAILABLE request={request:?}");
+                    native_fm.dispatched(None, now_ms, &mut engine);
+                }
+            }
         }
 
         // Sync Volume HUD hold state with `mzdd` (keeps Nav/Voice/Call latched during ~3 s HUD)
