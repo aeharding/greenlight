@@ -1261,21 +1261,99 @@ fn push_top_down_mazda_chassis(
         r.stroke_path(if oil_focus { 1.7 } else { 1.1 }, false, true);
     }
 
-    // 7. Engine bay inline-4 core + animated pulse ring on Oil Change focus!
+    // 7. Oil droplet for service.
+    // An open end wrench and an offset droplet distinguish service from low pressure.
     if oil_focus {
         let eng_a = ((0.85 + 0.15 * pulse) * vis).min(1.0);
-        r.push_rounded_rect_stroke(
-            tx(-22.0),
-            ty(-126.0),
-            tx(22.0),
-            ty(-84.0),
-            8.0 * sc,
-            2.0,
-            rgba(pal.main, eng_a),
+        let edge = rgba(pal.main, eng_a);
+        let light = rgba(pal.tip, eng_a);
+        let y = |v: f32| ty(v - 105.0);
+        let wrench = [
+            (11.9, -16.3),
+            (6.4, -10.8),
+            (7.7, -5.7),
+            (12.8, -4.4),
+            (18.3, -9.9),
+        ];
+        r.begin_path(tx(18.3), y(-9.9), edge);
+        r.path_cubic_to(
+            tx(21.3),
+            y(-1.5),
+            tx(14.1),
+            y(5.2),
+            tx(6.7),
+            y(3.2),
+            12,
+            edge,
         );
-        for &rx in &[-12.0f32, -4.0, 4.0, 12.0] {
-            r.push_disc(tx(rx), ty(-105.0), 3.2 * sc, rgba(pal.tip, eng_a));
+        r.path_line_to(tx(-9.5), y(19.4), edge);
+        r.path_cubic_to(
+            tx(-14.1),
+            y(24.0),
+            tx(-21.0),
+            y(17.1),
+            tx(-16.4),
+            y(12.5),
+            10,
+            edge,
+        );
+        r.path_line_to(tx(-0.2), y(-3.7), edge);
+        r.path_cubic_to(
+            tx(-2.1),
+            y(-11.1),
+            tx(3.8),
+            y(-18.1),
+            tx(11.9),
+            y(-16.3),
+            12,
+            edge,
+        );
+        r.stroke_path(2.6, false, true);
+        for p in wrench.windows(2) {
+            r.push_segment(
+                tx(p[0].0),
+                y(p[0].1),
+                tx(p[1].0),
+                y(p[1].1),
+                2.6,
+                edge,
+                true,
+            );
         }
+        r.push_disc(tx(-12.9), y(16.0), 1.25, light);
+        let dx = |v: f32| tx(-12.3 + v);
+        r.begin_path(dx(0.0), y(-22.0), light);
+        r.path_cubic_to(
+            dx(1.8),
+            y(-18.0),
+            dx(6.7),
+            y(-13.1),
+            dx(6.7),
+            y(-9.6),
+            8,
+            light,
+        );
+        r.path_cubic_to(
+            dx(6.7),
+            y(-0.6),
+            dx(-6.7),
+            y(-0.6),
+            dx(-6.7),
+            y(-9.6),
+            14,
+            light,
+        );
+        r.path_cubic_to(
+            dx(-6.7),
+            y(-13.1),
+            dx(-1.8),
+            y(-18.0),
+            dx(0.0),
+            y(-22.0),
+            8,
+            light,
+        );
+        r.stroke_path(2.35, false, true);
         let rr = 34.0 + (time_s * 20.0).rem_euclid(28.0);
         let ra = (1.0 - (rr - 34.0) / 28.0).max(0.0) * 0.42 * vis;
         if ra > 0.01 {

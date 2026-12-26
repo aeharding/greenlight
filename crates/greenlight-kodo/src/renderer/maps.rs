@@ -403,16 +403,13 @@ impl KodoRenderer {
             );
             match m.guidance_state {
                 MapGuidanceUiState::OffRoute => {
-                    // Calm amber dot (#F59E0B) + "Off Route" (30px Med #FDE68A) + "Return to highlighted route"
-                    self.ribbons.push_radial_glow(
+                    self.ribbons.push_maneuver_arrow(
                         96.0,
                         104.0,
-                        22.0,
-                        0.12,
-                        [0.961, 0.620, 0.043, 0.28 * maps_vis],
+                        36.0,
+                        greenlight_compositor::HudManeuver::OffRoute,
+                        [0.961, 0.620, 0.043, alpha],
                     );
-                    self.ribbons
-                        .push_disc(96.0, 104.0, 7.5, [0.961, 0.620, 0.043, alpha]);
                     self.text.push_text(
                         "Off Route",
                         133.2,
@@ -532,6 +529,28 @@ impl KodoRenderer {
                         m.maneuver,
                         [0.376, 0.647, 0.980, alpha],
                     );
+                    if let greenlight_compositor::HudManeuver::RoundaboutExit(exit) = m.maneuver
+                        && exit > 0
+                    {
+                        let mut number = super::geometry::StackStr::<3>::new();
+                        write!(number, "{exit}").expect("u8 fits in three digits");
+                        let sx = match exit {
+                            1..=9 => 1.0,
+                            10..=99 => 0.69,
+                            _ => 0.46,
+                        };
+                        self.text.push_text_scaled(
+                            number.as_str(),
+                            96.0,
+                            104.0,
+                            FontWeight::Semibold,
+                            22.0,
+                            TextAlign::Center,
+                            [0.85, 0.94, 1.0, alpha],
+                            sx,
+                            1.0,
+                        );
+                    }
                     let dist_str = format_map_distance_imperial(m.distance_to_maneuver_m);
                     self.text.push_text(
                         dist_str.as_str(),
